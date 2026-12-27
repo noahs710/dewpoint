@@ -10,7 +10,7 @@ Change both lines to the same value (plain SemVer, e.g. `1.0.1`):
 - `installer/Cargo.toml` line 3: `version = "1.0.0"` (Dewpoint Setup version)
 
 `python rune-parity/release_updater.py --print-version` prints the version and fails if the two files disagree.
-Then `git commit` and `git push origin main`.
+Then `git commit` and `git push origin main`. Wait for the Release workflow to finish successfully before pushing the next version bump: GitHub concurrency serializes active runs but can replace a pending run with a newer one. This is how to guarantee each approved version bump is published.
 
 ## Version scheme
 
@@ -39,11 +39,11 @@ Then `git commit` and `git push origin main`.
 On every push to `main` (or manual `workflow_dispatch`, where an optional `version` input must equal the source version):
 
 1. **version job**: reads `rune-preview/Cargo.toml` (checked against `installer/Cargo.toml`), builds tag `v<version>`.
-   - Skips when the GitHub Release for `v<version>` already exists with all four assets, or when tag `v<version>` already exists.
-   - Fails loudly when a release for `v<version>` exists but is incomplete or draft (delete it with `gh release delete v<version> --yes --cleanup-tag` and re-run).
-   - Computes the manifest `sequence` as previous latest release's `latest.json` sequence + 1 (1 for the very first release).
-2. **release job** (only when needed): Rust 1.98.1, cached build, builds `dewpoint-rune-preview.exe` with `DEWPOINT_BUILD_VERSION`, builds `dewpoint-setup.exe`, collects dependency notices, runs `release_updater.py` to package the release ZIP, copy `Dewpoint-Setup.exe`, sign `latest.json` with secret `DEWPOINT_UPDATE_SIGNING_KEY` and write `SHA256SUMS` + `release-receipt.json`.
-3. Publishes the GitHub Release for `v<version>` with `--latest` (the tag is created with the release, so no tag-push loop is possible), then downloads every asset from both `/releases/download/v<version>/` and `/releases/latest/download/` and checks HTTP status and SHA-256 against `SHA256SUMS`.
+   - Skips when a complete stable GitHub Release for `v<version>` already exists with all four assets.
+   - Fails loudly for incomplete, draft or prerelease assets, orphan tags, and failed remote tag queries. Inspect and recover explicitly; no automatic release/tag deletion.
+   - Verifies that the previous manifest matches the stable release identity, the source version advances the stable feed, and the sequence is a positive integer; derives the next `sequence` (1 for the first release).
+2. **release job** (only when needed): Rust 1.98.1, cached build, runs device-free core/API/voice/AI/Rune/installer regressions and release version tests before building and signing; builds `dewpoint-rune-preview.exe` with `DEWPOINT_BUILD_VERSION`, builds `dewpoint-setup.exe`, collects dependency notices, runs `release_updater.py` to package the release ZIP, copy `Dewpoint-Setup.exe`, sign `latest.json` with secret `DEWPOINT_UPDATE_SIGNING_KEY` and write `SHA256SUMS` + `release-receipt.json`.
+3. Verifies both built executable versions, publishes the GitHub Release for `v<version>` with `--latest` (the tag is created with the release, so no tag-push loop is possible), verifies the tagged commit is the exact workflow source, then downloads every asset from both `/releases/download/v<version>/` and `/releases/latest/download/` and checks HTTP status and SHA-256 against `SHA256SUMS`. The checksum file itself is compared with the local file hash. Any post-publication verification error fails the workflow but does not automatically delete a public release; inspect the published assets before proceeding.
 
 The first release needs no prior tag or release: `should_release=true`, sequence `1`.
 

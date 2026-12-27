@@ -7,7 +7,7 @@ use crate::{
     DIM, MUTED, State, TEXT, ca, interactive_feedback, label as base_label, mono, palette::Palette,
     pill,
 };
-use dewpoint_core::engine::{Op, PhysicalDeviceScope};
+use dewpoint_core::engine::PhysicalDeviceScope;
 use dewpoint_voice::{
     clamp_dab_duration, wake_word, VoicePrefs, VoiceState,
     MAX_PHRASE_WINDOW_MS, MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS, WAKE_WORDS,
@@ -16,11 +16,21 @@ use rune::{El, Tx, col, el, row};
 use std::time::{Duration, Instant};
 
 fn current_voice_prefs(s: &State) -> VoicePrefs {
-    s.service_ui
+    let mut prefs = s.service_ui
         .status
         .as_ref()
         .map(|h| h.voice_prefs.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if s.service_ui.status.is_none() {
+        prefs.wake_word = if s.bridge.snapshot().device_family()
+            == dewpoint_core::fields::DeviceFamily::Carta
+        {
+            "carta".into()
+        } else {
+            "puffco".into()
+        };
+    }
+    prefs
 }
 fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     base_label(value, size, weight, color)
@@ -246,7 +256,6 @@ impl State {
     pub(crate) fn poll_service_runtime(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
         let now = Instant::now();
-        let subtitle_before = self.hud_subtitle.current(now);
         self.hud_subtitle.observe_voice(
             self.service_ui
                 .status
@@ -255,14 +264,16 @@ impl State {
             now,
         );
         let subtitle_after = self.hud_subtitle.current(now);
-        if subtitle_before != subtitle_after {
-            changed = true;
-        }
-        if subtitle_after.is_some() {
+        let subtitle_live = subtitle_after.is_some();
+        changed |= self.hud_lifecycle.poll_subtitle(now, subtitle_after);
+        if subtitle_live || self.hud_lifecycle.wants_open() {
             tx.wake_after(Duration::from_millis(200));
         }
         if self.step_timed_dab() {
             changed = true;
+        }
+        if self.timed_dab.is_some() {
+            tx.wake_after(Duration::from_millis(350));
         }
         for route in std::mem::take(&mut self.service_ui.routes) {
             match route {
@@ -588,13 +599,17 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             )
             .child(label("Require the wake word before any command runs.", 11., 400., MUTED)),
     );
+    let carta = s.bridge.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
     let mut words = row().gap(6.).center_y().child(label("Wake word", 11., 500., MUTED));
     for w in WAKE_WORDS {
+        if (w.id == "puffco" && carta) || (w.id == "carta" && !carta) {
+            continue;
+        }
         let selected = prefs.wake_word == w.id;
         let key = match w.id {
-            "dewpoint" => "service-voice-wake-dewpoint",
-            "dewp" => "service-voice-wake-dewp",
-            _ => "service-voice-wake-dab",
+            "puffco" => "service-voice-wake-puffco",
+            "carta" => "service-voice-wake-carta",
+            _ => "service-voice-wake-custom",
         };
         words = words.child(choice_chip(p, key, w.label, eligible, selected, move |s: &mut State| {
             let mut next = current_voice_prefs(s);
@@ -658,18 +673,33 @@ fn hud_delta_words(dx: i32, dy: i32) -> String {
 enum TimedDabPhase {
     Starting,
     AwaitSession,
-    Overriding,
 }
 
-/// A voice-requested timed dab: starts the active profile (its temperature stays untouched)
-/// and overrides only the running session length with core `Op::AddTime`.
+/// A voice-requested start awaiting verified same-device telemetry. A timed request
+/// must match the saved duration until the core has a scoped, atomic duration override.
 #[derive(Debug)]
 pub(crate) struct TimedDab {
     target_s: u32,
     requested_s: u32,
+    device: PhysicalDeviceScope,
+    slot: u8,
+    observed_ms: u64,
+    deadline: Instant,
     start_action: Option<crate::core_bridge::ActionId>,
-    override_action: Option<crate::core_bridge::ActionId>,
     phase: TimedDabPhase,
+}
+
+fn voice_timed_profile(snap: &dewpoint_core::snapshot::Snapshot, target_s: u32) -> Result<u8, String> {
+    let slot = snap.active_slot.ok_or_else(|| "Active profile duration is unavailable.".to_owned())?;
+    let mut profiles = snap.profiles.iter().filter(|profile| profile.slot == slot);
+    let profile = profiles.next().ok_or_else(|| "Active profile duration is unavailable.".to_owned())?;
+    if profiles.next().is_some() || !profile.duration_s.is_finite() {
+        return Err("Active profile duration is not verified.".into());
+    }
+    if (profile.duration_s - f64::from(target_s)).abs() >= 0.5 {
+        return Err(format!("No session started: the active profile is {:.0} s, not {target_s} s. Set the profile duration first; a safe scoped temporary duration override is not available yet.", profile.duration_s));
+    }
+    Ok(slot)
 }
 
 impl State {
@@ -692,6 +722,7 @@ impl State {
     /// Moves the HUD to an anchor preset (clears the pixel offset) and opens it if needed.
     pub(crate) fn move_hud_to_anchor(&mut self, anchor: HudPlacementAnchor, tx: &mut Tx) -> String {
         let placement = HudPlacement::at_anchor(anchor);
+        self.hud_lifecycle.forget_geometry();
         self.hud_lifecycle.set_placement(placement);
         if self.hud_lifecycle.wants_open() {
             let _ = self.hud_lifecycle.apply_placement(placement);
@@ -705,6 +736,7 @@ impl State {
     /// Returns the HUD to its default anchor (top right) and clears any pixel offset.
     pub(crate) fn reset_hud_position(&mut self, _tx: &mut Tx) -> String {
         let placement = HudPlacement::default();
+        self.hud_lifecycle.forget_geometry();
         if self.hud_lifecycle.wants_open() {
             let _ = self.hud_lifecycle.apply_placement(placement);
         }
@@ -750,12 +782,8 @@ impl State {
 
     fn timed_dab_note(&self, target_s: u32, requested_s: u32, suffix: &str) -> String {
         let snap = self.bridge.snapshot();
-        let temp = snap
-            .active_slot
-            .and_then(|slot| snap.profiles.get(slot as usize))
-            .map(|p| p.temp_f)
-            .filter(|t| t.is_finite())
-            .or_else(|| snap.live.target_f.is_finite().then_some(snap.live.target_f));
+        let temp = (snap.live.target_f.is_finite() && snap.live.target_f > 0.0)
+            .then_some(snap.live.target_f);
         let clamp_note = if requested_s != target_s {
             format!(
                 " (clamped from {requested_s} s to the {}-{} s device range)",
@@ -765,14 +793,13 @@ impl State {
             String::new()
         };
         match temp {
-            Some(t) => format!("Dab started for {target_s} s at {t:.0} °F; active profile temperature kept{clamp_note}. {suffix}"),
-            None => format!("Dab started for {target_s} s{clamp_note}; active profile temperature kept. {suffix}"),
+            Some(t) => format!("Device reports a {target_s} s session at {t:.0} °F{clamp_note}. {suffix}"),
+            None => format!("Device reports a {target_s} s session{clamp_note}. {suffix}"),
         }
     }
 
-    /// Voice command "start a dab for 2 minutes": checks a connected, idle Puffco, starts the
-    /// active profile through the guarded physical-control path, then overrides only the session
-    /// length once the core accepts the start.
+    /// Voice-requested start through the guarded physical-control path. Never starts a
+    /// different duration and then attempts an unscoped write to make up the difference.
     pub(crate) fn start_dab_timed(&mut self, requested_s: u32) -> String {
         if self.timed_dab.is_some() {
             return "A timed dab is already starting.".into();
@@ -795,6 +822,16 @@ impl State {
             self.action_note = Some(message.clone());
             return message;
         };
+        let slot = match voice_timed_profile(&snap, target_s) {
+            Ok(slot) => slot,
+            Err(message) => {
+                self.action_note = Some(message.clone());
+                return message;
+            }
+        };
+        let Some(device) = PhysicalDeviceScope::from_snapshot(&snap) else {
+            return "Timed start requires verified device identity.".into();
+        };
         let plan = expected.plan(
             self.bridge.owned_mode(),
             self.live_launch,
@@ -811,8 +848,11 @@ impl State {
                     self.timed_dab = Some(TimedDab {
                         target_s,
                         requested_s,
+                        device,
+                        slot,
+                        observed_ms: snap.live.updated_ms,
+                        deadline: Instant::now() + Duration::from_secs(20),
                         start_action: Some(id),
-                        override_action: None,
                         phase: TimedDabPhase::Starting,
                     });
                     let message = format!(
@@ -842,81 +882,63 @@ impl State {
         id: crate::core_bridge::ActionId,
         outcome: &Result<crate::core_bridge::ActionOutcome, String>,
     ) {
-        let (is_start, is_override) = match self.timed_dab.as_ref() {
-            Some(t) => (t.start_action == Some(id), t.override_action == Some(id)),
+        let is_start = match self.timed_dab.as_ref() {
+            Some(t) => t.start_action == Some(id),
             None => return,
         };
         if is_start {
             match outcome {
-                Ok(_) => {
+                Ok(crate::core_bridge::ActionOutcome::EngineAccepted) => {
                     if let Some(t) = self.timed_dab.as_mut() {
                         t.start_action = None;
                         t.phase = TimedDabPhase::AwaitSession;
                     }
-                    self.action_note = Some("Start accepted; applying the requested session length...".into());
+                    self.action_note = Some("Start accepted; waiting for same-device session telemetry.".into());
                 }
                 Err(e) => {
                     self.timed_dab = None;
                     self.action_note = Some(format!("Timed dab not started: {e}"));
                 }
+                Ok(crate::core_bridge::ActionOutcome::PreviewRecorded) => {
+                    self.timed_dab = None;
+                    self.action_note = Some("Timed dab was not started; preview only.".into());
+                }
             }
-        } else if is_override {
-            let Some(done) = self.timed_dab.take() else {
-                return;
-            };
-            self.action_note = Some(match outcome {
-                Ok(_) => self.timed_dab_note(done.target_s, done.requested_s, ""),
-                Err(e) => format!("Dab started, but the time override was not confirmed: {e}"),
-            });
         }
     }
 
-    /// Waits for the accepted start to show as an active session on the same verified device,
-    /// then sends the single time delta that makes the session last the requested length.
+    /// Observes the accepted start only. Expiry and identity changes retire the request,
+    /// and no later session can trigger a duration write.
     pub(crate) fn step_timed_dab(&mut self) -> bool {
-        let (phase, target_s) = match self.timed_dab.as_ref() {
-            Some(t) => (t.phase, t.target_s),
+        let timed = match self.timed_dab.as_ref() {
+            Some(t) => t,
             None => return false,
         };
-        if phase != TimedDabPhase::AwaitSession {
-            return false;
-        }
         let snap = self.bridge.snapshot();
-        if !snap.session.active && !snap.live.state.is_heating() {
-            return false;
-        }
-        if snap.carta.is_some() || PhysicalDeviceScope::from_snapshot(&snap).is_none() {
+        if !timed.device.matches_snapshot(&snap) || snap.active_slot != Some(timed.slot) {
             self.timed_dab = None;
-            self.action_note = Some("Timed dab override skipped: device identity is no longer verified.".into());
+            self.action_note = Some("Timed start confirmation retired: device or active profile changed.".into());
             return true;
         }
-        let current_duration = snap
-            .active_slot
-            .and_then(|slot| snap.profiles.get(slot as usize))
-            .map(|p| p.duration_s)
-            .unwrap_or(0.0);
-        let delta = f64::from(target_s) - current_duration;
-        if delta.is_finite() && delta.abs() >= 0.5 {
-            match self.bridge.dispatch(Op::AddTime { delta_s: delta }) {
-                Ok(id) => {
-                    if let Some(t) = self.timed_dab.as_mut() {
-                        t.override_action = Some(id);
-                        t.phase = TimedDabPhase::Overriding;
-                    }
-                    self.action_note = Some(format!("Start accepted; overriding session length to {target_s} s..."));
-                    return true;
-                }
-                Err(e) => {
-                    self.timed_dab = None;
-                    self.action_note = Some(format!("Dab started, but the time override was rejected: {e}"));
-                    return true;
-                }
-            }
+        if Instant::now() >= timed.deadline {
+            self.timed_dab = None;
+            self.action_note = Some("Timed start confirmation expired; check device state before retrying.".into());
+            return true;
         }
-        let Some(done) = self.timed_dab.take() else {
+        if timed.phase != TimedDabPhase::AwaitSession
+            || snap.live.stale || snap.live.updated_ms <= timed.observed_ms
+            || now_ms().checked_sub(snap.live.updated_ms).is_none_or(|age| age > crate::control_intents::MAX_TELEMETRY_AGE_MS)
+            || !snap.live.heating || !snap.live.total_s.is_finite() || snap.live.total_s <= 0.0 {
             return false;
-        };
-        self.action_note = Some(self.timed_dab_note(done.target_s, done.requested_s, ""));
+        }
+        let target_s = timed.target_s;
+        let requested_s = timed.requested_s;
+        self.timed_dab = None;
+        self.action_note = Some(if (snap.live.total_s - f64::from(target_s)).abs() < 0.5 {
+            self.timed_dab_note(target_s, requested_s, "Confirmed from device telemetry.")
+        } else {
+            format!("Device reports {:.0} s instead of {target_s} s; no duration override was sent.", snap.live.total_s)
+        });
         true
     }
 }
@@ -964,6 +986,39 @@ fn choice_chip(
 mod tests {
     use super::*;
     use crate::live_service_host_candidate::HostError;
+    #[test]
+    fn voice_timed_start_never_guesses_or_starts_a_different_duration() {
+        let mut snap = dewpoint_core::snapshot::Snapshot::default();
+        assert!(voice_timed_profile(&snap, 120).is_err());
+        snap.active_slot = Some(0);
+        snap.profiles[0].duration_s = 45.0;
+        assert!(voice_timed_profile(&snap, 120).unwrap_err().contains("No session started"));
+        assert_eq!(voice_timed_profile(&snap, 45), Ok(0));
+        snap.profiles[0].duration_s = f64::NAN;
+        assert!(voice_timed_profile(&snap, 45).is_err());
+    }
+    #[test]
+    fn timed_observer_retires_expired_or_reconnected_requests_without_dispatch() {
+        use dewpoint_core::{fields::Family, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.connection.device_id = Some("fixture-link".into());
+        snap.device = Some(DeviceInfo { serial: "fixture-serial".into(), family: Family::Peak, is_demo: false, ..Default::default() });
+        snap.live.temp_display_epoch = Some(1);
+        snap.active_slot = Some(0);
+        let identity = PhysicalDeviceScope::from_snapshot(&snap).unwrap();
+        let mut state = crate::State::from_preview_snapshot(snap.clone());
+        state.timed_dab = Some(TimedDab { target_s: 45, requested_s: 45, device: identity.clone(), slot: 0, observed_ms: 0, deadline: Instant::now(), start_action: None, phase: TimedDabPhase::AwaitSession });
+        assert!(state.step_timed_dab());
+        assert!(state.timed_dab.is_none());
+        assert_eq!(state.bridge.pending_count(), 0);
+        snap.live.temp_display_epoch = Some(2);
+        let mut reconnected = crate::State::from_preview_snapshot(snap);
+        reconnected.timed_dab = Some(TimedDab { target_s: 45, requested_s: 45, device: identity, slot: 0, observed_ms: 0, deadline: Instant::now()+Duration::from_secs(20), start_action: None, phase: TimedDabPhase::AwaitSession });
+        assert!(reconnected.step_timed_dab());
+        assert!(reconnected.timed_dab.is_none());
+        assert_eq!(reconnected.bridge.pending_count(), 0);
+    }
     #[test]
     fn service_feedback_does_not_confirm_ok_without_matching_state_or_publication() {
         let mut reply = HostReply {

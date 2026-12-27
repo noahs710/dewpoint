@@ -119,7 +119,21 @@ pub struct AiResult {
 }
 
 /// JSON schema handed to llama.cpp (-j) so constrained decoding always yields a parseable object.
-pub const ACTION_SCHEMA: &str = r#"{"type":"object","properties":{"reply":{"type":"string"},"actions":{"type":"array","maxItems":3,"items":{"oneOf":[{"type":"object","properties":{"type":{"enum":["hud_move"]},"dx":{"type":"integer","minimum":-2000,"maximum":2000},"dy":{"type":"integer","minimum":-2000,"maximum":2000}},"required":["type","dx","dy"]},{"type":"object","properties":{"type":{"enum":["hud_anchor"]},"anchor":{"enum":["top_left","top_right","bottom_left","bottom_right","center"]}},"required":["type","anchor"]},{"type":"object","properties":{"type":{"enum":["hud_reset"]}},"required":["type"]},{"type":"object","properties":{"type":{"enum":["start_dab"]},"duration_s":{"type":"integer","minimum":1,"maximum":3600}},"required":["type","duration_s"]},{"type":"object","properties":{"type":{"enum":["stop_dab"]}},"required":["type"]},{"type":"object","properties":{"type":{"enum":["boost"]}},"required":["type"]}]}},"required":["reply","actions"]}"#;
+pub const ACTION_SCHEMA: &str = r#"{
+    "type":"object",
+    "properties":{
+        "reply":{"type":"string"},
+        "actions":{"type":"array","maxItems":3,"items":{"oneOf":[
+            {"type":"object","properties":{"type":{"enum":["hud_move"]},"dx":{"type":"integer","minimum":-2000,"maximum":2000},"dy":{"type":"integer","minimum":-2000,"maximum":2000}},"required":["type","dx","dy"]},
+            {"type":"object","properties":{"type":{"enum":["hud_anchor"]},"anchor":{"enum":["top_left","top_right","bottom_left","bottom_right","center"]}},"required":["type","anchor"]},
+            {"type":"object","properties":{"type":{"enum":["hud_reset"]}},"required":["type"]},
+            {"type":"object","properties":{"type":{"enum":["start_dab"]},"duration_s":{"type":"integer","minimum":1,"maximum":3600}},"required":["type","duration_s"]},
+            {"type":"object","properties":{"type":{"enum":["stop_dab"]}},"required":["type"]},
+            {"type":"object","properties":{"type":{"enum":["boost"]}},"required":["type"]}
+        ]}}
+    },
+    "required":["reply","actions"]
+}"#;
 
 pub fn build_prompt(transcript: &str, ctx: &AiContext) -> String {
     let screen = if ctx.screen_width > 0 && ctx.screen_height > 0 {
@@ -411,12 +425,20 @@ mod tests {
     #[test]
     fn schema_is_valid_json_and_lists_every_action() {
         let schema: Value = serde_json::from_str(ACTION_SCHEMA).unwrap();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["required"], json!(["reply", "actions"]));
+        assert_eq!(schema["properties"]["reply"]["type"], "string");
+        assert_eq!(schema["properties"]["actions"]["type"], "array");
+        assert_eq!(schema["properties"]["actions"]["maxItems"], MAX_ACTIONS);
         let variants = schema["properties"]["actions"]["items"]["oneOf"].as_array().unwrap();
         let types: Vec<&str> = variants
             .iter()
             .map(|v| v["properties"]["type"]["enum"][0].as_str().unwrap())
             .collect();
         assert_eq!(types, vec!["hud_move", "hud_anchor", "hud_reset", "start_dab", "stop_dab", "boost"]);
+        assert_eq!(variants[0]["required"], json!(["type", "dx", "dy"]));
+        assert_eq!(variants[1]["required"], json!(["type", "anchor"]));
+        assert_eq!(variants[3]["required"], json!(["type", "duration_s"]));
     }
 
     #[test]

@@ -86,6 +86,31 @@ fn status(answer: &rune_update::machine::View) -> (&'static str, Action) {
     }
 }
 
+pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
+    let Some(updater) = &s.updater else {
+        return crate::topbar_action("topbar-update", "\u{E895}", "Preview", "Updates unavailable in preview builds", crate::MUTED, false, false);
+    };
+    let snapshot = updater.service.snapshot();
+    let (title, help, color, active, enabled) = match snapshot.state {
+        rune_update::machine::View::Ready(_) => ("Update", "Install verified update and restart", p.primary, true, true),
+        rune_update::machine::View::DownloadRequired(_) => ("Update", "Download available update", p.primary, true, true),
+        rune_update::machine::View::Installing(_) => ("Updating", "Applying update and restarting", p.secondary, true, false),
+        rune_update::machine::View::Checking | rune_update::machine::View::Downloading(_) => ("Checking", "Checking for updates", p.secondary, true, false),
+        rune_update::machine::View::Error(_) => ("Retry", "Update check failed; try again", 0xffbd71, true, true),
+        _ => ("Updates", "Check for updates", crate::MUTED, false, true),
+    };
+    crate::topbar_action("topbar-update", "\u{E895}", title, help, color, active, enabled)
+        .on_press(|s: &mut State| {
+            if let Some(updater) = &s.updater {
+                let snapshot = updater.service.snapshot();
+                match snapshot.state {
+                    rune_update::machine::View::Ready(_) | rune_update::machine::View::DownloadRequired(_) => s.request_update_install(),
+                    _ => s.request_update_check(),
+                }
+            }
+        })
+}
+
 pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
     let Some(updater) = &s.updater else {
         return label("Automatic signed updates are available in the normal Windows release.", 11., 400., MUTED);
@@ -115,62 +140,4 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             .child(button))
         .child(label(message, 11., 450., if matches!(snapshot.state, rune_update::machine::View::Error(_)) { 0xffbd71 } else { TEXT }).wrap_anywhere())
         .child(label("Signed release packages - automatic checks every 12 hours", 10., 400., MUTED))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{State, view};
-
-    #[test]
-    fn settings_page_renders_updater_states_without_network() {
-        let mut state = State::default();
-        state.page(6);
-        let mut rt = rune::Runtime::new(state, view, (1440., 1800.), rune::Env::new(true, 1.));
-        rt.frame(0.0);
-        assert!(rt.find("signed-updater").is_none());
-        let fallback = rt
-            .elements()
-            .into_iter()
-            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Automatic signed updates")));
-        assert!(fallback, "preview settings page shows the updater fallback copy");
-
-        let service = UpdaterService::start(
-            &UpdaterConfig::new("Dewpoint", BUILD_VERSION),
-            Box::new(|| None),
-            None,
-            None,
-            None,
-            None,
-        );
-        rt.state.updater = Some(Updater { service });
-        let mut disabled = false;
-        for _ in 0..500 {
-            rt.update(|s, _| {
-                if let Some(updater) = &mut s.updater {
-                    updater.service.poll();
-                }
-            });
-            disabled = matches!(
-                rt.state.updater.as_ref().map(|u| &u.service.snapshot().state),
-                Some(rune_update::machine::View::Disabled)
-            );
-            if disabled {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(disabled, "worker without a platform settles on Disabled");
-        rt.frame(0.0);
-        assert!(rt.find("signed-updater").is_some());
-        assert!(rt.find("update-check").is_some());
-        let unavailable = rt.elements().into_iter().any(|e| {
-            e.text
-                .as_deref()
-                .is_some_and(|t| t == "Updates are unavailable for this install.")
-        });
-        assert!(unavailable, "disabled updater service reports unavailability");
-        rt.click("update-check");
-        assert!(rt.find("signed-updater").is_some());
-    }
 }

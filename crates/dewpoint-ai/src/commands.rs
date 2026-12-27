@@ -270,8 +270,19 @@ pub fn parse(transcript: &str) -> CommandParse {
     let move_context = hud_context
         || (has(&["move", "nudge", "shift"]) && has(&["pixels", "pixel", "px"]));
     if move_context {
+        // A named corner/center is an absolute placement, not a pixel nudge.
+        // Keep ordinary directional phrases (including "lower 7") relative,
+        // and prefer an explicit numeric/pixel displacement when present.
+        let explicit_displacement = has(&["pixels", "pixel", "px"])
+            || tokens.iter().any(|token| word_number(token).is_some() && token != "a" && token != "an");
+        let named_anchor = has(&["center", "centre", "middle", "corner", "topmost"])
+            || (has(&["top", "upper", "bottom", "lower"]) && has(&["left", "right"]));
         if has(&["reset", "default", "restore"]) {
             out.actions.push(AiAction::HudReset);
+        } else if let Some(anchor) = (named_anchor && !explicit_displacement)
+            .then(|| parse_anchor(&tokens)).flatten()
+        {
+            out.actions.push(AiAction::HudAnchor { anchor });
         } else if let Some((dx, dy)) = parse_move(&tokens) {
             out.actions.push(AiAction::HudMove { dx, dy });
         } else if let Some(anchor) = parse_anchor(&tokens) {
@@ -343,6 +354,21 @@ mod tests {
         let out_of_way = parse("move the hud out of the way");
         assert!(out_of_way.sight_placement);
         assert_eq!(out_of_way.actions.len(), 1);
+    }
+
+    #[test]
+    fn named_corner_precedes_nudges_without_changing_directional_moves() {
+        for (phrase, anchor) in [
+            ("move hud bottom left", HudAnchor::BottomLeft),
+            ("move the overlay lower right", HudAnchor::BottomRight),
+            ("put hud in upper left corner", HudAnchor::TopLeft),
+            ("move hud to top right", HudAnchor::TopRight),
+        ] {
+            assert_eq!(parse_command(phrase), vec![AiAction::HudAnchor { anchor }], "{phrase}");
+        }
+        assert_eq!(parse_command("move hud left"), vec![hud_move(-20, 0)]);
+        assert_eq!(parse_command("move hud lower 7"), vec![hud_move(0, 7)]);
+        assert_eq!(parse_command("move hud right 25 pixels"), vec![hud_move(25, 0)]);
     }
 
     #[test]

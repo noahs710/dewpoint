@@ -509,6 +509,7 @@ pub fn view(
         device = device.child(details);
     }
     let safety = card(p, "RECORDING & SAFETY")
+        .child(prose("Device safeguards are automatic; thermal cutoff and governor remain read only.", 11.0, 400.0, DIM))
         .child(setting(
             p,
             "●",
@@ -521,31 +522,11 @@ pub fn view(
         .child(rule())
         .child(setting(
             p,
-            "✓",
-            "Emergency thermal cutoff",
-            "Device thermal cutoff settings remain unchanged.",
-            model.confirmed.emergency_cutoff,
-            None,
-            state,
-        ))
-        .child(rule())
-        .child(setting(
-            p,
             "★",
             "Celebrate unlocks",
             "Show results and new achievements.",
             model.toggle_value(Toggle::NotifyUnlocks),
             Some(Toggle::NotifyUnlocks),
-            state,
-        ))
-        .child(rule())
-        .child(setting(
-            p,
-            "↗",
-            "Governor live driver",
-            "Control options from the existing engine.",
-            model.confirmed.curve_driver_live,
-            None,
             state,
         ))
         .child(rule())
@@ -632,7 +613,7 @@ pub fn view(
                 .child(copy_api_button(p, model, true)),
         );
     let api = api.child(prose(if model.api_running {"Copying an address never opens a browser or calls the service. The reference is the local OpenAPI JSON endpoint."}else{"Configured address only; the API must be explicitly started before it serves the reference."},11.0,400.0,DIM));
-    let voice = card(p, "VOICE CONTROL")
+    let voice = card(p, "VOICE & AI")
         .child(prose(
             model
                 .confirmed
@@ -651,7 +632,8 @@ pub fn view(
             MUTED,
         ))
         .child(crate::service_controls::mic_picker(p,state,snap))
-        .child(crate::service_controls::voice_controls(p, state));
+        .child(crate::service_controls::voice_controls(p, state))
+        .child(crate::ai_controls::view(p, state));
     let bluetooth = card(p, "BLUETOOTH & DEVICES")
         .child(setting(
             p,
@@ -663,16 +645,6 @@ pub fn view(
             state,
         ))
         .child(picker_button(p, "settings-bluetooth-picker"));
-    let about = card(p, "ABOUT")
-        .child(label("Dewpoint", 18.0, 700.0, TEXT))
-        .child(prose(
-            if live {"Explicit live owner: supported controls use the current engine and confirmed state; device access and services are never started by this page."} else if simulated {"Temporary in-memory simulator: changes are limited to this simulator and temporary storage."} else {"Detached preview: local actions are recorded but do not modify a device or saved settings."},
-            12.0,
-            400.0,
-            MUTED,
-        ))
-        .child(crate::updater::view(p, state))
-        .child(crate::ai_controls::view(p, state));
     let page = col()
         .w_full()
         .min_w(0.0)
@@ -688,7 +660,6 @@ pub fn view(
             .child(api)
             .child(voice)
             .child(bluetooth)
-            .child(about)
     } else {
         let column_width = (width - 12.0) / 2.0;
         page.child(
@@ -712,8 +683,7 @@ pub fn view(
                         .gap(12.0)
                         .child(api)
                         .child(voice)
-                        .child(bluetooth)
-                        .child(about),
+                        .child(bluetooth),
                 ),
         )
     }

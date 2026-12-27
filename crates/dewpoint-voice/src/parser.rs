@@ -27,16 +27,15 @@ pub struct WakeWord {
 
 /// Wake word ids the user can select.
 pub const WAKE_WORDS: &[WakeWord] = &[
-    WakeWord { id: "dewpoint", label: "Dewpoint", aliases: &["dewpoint", "dave", "davy", "davey"] },
-    WakeWord { id: "dewp", label: "Dewp", aliases: &["dewp"] },
-    WakeWord { id: "dab", label: "Dab AI", aliases: &["dabai", "dabi", "dabby", "dobby", "dab"] },
+    WakeWord { id: "puffco", label: "Puffco", aliases: &["puffco", "puffcoo"] },
+    WakeWord { id: "carta", label: "Carta", aliases: &["carta", "cartah"] },
 ];
 
 /// Default wake word id.
-pub const DEFAULT_WAKE_WORD: &str = "dewpoint";
+pub const DEFAULT_WAKE_WORD: &str = "puffco";
 
 /// Every normalized token that can act as a wake word (including recognizer variants).
-const WAKE_NAMES: &[&str] = &["dewpoint", "dewp", "dabai", "dabi", "dabby", "dobby", "davey", "davy", "dave", "dab"];
+const WAKE_NAMES: &[&str] = &["puffco", "puffcoo", "carta", "cartah"];
 
 /// Looks up a selectable wake word by id.
 pub fn wake_word(id: &str) -> Option<&'static WakeWord> {
@@ -111,8 +110,13 @@ pub fn parse_wake_phrase(input: &str, wake_id: &str) -> WakePhrase {
     let Some(first) = tokens.first() else {
         return WakePhrase::NoWake;
     };
-    let wake = wake_word(wake_id).unwrap_or(&WAKE_WORDS[0]);
-    if !wake.aliases.contains(&first.as_str()) {
+    let custom = wake_word(wake_id).is_none();
+    let wake_aliases: Vec<String> = if custom {
+        vec![wake_id.to_lowercase()]
+    } else {
+        wake_word(wake_id).unwrap().aliases.iter().map(|s| (*s).to_string()).collect()
+    };
+    if !wake_aliases.iter().any(|a| a == first) {
         return WakePhrase::NoWake;
     }
     let mut rest = &tokens[1..];
@@ -239,7 +243,9 @@ fn phrase_merge(rest: &[String]) -> Option<(Option<&'static str>, usize)> {
         (Some("curve"), Some("studio")) => Some((Some("curvestudio"), 2)),
         (Some("session"), Some("history")) => Some((Some("sessions"), 2)),
         (Some("good"), Some("night")) | (Some("night"), Some("night")) => Some((Some("goodnight"), 2)),
-        (Some("dew"), Some("point")) | (Some("due"), Some("point")) | (Some("do"), Some("point")) => Some((Some("dewpoint"), 2)),
+        (Some("dew"), Some("point")) | (Some("due"), Some("point")) | (Some("do"), Some("point")) => Some((Some("Puffco"), 2)),
+        (Some("puff"), Some("co")) | (Some("puff"), Some("coo")) => Some((Some("puffco"), 2)),
+        (Some("car"), Some("ta")) => Some((Some("carta"), 2)),
         (Some("can"), Some("you"))
         | (Some("could"), Some("you"))
         | (Some("would"), Some("you"))
@@ -1649,7 +1655,7 @@ mod tests {
                 "begin heat",
                 "start",
                 "Let's start a new dab session",
-                "Dewpoint, start heating",
+                "Puffco, start heating",
                 "can you start a session please",
                 "heat up",
                 "begin heating",
@@ -2046,12 +2052,12 @@ mod tests {
 
     #[test]
     fn fillers_and_wake_words() {
-        assert_parse(&["Hey Dewpoint, stop the session please!", "Dewpoint, stop the session"], StopSession);
-        assert_parse(&["Dewpoint, open dashboard", "hey dab ai open dashboard"], OpenTab("dashboard".into()));
-        assert_parse(&["OK Dab AI, boost", "hey dabby, boost"], Boost);
-        assert_parse(&["Dab AI, add ten degrees", "Dewpoint add 10 degrees"], AddTemp(10.0));
-        assert_parse(&["I want to stop the curve", "hey davey stop the curve"], StopCurve);
-        assert_parse(&["Dab AI, lantern rainbow"], LanternSelect("rainbow".into()));
+        assert_parse(&["Hey Puffco, stop the session please!", "Puffco, stop the session"], StopSession);
+        assert_parse(&["Puffco, open dashboard", "hey Carta open dashboard"], OpenTab("dashboard".into()));
+        assert_parse(&["OK Carta, boost", "hey carta, boost"], Boost);
+        assert_parse(&["Carta, add ten degrees", "Puffco add 10 degrees"], AddTemp(10.0));
+        assert_parse(&["I want to stop the curve", "hey puffco stop the curve"], StopCurve);
+        assert_parse(&["Carta, lantern rainbow"], LanternSelect("rainbow".into()));
         assert_parse(&["dab start session"], StartSession);
     }
 
@@ -2061,8 +2067,8 @@ mod tests {
         assert_parse(&["Add 10 degrees.", "ADD TEN DEGREES!"], AddTemp(10.0));
         assert_parse(&["add 500\u{00b0}"], AddTemp(500.0));
         assert_parse(&["set temp to 500\u{00b0}F"], SetTemp(500.0));
-        assert_parse(&["Dewpoint... mute?"], Mute);
-        assert_none(&["", "   ", "...", "please", "hey dewpoint", "thank you"]);
+        assert_parse(&["Puffco... mute?"], Mute);
+        assert_none(&["", "   ", "...", "please", "hey Puffco", "thank you"]);
     }
 
     #[test]
@@ -2370,20 +2376,19 @@ mod tests {
                 assert_eq!(parse_command(phrase), first, "non-deterministic phrase: {phrase}");
             }
         }
-        assert_eq!(parse_command("Dewpoint, set brightness to 150 please!"), Some(SetBrightness(150)));
-        assert_eq!(parse_command("Hey Dab AI, run show chill vibe"), Some(RunLedShow(Some("chill vibe".into()))));
-        assert_eq!(parse_command("OK Dewpoint, session glow off"), Some(AutoSessionGlow(false)));
-        assert_eq!(parse_command("Dewpoint, set palette to neon"), Some(SetPalette("neon".into())));
+        assert_eq!(parse_command("Puffco, set brightness to 150 please!"), Some(SetBrightness(150)));
+        assert_eq!(parse_command("Hey Carta, run show chill vibe"), Some(RunLedShow(Some("chill vibe".into()))));
+        assert_eq!(parse_command("OK Puffco, session glow off"), Some(AutoSessionGlow(false)));
+        assert_eq!(parse_command("Puffco, set palette to neon"), Some(SetPalette("neon".into())));
     }
     #[test]
     fn wake_catalog_exposes_selectable_words() {
-        assert_eq!(wake_word(DEFAULT_WAKE_WORD).unwrap().label, "Dewpoint");
-        assert_eq!(wake_word("dewp").unwrap().label, "Dewp");
-        assert_eq!(wake_word("dab").unwrap().label, "Dab AI");
+        assert_eq!(wake_word(DEFAULT_WAKE_WORD).unwrap().label, "Puffco");
+        assert_eq!(wake_word("carta").unwrap().label, "Carta");
         assert!(wake_word("nope").is_none());
         // Every selectable wake word is also recognized by the ungated legacy parser.
         for wake in WAKE_WORDS {
-            assert!(WAKE_NAMES.contains(&wake.id) || wake.id == "dewp");
+            assert!(WAKE_NAMES.contains(&wake.id) || wake.aliases.contains(&wake.id));
             for alias in wake.aliases {
                 assert!(WAKE_NAMES.contains(alias), "alias {alias} missing from WAKE_NAMES");
                 assert!(parse_command(&format!("{alias} boost")).is_some(), "alias {alias}");
@@ -2395,50 +2400,47 @@ mod tests {
     fn wake_gate_requires_the_leading_wake_word() {
         use WakePhrase::*;
         // Commands without the wake word never pass the gate, even valid ones.
-        for phrase in ["boost", "stop", "start session", "mute", "open dashboard", "Dewpoint", "stop the music"] {
-            assert_eq!(parse_wake_phrase(phrase, "dewpoint"), if phrase == "Dewpoint" { WakeOnly } else { NoWake }, "phrase: {phrase}");
+        for phrase in ["boost", "stop", "start session", "mute", "open dashboard", "Puffco", "stop the music"] {
+            assert_eq!(parse_wake_phrase(phrase, "Puffco"), if phrase == "Puffco" { WakeOnly } else { NoWake }, "phrase: {phrase}");
         }
-        assert_eq!(parse_wake_phrase("Dewpoint, boost", "dewpoint"), Command(Boost));
-        assert_eq!(parse_wake_phrase("Hey Dewpoint, stop the session please!", "dewpoint"), Command(StopSession));
-        assert_eq!(parse_wake_phrase("okay dew point add ten degrees", "dewpoint"), Command(AddTemp(10.0)));
-        assert_eq!(parse_wake_phrase("hey davey stop the curve", "dewpoint"), Command(StopCurve));
-        assert_eq!(parse_wake_phrase("Dewpoint please open dashboard", "dewpoint"), Command(OpenTab("dashboard".into())));
-        assert_eq!(parse_wake_phrase("Dewpoint, um, boost", "dewpoint"), Command(Boost));
+        assert_eq!(parse_wake_phrase("Puffco, boost", "Puffco"), Command(Boost));
+        assert_eq!(parse_wake_phrase("Hey Puffco, stop the session please!", "Puffco"), Command(StopSession));
+        assert_eq!(parse_wake_phrase("okay puffco add ten degrees", "Puffco"), Command(AddTemp(10.0)));
+        assert_eq!(parse_wake_phrase("hey puffco stop the curve", "Puffco"), Command(StopCurve));
+        assert_eq!(parse_wake_phrase("Puffco please open dashboard", "Puffco"), Command(OpenTab("dashboard".into())));
+        assert_eq!(parse_wake_phrase("Puffco, um, boost", "Puffco"), Command(Boost));
         // The speech after the wake word is parsed on its own, not by finding keywords anywhere.
-        assert_eq!(parse_wake_phrase("Dewpoint stop the music", "dewpoint"), Unparsed);
-        assert_eq!(parse_wake_phrase("Dewpoint, add a profile", "dewpoint"), Unparsed);
+        assert_eq!(parse_wake_phrase("Puffco stop the music", "Puffco"), Unparsed);
+        assert_eq!(parse_wake_phrase("Puffco, add a profile", "Puffco"), Unparsed);
     }
 
     #[test]
     fn wake_gate_respects_the_selected_wake_word() {
         use WakePhrase::*;
-        assert_eq!(parse_wake_phrase("Dewp, boost", "dewp"), Command(Boost));
-        assert_eq!(parse_wake_phrase("Dewpoint, boost", "dewp"), NoWake);
-        assert_eq!(parse_wake_phrase("Dewp, boost", "dewpoint"), NoWake);
-        assert_eq!(parse_wake_phrase("Hey Dab AI, boost", "dab"), Command(Boost));
-        assert_eq!(parse_wake_phrase("hey dabby lantern rainbow", "dab"), Command(LanternSelect("rainbow".into())));
-        assert_eq!(parse_wake_phrase("dab start session", "dab"), Command(StartSession));
-        assert_eq!(parse_wake_phrase("Dewpoint, boost", "dab"), NoWake);
-        assert_eq!(parse_wake_phrase("Dab AI, boost", "dewpoint"), NoWake);
-        // Unknown ids fall back to the default wake word.
-        assert_eq!(parse_wake_phrase("Dewpoint, boost", "missing"), Command(Boost));
+        assert_eq!(parse_wake_phrase("Carta, boost", "carta"), Command(Boost));
+        assert_eq!(parse_wake_phrase("Puffco, boost", "carta"), NoWake);
+        assert_eq!(parse_wake_phrase("Carta, boost", "puffco"), NoWake);
+        assert_eq!(parse_wake_phrase("Hey Carta, boost", "carta"), Command(Boost));
+        assert_eq!(parse_wake_phrase("carta start session", "carta"), Command(StartSession));
+        assert_eq!(parse_wake_phrase("Puffco, boost", "carta"), NoWake);
+        assert_eq!(parse_wake_phrase("Carta, boost", "puffco"), NoWake);
+        // Unknown ids are treated as custom wake words.
+        assert_eq!(parse_wake_phrase("missing, boost", "missing"), Command(Boost));
+        assert_eq!(parse_wake_phrase("Puffco, boost", "missing"), NoWake);
     }
 
     #[test]
     fn wake_gate_wake_only_phrases_with_fillers() {
         use WakePhrase::*;
-        for phrase in ["Dewpoint", "dewpoint!", "Hey Dewpoint", "Hey, Dewpoint...", "please Dewpoint", "OK Dewpoint please", "hey dew point"] {
-            assert_eq!(parse_wake_phrase(phrase, "dewpoint"), WakeOnly, "phrase: {phrase}");
+        for phrase in ["Puffco", "Puffco!", "Hey Puffco", "Hey, Puffco...", "please Puffco", "OK Puffco please", "hey puffco"] {
+            assert_eq!(parse_wake_phrase(phrase, "Puffco"), WakeOnly, "phrase: {phrase}");
         }
-        for phrase in ["Dewp", "okay dewp"] {
-            assert_eq!(parse_wake_phrase(phrase, "dewp"), WakeOnly, "phrase: {phrase}");
+        for phrase in ["Carta", "okay carta"] {
+            assert_eq!(parse_wake_phrase(phrase, "carta"), WakeOnly, "phrase: {phrase}");
         }
-        for phrase in ["Dab AI", "hey dab", "dabby", "Dobby"] {
-            assert_eq!(parse_wake_phrase(phrase, "dab"), WakeOnly, "phrase: {phrase}");
-        }
-        assert_eq!(parse_wake_phrase("Dewpoint", "dab"), NoWake);
-        assert_eq!(parse_wake_phrase("hello", "dewpoint"), NoWake);
-        assert_eq!(parse_wake_phrase("", "dewpoint"), NoWake);
+        assert_eq!(parse_wake_phrase("Puffco", "dab"), NoWake);
+        assert_eq!(parse_wake_phrase("hello", "Puffco"), NoWake);
+        assert_eq!(parse_wake_phrase("", "Puffco"), NoWake);
     }
     #[test]
     fn hud_pixel_movement_variants() {
@@ -2453,14 +2455,14 @@ mod tests {
                 "shift the hud two pixels leftwards",
                 "push hud 2 px to the left",
                 "slide the hud 2 pixels to the left",
-                "Dewpoint, move the HUD 2 pixels to the left",
+                "Puffco, move the HUD 2 pixels to the left",
             ],
             NudgeHud { dx: -2, dy: 0 },
         );
-        assert_parse(&["move hud up 5 pixels", "nudge the hud up 5", "Dewpoint, move hud up 5 pixels", "move hud 5 pixels up"], NudgeHud { dx: 0, dy: -5 });
+        assert_parse(&["move hud up 5 pixels", "nudge the hud up 5", "Puffco, move hud up 5 pixels", "move hud 5 pixels up"], NudgeHud { dx: 0, dy: -5 });
         assert_parse(&["nudge hud right 10", "move the hud 10 pixels to the right"], NudgeHud { dx: 10, dy: 0 });
         assert_parse(&["move hud down 25 pixels", "shift the hud downward twenty five pixels"], NudgeHud { dx: 0, dy: 25 });
-        assert_parse(&["Dewpoint, reset hud position", "reset hud", "reset the hud placement"], ResetHudPosition);
+        assert_parse(&["Puffco, reset hud position", "reset hud", "reset the hud placement"], ResetHudPosition);
         // Pixel moves never steal preset placement phrases or unrelated speech.
         assert_parse(&["move the hud to the top left", "put the hud in the top left"], MoveHud(HudPosition::TopLeft));
         assert_parse(&["put the hud in the bottom right"], MoveHud(HudPosition::BottomRight));
@@ -2474,8 +2476,8 @@ mod tests {
             "reset hud and start",
             "move hud 2 pixels left and up",
         ]);
-        assert_eq!(parse_wake_phrase("Dewpoint move the hud 2 pixels to the left", "dewpoint"), WakePhrase::Command(NudgeHud { dx: -2, dy: 0 }));
-        assert_eq!(parse_wake_phrase("move the hud 2 pixels to the left", "dewpoint"), WakePhrase::NoWake);
+        assert_eq!(parse_wake_phrase("Puffco move the hud 2 pixels to the left", "Puffco"), WakePhrase::Command(NudgeHud { dx: -2, dy: 0 }));
+        assert_eq!(parse_wake_phrase("move the hud 2 pixels to the left", "Puffco"), WakePhrase::NoWake);
     }
 
     #[test]
@@ -2487,7 +2489,7 @@ mod tests {
                 "start a dab for two minutes",
                 "start the session for 2 minutes",
                 "start a session for 120 seconds",
-                "Dewpoint, start a dab for 2 minutes",
+                "Puffco, start a dab for 2 minutes",
             ],
             StartDabTimed { duration_s: 120 },
         );

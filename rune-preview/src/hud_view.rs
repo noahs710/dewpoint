@@ -218,6 +218,9 @@ impl<'a> HudModel<'a> {
             _ => None,
         }
     }
+    pub fn shows_stop_boost(&self) -> bool {
+        self.hot || self.curve
+    }
     fn temp_label(&self) -> String {
         self.temp_f
             .map(|v| format!("{v:.0}"))
@@ -465,8 +468,10 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout) -> El {
         .gap(8.)
         .center_y()
         .no_window_drag()
-        .child(primary_action(d, p, false, 26.))
-        .child(disabled_action("Boost", "\u{E2DE}", p.iris, false, 26.));
+        .child(primary_action(d, p, false, 26.));
+    if d.hot || d.curve {
+        row = row.child(disabled_action("Boost", "\u{E2DE}", p.iris, false, 26.));
+    }
     if layout.show_quick_chips && d.hot {
         row = row
             .child(disabled_action(
@@ -723,11 +728,19 @@ pub fn view(
     } else {
         border
     };
-    let content = match layout.tier {
-        HudTier::Full => full(p, &d, layout, w, h),
-        HudTier::Compact => compact(p, &d, layout, w, h),
-        HudTier::Tiny => tiny(p, &d, layout, w, h),
-        HudTier::Micro => micro(p, &d, w, h),
+    let content = if d.source == Source::Offline {
+        col()
+            .w_full()
+            .h_full()
+            .center()
+            .child(label("Offline, please connect", 24., 700., DIM))
+    } else {
+        match layout.tier {
+            HudTier::Full => full(p, &d, layout, w, h),
+            HudTier::Compact => compact(p, &d, layout, w, h),
+            HudTier::Tiny => tiny(p, &d, layout, w, h),
+            HudTier::Micro => micro(p, &d, w, h),
+        }
     };
     let cw = w - 2. * CARD_MARGIN;
     let ch = h - 2. * CARD_MARGIN;

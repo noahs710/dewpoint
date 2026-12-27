@@ -40,7 +40,8 @@ const RELEASE_PUBLIC_KEY: [u8; 32] = [
 
 const HELP: &str = "\
 Usage: Dewpoint-Setup.exe [--silent] [--dir <path>] [--url <manifest-url-or-local-file>]
-                         [--no-shortcuts] [--no-launch] [--help] [--version]
+                         [--no-shortcuts] [--no-launch] [--startup] [--no-startup]
+                         [--help] [--version]
 
 Installs Dewpoint for the current user without administrator rights.
 
@@ -53,6 +54,9 @@ Options:
                   from the same folder. Default: official GitHub latest.json.
   --no-shortcuts  Do not create Start Menu or Desktop shortcuts.
   --no-launch     Do not start Dewpoint after installing.
+  --startup       Register Dewpoint to start with Windows (HKCU Run entry). Skips the
+                  interactive prompt.
+  --no-startup    Do not register Dewpoint to start with Windows.
   --help          Show this help.
   --version       Show the installer version.
 
@@ -65,6 +69,8 @@ struct Options {
     url: Option<String>,
     no_shortcuts: bool,
     no_launch: bool,
+    startup: bool,
+    no_startup: bool,
 }
 
 fn main() {
@@ -87,6 +93,8 @@ fn parse_args() -> Result<Option<Options>, String> {
             "--silent" | "/S" | "/silent" => opts.silent = true,
             "--no-shortcuts" => opts.no_shortcuts = true,
             "--no-launch" => opts.no_launch = true,
+            "--startup" => opts.startup = true,
+            "--no-startup" => opts.no_startup = true,
             "--help" | "-h" | "/?" => {
                 println!("{HELP}");
                 return Ok(None);
@@ -284,6 +292,14 @@ fn install(opts: &Options, temp: &Path) -> Result<String, String> {
 
     if !opts.no_shortcuts {
         create_shortcuts(&target, &exe, opts)?;
+    }
+    if let Some(enabled) = resolve_startup_choice(opts) {
+        apply_startup(&exe, enabled)?;
+        if enabled {
+            say(opts, "Dewpoint will start with Windows.");
+        } else {
+            say(opts, "Dewpoint will not start with Windows.");
+        }
     }
     if opts.silent || opts.no_launch {
         return Ok(format!("Dewpoint {} installed to {}", cand.offer.version, target.display()));
@@ -524,6 +540,62 @@ fn create_shortcuts(install_dir: &Path, exe: &Path, opts: &Options) -> Result<()
         }
     }
     Ok(())
+}
+
+fn resolve_startup_choice(opts: &Options) -> Option<bool> {
+    if opts.startup {
+        return Some(true);
+    }
+    if opts.no_startup {
+        return Some(false);
+    }
+    if opts.silent {
+        return None;
+    }
+    Some(confirm_box(
+        "Start Dewpoint automatically when Windows starts?",
+        APP_NAME,
+    ))
+}
+
+fn apply_startup(exe: &Path, enabled: bool) -> Result<(), String> {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const APP_KEY: &str = r"HKCU\Software\Dewpoint";
+    if enabled {
+        let value = format!("\"{}\" --live", exe.display());
+        let status = Command::new("reg")
+            .args(["add", RUN_KEY, "/v", "Dewpoint", "/t", "REG_SZ", "/d", &value, "/f"])
+            .status()
+            .map_err(|e| format!("Could not update the Windows startup entry: {e}"))?;
+        if !status.success() {
+            return Err("Could not create the Windows startup entry.".to_owned());
+        }
+        let _ = Command::new("reg")
+            .args(["add", APP_KEY, "/v", "StartWithWindows", "/t", "REG_DWORD", "/d", "1", "/f"])
+            .status();
+    } else {
+        let _ = Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", "Dewpoint", "/f"])
+            .status();
+        let _ = Command::new("reg")
+            .args(["add", APP_KEY, "/v", "StartWithWindows", "/t", "REG_DWORD", "/d", "0", "/f"])
+            .status();
+    }
+    Ok(())
+}
+
+fn confirm_box(text: &str, caption: &str) -> bool {
+    let text_w = wide(text);
+    let caption_w = wide(caption);
+    unsafe {
+        let result = rune_win32::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            text_w.as_ptr(),
+            caption_w.as_ptr(),
+            0x0000_0004 | 0x0000_0020,
+        );
+        result == 6
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {

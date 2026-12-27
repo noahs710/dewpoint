@@ -1,8 +1,11 @@
 [package]
 name = "dewpoint-rune-preview"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 publish = false
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [workspace]
 exclude = ["sdk", "sdk/**"]

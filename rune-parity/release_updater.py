@@ -60,7 +60,27 @@ def check_versions():
             f"Version mismatch: rune-preview/Cargo.toml is {preview} but installer/Cargo.toml is {installer}. "
             "Bump both to the same version."
         )
+    version_key(preview)
     return preview
+
+
+def version_key(version):
+    """Compare the stable Dewpoint X.Y.Z[-rN] release scheme without SemVer prerelease ordering."""
+    m = re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-r([1-9]\d*))?", version)
+    if not m:
+        raise SystemExit(
+            f"Version '{version}' must be X.Y.Z or a hotfix revision X.Y.Z-rN (e.g. 1.0.0 or 1.0.0-r1)."
+        )
+    return tuple(int(part or "0") for part in m.groups())
+
+
+def resolve_version(requested=None, newer_than=None):
+    source = check_versions()
+    if requested is not None and requested != source:
+        raise SystemExit(f"Requested release version '{requested}' does not match source version '{source}'. Bump both manifests instead.")
+    if newer_than is not None and version_key(source) <= version_key(newer_than):
+        raise SystemExit(f"Source version '{source}' is not newer than latest published version '{newer_than}'. Refusing to replace the stable feed with an older release.")
+    return source
 
 
 # --- Ed25519 public key derivation (RFC 8032) used only to cross-check the compiled-in keys. ---
@@ -258,10 +278,11 @@ def main():
     parser.add_argument("--force", action="store_true", help="Overwrite existing outputs in --out")
     parser.add_argument("--allow-placeholder-key", action="store_true", help="Warn instead of failing when rune-preview/src/updater.rs is not yet bound to the signing key")
     parser.add_argument("--print-version", action="store_true", help="Print the single-source release version and exit")
+    parser.add_argument("--require-newer-than", help="Reject source version unless it is strictly newer than the published X.Y.Z[-rN] release")
     args = parser.parse_args()
 
     if args.print_version:
-        print(check_versions())
+        print(resolve_version(args.version, args.require_newer_than))
         return
     for name in ("exe", "notices", "readme"):
         if getattr(args, name) is None:
@@ -271,13 +292,7 @@ def main():
     if not (1 <= args.rollout <= 100):
         parser.error("--rollout must be in 1..=100")
 
-    version = args.version or check_versions()
-    if args.version:
-        check_versions()
-    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-r[1-9]\d*)?", version):
-        raise SystemExit(
-            f"Version '{version}' must be X.Y.Z or a hotfix revision X.Y.Z-rN (e.g. 1.0.0 or 1.0.0-r1)."
-        )
+    version = resolve_version(args.version, args.require_newer_than)
     sequence = args.sequence if args.sequence is not None else 1
     if sequence < 1:
         raise SystemExit("--sequence must be >= 1")

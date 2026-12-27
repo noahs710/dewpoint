@@ -11,12 +11,23 @@ use std::{
     time::{Duration, Instant},
 };
 impl State {
+    pub(crate) fn request_curve_edit(&mut self) {
+        let current = self.bridge.snapshot();
+        match self.curve_model.begin_edit(&current) {
+            Ok(()) => {
+                self.curve_text.sync(&self.curve_model);
+                self.action_note = None;
+            }
+            Err(error) => self.action_note = Some(format!("Curve could not be edited: {error:?}")),
+        }
+    }
     pub(crate) fn request_curve_run(&mut self, displayed: Arc<Snapshot>, expected: Curve) {
         if self.page != 1
             || self.navigation.overlay != Overlay::None
             || self.curve_model.draft().is_some()
             || self.curve_model.is_pending()
         {
+            self.action_note = Some("Curve run unavailable. Close the existing dialog or draft and wait for pending changes to finish.".into());
             return;
         }
         let current = self.bridge.snapshot();
@@ -42,6 +53,7 @@ impl State {
     }
     pub(crate) fn confirm_curve_run(&mut self, token: CurveRunToken) {
         if self.navigation.overlay != Overlay::CurveRunConfirm {
+            self.action_note = Some("This curve confirmation is no longer current. Review before running again.".into());
             return;
         }
         match self.curve_run_confirmation.confirm(

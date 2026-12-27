@@ -580,7 +580,7 @@ impl VoiceEngine {
         let inner = Arc::new(Inner::new());
         let worker_inner = Arc::clone(&inner);
         let spawned = thread::Builder::new()
-            .name("dewpoint-voice".to_string())
+            .name("Puffco-voice".to_string())
             .spawn(move || worker_loop(worker_inner, make_backend()));
         match spawned {
             Ok(handle) => {
@@ -827,15 +827,15 @@ mod tests {
         mock.wait_state(VoiceState::Listening);
         let mut rx = mock.engine.subscribe_commands();
 
-        mock.phrase("Dewpoint, add ten degrees!");
+        mock.phrase("Puffco, add ten degrees!");
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("command event");
         assert_eq!(
             event,
-            VoiceEvent { command: VoiceCommand::AddTemp(10.0), phrase: "Dewpoint, add ten degrees!".to_string() }
+            VoiceEvent { command: VoiceCommand::AddTemp(10.0), phrase: "Puffco, add ten degrees!".to_string() }
         );
         let st = mock.engine.status();
         assert_eq!(st.state, VoiceState::Listening);
-        assert_eq!(st.last_phrase.as_deref(), Some("Dewpoint, add ten degrees!"));
+        assert_eq!(st.last_phrase.as_deref(), Some("Puffco, add ten degrees!"));
         assert_eq!(st.last_command.as_deref(), Some("Add 10 F"));
         assert!(st.last_command_at.is_some());
         assert_eq!(st.partial_phrase, None);
@@ -870,8 +870,8 @@ mod tests {
 
         mock.send(MockMsg::Level(0.2));
         wait_for(Duration::from_secs(2), || (mock.engine.status().input_level == 0.2).then_some(())).expect("measured level");
-        mock.phrase("Dewpoint boost");
-        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("Dewpoint boost")).then_some(())).expect("result");
+        mock.phrase("Puffco boost");
+        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("Puffco boost")).then_some(())).expect("result");
         let st = mock.engine.status();
         assert_eq!(st.partial_phrase, None);
         assert_eq!(st.input_level, 0.0);
@@ -884,7 +884,7 @@ mod tests {
         mock.wait_state(VoiceState::Listening);
         let mut rx = mock.engine.subscribe_commands();
 
-        mock.phrase("Dewpoint mute");
+        mock.phrase("Puffco mute");
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("mute event");
         assert_eq!(event.command, VoiceCommand::Mute);
         let st = mock.wait_state(VoiceState::Muted);
@@ -905,7 +905,7 @@ mod tests {
 
         mock.phrase("boost");
         assert!(next_event(&mut rx, Duration::from_millis(80)).is_none(), "wake word is still required after unmute");
-        mock.phrase("Dewpoint boost");
+        mock.phrase("Puffco boost");
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("boost after unmute");
         assert_eq!(event.command, VoiceCommand::Boost);
     }
@@ -1089,18 +1089,18 @@ mod tests {
         let mut first = mock.engine.subscribe_commands();
         let mut second = mock.engine.subscribe_commands();
 
-        mock.phrase("Dewpoint boost");
-        mock.phrase("Dewpoint lantern rainbow");
+        mock.phrase("Puffco boost");
+        mock.phrase("Puffco lantern rainbow");
 
         for rx in [&mut first, &mut second] {
             let one = next_event(rx, Duration::from_secs(2)).expect("first event");
             let two = next_event(rx, Duration::from_secs(2)).expect("second event");
             assert_eq!(one.command, VoiceCommand::Boost);
-            assert_eq!(two, VoiceEvent { command: VoiceCommand::LanternSelect("rainbow".to_string()), phrase: "Dewpoint lantern rainbow".to_string() });
+            assert_eq!(two, VoiceEvent { command: VoiceCommand::LanternSelect("rainbow".to_string()), phrase: "Puffco lantern rainbow".to_string() });
         }
         let st = mock.engine.status();
         assert_eq!(st.last_command.as_deref(), Some("Lantern: rainbow"));
-        assert_eq!(st.last_phrase.as_deref(), Some("Dewpoint lantern rainbow"));
+        assert_eq!(st.last_phrase.as_deref(), Some("Puffco lantern rainbow"));
     }
 
     #[test]
@@ -1116,7 +1116,7 @@ mod tests {
         .expect("session restarted");
         assert_eq!(mock.engine.status().detail, "Mock recognizer listening");
 
-        mock.phrase("Dewpoint scan");
+        mock.phrase("Puffco scan");
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("event after restart");
         assert_eq!(event.command, VoiceCommand::Scan);
     }
@@ -1155,13 +1155,13 @@ mod tests {
         assert_eq!(st.last_command, None);
         assert!(!st.wake_armed);
         assert!(st.wake_enabled);
-        assert_eq!(st.wake_word, "dewpoint");
+        assert_eq!(st.wake_word, "puffco");
         assert_eq!(st.phrase_window_ms, 4_000);
         assert_eq!(st.state, VoiceState::Listening);
 
-        mock.phrase("Dewpoint, boost");
+        mock.phrase("Puffco, boost");
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("addressed command");
-        assert_eq!(event, VoiceEvent { command: VoiceCommand::Boost, phrase: "Dewpoint, boost".into() });
+        assert_eq!(event, VoiceEvent { command: VoiceCommand::Boost, phrase: "Puffco, boost".into() });
         assert_eq!(mock.engine.status().last_command.as_deref(), Some("Boost"));
     }
 
@@ -1172,13 +1172,13 @@ mod tests {
         let mut rx = mock.engine.subscribe_commands();
         assert_eq!(mock.engine.status().wake_armed_remaining_ms, 0);
 
-        mock.phrase("Dewpoint");
+        mock.phrase("Puffco");
         let st = wait_for(Duration::from_secs(2), || {
             let st = mock.engine.status();
             st.wake_armed.then_some(st)
         })
         .expect("wake word armed");
-        assert_eq!(st.last_phrase.as_deref(), Some("Dewpoint"));
+        assert_eq!(st.last_phrase.as_deref(), Some("Puffco"));
         assert_eq!(st.last_command, None);
         assert!(st.wake_armed_remaining_ms > 0 && st.wake_armed_remaining_ms <= 4_000);
         assert!(next_event(&mut rx, Duration::from_millis(80)).is_none());
@@ -1203,21 +1203,21 @@ mod tests {
         mock.wait_state(VoiceState::Listening);
         let mut rx = mock.engine.subscribe_commands();
 
-        mock.phrase("Hey Dewpoint");
+        mock.phrase("Hey Puffco");
         wait_for(Duration::from_secs(2), || mock.engine.status().wake_armed.then_some(())).expect("armed");
-        mock.phrase("Dewp");
-        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("Dewp")).then_some(())).expect("recorded");
+        mock.phrase("carta");
+        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("carta")).then_some(())).expect("recorded");
         assert!(!mock.engine.status().wake_armed, "another wake word is not a command");
         mock.phrase("boost");
         wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("boost")).then_some(())).expect("recorded");
         assert!(next_event(&mut rx, Duration::from_millis(80)).is_none());
 
-        mock.phrase("Dewpoint");
+        mock.phrase("Puffco");
         wait_for(Duration::from_secs(2), || mock.engine.status().wake_armed.then_some(())).expect("armed");
-        mock.phrase("Dewpoint");
+        mock.phrase("Puffco");
         wait_for(Duration::from_secs(2), || {
             let st = mock.engine.status();
-            (st.last_phrase.as_deref() == Some("Dewpoint") && st.wake_armed).then_some(())
+            (st.last_phrase.as_deref() == Some("Puffco") && st.wake_armed).then_some(())
         }).expect("still armed after repeat");
         mock.phrase("stop the music");
         wait_for(Duration::from_secs(2), || {
@@ -1228,8 +1228,8 @@ mod tests {
         wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("boost")).then_some(())).expect("recorded");
         assert!(next_event(&mut rx, Duration::from_millis(80)).is_none());
 
-        mock.phrase("Dewpoint stop the music");
-        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("Dewpoint stop the music")).then_some(())).expect("recorded");
+        mock.phrase("Puffco stop the music");
+        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("Puffco stop the music")).then_some(())).expect("recorded");
         assert!(!mock.engine.status().wake_armed, "wake plus unparsed speech does not arm");
         assert!(next_event(&mut rx, Duration::from_millis(80)).is_none());
     }
@@ -1242,7 +1242,7 @@ mod tests {
 
         let applied = mock.engine.set_prefs(VoicePrefs { phrase_window_ms: 100, ..VoicePrefs::default() });
         assert_eq!(applied.phrase_window_ms, 1_500, "clamped to the minimum window");
-        mock.phrase("Dewpoint");
+        mock.phrase("Puffco");
         let st = wait_for(Duration::from_secs(2), || mock.engine.status().wake_armed.then_some(mock.engine.status())).expect("armed");
         assert!(st.wake_armed_remaining_ms <= 1_500);
         assert_eq!(st.phrase_window_ms, 1_500);
@@ -1263,20 +1263,20 @@ mod tests {
         mock.wait_state(VoiceState::Listening);
         let mut rx = mock.engine.subscribe_commands();
 
-        let applied = mock.engine.set_prefs(VoicePrefs { wake_word: "dab".into(), phrase_window_ms: 5_500, ..VoicePrefs::default() });
-        assert_eq!(applied.wake_word, "dab");
-        assert_eq!(mock.engine.status().wake_word, "dab");
+        let applied = mock.engine.set_prefs(VoicePrefs { wake_word: "carta".into(), phrase_window_ms: 5_500, ..VoicePrefs::default() });
+        assert_eq!(applied.wake_word, "carta");
+        assert_eq!(mock.engine.status().wake_word, "carta");
         assert_eq!(mock.engine.status().phrase_window_ms, 5_500);
 
-        mock.phrase("Dewpoint, boost");
-        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("Dewpoint, boost")).then_some(())).expect("recorded");
+        mock.phrase("Puffco, boost");
+        wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("Puffco, boost")).then_some(())).expect("recorded");
         assert!(next_event(&mut rx, Duration::from_millis(80)).is_none(), "other wake words are not addressed under the selected one");
-        mock.phrase("Dab AI, boost");
+        mock.phrase("Carta, boost");
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("dab command");
         assert_eq!(event.command, VoiceCommand::Boost);
 
         // Turning the wake gate off restores plain command parsing immediately.
-        mock.engine.set_prefs(VoicePrefs { wake_enabled: false, wake_word: "dab".into(), phrase_window_ms: 5_500, ..VoicePrefs::default() });
+        mock.engine.set_prefs(VoicePrefs { wake_enabled: false, wake_word: "carta".into(), phrase_window_ms: 5_500, ..VoicePrefs::default() });
         assert!(!mock.engine.status().wake_enabled);
         mock.phrase("stop");
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("ungated command");
@@ -1284,7 +1284,7 @@ mod tests {
 
         // Re-enabling clears any armed window and requires the wake word again.
         mock.engine.set_prefs(VoicePrefs::default());
-        mock.phrase("Dewpoint");
+        mock.phrase("Puffco");
         wait_for(Duration::from_secs(2), || mock.engine.status().wake_armed.then_some(())).expect("armed");
         mock.engine.set_prefs(VoicePrefs { phrase_window_ms: 6_000, ..VoicePrefs::default() });
         assert!(!mock.engine.status().wake_armed, "changing options drops an armed window");

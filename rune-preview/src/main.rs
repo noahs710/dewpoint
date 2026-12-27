@@ -121,6 +121,10 @@ struct State {
     theme: usize,
     glass: glass_surface_candidate::Glass,
     glass_file: Option<std::path::PathBuf>,
+    hud_glass: glass_surface_candidate::HudGlass,
+    hud_glass_file: Option<std::path::PathBuf>,
+    hud_glass_save_failed: bool,
+    hud_glass_drag_start: Option<glass_surface_candidate::HudGlass>,
     glass_save_failed: bool,
     updater: Option<updater::Updater>,
     ai: Option<ai_controls::AiService>,
@@ -129,6 +133,7 @@ struct State {
     update_handoff: bool,
     bridge: ui_backend::UiBackend,
     live_launch: bool,
+    remember_device_prompt: Option<String>,
     native_alpha_preview: bool,
     setpoint_draft: Option<control_intents::SetpointDraft>,
     physical_pending: std::collections::BTreeSet<core_bridge::ActionId>,
@@ -201,6 +206,10 @@ impl State {
             page: 7,
             glass: glass_surface_candidate::Glass::DEFAULT,
             glass_file: None,
+            hud_glass: glass_surface_candidate::HudGlass::DEFAULT,
+            hud_glass_file: None,
+            hud_glass_save_failed: false,
+            hud_glass_drag_start: None,
             glass_save_failed: false,
             updater: None,
             ai: None,
@@ -213,6 +222,7 @@ impl State {
                 .unwrap_or(0),
             bridge,
             live_launch: false,
+            remember_device_prompt: None,
             native_alpha_preview: false,
             setpoint_draft: None,
             physical_pending: Default::default(),
@@ -549,8 +559,10 @@ impl State {
         });
         let ai_changed = if let Some(ai) = &mut self.ai {
             let changed = ai.poll();
-            self.ai_install_progress = ai.install_progress();
-            self.ai_status = Some(ai.status());
+            if changed || self.ai_status.is_none() {
+                self.ai_install_progress = ai.install_progress();
+                self.ai_status = Some(ai.status());
+            }
             changed
         } else {
             false
@@ -558,6 +570,9 @@ impl State {
         let service_changed = self.poll_service_receipt();
         let evidence = self.bridge.poll_evidence();
         let next = self.bridge.snapshot();
+        let picker_was_open = self.navigation.overlay == navigation_model::Overlay::DevicePicker;
+        let old_connected = self.last_snapshot.connection.status
+            == dewpoint_core::snapshot::ConnStatus::Connected;
         let old_hud = self.hud_lifecycle.phase();
         self.hud_lifecycle.reconcile();
         let report_hud_failure = self.hud_lifecycle.phase() == hud_native::HudPhase::Failed
@@ -657,7 +672,7 @@ impl State {
                     Err(e)=>format!("Physical control not confirmed: {e}"),
                     _=>"No physical control was confirmed.".into(),
                 });
-                // Voice timed dab: the accepted start is followed by the length override.
+                // Voice timed start: observe only the accepted start against the same device.
                 self.note_physical_result(item.result.id, &item.result.outcome);
             }
             if let Some(note) = self
@@ -671,9 +686,23 @@ impl State {
             self.last_action = Some(item.result);
             changed = true;
         }
+        if self.remember_device_prompt.is_none()
+            && crate::device_picker_model::remember_prompt_condition(&next)
+        {
+            self.remember_device_prompt = next.connection.device_id.clone();
+        } else if self.remember_device_prompt.is_some()
+            && !crate::device_picker_model::remember_prompt_condition(&next)
+        {
+            self.remember_device_prompt = None;
+        }
         if !std::sync::Arc::ptr_eq(&self.last_snapshot, &next) {
             self.profile_model.sync(&next);
             self.profile_text.sync(&self.profile_model, &next);
+            if self.setpoint_draft.as_ref().is_some_and(|draft|
+                !draft.matches_snapshot(control_intents::ControlMode::CallerOwnedStore, &next))
+            {
+                self.setpoint_draft = None;
+            }
             if self.bridge.mode() == core_bridge::BridgeMode::Attached {
                 self.theme = THEMES
                     .iter()
@@ -684,6 +713,19 @@ impl State {
             self.curve_model.sync(&next);
             self.result_overlay.synchronize(&next);
             self.opacity_model.sync(&next.settings);
+            if picker_was_open
+                && !old_connected
+                && next.connection.status == dewpoint_core::snapshot::ConnStatus::Connected
+            {
+                self.navigation.open(navigation_model::Overlay::None);
+            }
+            if self.remember_device_prompt.is_none() {
+                if crate::device_picker_model::remember_prompt_condition(&next) {
+                    self.remember_device_prompt = next.connection.device_id.clone();
+                }
+            } else if !crate::device_picker_model::remember_prompt_condition(&next) {
+                self.remember_device_prompt = None;
+            }
             self.last_snapshot = next;
             changed = true;
         }
@@ -710,6 +752,14 @@ impl State {
         self.navigation.page = i;
         self.navigation.open(navigation_model::Overlay::None);
     }
+    fn remember_device_choice(&mut self, enabled: bool) {
+        if let Some(id) = self.remember_device_prompt.take() {
+            self.request_live_device(crate::device_picker_model::DeviceChoice::Remember {
+                current_id: id,
+                enabled,
+            });
+        }
+    }
     fn overlay(&mut self, overlay: navigation_model::Overlay) {
         if overlay != navigation_model::Overlay::CurveRunConfirm {
             self.curve_run_confirmation.dismiss();
@@ -719,6 +769,16 @@ impl State {
             self.history_actions.cancel();
         }
         self.navigation.open(overlay);
+        if overlay == navigation_model::Overlay::DevicePicker && self.live_launch {
+            let snap = self.bridge.snapshot();
+            if crate::device_picker_model::should_auto_scan(
+                self.bridge.owned_mode(),
+                &snap,
+                self.bridge.pending_count(),
+            ) {
+                self.request_live_device(crate::device_picker_model::DeviceChoice::Scan);
+            }
+        }
     }
 }
 fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -1170,7 +1230,7 @@ fn voice_header(s: &State, compact: bool) -> VoiceHeader {
 }
 // Legacy Phosphor icon, 30pt height and rounded active/hover treatment, with a short
 // explicit action label and a subtle inactive border so the two controls read as buttons.
-fn topbar_action(key: &'static str, glyph: &'static str, title: &'static str,
+pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'static str,
                  help: &'static str, color: u32, active: bool, enabled: bool) -> El {
     interactive_feedback(row().key(key)
         .role("button")
@@ -1295,16 +1355,13 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             DIM,
             Overlay::DevicePicker,
         ))
-        .child(pill(
-            if s.is_simulator_owner() {
-                if compact { "SIM" } else { "SIMULATOR MEMORY" }
-            } else if s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) {
-                "LIVE"
-            } else {
-                "PREVIEW"
-            },
-            p.primary,
-        ))
+        .child(if s.is_simulator_owner() {
+            pill(if compact { "SIM" } else { "SIMULATOR MEMORY" }, p.primary)
+        } else if s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) {
+            crate::updater::topbar_button(p, s)
+        } else {
+            pill("PREVIEW", p.primary)
+        })
         .child(main_window_spec::caption_controls::<State>(
             cx.is_maximized(),
             cx.is_full_screen(),
@@ -1498,6 +1555,7 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
         .child(row().w_full().gap(12.)
             .child(appearance_controls::material(s, p).w(half))
             .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half)))
+        .child(appearance_controls::hud_material(s, p, width))
         .child(label("THEME CATALOGUE", 12., 600., MUTED))
         .child(grid)
 }
@@ -1523,6 +1581,9 @@ fn content_width(window_width: f32) -> f32 {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = Palette { glass: s.glass, ..THEMES[s.theme] };
     let width = content_width(cx.window_size().0);
+    // Shell: 12pt top/bottom inset, 72pt header and 8pt inter-row gap.
+    // Supply the actual logical viewport, not the physical monitor size.
+    let page_size = (width, (cx.window_size().1 - 104.0).max(1.0));
     let snapshot = s.bridge.snapshot();
     let base_root = col().w_full().h_full();
     let base_root = if s.native_alpha_preview {
@@ -1564,7 +1625,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.bridge.pending_count() != 0,
                                 s.setpoint_draft.as_ref(),
                             );
-                            bound_pages::dashboard::view(p, &snapshot, &deck, controls.as_ref())
+                            bound_pages::dashboard::view(p, &snapshot, &deck, controls.as_ref(), page_size)
                                 .key("dashboard-page")
                         } else if s.page == 1 {
                             bound_pages::curves::view(
@@ -1581,6 +1642,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     &snapshot,
                                 ) && s.curve_review().is_none(),
                                 s.render_physical_control(&snapshot).as_ref(),
+                                page_size,
                             )
                             .key("curves-page")
                         } else if s.page == 2 {
@@ -1734,6 +1796,73 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             );
         }
     }
+    if s.remember_device_prompt.is_some() {
+        root = root.child(
+            el().key("remember-device-modal")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .fill(ca(0, 0.60))
+                .child(
+                    col()
+                        .gap(8.0)
+                        .modal(true, |s: &mut State| {
+                            s.remember_device_prompt = None;
+                        })
+                        .child(
+                            panel(p)
+                                .w(420.0)
+                                .padding(18.0)
+                                .gap(10.0)
+                                .radius(20.0)
+                                .fill(ca(p.base, 0.9))
+                                .border(1.0, ca(0xffffff, 0.14))
+                                .child(label("Remember this device?", 16.0, 600.0, TEXT))
+                                .child(label(
+                                    "Auto-connect to it when Dewpoint opens.",
+                                    12.0,
+                                    400.0,
+                                    MUTED,
+                                ))
+                                .child(
+                                    row().gap(8.0).child(
+                                        interactive_feedback(
+                                            el().key("remember-yes")
+                                                .label("Remember")
+                                                .role("button")
+                                                .focusable(true)
+                                                .h(32.0)
+                                                .center()
+                                                .radius(10.0)
+                                                .fill(ca(p.primary, 0.2))
+                                                .on_press(|s: &mut State| s.remember_device_choice(true))
+                                                .child(label("Remember", 12.0, 600.0, TEXT)),
+                                            p.primary,
+                                            true,
+                                        ),
+                                    )
+                                    .child(
+                                        interactive_feedback(
+                                            el().key("remember-no")
+                                                .label("Not now")
+                                                .role("button")
+                                                .focusable(true)
+                                                .h(32.0)
+                                                .center()
+                                                .radius(10.0)
+                                                .fill(ca(p.tint, 0.12))
+                                                .on_press(|s: &mut State| s.remember_device_choice(false))
+                                                .child(label("Not now", 12.0, 600.0, TEXT)),
+                                            p.secondary,
+                                            true,
+                                        ),
+                                    ),
+                                ),
+                        ),
+                ),
+        );
+    }
     if let Some(notice) = s.action_feedback.visible() {
         use action_feedback::Kind;
         let accent = match notice.kind {
@@ -1857,7 +1986,7 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
     );
     let now = std::time::Instant::now();
     let subtitle = s.hud_subtitle.current(now);
-    hud_view::view_with_controls_and_subtitle(
+    hud_view::view_with_hud_glass(
         Palette { glass: s.glass, ..THEMES[s.theme] },
         &snapshot,
         &s.bridge.temperature_display(),
@@ -1865,6 +1994,8 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
         now,
         gate.as_ref(),
         subtitle.as_ref(),
+        s.hud_glass,
+        s.hud_lifecycle.subtitle_reserve(),
     )
 }
 impl main_window_spec::MainWindowOwner for State {
@@ -1928,7 +2059,7 @@ fn main() {
             include_bytes!("../assets/phosphor/Phosphor-Fill.ttf"),
         ],
         families: ("Inter", "JetBrains Mono"),
-        min_size: Some((1180.0, 760.0)),
+        min_size: Some((1080.0, 700.0)),
         on_key: Some(on_key),
         setup: Some(|s, wake| { s.bridge.install_wake(wake.clone()); s.start_updater(wake.clone()); s.start_ai(wake); }),
         poll: Some(|s, now, tx| {
@@ -2027,7 +2158,7 @@ fn main() {
         ],
         ..AppSpec::new(
             main_window_spec::TITLE,
-            (1440.0, 900.0),
+            (1280.0, 800.0),
             State::default,
             view,
         )
@@ -2135,6 +2266,10 @@ fn main() {
             if state.live_launch {
                 let path = dewpoint_core::store::data_dir().join("glass.json");
                 state.glass = glass_surface_candidate::Glass::load(&path);
+                let hud_path = path.with_file_name("hud-glass.json");
+                state.hud_glass = glass_surface_candidate::HudGlass::load(&hud_path);
+                state.hud_glass_file = Some(hud_path);
+                state.hud_lifecycle.configure_geometry_file(path.with_file_name("hud-geometry.json"));
                 state.glass_file = Some(path);
             }
             state.page(0);
@@ -2544,7 +2679,7 @@ mod tests {
             rt.update(|_, tx| tx.scroll_to_bottom_instant("settings-page"));
             rt.frame(0.0);
             let elements = rt.elements();
-            let about = elements.iter().find(|e| e.text.as_deref() == Some("ABOUT")).expect("About card mounted");
+            let about = elements.iter().find(|e| e.text.as_deref() == Some("BLUETOOTH & DEVICES")).expect("Bluetooth card mounted");
             assert!(about.scrolled[1] > 0. && about.visible[3] + 1. >= about.rect[3] && about.rect[1]+about.rect[3] <= size.1+1., "About card unreachable after real scroll at {size:?}: {:?} {:?} {:?}", about.rect, about.visible, about.scrolled);
         }
     }
@@ -3053,7 +3188,8 @@ mod tests {
             };
             let (mut state, owner) = State::from_owned_session(session);
             state.live_launch = live;
-            state.overlay(navigation_model::Overlay::DevicePicker);
+            // Rendering fixture only: bypass the production live-open hook, which can scan Bluetooth.
+            state.navigation.open(navigation_model::Overlay::DevicePicker);
             let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
             rt.frame(0.);
             assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Bluetooth LE scan")).count(), usize::from(live));
@@ -3103,6 +3239,13 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(rt.state.bridge.snapshot().device.as_ref().unwrap().is_demo);
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        // Successful connection closes the picker; reopening is a separate explicit action.
+        assert_eq!(rt.state.navigation.overlay, navigation_model::Overlay::None);
+        assert!(rt.find("simulator-Disconnect").is_none());
+        click(&mut rt, "open-device-picker-top");
+        assert_eq!(rt.state.navigation.overlay, navigation_model::Overlay::DevicePicker);
         assert!(rt.state.bridge.snapshot().device.as_ref().unwrap().is_demo);
         assert!(!rt.state.bridge.snapshot().scan.scanning);
         click(&mut rt, "simulator-Disconnect");

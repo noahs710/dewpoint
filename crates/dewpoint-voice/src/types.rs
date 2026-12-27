@@ -3,14 +3,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Shortest session length Dewpoint accepts for a profile or timed dab, in seconds
+/// Shortest session lengthcartaoint accepts for a profile or timed carta, in seconds
 /// (matches `dewpoint_core::fields::UI_DURATION_MIN_S`).
 pub const DAB_MIN_DURATION_S: u32 = 15;
-/// Longest session length Dewpoint accepts for a profile or timed dab, in seconds
+/// Longest session lengthcartaoint accepts for a profile or timed carta, in seconds
 /// (matches `dewpoint_core::fields::UI_DURATION_MAX_S`).
 pub const DAB_MAX_DURATION_S: u32 = 120;
 
-/// Clamps a requested dab length into the device-safe range.
+/// Clamps a requested carta length into the device-safe range.
 pub fn clamp_dab_duration(requested_s: u32) -> u32 {
     requested_s.clamp(DAB_MIN_DURATION_S, DAB_MAX_DURATION_S)
 }
@@ -201,8 +201,11 @@ impl VoicePrefs {
         let rounded = ((clamped + PHRASE_WINDOW_STEP_MS / 2) / PHRASE_WINDOW_STEP_MS)
             * PHRASE_WINDOW_STEP_MS;
         self.phrase_window_ms = rounded.clamp(MIN_PHRASE_WINDOW_MS, MAX_PHRASE_WINDOW_MS);
-        if crate::parser::wake_word(&self.wake_word).is_none() {
+        let trimmed = self.wake_word.trim().to_string();
+        if trimmed.is_empty() {
             self.wake_word = default_wake_word();
+        } else {
+            self.wake_word = trimmed;
         }
         if !HUD_ANCHORS.contains(&self.hud_anchor.as_str()) {
             self.hud_anchor = default_hud_anchor();
@@ -217,7 +220,7 @@ impl VoicePrefs {
         std::time::Duration::from_millis(self.phrase_window_ms)
     }
 
-    /// Loads preferences from a JSON file, falling back to defaults when it is missing or unreadable.
+    /// Loads preferences from a JSON file, falling back to defaults when it is missing or unreacartale.
     pub fn load(path: &Path) -> Self {
         std::fs::read(path)
             .ok()
@@ -245,14 +248,14 @@ impl VoicePrefs {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceStatus {
     pub state: VoiceState,
-    /// Human readable message when not listening, or error/recovery info.
+    /// Human reacartale message when not listening, or error/recovery info.
     pub detail: String,
     /// Last finalized phrase from the recognizer (whether or not it was a command).
     pub last_phrase: Option<String>,
     /// Increments for every finalized phrase, so UIs can notice a repeated phrase.
     #[serde(default)]
     pub last_phrase_seq: u64,
-    /// Readable label of the last executed command.
+    /// Reacartale label of the last executed command.
     pub last_command: Option<String>,
     pub last_command_at: Option<std::time::SystemTime>,
     /// Normalized microphone level in 0..=1 for a level meter (0 when unknown/muted).
@@ -280,7 +283,7 @@ pub struct VoiceEvent {
     pub phrase: String,
 }
 
-/// Readable one-line label for a command (used for last_command and logs).
+/// Reacartale one-line label for a command (used for last_command and logs).
 pub fn command_label(command: &VoiceCommand) -> String {
     match command {
         VoiceCommand::StartSession => "Start session".to_string(),
@@ -362,7 +365,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn labels_are_readable() {
+    fn labels_are_reacartale() {
         assert_eq!(command_label(&VoiceCommand::AddTemp(10.0)), "Add 10 F");
         assert_eq!(command_label(&VoiceCommand::AddTemp(-10.0)), "Subtract 10 F");
         assert_eq!(command_label(&VoiceCommand::AddTemp(2.5)), "Add 2.5 F");
@@ -457,7 +460,7 @@ mod tests {
     fn prefs_sanitize_clamps_window_and_rounds_to_step() {
         let prefs = VoicePrefs { wake_enabled: false, wake_word: "unknown".into(), phrase_window_ms: 10, ..VoicePrefs::default() }.sanitized();
         assert!(!prefs.wake_enabled);
-        assert_eq!(prefs.wake_word, "dewpoint");
+        assert_eq!(prefs.wake_word, "unknown");
         assert_eq!(prefs.phrase_window_ms, MIN_PHRASE_WINDOW_MS);
         let high = VoicePrefs { phrase_window_ms: 99_000, ..VoicePrefs::default() }.sanitized();
         assert_eq!(high.phrase_window_ms, MAX_PHRASE_WINDOW_MS);
@@ -465,8 +468,8 @@ mod tests {
         assert_eq!(stepped.phrase_window_ms, 4_000);
         let low_step = VoicePrefs { phrase_window_ms: 3_740, ..VoicePrefs::default() }.sanitized();
         assert_eq!(low_step.phrase_window_ms, 3_500);
-        let kept = VoicePrefs { wake_word: "dab".into(), phrase_window_ms: 6_500, ..VoicePrefs::default() }.sanitized();
-        assert_eq!(kept.wake_word, "dab");
+        let kept = VoicePrefs { wake_word: "carta".into(), phrase_window_ms: 6_500, ..VoicePrefs::default() }.sanitized();
+        assert_eq!(kept.wake_word, "carta");
         assert_eq!(kept.phrase_window_ms, 6_500);
         assert_eq!(VoicePrefs::default().phrase_window_ms, DEFAULT_PHRASE_WINDOW_MS);
         assert_eq!(VoicePrefs::default().hud_anchor, DEFAULT_HUD_ANCHOR);
@@ -488,7 +491,7 @@ mod tests {
         std::fs::write(&path, b"{\"phrase_window_ms\": 20000}").unwrap();
         let partial = VoicePrefs::load(&path);
         assert!(partial.wake_enabled);
-        assert_eq!(partial.wake_word, "dewpoint");
+        assert_eq!(partial.wake_word, "puffco");
         assert_eq!(partial.phrase_window_ms, MAX_PHRASE_WINDOW_MS);
         let moved = VoicePrefs { hud_anchor: "bottom_left".into(), hud_offset: [-12, 34], ..VoicePrefs::default() }.sanitized();
         assert_eq!(moved.hud_anchor, "bottom_left");

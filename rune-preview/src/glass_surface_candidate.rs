@@ -131,3 +131,67 @@ pub fn lens(node: El, p: Palette) -> El {
         node
     }
 }
+
+/// Independent, continuous HUD appearance. These are composited glass styles,
+/// not a claim that the desktop behind the transparent window is blurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudGlass {
+    pub tint: u8,
+    pub reflection: u8,
+}
+impl HudGlass {
+    pub const CLEAR: Self = Self { tint: 14, reflection: 70 };
+    pub const MICA: Self = Self { tint: 64, reflection: 20 };
+    pub const ACRYLIC: Self = Self { tint: 36, reflection: 48 };
+    pub const DEFAULT: Self = Self::CLEAR;
+    pub const PRESETS: [(&str, Self); 3] = [
+        ("Clear liquid", Self::CLEAR), ("Mica-like", Self::MICA),
+        ("Acrylic-like", Self::ACRYLIC),
+    ];
+
+    pub fn decode(json: &str) -> Option<Self> {
+        let [tint, reflection] = serde_json::from_str::<[u8; 2]>(json).ok()?;
+        (tint <= 100 && reflection <= 100).then_some(Self { tint, reflection })
+    }
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path).ok().as_deref().and_then(Self::decode)
+            .unwrap_or(Self::DEFAULT)
+    }
+    pub fn save(self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&[self.tint, self.reflection])?)?;
+        std::fs::rename(tmp, path)
+    }
+    pub fn alpha(self) -> f32 { f32::from(self.tint.min(100)) / 100. }
+    pub fn light(self) -> f32 { f32::from(self.reflection.min(100)) / 100. }
+    pub fn with_drag(self, tint: bool, x: f32, width: f32) -> Self {
+        if !x.is_finite() || !width.is_finite() || width <= 0. { return self; }
+        let value = (100. * (x / width).clamp(0., 1.)).round() as u8;
+        if tint { Self { tint: value, ..self } } else { Self { reflection: value, ..self } }
+    }
+}
+#[cfg(test)]
+mod hud_glass_tests {
+    use super::*;
+    #[test]
+    fn hud_glass_presets_are_distinct_and_clear_is_transparent() {
+        assert!(HudGlass::CLEAR.alpha() < HudGlass::ACRYLIC.alpha());
+        assert!(HudGlass::ACRYLIC.alpha() < HudGlass::MICA.alpha());
+        assert_eq!(HudGlass::CLEAR.alpha(), 0.14);
+        assert_eq!(HudGlass::MICA.light(), 0.2);
+        assert_eq!(HudGlass::decode("[14,70]"), Some(HudGlass::CLEAR));
+        assert_eq!(HudGlass::decode("[101,70]"), None);
+        assert_eq!(HudGlass::decode("[14,256]"), None);
+        assert_eq!(HudGlass::decode("[14,70,22]"), None);
+    }
+    #[test]
+    fn hud_glass_slider_clamps_and_preserves_other_axis() {
+        let g = HudGlass::CLEAR;
+        assert_eq!(g.with_drag(true, 35., 100.), HudGlass { tint:35, reflection:70 });
+        assert_eq!(g.with_drag(false, -1., 100.).reflection, 0);
+        assert_eq!(g.with_drag(false, 200., 100.).reflection, 100);
+        assert_eq!(g.with_drag(true, f32::NAN, 100.), g);
+        assert_eq!(g.with_drag(false, 20., 0.), g);
+    }
+}

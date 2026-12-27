@@ -44,6 +44,23 @@ fn ready(s:&Snapshot)->bool{
         && !s.live.heating && !s.session.active && !s.session.curve_run && s.curve_run.is_none()
         && !s.scan.scanning && matches!(s.live.state,OpState::Idle|OpState::TempSelect)
 }
+/// Explain the exact snapshot-only readiness checks used by Curve Run. This
+/// does not admit a request or replace the scoped core wire validation.
+pub fn snapshot_run_denial(s: &Snapshot) -> Option<&'static str> {
+    if s.scan.scanning { return Some("Run unavailable while scanning for a device."); }
+    if PhysicalDeviceScope::from_snapshot(s).is_none() { return Some("Run requires a verified physical device connection."); }
+    if s.live.stale || s.live.updated_ms == 0 || now_ms().checked_sub(s.live.updated_ms).is_none_or(|age| age > 4000) {
+        return Some("Run unavailable: waiting for fresh device telemetry.");
+    }
+    if s.live.heating || s.session.active || s.session.curve_run || s.curve_run.is_some() {
+        return Some("Run unavailable while another session is active.");
+    }
+    if !matches!(s.live.state, OpState::Idle | OpState::TempSelect) {
+        return Some("Run requires the device to report idle or profile selection.");
+    }
+    if s.active_slot.is_none() { return Some("Run unavailable: current flash slot is unconfirmed."); }
+    None
+}
 fn basis_matches(a:&Snapshot,b:&Snapshot)->bool{
     let Some(slot)=a.active_slot else{return false;};
     let profile=|s:&Snapshot,slot|s.profiles.iter().filter(|p|p.slot==slot).cloned().collect::<Vec<_>>();
@@ -64,7 +81,9 @@ impl CurveRunConfirmation {
         if self.pending.is_some(){return Err("Dismiss the existing curve confirmation first.".into());}
         let current=b.snapshot();
         if !can_request(b.owned_mode(),live_launch,b.is_closed(),b.pending_count(),displayed)
-            ||!can_request(b.owned_mode(),live_launch,b.is_closed(),b.pending_count(),&current){return Err("Curve run requires an explicitly owned, verified idle physical device.".into());}
+            ||!can_request(b.owned_mode(),live_launch,b.is_closed(),b.pending_count(),&current){
+            return Err(snapshot_run_denial(&current).or_else(|| snapshot_run_denial(displayed)).unwrap_or("Curve run requires an owned live session with no pending requests.").into());
+        }
         let device=PhysicalDeviceScope::from_snapshot(displayed).ok_or("Physical device unavailable.")?;
         if !device.matches_snapshot(&current)||!basis_matches(displayed,&current)||!unique_curve(displayed,curve)||!unique_curve(&current,curve)||curve.validate().is_err(){return Err("The displayed saved curve or device state changed. Review again.".into());}
         let sequence=self.sequence.checked_add(1).ok_or("Curve confirmation sequence exhausted.")?;
@@ -116,6 +135,16 @@ impl CurveRunConfirmation {
         Fake{engine,snapshot:Arc::new(s),mode:Some(SessionMode::CallerOwnedStore),closed:false,queued:None,captures:std::cell::Cell::new(0),pending:0}
     }
     fn open(m:&mut CurveRunConfirmation,b:&Fake,t:Instant)->CurveRunReview{m.request(b,true,&b.snapshot,&b.snapshot.curves[0],t).unwrap()}
+    #[tokio::test] async fn run_denial_identifies_unconfirmed_slot_and_stale_telemetry() {
+        let mut b = fixture();
+        assert_eq!(snapshot_run_denial(&b.snapshot), None);
+        Arc::make_mut(&mut b.snapshot).active_slot = None;
+        assert!(snapshot_run_denial(&b.snapshot).unwrap().contains("flash slot"));
+        Arc::make_mut(&mut b.snapshot).active_slot = Some(0);
+        Arc::make_mut(&mut b.snapshot).live.stale = true;
+        assert!(snapshot_run_denial(&b.snapshot).unwrap().contains("telemetry"));
+        assert!(b.queued.is_none());
+    }
     #[tokio::test]async fn confirm_captures_exactly_once_no_dispatch_before_confirm(){
         let mut b=fixture();let mut m=CurveRunConfirmation::default();let t=Instant::now();let review=open(&mut m,&b,t);
         assert_eq!(b.captures.get(),1);assert!(b.queued.is_none());assert_eq!(m.confirm(&mut b,true,review.token,t).unwrap(),ActionId(7));

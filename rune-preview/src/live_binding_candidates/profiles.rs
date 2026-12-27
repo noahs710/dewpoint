@@ -140,6 +140,35 @@ fn step_button(
     })
     .child(label(title, 13.0, 650.0, TEXT))
 }
+fn intensity_preset(slot: u8, value: f64, p: Palette, live_key: Option<&ControlKey>) -> El {
+    let live_key = live_key.cloned();
+    el().key(format!("profile-{}-intensity-preset-{}", slot, (value * 100.0) as u32))
+        .h(24.0)
+        .px(8.0)
+        .radius(7.0)
+        .center()
+        .fill(ca(p.tint, 0.06))
+        .border(1.0, ca(p.tint, 0.19))
+        .with_feedback(p.primary, true)
+        .role("button")
+        .label(format!("Set vapor intensity to {:.0}%", value * 100.0))
+        .focusable(true)
+        .on_press(move |s: &mut State| {
+            let snap = s.bridge.snapshot();
+            if !scope_current(s, live_key.as_ref(), &snap) {
+                return;
+            }
+            if s.bridge.mode() == BridgeMode::Preview {
+                let _ = s
+                    .profile_model
+                    .edit_preview_fields(&snap, slot, |p| p.intensity = value);
+            } else {
+                let _ = s.profile_model.edit_fields(slot, |p| p.intensity = value);
+            }
+        })
+        .child(label(format!("{:.0}%", value * 100.0), 11.0, 600.0, TEXT))
+}
+
 fn editable_field(
     title: &str,
     value: String,
@@ -257,8 +286,11 @@ fn editor_field(
     .h(31.0)
     .px(8.0)
     .radius(8.0)
-    .fill(ca(p.base, 0.52))
-    .border(1.0, ca(p.tint, 0.20))
+    .align(rune::Align::Center)
+    .align_y(rune::Align::Center)
+    .fill(ca(p.base, 0.38))
+    .border(1.0, ca(p.tint, 0.28))
+    .backdrop_blur(rune::BackdropBlur::new(p.glass.sigma() * 0.55).saturate(1.38))
     .focus_border(crate::c(p.primary))
     .color(crate::c(TEXT))
     .disabled(!enabled)
@@ -730,12 +762,7 @@ fn profile_card(
     let verified_demo =
         simulator_enabled && is_connected && snap.device.as_ref().is_some_and(|d| d.is_demo);
     let verified_device = verified_demo || verified_live;
-    let locked = snap.live.heating
-        || snap.live.state.is_heating()
-        || snap.session.active
-        || snap.curve_run.is_some();
-    let can_select =
-        verified_device && !locked && !active && model.saving_slot().is_none() && saved.is_some();
+    let can_select = verified_device && model.request_select(snap, slot).is_ok();
     let can_save = verified_device && editor.permit_save(model, snap, slot);
     let dirty = model.is_dirty(slot) && (is_connected || model.preview_active());
     let saving = model.saving_slot() == Some(slot);
@@ -875,6 +902,11 @@ fn profile_card(
                         }),
                 )
                 .child(el().grow(1.0))
+                .child(if active {
+                    pill("ACTIVE", p.primary)
+                } else {
+                    simulator_action(p, slot, false, can_select, live_key)
+                })
                 .child(
                     el().size(27.0, 27.0)
                         .radius(14.0)
@@ -906,17 +938,25 @@ fn profile_card(
             live_key,
         ))
         .child(if caps.is_none_or(|c| c.vapor_intensity) {
-            editable_field(
-                ui_family.vapor_label(),
-                format!("{:.0}%", draft.intensity * 100.0),
-                draft.intensity as f32,
-                p.iris,
-                p,
-                slot,
-                Field::Intensity,
-                local,
-                live_key,
-            )
+            col()
+                .gap(6.0)
+                .child(editable_field(
+                    ui_family.vapor_label(),
+                    format!("{:.0}%", draft.intensity * 100.0),
+                    draft.intensity as f32,
+                    p.iris,
+                    p,
+                    slot,
+                    Field::Intensity,
+                    local,
+                    live_key,
+                ))
+                .child(row().gap(6.0).center_y().child(label("Presets", 10.5, 500.0, MUTED))
+                    .child(intensity_preset(slot, 0.25, p, live_key))
+                    .child(intensity_preset(slot, 0.5, p, live_key))
+                    .child(intensity_preset(slot, 0.75, p, live_key))
+                    .child(intensity_preset(slot, 1.0, p, live_key)))
+                .child(label("Preset shortcuts; hardware supports finer control.", 10.0, 400.0, DIM))
         } else {
             el()
         })
@@ -1120,7 +1160,6 @@ fn profile_card(
                 } else {
                     inactive("Revert draft")
                 })
-                .child(simulator_action(p, slot, false, can_select, live_key))
                 .child(simulator_action(p, slot, true, can_save, live_key)),
         )
         .child(label(save_note, 11.0, 400.0, DIM))

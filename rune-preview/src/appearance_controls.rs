@@ -247,3 +247,70 @@ pub fn material(s: &State, p: Palette) -> El {
     }
     card
 }
+
+fn set_hud_glass(s: &mut State, glass: crate::glass_surface_candidate::HudGlass) {
+    s.hud_glass = glass;
+    s.hud_glass_save_failed = s.hud_glass_file.as_ref()
+        .is_some_and(|path| glass.save(path).is_err());
+}
+
+pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
+    use crate::glass_surface_candidate::HudGlass;
+    let mut tabs = row().w_full().gap(6.);
+    for (i, (name, glass)) in HudGlass::PRESETS.into_iter().enumerate() {
+        let active = s.hud_glass == glass;
+        tabs = tabs.child(crate::interactive_feedback(
+            el().key(format!("hud-glass-preset-{i}")).role("button").label(name)
+                .checked(active).focusable(true).w(0.).grow(1.).h(32.).radius(12.).center()
+                .fill(ca(p.secondary, if active { 0.25 } else { 0.07 }))
+                .border(1., ca(p.secondary, if active { 0.75 } else { 0.12 })),
+            p.secondary, true,
+        ).on_press(move |s: &mut State| set_hud_glass(s, glass))
+            .child(label(name, 12., 600., if active { p.secondary } else { TEXT })));
+    }
+    let mut card = panel(p).key("hud-glass-material").w_full().padding(16.).gap(8.)
+        .child(label("Floating HUD glass", 16., 600., TEXT))
+        .child(label("Choose a translucent style, then tune the tint and reflection independently.", 11., 400., MUTED))
+        .child(tabs);
+    for (axis, title) in [(true, "HUD tint"), (false, "HUD reflection")] {
+        let value = if axis { s.hud_glass.tint } else { s.hud_glass.reflection };
+        let w = (width - 36.).max(100.);
+        let u = f32::from(value) / 100.;
+        let knob = 16.;
+        let travel = w - knob;
+        card = card.child(row().w_full().center_y()
+            .child(label(title, 13., 600., TEXT)).child(el().grow(1.))
+            .child(mono(format!("{value}%"), 12., p.secondary)))
+            .child(el().key(if axis { "hud-glass-tint-slider" } else { "hud-glass-reflection-slider" })
+                .role("slider").label(title).size(w, 24.).radius(12.)
+                .with_feedback(p.secondary, true)
+                .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                    match d.phase {
+                        Phase::Down => {
+                            s.hud_glass_drag_start = Some(s.hud_glass);
+                            s.hud_glass = s.hud_glass.with_drag(axis, d.x, d.w);
+                        }
+                        Phase::Move => { s.hud_glass = s.hud_glass.with_drag(axis, d.x, d.w); }
+                        Phase::Up => {
+                            let start = s.hud_glass_drag_start.take();
+                            if d.cancelled() {
+                                if let Some(start) = start { s.hud_glass = start; }
+                            } else {
+                                let glass = s.hud_glass.with_drag(axis, d.x, d.w);
+                                set_hud_glass(s, glass);
+                            }
+                        }
+                    }
+                    tx.instant();
+                })
+                .child(el().absolute(0., 9.).size(w, 6.).radius(3.).fill(ca(0xffffff, 0.14)))
+                .child(el().absolute(0., 9.).size(knob/2. + u*travel, 6.).radius(3.).fill(ca(p.secondary, 0.85)))
+                .child(el().absolute(travel*u, 4.).size(knob, knob).radius(knob/2.)
+                    .fill(c(p.secondary)).border(1., ca(0xffffff, 0.5))));
+    }
+    card = card.child(label("Mica-like and Acrylic-like are composited styles; desktop blur is not required.", 10.5, 400., DIM));
+    if s.hud_glass_save_failed {
+        card = card.child(label("HUD glass preference could not be saved.", 11., 600., p.iris));
+    }
+    card
+}

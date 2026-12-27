@@ -320,22 +320,28 @@ fn current_run<'a>(
     let run = s.curve_run.as_ref()?;
     (m.selected_id() == Some(run.curve_id.as_str())).then_some(run)
 }
-fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel) -> Shape {
-    let (w, h) = (600.0, 210.0);
+// Shape::view_box stretches each axis independently. Construct the shape in
+// the plot's exact logical dimensions, rather than stretching a fixed 600x210
+// source (which made circular keyframes elliptical on ultrawide displays).
+fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> Shape {
+    let (w, h) = size;
+    let inset = 7.0;
+    let plot_w = (w - 2.0 * inset).max(1.0);
+    let plot_h = (h - 2.0 * inset).max(1.0);
     let duration = m
         .preview_curve(s)
         .map(|c| c.duration_s)
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(60.0);
-    let x = |t: f64| (t / duration) as f32 * w;
-    let y = |v: f64| h * ((600.0 - v) / 250.0) as f32;
+    let x = |t: f64| inset + (t / duration) as f32 * plot_w;
+    let y = |v: f64| inset + plot_h * ((600.0 - v) / 250.0) as f32;
     let mut grid = Shape::new();
     for i in 0..=6 {
         let t = duration * i as f64 / 6.0;
-        grid = grid.stroke(vec![[x(t), 0.0], [x(t), h]], 0.8, ca(p.tint, 0.12));
+        grid = grid.stroke(vec![[x(t), inset], [x(t), inset + plot_h]], 0.8, ca(p.tint, 0.12));
     }
     for v in [350.0, 400.0, 450.0, 500.0, 550.0, 600.0] {
-        grid = grid.stroke(vec![[0.0, y(v)], [w, y(v)]], 0.8, ca(p.tint, 0.14));
+        grid = grid.stroke(vec![[inset, y(v)], [inset + plot_w, y(v)]], 0.8, ca(p.tint, 0.14));
     }
     if let Ok(samples) = m.preview_samples(s, 192) {
         let path = samples
@@ -343,7 +349,7 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel) -> Shape {
             .map(|(t, v)| [x(t), y(v)])
             .collect::<Vec<_>>();
         let mut fill = path.clone();
-        fill.extend([[w, h], [0.0, h]]);
+        fill.extend([[inset + plot_w, inset + plot_h], [inset, inset + plot_h]]);
         grid = grid
             .fill_path(&Path::new().polygon(fill), ca(p.primary, 0.08))
             .stroke(path.clone(), 6.0, ca(p.primary, 0.10))
@@ -398,12 +404,15 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel) -> Shape {
     }
     grid.view_box(w, h)
 }
-fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel) -> El {
-    let mut ys = col().w(35.0).justify_between().h_full();
+fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> El {
+    // 24pt padding, 35pt label column, 4pt row gap; reserve two points for
+    // the border. Height reserves the x-axis caption, gap and padding.
+    let plot_size = ((size.0 - 65.0).max(40.0), (size.1 - 47.0).max(40.0));
+    let mut ys = col().w(35.0).h(plot_size.1).justify_between();
     for v in [600, 550, 500, 450, 400, 350] {
         ys = ys.child(mono(v.to_string(), 10.0, DIM));
     }
-    let mut ts = row().w_full().justify_between();
+    let mut ts = row().w(plot_size.0).h(16.0).justify_between();
     let duration = m
         .preview_curve(s)
         .map(|c| c.duration_s)
@@ -417,20 +426,21 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel) -> El {
             DIM,
         ));
     }
-    col()
+    col().key("curve-chart")
         .w_full()
-        .h(260.0)
+        .h(size.1)
+        .min_h(size.1)
         .padding(12.0)
         .gap(5.0)
         .radius(14.0)
         .fill(ca(p.base, 0.70))
         .border(1.0, ca(p.tint, 0.10))
         .child(
-            row()
-                .grow(1.0)
+            row().h(plot_size.1)
                 .gap(4.0)
                 .child(ys)
-                .child(el().grow(1.0).h_full().shape(plotting_shape(p, s, m))),
+                .child(el().key("curve-plot").size(plot_size.0, plot_size.1)
+                    .shape(plotting_shape(p, s, m, plot_size))),
         )
         .child(row().gap(4.0).child(el().w(35.0)).child(ts))
 }
@@ -463,6 +473,7 @@ fn stage(
     can_persist: bool,
     can_run:bool,
     stop_control:Option<&crate::physical_control_render::RenderControl>,
+    size: (f32, f32),
 ) -> El {
     let curve = m.preview_curve(s);
     let run = current_run(s, m);
@@ -490,8 +501,16 @@ fn stage(
         .filter(|c| c.validate().is_ok())
         .map(|c| c.sample(0.0));
     let actual = run.map(|r| r.actual_f);
-    let mut body = panel(p)
-        .grow(1.0)
+    // Reserve room for the title/legend/stats/actions/keyframes, with extra
+    // room for the draft controls. Small windows retain their native page
+    // scrollbar instead of shrinking or clipping editable controls.
+    let reserve = if m.draft().is_some() { 570.0 } else { 336.0 };
+    let min_chart = if m.draft().is_some() { 220.0 } else { 260.0 };
+    let chart_size = ((size.0 - 32.0).max(1.0), (size.1 - reserve).max(min_chart));
+    let mut body = panel(p).key("curve-stage")
+        .w(size.0)
+        .min_w(0.0)
+        .min_h(size.1)
         .padding(16.0)
         .gap(14.0)
         .child(
@@ -522,7 +541,7 @@ fn stage(
         } else {
             label(desc, 12.0, 400.0, MUTED)
         })
-        .child(chart(p, s, m))
+        .child(chart(p, s, m, chart_size))
         .child(
             row()
                 .w_full()
@@ -653,32 +672,27 @@ fn stage(
                 .child(local_control(
                     p,
                     "curve-edit",
-                    "Edit",
+                    if matches!(m.edit_denial(s), Some(crate::curve_view_model::Denied::Builtin)) { "Read-only" } else { "Edit" },
                     false,
                     75.0,
-                    !m.is_pending()
-                        && m.selected(s).is_some_and(|c| !c.builtin)
-                        && s.curve_run
-                            .as_ref()
-                            .is_none_or(|r| Some(r.curve_id.as_str()) != m.selected_id()),
-                    |state| {
-                        let snap = state.bridge.snapshot();
-                        if state.curve_model.begin_edit(&snap).is_ok() {
-                            state.curve_text.sync(&state.curve_model);
-                        }
-                    },
+                    m.edit_denial(s).is_none(),
+                    |state| state.request_curve_edit(),
                 ))
                 .child(local_control(
                     p,
                     "curve-duplicate",
-                    "Duplicate",
+                    if matches!(m.edit_denial(s), Some(crate::curve_view_model::Denied::Builtin)) { "Copy to edit" } else { "Duplicate" },
                     false,
                     105.0,
                     !m.is_pending() && m.selected(s).is_some(),
                     |state| {
                         let snap = state.bridge.snapshot();
-                        if state.curve_model.begin_duplicate(&snap).is_ok() {
-                            state.curve_text.sync(&state.curve_model);
+                        match state.curve_model.begin_duplicate(&snap) {
+                            Ok(()) => {
+                                state.curve_text.sync(&state.curve_model);
+                                state.action_note = None;
+                            }
+                            Err(error) => state.action_note = Some(format!("Curve could not be duplicated: {error:?}")),
                         }
                     },
                 ))
@@ -709,7 +723,7 @@ fn stage(
             } else {
                 if can_run {"Run opens a confirmation of the exact saved curve. Save/Delete require confirmed readback."}
                 else if stop_control.is_some() && (s.curve_run.is_some()||s.session.curve_run) {"Stop requests the existing scoped same-device stop. No new curve may start while active."}
-                else if can_persist {"Owned storage: Save/Delete require confirmed readback. Run requires a verified idle physical device."}
+                else if can_persist {crate::curve_run_confirmation::snapshot_run_denial(s).unwrap_or("Owned storage: Save/Delete require confirmed readback. Run requires an owned live session with no pending requests.")}
                 else {"Local name, description and keyframe draft editing. Save, Run, Delete and import persistence are disabled in preview."}
             },
             11.0,
@@ -765,6 +779,7 @@ pub fn view(
     can_persist: bool,
     can_run:bool,
     stop_control:Option<&crate::physical_control_render::RenderControl>,
+    viewport: (f32, f32),
 ) -> El {
     let builtin = snap.curves.iter().filter(|c| c.builtin).count();
     let custom = snap.curves.len() - builtin;
@@ -777,6 +792,7 @@ pub fn view(
     } else {
         "Idle"
     };
+    let stage_size = ((viewport.0 - 247.0).max(1.0), (viewport.1 - 52.0).max(1.0));
     col()
         .w_full()
         .grow(1.0)
@@ -825,8 +841,8 @@ pub fn view(
             row()
                 .w_full()
                 .gap(12.0)
-                .child(catalogue(p, snap, model))
-                .child(stage(p, snap, model, editor, can_persist,can_run,stop_control)),
+                .child(catalogue(p, snap, model).min_h(stage_size.1))
+                .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size)),
         )
 }
 
@@ -835,6 +851,42 @@ mod interaction_tests {
     use super::*;
     use crate::{State, view};
     use rune::Runtime;
+
+    #[test]
+    fn curve_fullscreen_plot_grows_and_keeps_keyframe_geometry_unstretched() {
+        let mut snap = Snapshot::default();
+        snap.curves = Curve::builtin_presets();
+        let mut plots = Vec::new();
+        for (size, scale) in [((1180., 760.), 1.0), ((1440., 900.), 1.25), ((3440., 1440.), 1.0), ((1180., 1440.), 1.0)] {
+            let mut state = State::from_preview_snapshot(snap.clone());
+            state.page(1);
+            let mut rt = Runtime::new(state, view, size, rune::Env::new(true, scale));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).expect(key).rect;
+            let page = rect("curves-page");
+            let stage = rect("curve-stage");
+            let chart = rect("curve-chart");
+            let plot = rect("curve-plot");
+            assert!(plot.into_iter().all(f32::is_finite));
+            assert!(plot[2] > 450.0 && plot[3] >= 210.0, "invalid curve plot {size:?}: {plot:?}");
+            assert!(stage[0] + stage[2] <= page[0] + page[2] + 1.0, "stage outside viewport: {stage:?}");
+            assert!(plot[0] >= chart[0] && plot[0] + plot[2] <= chart[0] + chart[2] + 1.0, "chart plot overflow: {plot:?}");
+            assert!(plot[1] >= chart[1] && plot[1] + plot[3] <= chart[1] + chart[3] + 1.0, "chart plot height overflow: {plot:?}");
+            // The view box spans the measured logical plot, not a scaled
+            // 600x210 source. The same 5pt circular keyframe geometry and
+            // stroke widths are therefore retained at every window size.
+            let shape = plotting_shape(crate::THEMES[rt.state.theme], &rt.state.bridge.snapshot(), &rt.state.curve_model, (plot[2], plot[3]));
+            assert_eq!(shape.view_box, Some([plot[2], plot[3]]));
+            assert!(!shape.is_empty());
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+            assert!(rt.state.last_action.is_none());
+            plots.push(plot);
+        }
+        assert!(plots[2][2] > plots[1][2] * 2.0 && plots[2][3] > plots[1][3] * 2.0, "ultrawide should use both axes: {plots:?}");
+        assert!(plots[3][3] > plots[0][3] * 2.0, "tall window should not leave the chart fixed-height: {plots:?}");
+    }
+
     #[test]
     fn new_curve_edit_and_cancel_are_local_only() {
         let mut snap = Snapshot::default();
@@ -864,6 +916,40 @@ mod interaction_tests {
         );
         click(&mut rt, "curve-cancel");
         assert!(rt.state.curve_model.draft().is_none());
+        assert_eq!(rt.state.bridge.snapshot().curves, snap.curves);
+        assert!(rt.state.last_action.is_none());
+    }
+
+    #[test]
+    fn saved_curve_edit_and_builtin_copy_are_local_only() {
+        let mut snap = Snapshot::default();
+        snap.curves = Curve::builtin_presets();
+        let original = snap.curves[0].clone();
+        let mut saved = original.clone();
+        saved.id = "local-fixture".into();
+        saved.name = "Local fixture".into();
+        saved.builtin = false;
+        snap.curves.insert(0, saved.clone());
+        let mut state = State::from_preview_snapshot(snap.clone());
+        state.page(1);
+        let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            rt.frame(0.0);
+            let (x, y) = rt.find(key).expect(key);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        click(&mut rt, "curve-card-local-fixture");
+        click(&mut rt, "curve-edit");
+        assert_eq!(rt.state.curve_model.draft().unwrap().id, saved.id);
+        click(&mut rt, "curve-cancel");
+        click(&mut rt, &format!("curve-card-{}", original.id));
+        click(&mut rt, "curve-edit");
+        assert!(rt.state.curve_model.draft().is_none());
+        click(&mut rt, "curve-duplicate");
+        let draft = rt.state.curve_model.draft().unwrap();
+        assert!(!draft.builtin && draft.id.is_empty());
         assert_eq!(rt.state.bridge.snapshot().curves, snap.curves);
         assert!(rt.state.last_action.is_none());
     }

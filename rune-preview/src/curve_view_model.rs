@@ -240,15 +240,23 @@ impl CurveViewModel {
         });
         Ok(())
     }
-    pub fn begin_edit(&mut self, s: &Snapshot) -> Result<(), Denied> {
+    fn edit_base<'a>(&self, s: &'a Snapshot) -> Result<&'a Curve, Denied> {
         self.open_guard()?;
-        let base = self.selected(s).ok_or(Denied::MissingCurve)?.clone();
+        let base = self.selected(s).ok_or(Denied::MissingCurve)?;
         if base.builtin || builtin_id(&base.id) {
             return Err(Denied::Builtin);
         }
         if running(s, &base.id) {
             return Err(Denied::Running);
         }
+        base.validate().map_err(|e| Denied::Invalid(e.to_string()))?;
+        Ok(base)
+    }
+    pub fn edit_denial(&self, s: &Snapshot) -> Option<Denied> {
+        self.edit_base(s).err()
+    }
+    pub fn begin_edit(&mut self, s: &Snapshot) -> Result<(), Denied> {
+        let base = self.edit_base(s)?.clone();
         let curve = canonical(&base)?;
         self.draft = Some(Draft {
             curve,
@@ -500,6 +508,7 @@ mod tests {
         let s = fixture();
         let mut vm = CurveViewModel::default();
         vm.sync(&s);
+        assert_eq!(vm.edit_denial(&s), Some(Denied::Builtin));
         assert_eq!(vm.begin_edit(&s), Err(Denied::Builtin));
         assert!(matches!(vm.request_delete(&s), Err(Denied::Builtin)));
         vm.begin_duplicate(&s).unwrap();
@@ -508,6 +517,23 @@ mod tests {
         let (_, op) = vm.request_save(&s).unwrap();
         let c = wanted(op);
         assert!(!taken(&s, &c.id));
+    }
+    #[test]
+    fn edit_admission_matches_action_and_rejects_builtin_id_alias() {
+        let mut s = fixture();
+        let mut vm = CurveViewModel::default();
+        vm.select(&s, "custom-one").unwrap();
+        assert_eq!(vm.edit_denial(&s), None);
+        vm.begin_edit(&s).unwrap();
+        assert_eq!(vm.edit_denial(&s), Some(Denied::DraftOpen));
+        vm.cancel().unwrap();
+        s.curves.last_mut().unwrap().name.clear();
+        assert!(matches!(vm.edit_denial(&s), Some(Denied::Invalid(_))));
+        assert!(matches!(vm.begin_edit(&s), Err(Denied::Invalid(_))));
+        s.curves[0].builtin = false;
+        vm.select(&s, &s.curves[0].id).unwrap();
+        assert_eq!(vm.edit_denial(&s), Some(Denied::Builtin));
+        assert_eq!(vm.begin_edit(&s), Err(Denied::Builtin));
     }
     #[test]
     fn geometry_updates_are_atomic_and_follow_moved_keyframe() {

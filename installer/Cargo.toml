@@ -1,6 +1,6 @@
 [package]
 name = "dewpoint-setup"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 publish = false
 description = "Small Windows installer for Dewpoint: downloads the signed GitHub release, verifies it, installs per-user and creates shortcuts."
@@ -15,6 +15,9 @@ path = "src/main.rs"
 rune-update = { path = "../rune-preview/sdk/crates/rune-update", default-features = false, features = ["runtime", "net", "ed25519", "win-install"] }
 rune-core = { path = "../rune-preview/sdk/crates/rune-core", default-features = false }
 rune-win32 = { path = "../rune-preview/sdk/crates/rune-win32" }
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [profile.release]
 opt-level = "z"

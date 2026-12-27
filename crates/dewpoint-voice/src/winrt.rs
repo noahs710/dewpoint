@@ -759,7 +759,7 @@ mod tests {
         for phrase in &phrases {
             assert!(seen.insert(phrase.as_str()), "duplicate grammar phrase: {phrase}");
         }
-        for wake in &[("Dewpoint", "dewpoint"), ("Dewp", "dewp"), ("Dab AI", "dab")] {
+        for wake in &[("Puffco", "puffco"), ("Carta", "carta")] {
             assert_eq!(parse_wake_phrase(wake.0, wake.1), WakePhrase::WakeOnly, "wake only {}", wake.0);
             for command in OFFLINE_PHRASES {
                 let spoken = format!("{}, {command}", wake.0);
@@ -767,7 +767,7 @@ mod tests {
                 assert_eq!(parse_wake_phrase(&spoken, wake.1), WakePhrase::Command(expected), "phrase: {spoken} for {}", wake.1);
             }
             // The same spoken phrase is rejected under a different selected wake word.
-            let other = if wake.1 == "dewpoint" { "dab" } else { "dewpoint" };
+            let other = if wake.1 == "puffco" { "carta" } else { "puffco" };
             assert_eq!(parse_wake_phrase(&format!("{}, boost", wake.0), other), WakePhrase::NoWake);
         }
     }

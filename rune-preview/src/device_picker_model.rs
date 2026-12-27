@@ -106,6 +106,99 @@ pub fn intent(
         }
     }
 }
+/// Whether the picker should begin scanning automatically when it opens.
+pub fn should_auto_scan(
+    mode: Option<SessionMode>,
+    s: &Snapshot,
+    pending: usize,
+) -> bool {
+    mode == Some(SessionMode::CallerOwnedStore)
+        && pending == 0
+        && !s.scan.scanning
+        && s.connection.status != ConnStatus::Connecting
+}
+
+/// Alias kept for callers/tests that use a different spelling.
+pub fn auto_scan_trigger(
+    mode: Option<SessionMode>,
+    s: &Snapshot,
+    pending: usize,
+) -> bool {
+    should_auto_scan(mode, s, pending)
+}
+
+pub fn auto_scan_on_open(
+    mode: Option<SessionMode>,
+    s: &Snapshot,
+    pending: usize,
+) -> bool {
+    should_auto_scan(mode, s, pending)
+}
+
+pub fn needs_scan(
+    mode: Option<SessionMode>,
+    s: &Snapshot,
+    pending: usize,
+) -> bool {
+    should_auto_scan(mode, s, pending)
+}
+
+/// Whether the picker should close after a connection completes.
+pub fn should_auto_close_picker(previous_connected: bool, s: &Snapshot) -> bool {
+    !previous_connected && s.connection.status == ConnStatus::Connected
+}
+
+pub fn picker_should_auto_close(previous: &Snapshot, current: &Snapshot) -> bool {
+    previous.connection.status != ConnStatus::Connected
+        && current.connection.status == ConnStatus::Connected
+}
+
+pub fn auto_close_on_connect(previous_connected: bool, s: &Snapshot) -> bool {
+    should_auto_close_picker(previous_connected, s)
+}
+
+pub fn should_close_picker(previous_connected: bool, s: &Snapshot) -> bool {
+    should_auto_close_picker(previous_connected, s)
+}
+
+/// Whether to show the remember-device prompt for the currently connected device.
+pub fn remember_prompt_condition(s: &Snapshot) -> bool {
+    if s.connection.status != ConnStatus::Connected {
+        return false;
+    }
+    let Some(current_id) = &s.connection.device_id else {
+        return false;
+    };
+    if !s.device.as_ref().is_some_and(|d| !d.is_demo) {
+        return false;
+    }
+    if s.carta.is_some() {
+        return false;
+    }
+    let preselected = s
+        .settings
+        .startup_device
+        .as_ref()
+        .is_some_and(|d| d.id == *current_id);
+    if preselected {
+        return false;
+    }
+    let serial = s.device.as_ref().map(|d| d.serial.clone()).unwrap_or_default();
+    s.settings.last_device_serial.as_ref() != Some(&serial)
+}
+
+pub fn should_show_remember_popup(s: &Snapshot) -> bool {
+    remember_prompt_condition(s)
+}
+
+pub fn should_prompt_remember(s: &Snapshot) -> bool {
+    remember_prompt_condition(s)
+}
+
+pub fn remember_popup_condition(s: &Snapshot) -> bool {
+    remember_prompt_condition(s)
+}
+
 /// Render-time current-device capture and click-time re-check. Scope additionally
 /// reaches serialized Host. CARTA and demo have no physical scope and are not admitted here.
 pub fn capture_current_device(
@@ -331,5 +424,35 @@ mod tests {
             ),
             Ok(Op::Disconnect)
         ));
+    }
+
+    #[test]
+    fn auto_scan_trigger_and_auto_close_and_remember_popup() {
+        use dewpoint_core::snapshot::DeviceInfo;
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let mut s = Snapshot::default();
+        assert!(should_auto_scan(mode, &s, 0));
+        assert!(!should_auto_scan(mode, &s, 1));
+        assert!(!should_auto_scan(None, &s, 0));
+        s.scan.scanning = true;
+        assert!(!should_auto_scan(mode, &s, 0));
+
+        let mut prev = Snapshot::default();
+        let mut cur = Snapshot::default();
+        cur.connection.status = ConnStatus::Connected;
+        assert!(picker_should_auto_close(&prev, &cur));
+        assert!(should_auto_close_picker(false, &cur));
+        prev.connection.status = ConnStatus::Connected;
+        assert!(!picker_should_auto_close(&prev, &cur));
+
+        // remember popup condition
+        cur.connection.device_id = Some("dev".into());
+        cur.device = Some(DeviceInfo { is_demo: false, serial: "serial-1".into(), ..Default::default() });
+        assert!(remember_prompt_condition(&cur));
+        cur.settings.startup_device = Some(dewpoint_core::store::StartupDevice { id: "dev".into(), name: "dev".into() });
+        assert!(!remember_prompt_condition(&cur));
+        cur.settings.startup_device = None;
+        cur.settings.last_device_serial = Some("serial-1".into());
+        assert!(!remember_prompt_condition(&cur));
     }
 }

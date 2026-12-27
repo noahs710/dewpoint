@@ -5,6 +5,18 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-27
+
+### Fixed
+- Retire stale pending-start state after verified idle telemetry and consume start metadata independently of automatic session recording. Curve edits and run denials now expose explicit status instead of silently doing nothing.
+- Refresh active flash-slot observations at a bounded idle/selection cadence; confirm profile changes only from valid device readback. The Control Deck target slider uses a local bounded draft with explicit Apply and invalidates stale drafts when the device or profile changes.
+- Adapt dashboard and curve plots to the actual logical viewport, keeping chart markers and labels in the correct coordinates at larger window sizes.
+- Add independent HUD glass styles (Clear, Mica-like and Acrylic-like), tint/reflection sliders, a separate expanding subtitle region, and last-position retention. These are per-pixel translucent styles, not a claim of native system blur.
+- Keep timed voice starts tied to the exact observed device and active profile, with bounded confirmation expiry. Temporary arbitrary duration overrides remain unavailable until a scoped core operation is verified; the app does not start a different duration or issue an unscoped time write.
+- Manage optional local AI installation, removal and status as explicit serialized background jobs, with truthful status and cancellation. Installed components do not imply native AI inference is active.
+
+Physical Bluetooth, native microphone capture and heating-appliance behavior require owner-controlled hardware acceptance. Local candidate testing does not publish or install an update.
+
 ## [1.0.0] - 2026-12-27
 
 ### Added

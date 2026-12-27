@@ -227,6 +227,9 @@ impl<'a> HudModel<'a> {
             _ => None,
         }
     }
+    pub fn shows_stop_boost(&self) -> bool {
+        self.hot || self.curve
+    }
     fn temp_label(&self) -> String {
         self.temp_f
             .map(|v| format!("{v:.0}"))
@@ -607,8 +610,9 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout, gate: Option<&HudCo
         .gap(8.)
         .center_y()
         .no_window_drag()
-        .child(primary_action(d, p, false, 26., gate))
-        .child(live_action(
+        .child(primary_action(d, p, false, 26., gate));
+    if d.hot || d.curve {
+        row = row.child(live_action(
             "Boost",
             "\u{E2DE}",
             p.iris,
@@ -617,6 +621,7 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout, gate: Option<&HudCo
             gate,
             ControlAction::Boost,
         ));
+    }
     if layout.show_quick_chips && d.hot {
         row = row
             .child(disabled_action(
@@ -775,15 +780,17 @@ fn compact(
             band = band.child(capsule(b, MUTED, 20.));
         }
     }
-    row()
+    let mut r = row()
         .w_full()
         .h_full()
-        .px(12.)
-        .py(8.)
-        .gap(6.)
+        .px(10.)
+        .py(6.)
+        .gap(5.)
         .center_y()
         .child(band)
-        .child(live_action(
+        .child(primary_action(d, p, true, bsize, gate));
+    if d.hot || d.curve {
+        r = r.child(live_action(
             "Boost",
             "\u{E2DE}",
             p.iris,
@@ -791,8 +798,9 @@ fn compact(
             bsize,
             gate,
             ControlAction::Boost,
-        ))
-        .child(primary_action(d, p, true, bsize, gate))
+        ));
+    }
+    r
 }
 fn tiny(
     p: Palette,
@@ -839,9 +847,9 @@ fn tiny(
     let mut r = row()
         .w_full()
         .h_full()
-        .px(14.)
-        .py(8.)
-        .gap(8.)
+        .px(11.)
+        .py(6.)
+        .gap(6.)
         .center_y()
         .child(band);
     if d.source != Source::CartaReadOnly {
@@ -902,8 +910,7 @@ pub fn view_with_controls(
 ) -> El {
     view_with_controls_and_subtitle(p, s, temp, size, now, gate, None)
 }
-/// Live HUD with an optional voice/AI subtitle strip drawn inside the card on top of the
-/// regular layout, so tier geometry and hit targets stay unchanged.
+/// Compatibility entry point for fixtures. Native callers supply the actual expanded geometry.
 pub fn view_with_controls_and_subtitle(
     p: Palette,
     s: &Snapshot,
@@ -913,7 +920,23 @@ pub fn view_with_controls_and_subtitle(
     gate: Option<&HudControls>,
     subtitle: Option<&HudSubtitle>,
 ) -> El {
+    view_with_hud_glass(p,s,temp,size,now,gate,subtitle,
+        crate::glass_surface_candidate::HudGlass::DEFAULT, None)
+}
+
+/// Native HUD: reserve a dedicated caption area below the original telemetry
+/// only once the native window reports that the expansion is complete.
+pub fn view_with_hud_glass(
+    p: Palette, s:&Snapshot, temp:&DisplayTemperatureState, size:(f32,f32),
+    now:Instant, gate:Option<&HudControls>, subtitle:Option<&HudSubtitle>,
+    glass: crate::glass_surface_candidate::HudGlass, expansion:Option<(f32,f32)>,
+) -> El {
     let (w, h) = size;
+    let (base_h, reserve) = subtitle
+        .and(expansion)
+        .filter(|(base,reserve)| *base >= crate::hud_native::MIN_SIZE.1 && *reserve >= 40.
+            && h + 1. >= *base + *reserve)
+        .map_or((h,0.), |(base,reserve)| (base,reserve));
     let d = HudModel::from_snapshot(p, s, temp, now);
     // Even a mistakenly retained live gate cannot make demo/CARTA/offline
     // presentation interactive. State additionally rechecks exact identity.
@@ -925,7 +948,7 @@ pub fn view_with_controls_and_subtitle(
     if !w.is_finite() || !h.is_finite() || w < 48. || h < 36. {
         return el().key("hud-too-small");
     }
-    let layout = HudLayout::from_size(w, h);
+    let layout = HudLayout::from_size(w, base_h);
     let border = ca(p.tint, 0.19 * d.opacity);
     let base = mix(p.bottom, p.tint, 0.035);
     let rim = if let Some(led) = d.led {
@@ -933,11 +956,19 @@ pub fn view_with_controls_and_subtitle(
     } else {
         border
     };
-    let content = match layout.tier {
-        HudTier::Full => full(p, &d, layout, w, h, gate),
-        HudTier::Compact => compact(p, &d, layout, w, h, gate),
-        HudTier::Tiny => tiny(p, &d, layout, w, h, gate),
-        HudTier::Micro => micro(p, &d, w, h),
+    let content = if d.source == Source::Offline {
+        col()
+            .w_full()
+            .h_full()
+            .center()
+            .child(label("Offline, please connect", 24., 700., DIM))
+    } else {
+        match layout.tier {
+            HudTier::Full => full(p, &d, layout, w, base_h, gate),
+            HudTier::Compact => compact(p, &d, layout, w, base_h, gate),
+            HudTier::Tiny => tiny(p, &d, layout, w, base_h, gate),
+            HudTier::Micro => micro(p, &d, w, base_h),
+        }
     };
     let cw = w - 2. * CARD_MARGIN;
     let ch = h - 2. * CARD_MARGIN;
@@ -947,22 +978,22 @@ pub fn view_with_controls_and_subtitle(
         .absolute(CARD_MARGIN, CARD_MARGIN)
         .size(cw, ch)
         .radius(CARD_RADIUS)
-        .fill(ca(base, (0.49 + 0.50 * p.glass.tint()) * d.opacity))
-        .border_gradient(1., ca(0xffffff, (0.21 + 0.34 * p.glass.light()) * d.opacity), rim);
+        .fill(ca(base, glass.alpha() * d.opacity))
+        .border_gradient(1., ca(0xffffff, (0.16 + 0.34 * glass.light()) * d.opacity), rim);
     if let Some(led) = d.led {
         card = card.child(
             el().absolute(0., 0.)
                 .w_full()
                 .h_full()
                 .radius(CARD_RADIUS)
-                .fill(ca(led, 0.05 * d.opacity)),
+                .fill(ca(led, 0.04 * d.opacity)),
         );
     }
     card = card.child(
         el().absolute(1., 1.)
             .size((cw - 2.).max(1.), (ch * 0.44).clamp(14., 72.))
             .radius(21.)
-            .gradient(ca(0xffffff, 0.13 * p.glass.light() * d.opacity), rune::Color::TRANSPARENT),
+            .gradient(ca(0xffffff, 0.13 * glass.light() * d.opacity), rune::Color::TRANSPARENT),
     );
     let inset = (cw * 0.09).clamp(12., 26.);
     if cw > inset * 2. + 8. {
@@ -990,9 +1021,11 @@ pub fn view_with_controls_and_subtitle(
                 .size(cw, ch)
                 .shape(hint.view_box(cw, ch)),
         )
-        .child(content);
-    if let Some(layer) = subtitle.and_then(|s| subtitle_layer(p, s, layout, cw, ch)) {
-        card = card.child(layer);
+        .child(content.key("hud-telemetry").absolute(0.,0.).size(cw, (base_h - 2.*CARD_MARGIN).max(1.)));
+    if reserve > 0. {
+        if let Some(layer) = subtitle.and_then(|s| subtitle_layer(p, s, cw, base_h-2.*CARD_MARGIN, reserve)) {
+            card = card.child(layer);
+        }
     }
     let mut root = el()
         .key("dewpoint-hud-view")
@@ -1023,50 +1056,24 @@ pub fn view_with_controls_and_subtitle(
     root
 }
 fn subtitle_layer(
-    p: Palette,
-    subtitle: &HudSubtitle,
-    layout: HudLayout,
-    cw: f32,
-    ch: f32,
+    p:Palette, subtitle:&HudSubtitle, cw:f32, top:f32, reserved:f32,
 ) -> Option<El> {
-    let (height, font, inset, max_chars) = match layout.tier {
-        HudTier::Full => (24., 12.5, 12., 72),
-        HudTier::Compact => (21., 11., 8., 50),
-        HudTier::Tiny => (18., 10., 6., 32),
-        HudTier::Micro => (14., 8.5, 4., 20),
+    let inset=8.;
+    if cw-2.*inset<40. || reserved<40. { return None; }
+    let (accent, title)=match subtitle.kind {
+        HudSubtitleKind::Heard => (p.primary, "HEARD"),
+        HudSubtitleKind::AiReply => (p.secondary, "AI RESPONSE"),
     };
-    if cw - 2. * inset < 40. || ch < height + 6. {
-        return None;
-    }
-    let raw = if subtitle.partial {
-        format!("{}...", subtitle.text)
-    } else {
-        subtitle.text.clone()
-    };
-    let mut trimmed: String = raw.chars().take(max_chars).collect();
-    if raw.chars().count() > max_chars {
-        trimmed.pop();
-        trimmed.push_str("...");
-    }
-    let (accent, text_color) = match subtitle.kind {
-        HudSubtitleKind::Heard => (p.primary, TEXT),
-        HudSubtitleKind::AiReply => (p.secondary, TEXT),
-    };
-    let base = mix(0x0a101c, accent, 0.16);
-    Some(
-        el().key("hud-subtitle")
-            .absolute(inset, (ch - height - 4.).max(2.))
-            .size(cw - 2. * inset, height)
-            .radius(height / 2.)
-            .center()
-            .no_window_drag()
-            .fill(ca(base, 0.92))
-            .border(1., ca(accent, 0.55))
-            .role("status")
-            .label(trimmed.clone())
-            .child(label(format!("\"{trimmed}\""), font, 600., text_color)),
-    )
-}#[cfg(test)]
+    let raw=if subtitle.partial { format!("{}...",subtitle.text) } else { subtitle.text.clone() };
+    let base=mix(0x0a101c,accent,0.1);
+    Some(col().key("hud-subtitle")
+        .absolute(inset,top+3.).size(cw-2.*inset,reserved-7.)
+        .radius(13.).padding(6.).gap(3.).no_window_drag()
+        .fill(ca(base,0.42)).border(1.,ca(accent,0.40)).role("status").label(raw.clone())
+        .child(label(title,9.,700.,accent))
+        .child(label(raw,12.,600.,TEXT).w_full().wrap_anywhere().min_w(0.)))
+}
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::palette::THEMES;
@@ -1232,4 +1239,50 @@ mod tests {
         assert_eq!(d.temp_f, None);
         assert_eq!(d.battery_pct, None);
     }
+    #[test]
+    fn idle_hides_stop_and_boost_buttons() {
+        let mut s = Snapshot::default();
+        s.connection.status = ConnStatus::Connected;
+        s.device = Some(DeviceInfo::default());
+        let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
+        assert!(!d.shows_stop_boost());
+    }
+    #[test]
+    fn hud_glass_and_caption_use_real_separate_drawn_regions() {
+        use crate::glass_surface_candidate::HudGlass;
+        struct Fixture { glass:HudGlass, subtitle:Option<HudSubtitle> }
+        fn fixture(f:&Fixture,cx:&mut rune::Cx<Fixture>) -> El {
+            let snapshot=physical_fixture();
+            let gate=HudControls::capture(Some(SessionMode::CallerOwnedStore),true,false,&snapshot,10_000,false);
+            view_with_hud_glass(THEMES[0],&snapshot,&Default::default(),cx.window_size(),
+                Instant::now(),gate.as_ref(),f.subtitle.as_ref(),f.glass,
+                f.subtitle.as_ref().map(|sub|(88.,crate::hud_native::subtitle_space(470.,sub))))
+        }
+        let caption=HudSubtitle { kind:HudSubtitleKind::AiReply,text:"A detailed but bounded fixture response.".into(),partial:false };
+        let reserve=crate::hud_native::subtitle_space(470.,&caption);
+        let mut rt=rune::Runtime::new(Fixture { glass:HudGlass::CLEAR,subtitle:Some(caption) },
+            fixture,(470.,88.+reserve),rune::Env::new(true,1.));
+        rt.frame(0.);
+        let elements=rt.elements();
+        let get=|key:&str|elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key);
+        let tel=get("hud-telemetry");
+        let sub=get("hud-subtitle");
+        assert!(sub.rect[1]>=tel.rect[1]+tel.rect[3], "caption overlaps telemetry: {:?} {:?}",sub.rect,tel.rect);
+        assert!(sub.rect[1]+sub.rect[3]<=88.+reserve, "caption clipped: {:?}",sub.rect);
+        assert!(elements.iter().any(|e|e.key.as_deref()==Some("hud-live-start")));
+        assert!(!elements.iter().any(|e|matches!(e.key.as_deref(),Some("hud-live-stop"|"hud-live-boost"))));
+        let clear_alpha=get("hud-card").fill.a;
+        assert!(clear_alpha<0.2);
+        drop(elements);
+        // Rune interpolates paint across frames; a zero-time second frame
+        // still reports the earlier fill. Exercise the same immediate update
+        // as the live appearance slider and advance the presentation clock.
+        rt.update(|s,tx| { s.glass=HudGlass::MICA; tx.instant(); });
+        rt.frame(0.25);
+        rt.frame(0.5);
+        let mica_alpha=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("hud-card")).unwrap().fill.a;
+        assert!((clear_alpha-0.14).abs()<0.01 && (mica_alpha-0.64).abs()<0.01 &&
+            mica_alpha>clear_alpha+0.25, "unexpected presented alpha: clear={clear_alpha}, mica={mica_alpha}");
+    }
+
 }

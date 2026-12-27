@@ -4,9 +4,9 @@ use crate::dashboard_view_model::{DeckView, DeviceView};
 use crate::palette::Palette;
 use crate::{DIM, MUTED, TEXT, c, ca, label, mono, panel, pill, tile};
 use dewpoint_core::snapshot::{ConnStatus, Snapshot};
-use rune::{El, ScrollSpec, Shape, col, el, row};
+use rune::{Drag, El, Phase, ScrollSpec, Shape, Tx, col, el, row};
 
-use crate::control_intents::{ControlAction, SetpointDraft, Step};
+use crate::control_intents::{ControlAction, SetpointDraft, Step, TARGET_MAX_F, TARGET_MIN_F};
 use crate::engine_session::SessionMode;
 use crate::physical_control_render::{RenderControl, TargetEdit, now_ms};
 
@@ -130,16 +130,85 @@ fn draft_chip(
     title: &str,
     edit: TargetEdit,
 ) -> El {
+    let key = match edit {
+        TargetEdit::Minus => "physical-target-minus".into(),
+        TargetEdit::Plus => "physical-target-plus".into(),
+        TargetEdit::Preset(value) => format!("physical-target-preset-{value:.0}"),
+        TargetEdit::Reset => "physical-target-reset".into(),
+    };
     let Some(g) = controls.filter(|g| g.allows_edit(s, edit)) else {
-        return pill(title, DIM).disabled(true);
+        return pill(title, DIM).key(key).role("button").label(title).aria_disabled(true).disabled(true);
     };
     let expected = g.expected.clone();
     pill(title, p.primary)
+        .key(key)
         .role("button")
         .label(title)
         .focusable(true)
         .with_feedback(p.primary, true)
         .on_press(move |s: &mut State| s.edit_physical_target(expected.clone(), edit))
+}
+
+fn target_slider_value(x: f32, width: f32) -> Option<f64> {
+    if !x.is_finite() || !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let fraction = (f64::from(x) / f64::from(width)).clamp(0.0, 1.0);
+    Some((TARGET_MIN_F + fraction * (TARGET_MAX_F - TARGET_MIN_F)).round())
+}
+
+fn target_slider_surface<S: 'static>(
+    p: Palette,
+    setting: Option<f64>,
+    enabled: bool,
+    on_edit: impl Fn(&mut S, f64) + 'static,
+) -> El {
+    let f = setting.filter(|v| v.is_finite())
+        .map(|v| ((v - TARGET_MIN_F) / (TARGET_MAX_F - TARGET_MIN_F)).clamp(0.0, 1.0) as f32)
+        .unwrap_or(0.0);
+    let color = if enabled { p.primary } else { DIM };
+    let mut track = row().w_full().center_y();
+    if f > 0.0 {
+        track = track.child(el().h(5.0).radius(3.0).grow(f).fill(c(color)));
+    }
+    track = track.child(el().size(14.0, 14.0).radius(7.0).fill(c(color))
+        .border(1.0, ca(0xffffff, 0.40)));
+    if f < 1.0 {
+        track = track.child(el().h(5.0).radius(3.0).grow(1.0 - f).fill(ca(p.tint, 0.20)));
+    }
+    let slider = el().key("physical-target-slider")
+        .role("slider")
+        .label("Draft target temperature")
+        .w_full()
+        .h(26.0)
+        .center_y()
+        .aria_disabled(!enabled)
+        .child(track);
+    if !enabled {
+        return slider.disabled(true);
+    }
+    slider.cursor(rune::Cursor::Pointer).with_feedback(color, true)
+        .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
+            if matches!(drag.phase, Phase::Down | Phase::Move | Phase::Up)
+                && !drag.cancelled()
+            {
+                if let Some(v) = target_slider_value(drag.x, drag.w) {
+                    on_edit(state, v);
+                    tx.instant();
+                }
+            }
+        })
+}
+
+fn target_slider(p: Palette, s: &Snapshot, controls: Option<&DashboardControls>, setting: Option<f64>) -> El {
+    let expected = controls.filter(|g|
+        g.draft.as_ref().is_some_and(|d| g.allows_edit(s, TargetEdit::Preset(d.value_f()))))
+        .map(|g| g.expected.clone());
+    target_slider_surface::<State>(p, setting, expected.is_some(), move |state, value| {
+        if let Some(expected) = &expected {
+            state.edit_physical_target(expected.clone(), TargetEdit::Preset(value));
+        }
+    })
 }
 fn apply_target(p: Palette, s: &Snapshot, controls: Option<&DashboardControls>) -> El {
     if let Some(d) = controls.and_then(|g| g.draft.as_ref()) {
@@ -426,13 +495,22 @@ fn progress(p: Palette, fraction: f64, color: u32) -> El {
     }
     r
 }
-fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView) -> El {
+fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
+    // Draw in the plot's logical point dimensions. A fixed view box stretched
+    // into a wide full-screen card compresses the meaningful vertical variation.
+    let (w, h) = size;
+    let left = 35.0;
+    let right = (w - 10.0).max(left + 1.0);
+    let top = 14.0;
+    let bottom = (h - 12.0).max(top + 1.0);
     let mut grid = Shape::new();
-    for y in [14.0, 51.0, 88.0, 125.0, 162.0] {
-        grid = grid.stroke(vec![[35.0, y], [570.0, y]], 0.6, ca(p.tint, 0.14));
+    for i in 0..=4 {
+        let y = top + (bottom - top) * i as f32 / 4.0;
+        grid = grid.stroke(vec![[left, y], [right, y]], 0.6, ca(p.tint, 0.14));
     }
-    for x in [35.0, 142.0, 249.0, 356.0, 463.0, 570.0] {
-        grid = grid.stroke(vec![[x, 14.0], [x, 162.0]], 0.6, ca(p.tint, 0.14));
+    for i in 0..=5 {
+        let x = left + (right - left) * i as f32 / 5.0;
+        grid = grid.stroke(vec![[x, top], [x, bottom]], 0.6, ca(p.tint, 0.14));
     }
     let valid = fresh_puffco(s, m)
         && s.trace.len() >= 2
@@ -455,9 +533,9 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView) -> El {
             let step = (s.trace.len() / 1024).max(1);
             let draw = |v: &dewpoint_core::scoring::TracePoint| {
                 [
-                    35.0 + 535.0 * (v.t / end) as f32,
-                    162.0
-                        - 148.0 * ((if target { v.target_f } else { v.actual_f }) - lo) as f32
+                    left + (right - left) * (v.t / end) as f32,
+                    bottom
+                        - (bottom - top) * ((if target { v.target_f } else { v.actual_f }) - lo) as f32
                             / (hi - lo) as f32,
                 ]
             };
@@ -474,16 +552,15 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView) -> El {
             grid.stroke(sample(true), 1.4, c(p.primary))
                 .stroke(sample(false), 1.8, c(p.secondary));
     }
-    let mut chart = inset(p).w_full().h(170.0).center().child(
-        el().absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .shape(grid.view_box(580.0, 174.0)),
-    );
+    // Keep the plot in normal layout flow. An absolute child of the centered
+    // chart can resolve relative to a scrolled ancestor and shift left of the
+    // panel. Its shape and no-data overlay share one measured plot rectangle.
+    let mut plot = el().key("dashboard-trace-plot")
+        .size(w, h).center().shape(grid.view_box(w, h));
     if !valid {
-        chart = chart.child(pill("No verified trace available", DIM));
+        plot = plot.child(pill("No verified trace available", DIM));
     }
-    chart
+    inset(p).key("dashboard-trace-chart").w_full().h(h).min_h(h).center().child(plot)
 }
 fn daily_card(p: Palette, m: &DeckView) -> El {
     use crate::dashboard_view_model::DailyAction;
@@ -611,15 +688,22 @@ fn daily_card(p: Palette, m: &DeckView) -> El {
     }
     card
 }
-fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>) -> El {
+fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32)) -> El {
     let (status, name, temperature, _) = device_status(s, m);
     let subtitle = if temperature.is_some() {
         "Verified display sample"
     } else {
         "No fresh temperature"
     };
-    col()
-        .grow(1.28)
+    // Chamber/status and daily cards are intrinsically sized. Give the trace
+    // both a height budget and a width-dependent minimum so a fullscreen/21:9
+    // window cannot turn it into a thin strip. In compact windows the existing
+    // outer scroll keeps controls accessible.
+    let plot_w = (viewport.0 - 32.0).max(50.0);
+    let chart_h = (viewport.1 - if s.session.active { 660.0 } else { 610.0 })
+        .max(plot_w / 3.5)
+        .max(170.0);
+    col().key("dashboard-left")
         .gap(12.0)
         .child(
             panel(p)
@@ -635,7 +719,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                 .child(gauge(p, temperature, subtitle, false))
                 .child(
                     row()
-                        .gap(7.0)
+                        .gap(4.0)
                         .child(control_button(
                             p,
                             s,
@@ -746,7 +830,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         "Session trace"
                     },
                 ))
-                .child(trace_chart(p, s, m)),
+                .child(trace_chart(p, s, m, (plot_w, chart_h))),
         )
 }
 fn flash_card(
@@ -824,7 +908,6 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
         "Device lighting unavailable".into()
     };
     col()
-        .grow(1.0)
         .gap(12.0)
         .child(
             panel(p)
@@ -869,11 +952,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                                 .child(draft_chip(p, s, controls, "+5", TargetEdit::Plus)),
                         ),
                 )
-                .child(progress(
-                    p,
-                    setting.map(|v| (v - 400.0) / 244.0).unwrap_or(0.0),
-                    p.primary,
-                ))
+                .child(target_slider(p, s, controls, setting))
                 .child(
                     row()
                         .gap(5.0)
@@ -1095,6 +1174,7 @@ pub fn view(
     snap: &Snapshot,
     model: &DeckView,
     controls: Option<&DashboardControls>,
+    viewport: (f32, f32),
 ) -> El {
     if matches!(model.device, DeviceView::CartaReadOnly { .. }) {
         return carta_monitor(p, snap, model);
@@ -1102,6 +1182,9 @@ pub fn view(
     if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_)) {
         return disconnected_landing(p, snap, model);
     }
+    let available = (viewport.0 - 12.0).max(2.0);
+    let left_w = available * (1.28 / 2.28);
+    let right_w = available - left_w;
     col()
         .w_full()
         .grow(1.0)
@@ -1111,8 +1194,11 @@ pub fn view(
             row()
                 .w_full()
                 .gap(12.0)
-                .child(left(p, snap, model, controls))
-                .child(right(p, snap, model, controls)),
+                // Rune grow() sets a zero flex basis; grow(0) is not an
+                // inverse and collapses the explicit column widths. Do not
+                // use grow() after resolving this row's exact width budget.
+                .child(left(p, snap, model, controls, (left_w, viewport.1)).w(left_w).min_w(0.0))
+                .child(right(p, snap, model, controls).key("dashboard-right").w(right_w).min_w(0.0)),
         )
 }
 
@@ -1121,6 +1207,81 @@ mod interaction_tests {
     use super::*;
     use crate::{State, core_bridge::ActionOutcome, view};
     use rune::Runtime;
+    #[test]
+    fn target_slider_pointer_updates_local_value_only_and_clamps_to_safe_range() {
+        #[derive(Clone)]
+        struct LocalDraft {
+            value: f64,
+            enabled: bool,
+        }
+        fn slider_view(s: &LocalDraft, _: &mut rune::Cx<LocalDraft>) -> El {
+            col().size(240.0, 80.0).padding(20.0)
+                .child(target_slider_surface(crate::palette::THEMES[0], Some(s.value), s.enabled,
+                    |state: &mut LocalDraft, value| state.value = value))
+        }
+        let mut rt = Runtime::new(LocalDraft { value: 480.0, enabled: true },
+            slider_view, (240., 80.), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("physical-target-slider").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, 495.0);
+        rt.pointer_move(x + 110.0, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, TARGET_MAX_F);
+        rt.pointer_move(x - 110.0, y);
+        rt.pointer_up(x - 110.0, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, TARGET_MIN_F);
+        rt.update(|s, _| s.enabled = false);
+        rt.frame(0.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, TARGET_MIN_F);
+        assert_eq!(target_slider_value(f32::NAN, 100.0), None);
+        assert_eq!(target_slider_value(20.0, 0.0), None);
+    }
+
+    #[test]
+    fn connected_fullscreen_trace_expands_without_horizontal_crop() {
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.device = Some(dewpoint_core::snapshot::DeviceInfo {
+            name: "Synthetic unit".into(),
+            ..Default::default()
+        });
+        let mut plots = Vec::new();
+        for (size, scale) in [((1180., 760.), 1.0), ((1440., 900.), 1.25), ((3440., 1440.), 1.0), ((1180., 1440.), 1.0)] {
+            let mut state = State::from_preview_snapshot(snap.clone());
+            state.page(0);
+            let mut rt = Runtime::new(state, view, size, rune::Env::new(true, scale));
+            rt.frame(0.0);
+            // On short windows the trace is below the fold; exercise actual
+            // scroll routing rather than demand all tall content fit at once.
+            rt.update(|_, tx| tx.scroll_to_bottom_instant("dashboard-page"));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).expect(key).rect;
+            let plot = rect("dashboard-trace-plot");
+            let chart = rect("dashboard-trace-chart");
+            let page = rect("dashboard-page");
+            let left = rect("dashboard-left");
+            let right = rect("dashboard-right");
+            assert!(plot.into_iter().all(f32::is_finite));
+            assert!(plot[2] > 400.0 && plot[3] >= 169.0, "undersized plot {size:?}: {plot:?}");
+            assert!(plot[0] >= left[0] && plot[0] + plot[2] <= left[0] + left[2] + 1.0, "trace outside card at {size:?}: plot={plot:?}, chart={chart:?}, left={left:?}, page={page:?}");
+            assert!(plot[0] >= chart[0] - 1.0 && plot[0] + plot[2] <= chart[0] + chart[2] + 1.0, "trace outside chart at {size:?}: plot={plot:?}, chart={chart:?}");
+            assert!(right[0] + right[2] <= page[0] + page[2] + 1.0, "right column clipped at {size:?}: right={right:?}, page={page:?}");
+            assert!(plot[2] / plot[3] <= 3.6, "flattened trace at {size:?}: {plot:?}");
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+            assert!(rt.state.last_action.is_none());
+            plots.push(plot);
+        }
+        assert!(plots[2][2] > plots[1][2] * 2.0 && plots[2][3] > plots[1][3] * 2.0, "ultrawide should use available width and height: {plots:?}");
+        assert!(plots[3][3] > plots[0][3] * 2.0, "tall window should use available height: {plots:?}");
+    }
+
     #[test]
     fn connected_pages_follow_the_device_family() {
         for carta in [true, false] {

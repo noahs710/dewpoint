@@ -190,6 +190,13 @@ impl SetpointDraft {
     pub fn is_valid(&self) -> bool {
         self.value_f.is_finite() && (TARGET_MIN_F..=TARGET_MAX_F).contains(&self.value_f)
     }
+    /// A draft belongs to one connection, observed active slot and exact
+    /// profile baseline. A different slot must never inherit unsaved edits.
+    pub fn matches_snapshot(&self, mode: ControlMode, s: &Snapshot) -> bool {
+        self.device.matches(mode, s)
+            && s.active_slot == Some(self.slot)
+            && profile_for(&s.profiles, self.slot).is_ok_and(|p| p == &self.base)
+    }
     /// Exact user entry. Reject rather than silently changing a typed request.
     pub fn set(&mut self, value_f: f64) -> Result<(), Denied> {
         if !value_f.is_finite() || !(TARGET_MIN_F..=TARGET_MAX_F).contains(&value_f) {
@@ -725,12 +732,19 @@ mod tests {
             .unwrap();
         d.step(Step::Plus).unwrap();
         assert_eq!(d.value_f(), 485.0);
+        assert!(d.matches_snapshot(ControlMode::SimulatorOnly, &s));
+        let mut switched = s.clone();
+        switched.active_slot = Some(1);
+        assert!(!d.matches_snapshot(ControlMode::SimulatorOnly, &switched));
+        switched.active_slot = None;
+        assert!(!d.matches_snapshot(ControlMode::SimulatorOnly, &switched));
         assert_eq!(s.profiles[0].temp_f, 480.0);
         assert_eq!(d.set(644.0), Err(Denied::TemperatureOutsideBounds));
         assert!(
             matches!(ask(&m,&s,ControlAction::ApplyTarget(d.clone())).unwrap().op,Op::QuickTemp{temp_f} if temp_f==485.0)
         );
         s.profiles[0].name = "New data".into();
+        assert!(!d.matches_snapshot(ControlMode::SimulatorOnly, &s));
         assert!(matches!(
             ask(&m, &s, ControlAction::ApplyTarget(d)),
             Err(Denied::ChangedProfile)

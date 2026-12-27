@@ -102,6 +102,32 @@ fn step_button(slot: u8, kind: Field, dir: f64, title: &str, field_name: &str, p
     })
     .child(label(title, 13.0, 650.0, TEXT))
 }
+fn intensity_preset(slot: u8, value: f64, p: Palette, local: bool) -> El {
+    el().key(format!("profile-{}-intensity-preset-{}", slot, (value * 100.0) as u32))
+        .h(24.0)
+        .px(8.0)
+        .radius(7.0)
+        .center()
+        .fill(ca(p.tint, 0.06))
+        .border(1.0, ca(p.tint, 0.19))
+        .hover(ca(p.primary, 0.16))
+        .role("button")
+        .label(format!("Set vapor intensity to {:.0}%", value * 100.0))
+        .focusable(local)
+        .disabled(!local)
+        .on_press(move |s: &mut State| {
+            let snap = s.bridge.snapshot();
+            if s.bridge.mode() == BridgeMode::Preview {
+                let _ = s
+                    .profile_model
+                    .edit_preview_fields(&snap, slot, |p| p.intensity = value);
+            } else {
+                let _ = s.profile_model.edit_fields(slot, |p| p.intensity = value);
+            }
+        })
+        .child(label(format!("{:.0}%", value * 100.0), 11.0, 600.0, TEXT))
+}
+
 fn editable_field(
     title: &str,
     value: String,
@@ -322,16 +348,23 @@ fn profile_card(p: Palette, index: usize, snap: &Snapshot, model: &ProfileViewMo
             Field::Duration,
             local,
         ))
-        .child(editable_field(
-            "Vapor intensity",
-            format!("{:.0}%", draft.intensity * 100.0),
-            draft.intensity as f32,
-            p.iris,
-            p,
-            slot,
-            Field::Intensity,
-            local,
-        ))
+        .child(col().gap(6.0)
+            .child(editable_field(
+                "Vapor intensity",
+                format!("{:.0}%", draft.intensity * 100.0),
+                draft.intensity as f32,
+                p.iris,
+                p,
+                slot,
+                Field::Intensity,
+                local,
+            ))
+            .child(row().gap(6.0).center_y().child(label("Presets", 10.5, 500.0, MUTED))
+                .child(intensity_preset(slot, 0.25, p, local))
+                .child(intensity_preset(slot, 0.5, p, local))
+                .child(intensity_preset(slot, 0.75, p, local))
+                .child(intensity_preset(slot, 1.0, p, local)))
+            .child(label("Preset shortcuts; hardware supports finer control.", 10.0, 400.0, DIM)))
         .child(
             col()
                 .radius(10.0)

@@ -27,6 +27,9 @@ const POLL_IDLE_MS: u64 = 600;
 const SLOW_REFRESH_MS: u64 = 30_000;
 const TELEMETRY_STALE_MS: u64 = 4_000;
 const TRACE_MIN_DT_MS: u64 = 150;
+// Retain start context during the existing 20-second observation window, but
+// never let an unobserved start hint lock every subsequent scoped operation.
+const START_HINT_MAX_MS: u64 = 20_000;
 const PREHEAT_TIMEOUT_MS: u64 = 45_000;
 const STOP_GRACE_MS: u64 = 5_000;
 const LANTERN_SEED: u64 = 0x5EED_DAB1;
@@ -39,6 +42,20 @@ fn now_ms() -> u64 {
 /// Unix receive timestamp, which is used for presentation only.
 fn host_duration_ms(end: Instant, start: Instant) -> u64 {
     u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
+}
+
+fn decode_active_slot(value: f64) -> Option<u8> {
+    (value.is_finite() && value.fract() == 0.0
+        && (0.0..=(SLOT_COUNT - 1) as f64).contains(&value))
+        .then(|| value as u8)
+}
+
+fn slot_observation_due(state: OpState, previous: OpState, last: Option<Instant>, now: Instant) -> bool {
+    // Immediate when entering/leaving profile selection; otherwise no faster
+    // than 1200 ms, independent of any fast display refresh.
+    matches!(state, OpState::Idle | OpState::TempSelect)
+        && (state != previous
+            || last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(1200)))
 }
 
 fn temp_cadence_observation(
@@ -973,6 +990,7 @@ struct Host {
     device_info: Option<DeviceInfo>,
     profiles: Vec<Profile>,
     active_slot: Option<u8>,
+    last_slot_observation_at: Option<Instant>,
     live: LiveTelemetry,
     last_temp_sample_at: Option<Instant>,
     connection: ConnectionInfo,
@@ -1036,6 +1054,7 @@ impl Host {
             device_info: None,
             profiles: (0..SLOT_COUNT as u8).map(Profile::default_slot).collect(),
             active_slot: None,
+            last_slot_observation_at: None,
             live: LiveTelemetry::default(),
             last_temp_sample_at: None,
             connection: ConnectionInfo::default(),
@@ -1724,12 +1743,19 @@ impl Host {
                     let info = self.device_info.as_ref().ok_or(CoreError::NotConnected)?;
                     Some(crate::store::StartupDevice { id, name: info.name.clone() })
                 } else { None };
+                let serial = self.device_info.as_ref().map(|i| i.serial.clone()).unwrap_or_default();
                 self.with_store(|s| {
                     s.data.settings.startup_device = device.clone();
+                    // Record that the user has made a remember decision for this
+                    // device, so the remember prompt is not shown again.
+                    s.data.settings.last_device_serial = if serial.is_empty() { s.data.settings.last_device_serial.clone() } else { Some(serial.clone()) };
                     s.mark_dirty();
                     s.save()
                 })?;
                 self.settings.startup_device = device;
+                if !serial.is_empty() {
+                    self.settings.last_device_serial = Some(serial);
+                }
                 Ok(())
             }
             Op::Scan => self.op_scan().await,
@@ -1804,11 +1830,20 @@ impl Host {
                 if slot as usize >= SLOT_COUNT {
                     return Err(CoreError::Invalid("profile slot must be 0..3".into()));
                 }
-                dev.select_slot(slot).await?;
-                self.active_slot = Some(slot);
+                let write = dev.select_slot(slot).await;
+                self.active_slot = self.read_active_slot(&dev).await;
+                self.last_slot_observation_at = Some(Instant::now());
+                self.wake_poll();
+                if let Err(error) = write {
+                    self.publish();
+                    return Err(error);
+                }
+                if self.active_slot != Some(slot) {
+                    self.publish();
+                    return Err(CoreError::Protocol("Selected flash slot was not confirmed by the device".into()));
+                }
                 let name = self.profiles.get(slot as usize).map(|p| p.name.clone()).unwrap_or_default();
                 self.activity("profile", format!("Selected slot {} · {}", slot + 1, name));
-                self.wake_poll();
                 Ok(())
             }
             Op::QuickTemp { temp_f } => self.op_quick_temp(temp_f).await,
@@ -2290,6 +2325,7 @@ impl Host {
         self.profiles = self.load_profiles(&dev).await;
         self.active_slot = self.read_active_slot(&dev).await;
         self.live = LiveTelemetry::default();
+        self.last_slot_observation_at = Some(Instant::now());
         self.last_temp_sample_at = None;
         // A new connection must not reuse a preview from its predecessor.
         let new_display = (*self.temp_display_tx.borrow()).cut();
@@ -2392,10 +2428,7 @@ impl Host {
     }
 
     async fn read_active_slot(&self, dev: &PuffcoDevice) -> Option<u8> {
-        dev.read_f("active_slot").await.ok().and_then(|v| {
-            let s = v.round() as i64;
-            if (0..SLOT_COUNT as i64).contains(&s) { Some(s as u8) } else { None }
-        })
+        dev.read_f("active_slot").await.ok().and_then(decode_active_slot)
     }
 
     async fn op_refresh_all(&mut self) -> Result<(), CoreError> {
@@ -2937,6 +2970,16 @@ impl Host {
                 }
             }
         }
+        // A curve aborted before the device reported heating can leave its
+        // StartHint behind. Once the current poll proves idle and the run is
+        // over, retire only that run's hint. Vault recovery remains separate.
+        if !still_hot && self.pending_start.as_ref().is_some_and(|hint| {
+            hint.curve.as_ref().is_some_and(|(id, _, _)| id == &run.curve.id)
+        }) && !self.live.stale && control_fresh(self.live.updated_ms, now_ms())
+            && matches!(self.live.state, OpState::Idle | OpState::TempSelect)
+        {
+            self.pending_start = None;
+        }
         let how = if natural {
             "completed".to_string()
         } else if aborted {
@@ -3045,6 +3088,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         self.last_temp_sample_at = None;
         self.profiles = (0..SLOT_COUNT as u8).map(Profile::default_slot).collect();
         self.active_slot = None;
+        self.last_slot_observation_at = None;
         self.pending_start = None;
         self.poll_fails = 0;
         self.poll_due = Instant::now() + Duration::from_secs(3600);
@@ -3691,6 +3735,15 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             };
             self.last_diag_ms = now_ms();
         }
+        // Device-side button cycles must be observed, not inferred from the
+        // last desktop click. Never add this optional read to heating polls.
+        if self.rec.is_none() && self.curve_run.is_none()
+            && self.pending_start.is_none()
+            && slot_observation_due(state, prev.state, self.last_slot_observation_at, Instant::now())
+        {
+            self.active_slot = self.read_active_slot(dev).await;
+            self.last_slot_observation_at = Some(Instant::now());
+        }
         let heating = state.is_heating();
         let active_profile_temp = self
             .active_slot
@@ -3913,12 +3966,29 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
 
     async fn observe_session(&mut self, now: u64) {
         let heating = self.live.heating;
+        // This is an observation of a completed poll, not an acknowledgement
+        // that a start request executed. Consume the hint on verified heating
+        // regardless of the optional session recording setting.
+        let fresh = !self.live.stale && control_fresh(self.live.updated_ms, now);
+        let hint = if fresh && heating && self.live.state.is_heating() {
+            self.pending_start.take().filter(|h| {
+                now.checked_sub(h.at_ms).is_some_and(|age| age < START_HINT_MAX_MS)
+            })
+        } else {
+            if fresh && !heating && matches!(self.live.state, OpState::Idle | OpState::TempSelect)
+                && self.curve_run.is_none() && self.rec.is_none()
+                && self.pending_start.as_ref().is_some_and(|h| {
+                    self.live.updated_ms >= h.at_ms
+                        && now.checked_sub(h.at_ms).is_some_and(|age| age >= START_HINT_MAX_MS)
+                })
+            {
+                self.pending_start = None;
+                self.activity("error", "Session start was not observed within the request window; the device now reports idle. Review before retrying.");
+            }
+            None
+        };
         if heating {
             if self.rec.is_none() && self.settings.auto_record {
-                let hint = self
-                    .pending_start
-                    .take()
-                    .filter(|h| now.saturating_sub(h.at_ms) < 20_000);
                 let slot = hint.as_ref().map(|h| h.slot).or(self.active_slot).unwrap_or(0);
                 let profile = self.profiles.get(slot as usize).cloned().unwrap_or_else(|| Profile::default_slot(slot));
                 let (kind, profile_slot, profile_name, curve_id, curve_name, planned, label, target) = if let Some(h) = hint {
@@ -4040,6 +4110,79 @@ async fn restore_vault(dev: &PuffcoDevice, backup: &VaultBackup, original_slot: 
 mod physical_control_scope_tests {
     use super::*;
     const NOW:u64=20_000;
+
+    fn start_hint_host() -> Host {
+        let mut host = Host::new(
+            Arc::new(StdMutex::new(Store::load_in_memory())),
+            watch::channel(Arc::new(Snapshot::default())).0,
+            mpsc::unbounded_channel().0,
+        );
+        host.settings.auto_record = false;
+        host.pending_start = Some(StartHint {
+            slot: 0, profile_name: "fixture profile".into(), planned_s: 45.0,
+            curve: None, at_ms: NOW,
+        });
+        host
+    }
+
+    #[tokio::test]
+    async fn start_hint_consumed_even_when_recording_disabled() {
+        let mut host = start_hint_host();
+        host.live.updated_ms = NOW + 1;
+        host.live.stale = false;
+        host.live.state = OpState::Active;
+        host.live.heating = true;
+        host.observe_session(NOW + 1).await;
+        assert!(host.pending_start.is_none());
+        assert!(host.rec.is_none());
+    }
+
+    #[tokio::test]
+    async fn start_hint_only_expires_on_fresh_idle_observation() {
+        let mut host = start_hint_host();
+        let deadline = NOW + START_HINT_MAX_MS;
+        host.live.heating = false;
+        host.live.state = OpState::Idle;
+        host.live.stale = false;
+        host.live.updated_ms = deadline - 1;
+        host.observe_session(deadline - 1).await;
+        assert!(host.pending_start.is_some());
+        host.live.updated_ms = deadline;
+        host.live.stale = true;
+        host.observe_session(deadline).await;
+        assert!(host.pending_start.is_some());
+        host.live.stale = false;
+        host.live.state = OpState::Unknown;
+        host.observe_session(deadline).await;
+        assert!(host.pending_start.is_some());
+        host.live.state = OpState::Idle;
+        host.live.updated_ms = deadline + 1;
+        host.observe_session(deadline).await;
+        assert!(host.pending_start.is_some());
+        host.live.updated_ms = deadline - 4_001;
+        host.observe_session(deadline).await;
+        assert!(host.pending_start.is_some());
+        host.live.updated_ms = deadline;
+        host.observe_session(deadline).await;
+        assert!(host.pending_start.is_none());
+        assert!(host.activity.iter().any(|entry| entry.message.contains("Session start was not observed")));
+    }
+
+    #[tokio::test]
+    async fn start_hint_preserves_recorded_metadata_when_recording_enabled() {
+        let mut host = start_hint_host();
+        host.settings.auto_record = true;
+        host.live.updated_ms = NOW + 1;
+        host.live.stale = false;
+        host.live.state = OpState::Active;
+        host.live.heating = true;
+        host.observe_session(NOW + 1).await;
+        assert!(host.pending_start.is_none());
+        let record = host.rec.as_ref().expect("recording from synthetic observation");
+        assert_eq!(record.profile_name, "fixture profile");
+        assert_eq!(record.profile_slot, Some(0));
+        assert_eq!(record.planned_s, 45.0);
+    }
     fn fixture()->Snapshot{
         let mut s=Snapshot::default();
         s.connection.status=ConnStatus::Connected;
@@ -4419,6 +4562,44 @@ mod tests {
         assert_eq!(observation.poll_cycle_ms, None);
         let first = temp_cadence_observation(None, start, received, end, 555);
         assert_eq!(first.sample_interval_ms, None);
+    }
+
+    #[test]
+    fn slot_observation_validates_register_and_limits_idle_polling() {
+        for n in 0..SLOT_COUNT {
+            assert_eq!(decode_active_slot(n as f64), Some(n as u8));
+        }
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 0.5, 2.9, SLOT_COUNT as f64] {
+            assert_eq!(decode_active_slot(bad), None);
+        }
+        let now = Instant::now();
+        let recent = Some(now - Duration::from_millis(100));
+        assert!(!slot_observation_due(OpState::Idle, OpState::Idle, recent, now));
+        assert!(slot_observation_due(OpState::TempSelect, OpState::Idle, recent, now));
+        assert!(slot_observation_due(OpState::Idle, OpState::TempSelect, recent, now));
+        assert!(slot_observation_due(OpState::Idle, OpState::Idle,
+            Some(now - Duration::from_millis(1200)), now));
+        assert!(!slot_observation_due(OpState::Active, OpState::Idle, None, now));
+    }
+
+    #[tokio::test]
+    async fn external_flash_slot_cycle_updates_live_and_select_is_readback_verified() {
+        let store = Store::load_in_memory();
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        let dev = PuffcoDevice::open(virtual_link(Family::Peak, "Physical slot observation fixture")).await.unwrap();
+        host.dev = Some(dev.clone());
+        host.profiles = host.load_profiles(&dev).await;
+        host.active_slot = Some(0);
+        dev.select_slot(1).await.unwrap();
+        host.last_slot_observation_at = None;
+        host.read_live(&dev).await.unwrap();
+        assert_eq!(host.active_slot, Some(1));
+        assert_eq!(host.live.target_f, host.profiles[1].temp_f);
+        host.handle_op(Op::SelectSlot { slot: 2 }).await.unwrap();
+        assert_eq!(host.active_slot, Some(2));
+        assert_eq!(host.read_active_slot(&dev).await, Some(2));
+        host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
     }
 
     #[test]

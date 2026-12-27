@@ -12,6 +12,7 @@ use rune::{
 #[cfg(feature = "native-tray")]
 use rune::{TrayEvent, TrayIcon, TrayItem, TraySpec};
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub const HUD_KEY: &str = "dewpoint_hud";
@@ -323,6 +324,55 @@ pub enum HudPhase {
     Failed,
 }
 
+/// Saved visual geometry only (no voice text, device or session data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HudGeometry {
+    pos: (i32, i32),
+    logical_size: (u32, u32),
+}
+impl HudGeometry {
+    fn decode(text: &str) -> Option<Self> {
+        let [x, y, w, h] = serde_json::from_str::<[i32; 4]>(text).ok()?;
+        Self::validated((x,y),w,h)
+    }
+    fn validated(pos:(i32,i32),w:i32,h:i32) -> Option<Self> {
+        ((MIN_SIZE.0 as i32..=MAX_RESIZE_SIZE.0 as i32).contains(&w)
+            && (MIN_SIZE.1 as i32..=MAX_RESIZE_SIZE.1 as i32).contains(&h))
+            .then_some(Self { pos, logical_size:(w as u32,h as u32) })
+    }
+    fn from_placement(p: &rune::WindowPlacement) -> Option<Self> {
+        if !p.scale.is_finite() || p.scale <= 0. || p.minimized || p.maximized { return None; }
+        let work=work_area_of(p)?;
+        if work[2]<=work[0] || work[3]<=work[1] { return None; }
+        let w=(f64::from(p.content_size.0)/p.scale).round() as i32;
+        let h=(f64::from(p.content_size.1)/p.scale).round() as i32;
+        Self::validated(clamp_hud_position(work,window_extent(p),p.position),w,h)
+    }
+    fn size(self) -> (f32,f32) { (self.logical_size.0 as f32,self.logical_size.1 as f32) }
+    fn save(self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(dir)=path.parent() { std::fs::create_dir_all(dir)?; }
+        let tmp=path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&[i64::from(self.pos.0),i64::from(self.pos.1),
+            i64::from(self.logical_size.0),i64::from(self.logical_size.1)])?)?;
+        std::fs::rename(tmp,path)
+    }
+}
+
+/// Space reserved below the original telemetry; conservative width-based wrapping.
+pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
+    if !width.is_finite() || width < MIN_SIZE.0 { return 0.; }
+    let chars = subtitle.text.chars().count() + if subtitle.partial {3} else {0};
+    let per_line = ((width - 44.) / 12.).floor().max(1.) as usize;
+    let lines = chars.div_ceil(per_line).clamp(1, 6);
+    24. + lines as f32 * 17.
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HudExpansion {
+    base: HudGeometry,
+    reserved: f32,
+}
+
 /// Shared-window owner state, separate from the core Engine. Dynamic instances
 /// are ephemeral, never keep the app running alone, and use the same key.
 pub struct HudLifecycle {
@@ -331,6 +381,12 @@ pub struct HudLifecycle {
     failure: Option<String>,
     native_alpha: bool,
     placement: HudPlacement,
+    geometry_file: Option<PathBuf>,
+    geometry: Option<HudGeometry>,
+    geometry_settle_until: Option<Instant>,
+    geometry_save_at: Option<Instant>,
+    expansion: Option<HudExpansion>,
+    shown_subtitle: Option<HudSubtitle>,
 }
 
 impl Default for HudLifecycle {
@@ -341,6 +397,12 @@ impl Default for HudLifecycle {
             failure: None,
             native_alpha: true,
             placement: HudPlacement::default(),
+            geometry_file: None,
+            geometry: None,
+            geometry_settle_until: None,
+            geometry_save_at: None,
+            expansion: None,
+            shown_subtitle: None,
         }
     }
 }
@@ -387,15 +449,99 @@ impl HudLifecycle {
                 self.phase = HudPhase::Closed;
             }
             self.handle = None;
+            self.expansion = None;
         } else if self.phase == HudPhase::Opening && handle.is_ready() {
             self.phase = HudPhase::Ready;
-            // First frame is ready: place the HUD deterministically at its saved anchor.
-            let _ = self.apply_placement(self.placement);
+            self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(500));
+            // Use the last observed native position, or the explicit anchor on first launch.
+            if let Some(saved) = self.geometry {
+                if let Some(p) = handle.placement() {
+                    if let Some(work) = work_area_of(&p) {
+                        handle.set_position(clamp_hud_position(work, window_extent(&p), saved.pos));
+                    }
+                }
+            } else {
+                let _ = self.apply_placement(self.placement);
+            }
         }
     }
     /// Stores the anchor and offset used the next time the HUD becomes ready.
     pub fn set_placement(&mut self, placement: HudPlacement) {
         self.placement = placement;
+    }
+
+    pub fn configure_geometry_file(&mut self, path: PathBuf) {
+        self.geometry = std::fs::read_to_string(&path).ok().as_deref().and_then(HudGeometry::decode);
+        self.geometry_file = Some(path);
+    }
+
+    /// An explicit anchor is newer than any observed drag or old saved coordinates.
+    pub fn forget_geometry(&mut self) {
+        self.geometry = None;
+        self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(500));
+        if let Some(path) = self.geometry_file.as_ref() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn remember_geometry(&mut self, now: Instant, force: bool) {
+        if self.phase != HudPhase::Ready || self.expansion.is_some() ||
+            self.geometry_settle_until.is_some_and(|deadline| now < deadline) { return; }
+        if !force && self.geometry_save_at.is_some_and(|t| now < t) { return; }
+        let Some(geometry) = self.handle.as_ref().and_then(WindowHandle::placement)
+            .as_ref().and_then(HudGeometry::from_placement) else { return; };
+        if Some(geometry) != self.geometry {
+            self.geometry = Some(geometry);
+            if let Some(path)=self.geometry_file.as_ref() { let _=geometry.save(path); }
+        }
+        self.geometry_save_at=Some(now+Duration::from_secs(2));
+    }
+
+    pub fn subtitle_reserve(&self) -> Option<(f32,f32)> {
+        self.expansion.map(|e| (e.base.size().1,e.reserved))
+    }
+
+    /// Run only on the UI thread. Expanding preserves the original layout and
+    /// chooses a vertical resize anchor from actual free monitor space.
+    pub fn poll_subtitle(&mut self, now: Instant, subtitle: Option<HudSubtitle>) -> bool {
+        let changed = self.shown_subtitle != subtitle;
+        self.shown_subtitle = subtitle;
+        self.remember_geometry(now, false);
+        if self.phase != HudPhase::Ready { return changed; }
+        let Some(handle) = self.handle.as_ref() else { return changed; };
+        if let Some(subtitle) = self.shown_subtitle.as_ref() {
+            let Some(p) = handle.placement() else { return changed; };
+            if self.expansion.is_none() && self.geometry_settle_until.is_some_and(|until| now < until) {
+                return changed;
+            }
+            let Some(base) = self.expansion.map(|e| e.base).or_else(||HudGeometry::from_placement(&p)) else {
+                return changed;
+            };
+            let (w,h)=base.size();
+            let reserve = subtitle_space(w,subtitle).min(MAX_RESIZE_SIZE.1-h);
+            if reserve < 40. { return changed; }
+            if self.expansion.is_none() {
+                if let Some(work)=work_area_of(&p) {
+                    let below=i64::from(work[3])-i64::from(p.position.1)-i64::from(p.content_size.1);
+                    let above=i64::from(p.position.1)-i64::from(work[1]);
+                    handle.set_resize_anchor(if below < (f64::from(reserve)*p.scale).round() as i64 && above > below {
+                        rune::ResizeAnchor::BottomLeft
+                    } else { rune::ResizeAnchor::TopLeft });
+                }
+                self.geometry=Some(base);
+                if let Some(path)=self.geometry_file.as_ref() { let _=base.save(path); }
+            }
+            if self.expansion.is_none_or(|e| e.reserved != reserve) {
+                self.expansion=Some(HudExpansion { base, reserved:reserve });
+                handle.resize_instant((w,h+reserve));
+                return true;
+            }
+        } else if let Some(expansion)=self.expansion.take() {
+            handle.resize_instant(expansion.base.size());
+            self.geometry_settle_until=Some(now+Duration::from_millis(500));
+            return true;
+        }
+        changed
     }
 
     pub fn placement(&self) -> HudPlacement {
@@ -454,7 +600,7 @@ impl HudLifecycle {
         self.failure = None;
         self.phase = HudPhase::Opening;
         self.handle =
-            Some(tx.open_shared_window(shared_hud_spec_with_alpha(view, self.native_alpha)));
+            Some(tx.open_shared_window(shared_hud_spec_with_geometry(view, self.native_alpha, self.geometry)));
         true
     }
 
@@ -462,6 +608,7 @@ impl HudLifecycle {
     /// use the application's normal tray or main-window logic independently.
     pub fn close(&mut self) -> bool {
         self.reconcile();
+        self.remember_geometry(Instant::now(), true);
         let Some(handle) = self.handle.as_ref() else {
             return false;
         };
@@ -493,6 +640,7 @@ impl HudLifecycle {
 
     fn note_close(&mut self) {
         self.handle = None;
+        self.expansion = None;
         if self.failure.is_none() {
             self.phase = HudPhase::Closed;
         } else {
@@ -624,6 +772,7 @@ fn hud_closed<S: HudOwner>(shell: &mut S, _: &mut Tx) {
     shell.hud_lifecycle_mut().note_close();
 }
 fn hud_close_request<S: HudOwner>(shell: &mut S, _: &mut Tx) -> CloseResponse {
+    shell.hud_lifecycle_mut().remember_geometry(Instant::now(), true);
     if shell.hud_lifecycle().phase != HudPhase::Failed {
         shell.hud_lifecycle_mut().phase = HudPhase::Closing;
     }
@@ -639,8 +788,19 @@ pub fn shared_hud_spec_with_alpha<S: HudOwner + 'static>(
     view: fn(&S, &mut Cx<S>) -> El,
     native_alpha: bool,
 ) -> SharedWindowSpec<S> {
-    SharedWindowSpec::new(HUD_KEY, HUD_TITLE, DEFAULT_SIZE, view)
-        .options(hud_window_options_with_alpha(native_alpha))
+    shared_hud_spec_with_geometry(view, native_alpha, None)
+}
+fn shared_hud_spec_with_geometry<S: HudOwner + 'static>(
+    view: fn(&S, &mut Cx<S>) -> El, native_alpha: bool, geometry:Option<HudGeometry>,
+) -> SharedWindowSpec<S> {
+    let mut options=hud_window_options_with_alpha(native_alpha);
+    if let Some(saved)=geometry {
+        // Seed the saved monitor first; reconcile then clamps to the actual
+        // work area (including when the saved monitor is disconnected).
+        options=options.position(saved.pos);
+    }
+    SharedWindowSpec::new(HUD_KEY, HUD_TITLE, geometry.map_or(DEFAULT_SIZE,HudGeometry::size), view)
+        .options(options)
         .on_open_failed(hud_open_failed::<S>)
         .on_close(hud_closed::<S>)
         .on_close_request(hud_close_request::<S>)
@@ -1054,5 +1214,57 @@ mod tests {
         assert_eq!(HudPlacement::from_prefs(&prefs), placement);
         assert_eq!(HudPlacement::from_prefs(&dewpoint_voice::VoicePrefs { hud_anchor: "bogus".into(), ..Default::default() }), HudPlacement::default());
         assert_eq!(HudPlacementAnchor::from_voice(dewpoint_voice::HudPosition::Center), HudPlacementAnchor::Center);
+    }
+    #[test]
+    fn hud_position_persists_across_reopen() {
+        let mut prefs = dewpoint_voice::VoicePrefs::default();
+        let placement = HudPlacement {
+            anchor: HudPlacementAnchor::BottomLeft,
+            offset: [12, -8],
+        };
+        placement.write_prefs(&mut prefs);
+        assert_eq!(HudPlacement::from_prefs(&prefs), placement);
+        // Reopening at a non-top-right persisted placement keeps the saved anchor.
+        assert_ne!(placement.anchor, HudPlacementAnchor::TopRight);
+    }
+}
+
+#[cfg(test)]
+mod hud_geometry_tests {
+    use super::*;
+    #[test]
+    fn hud_geometry_validates_and_preserves_negative_monitor_coordinates() {
+        let g=HudGeometry::decode("[-1100,80,470,88]").unwrap();
+        assert_eq!(g.pos,(-1100,80));
+        assert_eq!(g.size(),DEFAULT_SIZE);
+        assert_eq!(clamp_hud_position([-1920,0,0,1080],[470,88],g.pos),g.pos);
+        assert_eq!(clamp_hud_position([0,0,1920,1080],[470,88],g.pos),(0,80));
+        assert!(HudGeometry::decode("[0,0,0,88]").is_none());
+        assert!(HudGeometry::decode("[0,0,470,1001]").is_none());
+        assert!(HudGeometry::decode("[0,0,470,88,5]").is_none());
+    }
+    #[test]
+    fn subtitle_space_reserves_more_height_for_longer_lines_and_narrower_hud() {
+        let l=|text:&str| HudSubtitle { kind:HudSubtitleKind::Heard,text:text.into(),partial:false };
+        let brief=l("A short phrase");
+        let long=l(&"W".repeat(120));
+        assert!(subtitle_space(470., &long)>subtitle_space(470.,&brief));
+        assert!(subtitle_space(300.,&long)>subtitle_space(620.,&long));
+        assert_eq!(subtitle_space(f32::NAN,&brief),0.);
+    }
+}
+
+#[cfg(test)]
+mod hud_caption_expiry_tests {
+    use super::*;
+    #[test]
+    fn poll_reports_expiry_not_only_new_phrase() {
+        let now=Instant::now();
+        let mut life=HudLifecycle::default();
+        let subtitle=HudSubtitle { kind:HudSubtitleKind::AiReply,text:"Fixture".into(),partial:false };
+        assert!(life.poll_subtitle(now,Some(subtitle.clone())));
+        assert!(!life.poll_subtitle(now,Some(subtitle)));
+        assert!(life.poll_subtitle(now+HUD_SUBTITLE_HOLD,None));
+        assert!(!life.poll_subtitle(now+HUD_SUBTITLE_HOLD,None));
     }
 }
