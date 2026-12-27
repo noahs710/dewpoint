@@ -1,0 +1,75 @@
+# ---- Rust / Cargo build output ----
+/target/
+target/
+*.pdb
+*.rmeta
+*.rlib
+*.d
+*.exe
+*.dll
+*.lib
+*.obj
+*.exp
+*.ilk
+
+# ---- Local runtime data, captures and secrets (never commit) ----
+/work/
+/shots/
+/shots-*/
+shots-*/
+*.json.tmp
+*.json.corrupt
+*.json.bak
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*seed*.txt
+*.secret
+secrets/
+
+# ---- Python ----
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# ---- Editors / OS ----
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
+
+# ---- Local agent tooling (not part of the project) ----
+/.agents/
+/skills-lock.json
+
+# ---- Rune preview: build logs, scratch captures and one-off dev scripts ----
+/rune-preview/*.log
+/rune-preview/*.err
+/rune-preview/*.json
+!/rune-preview/Cargo.lock
+/rune-preview/__pycache__/
+/rune-preview/shots/
+/rune-preview/shots-*/
+/rune-preview/*_candidate/
+/rune-preview/bind.py
+/rune-preview/bind-state.py
+/rune-preview/fixture-tests.py
+/rune-preview/refine.py
+/rune-preview/*-refine.py
+/rune-preview/integrate-*.py
+/rune-preview/r4_private_desktop_smoke.py
+/rune-preview/owner-test-harness.rs
+/rune-preview/snapshot.log
+
+# ---- Rune parity: compiled test harnesses and scratch candidates ----
+/rune-parity/__pycache__/
+/rune-parity/physical_control_ui_candidate/
+/rune-parity/experimental_control_ui_candidate/

@@ -1,0 +1,271 @@
+name: Release
+
+# Releases are driven by the version in source: bump rune-preview/Cargo.toml and installer/Cargo.toml
+# to the same value, commit and push to main. Unchanged version = no build/release (tag already exists).
+# Hotfix: append -r1, -r2, ... (e.g. 0.3.0-r1); the next patch/minor/major drops the suffix (0.3.1).
+# If tag v<version> does not exist yet, this workflow builds the exe and installer, signs latest.json,
+# publishes the GitHub Release and verifies every asset URL. Manual runs: Actions -> Release -> Run
+# workflow (optional version must match source).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional: must equal the version in rune-preview/Cargo.toml and installer/Cargo.toml"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# Never run two releases at once; let an in-flight publish finish.
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Detect source version
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.detect.outputs.version }}
+      tag: ${{ steps.detect.outputs.tag }}
+      sequence: ${{ steps.detect.outputs.sequence }}
+      should_release: ${{ steps.detect.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Detect version, sequence and existing release
+        id: detect
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $version = (python rune-parity/release_updater.py --print-version).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Could not read the source version (rune-preview/Cargo.toml and installer/Cargo.toml must match)." }
+          if ($env:INPUT_VERSION -and $env:INPUT_VERSION.Trim() -ne $version) {
+            throw "workflow_dispatch version '$($env:INPUT_VERSION)' does not match source version '$version'. Bump rune-preview/Cargo.toml and installer/Cargo.toml instead of overriding."
+          }
+          $tag = "v$version"
+          $repo = $env:GITHUB_REPOSITORY
+          $required = @("Dewpoint-$version-windows-x64.zip", "Dewpoint-Setup.exe", "latest.json", "SHA256SUMS")
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+          $relJson = gh release view $tag --repo $repo --json tagName,isDraft,assets 2>$null
+          if ($LASTEXITCODE -eq 0 -and $relJson) {
+            $rel = $relJson | ConvertFrom-Json
+            $names = @($rel.assets | ForEach-Object { $_.name })
+            $missing = @($required | Where-Object { $names -notcontains $_ })
+            if ($rel.isDraft -or $missing.Count -gt 0) {
+              throw "Release $tag already exists but is incomplete (draft=$($rel.isDraft); missing: $($missing -join ', ')). Delete it with: gh release delete $tag --yes --cleanup-tag  then re-run."
+            }
+            "should_release=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Release $tag is already published with all assets; skipping build."
+            exit 0
+          }
+
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "should_release=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Tag $tag already exists without a complete GitHub Release; skipping build. Delete the tag or bump the version."
+            exit 0
+          }
+
+          # Sequence is monotonic: previous latest release's latest.json sequence + 1; 1 for the first release.
+          $sequence = 1
+          $latest = gh api "repos/$repo/releases/latest" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $latest) {
+            $rel = $latest | ConvertFrom-Json
+            $asset = @($rel.assets) | Where-Object { $_.name -eq 'latest.json' } | Select-Object -First 1
+            if (-not $asset) { throw "Latest release $($rel.tag_name) has no latest.json asset; cannot derive the next sequence number." }
+            $body = gh api -H "Accept: application/octet-stream" $asset.url
+            if ($LASTEXITCODE -ne 0) { throw "Could not download latest.json from release $($rel.tag_name)." }
+            $prev = ($body -join "`n") | ConvertFrom-Json
+            if (-not $prev.sequence) { throw "latest.json in release $($rel.tag_name) has no sequence." }
+            $sequence = [int]$prev.sequence + 1
+          } else {
+            $any = @(gh api "repos/$repo/releases?per_page=1" | ConvertFrom-Json)
+            if ($LASTEXITCODE -ne 0) { throw "Could not list releases for $repo." }
+            if ($any.Count -gt 0) { throw "Could not read the latest release; refusing to guess the manifest sequence." }
+          }
+          "sequence=$sequence" >> $env:GITHUB_OUTPUT
+          "should_release=true" >> $env:GITHUB_OUTPUT
+          Write-Host "Will release $tag (manifest sequence $sequence)."
+
+  release:
+    name: Build, sign and publish
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      SEQUENCE: ${{ needs.version.outputs.sequence }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Remove nested SDK git metadata
+        shell: pwsh
+        run: Remove-Item -Recurse -Force rune-preview/sdk/.git -ErrorAction SilentlyContinue
+
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup default 1.98.1
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: release-1.98.1
+
+      - name: Ensure vendored SDK build compatibility
+        shell: pwsh
+        working-directory: rune-preview/sdk
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path ../sdk-compat.py) { python ../sdk-compat.py }
+
+      - name: Build Dewpoint release executable
+        shell: pwsh
+        env:
+          DEWPOINT_BUILD_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --manifest-path rune-preview/Cargo.toml -p dewpoint-rune-preview --target-dir target
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed for dewpoint-rune-preview" }
+
+      - name: Build Dewpoint Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked --manifest-path installer/Cargo.toml --target-dir target
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed for dewpoint-setup" }
+
+      - name: Collect dependency notices
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path work | Out-Null
+          cargo metadata --format-version 1 --locked --manifest-path rune-preview/Cargo.toml --filter-platform x86_64-pc-windows-msvc > work/metadata.json
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+          python rune-parity/collect_dependency_notices.py work/metadata.json . work/notices
+          if ($LASTEXITCODE -ne 0) { throw "collect_dependency_notices.py failed" }
+
+      - name: Package, sign latest.json and checksum
+        shell: pwsh
+        env:
+          DEWPOINT_UPDATE_SIGNING_KEY: ${{ secrets.DEWPOINT_UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:DEWPOINT_UPDATE_SIGNING_KEY)) { throw "Repository secret DEWPOINT_UPDATE_SIGNING_KEY is not set." }
+          python rune-parity/release_updater.py --exe target/release/dewpoint-rune-preview.exe --notices work/notices --readme rune-parity/RELEASE-README.txt --out work/release --installer target/release/dewpoint-setup.exe --version "$env:VERSION" --sequence "$env:SEQUENCE" --notes "Dewpoint $env:VERSION for Windows x64." > work/release-stdout.json
+          if ($LASTEXITCODE -ne 0) { throw "release_updater.py failed" }
+          Get-Content work/release-stdout.json
+
+      - name: Check release assets before publishing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @("Dewpoint-$env:VERSION-windows-x64.zip", "Dewpoint-Setup.exe", "latest.json", "SHA256SUMS")
+          foreach ($f in $files) {
+            $p = "work/release/$f"
+            if (-not (Test-Path $p)) { throw "Missing release asset: $f" }
+            Write-Host ("{0}: {1} bytes" -f $f, (Get-Item $p).Length)
+          }
+          $setup = Get-Item work/release/Dewpoint-Setup.exe
+          if ($setup.Length -gt 5MB) { throw "Dewpoint-Setup.exe is $($setup.Length) bytes, over the 5 MiB limit." }
+          if ($setup.Length -lt 100000) { throw "Dewpoint-Setup.exe is suspiciously small ($($setup.Length) bytes)." }
+          Get-Content work/release/SHA256SUMS
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          # gh release create creates the tag at --target when missing. Events raised with GITHUB_TOKEN
+          # never start new workflow runs, and the version job skips versions that already exist.
+          $assets = @(
+            "work/release/Dewpoint-$env:VERSION-windows-x64.zip",
+            "work/release/Dewpoint-Setup.exe",
+            "work/release/latest.json",
+            "work/release/SHA256SUMS"
+          )
+          gh release create $env:TAG @assets --repo $repo --target $env:GITHUB_SHA --title "Dewpoint $env:VERSION" --generate-notes --latest
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          gh release view $env:TAG --repo $repo --json tagName,isDraft,isPrerelease,url,assets
+
+      - name: Verify published release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:TAG
+          $names = @("Dewpoint-$env:VERSION-windows-x64.zip", "Dewpoint-Setup.exe", "latest.json", "SHA256SUMS")
+          $hashes = @{}
+          foreach ($line in Get-Content work/release/SHA256SUMS) {
+            if ($line -match '^([0-9a-fA-F]{64})  (.+)$') { $hashes[$Matches[2]] = $Matches[1].ToLower() }
+          }
+          New-Item -ItemType Directory -Force -Path work/verify | Out-Null
+
+          $latin = $false
+          for ($i = 0; $i -lt 12; $i++) {
+            $code = curl.exe -s -L -o work/verify/latest-download.json -w "%{http_code}" "https://github.com/$repo/releases/latest/download/latest.json"
+            if ($code -eq "200") {
+              $remote = Get-Content work/verify/latest-download.json -Raw | ConvertFrom-Json
+              if ($remote.release.version -eq $env:VERSION) { $latin = $true; break }
+            }
+            Start-Sleep -Seconds 6
+          }
+          if (-not $latin) { throw "https://github.com/$repo/releases/latest/download/latest.json does not serve version $env:VERSION." }
+          $localHash = (Get-FileHash work/release/latest.json -Algorithm SHA256).Hash.ToLower()
+          $remoteHash = (Get-FileHash work/verify/latest-download.json -Algorithm SHA256).Hash.ToLower()
+          if ($localHash -ne $remoteHash) { throw "Downloaded latest.json differs from the signed local file." }
+          Write-Host "latest.json verified (version $env:VERSION, sha256 $localHash)."
+
+          foreach ($name in $names) {
+            foreach ($base in @("https://github.com/$repo/releases/download/$tag", "https://github.com/$repo/releases/latest/download")) {
+              $url = "$base/$name"
+              $status = curl.exe -s -o NUL -w "%{http_code}" -I "$url"
+              if ($status -notin @("200", "301", "302")) { throw "$url returned HTTP $status" }
+              $dest = "work/verify/download-$name"
+              $final = curl.exe -s -L -o $dest -w "%{http_code}" "$url"
+              if ($final -ne "200") { throw "$url download returned HTTP $final" }
+              $got = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
+              if ($hashes.ContainsKey($name) -and $got -ne $hashes[$name]) { throw "Published $url does not match SHA256SUMS." }
+              Write-Host ("OK {0} (HTTP {1} -> {2}, sha256 {3})" -f $url, $status, $final, $got)
+            }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-receipt-${{ needs.version.outputs.tag }}
+          if-no-files-found: ignore
+          path: |
+            work/release/release-receipt.json
+            work/release/latest.json
+            work/release/SHA256SUMS

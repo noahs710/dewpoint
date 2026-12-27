@@ -1,0 +1,57 @@
+    /// Serialized Host-only action. The confirmation evidence and mutation share
+    /// a single Store lock, with no await and no fallback to the legacy handler.
+    fn handle_history_scoped(&mut self, scope: HistoryScope, op: Op) -> Result<(), CoreError> {
+        if !scope.matches_operation(&op) || !scope.belongs_to(&self.store) { return Err(history_error()); }
+        if self.rec.is_some() || self.pending_start.is_some() || self.curve_run.is_some()
+            || self.live.heating || self.live.state.is_heating()
+        {
+            return Err(CoreError::Invalid("A recording, pending start, or curve is active; scoped history mutation was not applied.".into()));
+        }
+
+        // Track removed ownership so in-memory state can be restored if the
+        // existing Store writer reports an error. This does not upgrade its
+        // on-disk atomicity contract.
+        enum Removed {
+            One(usize, SessionRecord),
+            All(Vec<SessionRecord>),
+        }
+        {
+            let mut guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            let removed = match (&scope.expectation, &op) {
+                (HistoryExpectation::Delete(expected), Op::DeleteSession { id }) => {
+                    let (index, current) = history_find_unique(&guard.data.sessions, id)?;
+                    if history_fingerprint(current)? != *expected { return Err(history_error()); }
+                    Removed::One(index, guard.data.sessions.remove(index))
+                }
+                (HistoryExpectation::Clear(expected), Op::ClearSessions) => {
+                    if history_complete_fingerprints(&guard.data.sessions)? != *expected { return Err(history_error()); }
+                    Removed::All(std::mem::take(&mut guard.data.sessions))
+                }
+                _ => return Err(history_error()),
+            };
+            guard.mark_dirty();
+            if let Err(e) = guard.save_if_dirty() {
+                match removed {
+                    Removed::One(idx, record) => guard.data.sessions.insert(idx, record),
+                    Removed::All(records) => guard.data.sessions = records,
+                }
+                guard.mark_dirty();
+                return Err(e);
+            }
+        }
+        // Same observable legacy side effects, only after the intended mutation.
+        match op {
+            Op::DeleteSession { id } => {
+                if self.last_result.as_ref().is_some_and(|r| r.id == id) {
+                    self.last_result = None;
+                }
+            }
+            Op::ClearSessions => {
+                self.last_result = None;
+                self.activity("history", "Session history cleared");
+            }
+            _ => unreachable!("scope checked before mutation"),
+        }
+        Ok(())
+    }
+

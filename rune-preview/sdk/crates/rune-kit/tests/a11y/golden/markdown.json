@@ -1,0 +1,282 @@
+{
+  "children": [
+    {
+      "children": [
+        {
+          "key": "b0",
+          "level": 1,
+          "name": "Release notes",
+          "role": "heading"
+        },
+        {
+          "actions": [
+            "focus"
+          ],
+          "children": [
+            {
+              "actions": [
+                "click",
+                "focus",
+                "context-menu"
+              ],
+              "key": "https://example.com/guide",
+              "name": "the guide",
+              "role": "link",
+              "url": "https://example.com/guide"
+            }
+          ],
+          "key": "b1",
+          "name": "Read the guide first.",
+          "role": "label"
+        },
+        {
+          "key": "b2",
+          "level": 2,
+          "name": "Changes",
+          "role": "heading"
+        },
+        {
+          "children": [
+            {
+              "actions": [
+                "click"
+              ],
+              "children": [
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "key": "control",
+                  "name": "tests pass",
+                  "role": "check-box",
+                  "states": [
+                    "checked"
+                  ]
+                },
+                {
+                  "key": "b0",
+                  "name": "tests pass",
+                  "role": "label"
+                }
+              ],
+              "key": "i0",
+              "position": 1,
+              "role": "list-item"
+            },
+            {
+              "actions": [
+                "click"
+              ],
+              "children": [
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "key": "control",
+                  "name": "docs",
+                  "role": "check-box",
+                  "states": [
+                    "unchecked"
+                  ]
+                },
+                {
+                  "key": "b0",
+                  "name": "docs",
+                  "role": "label"
+                }
+              ],
+              "key": "i1",
+              "position": 2,
+              "role": "list-item"
+            }
+          ],
+          "key": "b3",
+          "role": "list",
+          "setSize": 2
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "key": "b0",
+                  "name": "Faster start",
+                  "role": "label"
+                }
+              ],
+              "key": "i0",
+              "position": 1,
+              "role": "list-item"
+            },
+            {
+              "children": [
+                {
+                  "key": "b0",
+                  "name": "Smaller downloads",
+                  "role": "label"
+                }
+              ],
+              "key": "i1",
+              "position": 2,
+              "role": "list-item"
+            }
+          ],
+          "key": "b4",
+          "role": "list",
+          "setSize": 2
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "name": "1.",
+                  "role": "list-marker"
+                },
+                {
+                  "key": "b0",
+                  "name": "Update",
+                  "role": "label"
+                }
+              ],
+              "key": "i0",
+              "listStyle": "numeric",
+              "position": 1,
+              "role": "list-item"
+            },
+            {
+              "children": [
+                {
+                  "name": "2.",
+                  "role": "list-marker"
+                },
+                {
+                  "key": "b0",
+                  "name": "Restart",
+                  "role": "label"
+                }
+              ],
+              "key": "i1",
+              "listStyle": "numeric",
+              "position": 2,
+              "role": "list-item"
+            }
+          ],
+          "key": "b5",
+          "role": "list",
+          "setSize": 2
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "name": "fn main() {}",
+                  "role": "label"
+                }
+              ],
+              "role": "code"
+            }
+          ],
+          "key": "b6",
+          "name": "rust",
+          "role": "group"
+        },
+        {
+          "children": [
+            {
+              "key": "b0",
+              "name": "Quoted advice.",
+              "role": "label"
+            }
+          ],
+          "key": "b7",
+          "role": "blockquote"
+        },
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "name": "Name",
+                      "role": "label"
+                    }
+                  ],
+                  "columnIndex": 1,
+                  "key": "c0",
+                  "name": "Name",
+                  "role": "column-header"
+                },
+                {
+                  "children": [
+                    {
+                      "name": "Size",
+                      "role": "label"
+                    }
+                  ],
+                  "columnIndex": 2,
+                  "key": "c1",
+                  "name": "Size",
+                  "role": "column-header"
+                }
+              ],
+              "key": "th",
+              "name": "Name Size",
+              "role": "row",
+              "rowIndex": 1
+            },
+            {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "name": "app",
+                      "role": "label"
+                    }
+                  ],
+                  "columnIndex": 1,
+                  "key": "c0",
+                  "name": "app",
+                  "role": "cell"
+                },
+                {
+                  "children": [
+                    {
+                      "name": "4 MB",
+                      "role": "label"
+                    }
+                  ],
+                  "columnIndex": 2,
+                  "key": "c1",
+                  "name": "4 MB",
+                  "role": "cell"
+                }
+              ],
+              "key": "r0",
+              "name": "app 4 MB",
+              "role": "row",
+              "rowIndex": 2
+            }
+          ],
+          "columnCount": 2,
+          "key": "b8",
+          "role": "table",
+          "rowCount": 2
+        }
+      ],
+      "key": "doc",
+      "role": "group"
+    },
+    {
+      "role": "status",
+      "states": [
+        "live-polite"
+      ]
+    }
+  ],
+  "role": "window"
+}

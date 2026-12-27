@@ -1,0 +1,41 @@
+[package]
+name = "rune-ref"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Scalar CPU reference renderer for Rune's device-pixel instance stream."
+autotests = false
+
+[features]
+gpu = ["dep:rune", "dep:rune-fx", "dep:rune-gpu"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-json = { workspace = true }
+rune-libm = { workspace = true }
+rune-paint = { workspace = true }
+rune = { workspace = true, default-features = true, optional = true }
+rune-fx = { workspace = true, optional = true }
+rune-gpu = { workspace = true, optional = true }
+
+[[bench]]
+name = "instructions"
+harness = false
+
+[[test]]
+name = "alloc"
+
+[[test]]
+name = "differential"
+
+[[test]]
+name = "fx_blend"
+
+[[test]]
+name = "parity"
+
+[[test]]
+name = "reference"
+
+[lints]
+workspace = true

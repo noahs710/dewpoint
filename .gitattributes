@@ -1,0 +1,15 @@
+# Store bytes exactly as they are on disk. The vendored Rune SDK is hashed and
+# patched byte-for-byte, and the release launchers are CRLF batch files.
+* -text
+
+*.png binary
+*.jpg binary
+*.ico binary
+*.ttf binary
+*.zip binary
+*.exe binary
+*.pdb binary
+
+# Keep GitHub language stats focused on Dewpoint itself.
+rune-preview/sdk/** linguist-vendored
+docs/** linguist-documentation

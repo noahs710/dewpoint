@@ -1,0 +1,243 @@
+use crate::fields::Family;
+use crate::scoring::{estimate_draw, score_recording, ScoreBreakdown, SessionKind, TracePoint};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub id: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub device_name: String,
+    pub device_serial: String,
+    pub family: Family,
+    #[serde(default)]
+    pub kind: SessionKind,
+    #[serde(default)]
+    pub profile_slot: Option<u8>,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub curve_id: Option<String>,
+    #[serde(default)]
+    pub curve_name: Option<String>,
+    pub planned_duration_s: f64,
+    pub target_temp_f: f64,
+    #[serde(default)]
+    pub trace: Vec<TracePoint>,
+    #[serde(default)]
+    pub heater_power: Vec<Option<f64>>,
+    #[serde(default)]
+    pub score: Option<ScoreBreakdown>,
+}
+
+impl SessionRecord {
+    pub fn new(id: impl Into<String>, started_at: impl Into<String>, ended_at: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            started_at: started_at.into(),
+            ended_at: ended_at.into(),
+            device_name: String::new(),
+            device_serial: String::new(),
+            family: Family::Peak,
+            kind: SessionKind::Profile,
+            profile_slot: None,
+            profile_name: String::new(),
+            curve_id: None,
+            curve_name: None,
+            planned_duration_s: 0.0,
+            target_temp_f: 0.0,
+            trace: Vec::new(),
+            heater_power: Vec::new(),
+            score: None,
+        }
+    }
+
+    pub fn finalize(&mut self) {
+        self.finalize_with_elapsed(None);
+    }
+
+    pub(crate) fn finalize_with_elapsed(&mut self, active_s: Option<f64>) {
+        let planned = if self.planned_duration_s > 0.0 { self.planned_duration_s } else { 45.0 };
+        let draw = estimate_draw(&self.trace, &self.heater_power);
+        self.score = Some(score_recording(&self.trace, planned, self.kind, draw, active_s));
+    }
+
+    pub fn grade(&self) -> &str {
+        self.score.as_ref().map(|s| s.grade.as_str()).unwrap_or("-")
+    }
+
+    pub fn total(&self) -> f64 {
+        self.score.as_ref().map(|s| s.total).unwrap_or(0.0)
+    }
+
+    pub fn xp(&self) -> u32 {
+        self.score.as_ref().map(|s| s.xp).unwrap_or(0)
+    }
+
+    pub fn tags(&self) -> &[String] {
+        self.score.as_ref().map(|s| s.tags.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn duration_s(&self) -> f64 {
+        self.score
+            .as_ref()
+            .map(|s| s.metrics.duration_s)
+            .filter(|d| *d > 0.5)
+            .unwrap_or(self.planned_duration_s)
+    }
+
+    pub fn display_title(&self) -> String {
+        if let Some(c) = &self.curve_name {
+            if !c.trim().is_empty() {
+                return c.clone();
+            }
+        }
+        if !self.profile_name.trim().is_empty() {
+            return self.profile_name.clone();
+        }
+        if let Some(s) = self.profile_slot {
+            return format!("Slot {}", s + 1);
+        }
+        "Quick session".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_scores_and_roundtrips() {
+        let mut rec = SessionRecord::new("abc", "2026-12-26T10:00:00Z", "2026-12-26T10:00:45Z");
+        rec.planned_duration_s = 45.0;
+        rec.target_temp_f = 490.0;
+        for i in 0..=45 {
+            rec.trace.push(TracePoint { t: i as f64, target_f: 490.0, actual_f: 490.0 });
+        }
+        rec.finalize();
+        assert_eq!(rec.grade(), "S+");
+        assert!(rec.xp() >= 95);
+        let json = serde_json::to_string(&rec).unwrap();
+        let back: SessionRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.id, "abc");
+        assert_eq!(back.grade(), "S+");
+    }
+
+    #[test]
+    fn finalize_empty_and_non_finite_traces_score_zero() {
+        let mut rec = SessionRecord::new("empty", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z");
+        rec.planned_duration_s = 0.0;
+        rec.finalize();
+        let score = rec.score.as_ref().expect("empty trace still stores a breakdown");
+        assert_eq!((score.total, score.grade.as_str(), score.xp), (0.0, "D", 0));
+        assert_eq!(score.metrics.planned_duration_s, 45.0);
+        assert!(score.tags.is_empty());
+        assert!(!score.summary.is_empty());
+        assert_eq!(rec.grade(), "D");
+        assert_eq!(rec.total(), 0.0);
+        assert_eq!(rec.xp(), 0);
+        assert!(rec.tags().is_empty());
+
+        rec.planned_duration_s = f64::NAN;
+        rec.finalize();
+        assert_eq!(rec.score.as_ref().unwrap().metrics.planned_duration_s, 45.0);
+        rec.planned_duration_s = -10.0;
+        rec.finalize();
+        assert_eq!(rec.score.as_ref().unwrap().metrics.planned_duration_s, 45.0);
+
+        let mut bad = SessionRecord::new("bad", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z");
+        bad.planned_duration_s = 30.0;
+        bad.trace = vec![
+            TracePoint { t: f64::NAN, target_f: 490.0, actual_f: 490.0 },
+            TracePoint { t: 1.0, target_f: 490.0, actual_f: f64::INFINITY },
+        ];
+        bad.finalize();
+        let s = bad.score.as_ref().unwrap();
+        assert_eq!((s.total, s.grade.as_str(), s.xp, s.metrics.samples), (0.0, "D", 0, 0));
+        assert_eq!(s.metrics.planned_duration_s, 30.0);
+    }
+
+    #[test]
+    fn fallbacks_before_finalize() {
+        let mut rec = SessionRecord::new("raw", "2026-12-26T10:00:00Z", "2026-12-26T10:00:20Z");
+        rec.planned_duration_s = 37.0;
+        assert!(rec.score.is_none());
+        assert_eq!(rec.grade(), "-");
+        assert_eq!(rec.total(), 0.0);
+        assert_eq!(rec.xp(), 0);
+        assert!(rec.tags().is_empty());
+        assert_eq!(rec.duration_s(), 37.0);
+    }
+
+    #[test]
+    fn display_title_prefers_named_curve_then_profile_then_slot() {
+        let mut rec = SessionRecord::new("t", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z");
+        assert_eq!(rec.display_title(), "Quick session");
+        rec.profile_slot = Some(0);
+        assert_eq!(rec.display_title(), "Slot 1");
+        rec.profile_slot = Some(3);
+        assert_eq!(rec.display_title(), "Slot 4");
+        rec.profile_name = "   ".into();
+        assert_eq!(rec.display_title(), "Slot 4");
+        rec.profile_name = "Low Temp".into();
+        assert_eq!(rec.display_title(), "Low Temp");
+        rec.curve_name = Some(String::new());
+        assert_eq!(rec.display_title(), "Low Temp");
+        rec.curve_name = Some("  ".into());
+        assert_eq!(rec.display_title(), "Low Temp");
+        rec.curve_name = Some("Ramp to Mars".into());
+        assert_eq!(rec.display_title(), "Ramp to Mars");
+        rec.profile_slot = None;
+        rec.profile_name.clear();
+        rec.curve_name = Some("".into());
+        assert_eq!(rec.display_title(), "Quick session");
+    }
+
+    #[test]
+    fn legacy_store_json_loads_with_defaults() {
+        let mut rec = SessionRecord::new("old", "2026-01-02T03:04:05Z", "2026-01-02T03:04:50Z");
+        rec.device_name = "Peak Pro".into();
+        rec.device_serial = "PPX123".into();
+        rec.planned_duration_s = 45.0;
+        rec.target_temp_f = 490.0;
+        rec.trace.push(TracePoint { t: 0.0, target_f: 490.0, actual_f: 490.0 });
+        rec.finalize();
+
+        let mut value = serde_json::to_value(&rec).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        for newer in ["kind", "profile_slot", "profile_name", "curve_id", "curve_name", "trace", "score"] {
+            obj.remove(newer);
+        }
+        let legacy: SessionRecord = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(legacy.kind, SessionKind::Profile);
+        assert_eq!(legacy.profile_slot, None);
+        assert_eq!(legacy.profile_name, "");
+        assert_eq!(legacy.curve_id, None);
+        assert_eq!(legacy.curve_name, None);
+        assert!(legacy.trace.is_empty());
+        assert!(legacy.score.is_none());
+        assert_eq!(legacy.grade(), "-");
+        assert_eq!(legacy.planned_duration_s, 45.0);
+
+        let mut score_value = serde_json::to_value(rec.score.as_ref().unwrap()).unwrap();
+        let score_obj = score_value.as_object_mut().unwrap();
+        for newer in ["tags", "xp", "smoothness", "completion", "summary", "metrics", "extraction", "precision", "stability"] {
+            score_obj.remove(newer);
+        }
+        let score: ScoreBreakdown = serde_json::from_value(score_value).unwrap();
+        assert_eq!(score.total, rec.total());
+        assert_eq!(score.grade, rec.grade());
+        assert!(score.tags.is_empty() && score.xp == 0 && score.summary.is_empty());
+        assert_eq!(score.metrics, crate::scoring::SessionMetrics::default());
+
+        let old_score_json = r#"{"total":88.5,"grade":"A","xp":89}"#;
+        let score: ScoreBreakdown = serde_json::from_str(old_score_json).unwrap();
+        assert_eq!((score.total, score.grade.as_str(), score.xp), (88.5, "A", 89));
+        assert!(score.tags.is_empty());
+        let metrics: crate::scoring::SessionMetrics = serde_json::from_str("{}").unwrap();
+        assert_eq!(metrics, crate::scoring::SessionMetrics::default());
+
+        let round: SessionRecord = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(round, rec);
+    }
+}

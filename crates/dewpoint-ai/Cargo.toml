@@ -1,0 +1,18 @@
+[package]
+name = "dewpoint-ai"
+version = "0.3.0"
+edition = "2024"
+publish = false
+description = "Optional local AI voice and sight for Dewpoint: pinned whisper.cpp and SmolVLM artifacts, on-demand verified install, offline transcription and screen-aware command interpretation."
+
+[workspace]
+
+[dependencies]
+rune-update = { path = "../../rune-preview/sdk/crates/rune-update", default-features = false, features = ["runtime", "net"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true

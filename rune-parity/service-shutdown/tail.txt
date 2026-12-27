@@ -1,0 +1,210 @@
+/// A shutdown result is explicit; Released means graceful HTTP serve completed
+/// normally AND every admitted WebSocket callback (including pending upgrades)
+/// dropped its lease after the admission gate closed. A timeout is never success.
+///
+/// This does not certify a port rebind across independent processes or cancellation
+/// of engine operations already accepted before shutdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiStopOutcome {
+    Released,
+    TimedOut { listener_task_joined: bool, websocket_drained: bool },
+    Failed { reason: String, websocket_drained: bool },
+}
+
+const API_STOP_GRACE: Duration = Duration::from_secs(2);
+const API_STOP_ABORT_WAIT: Duration = Duration::from_millis(250);
+const WS_CLOSE_WAIT: Duration = Duration::from_millis(100);
+
+async fn finish_service(
+    control: &WsShutdown,
+    handle: &mut tokio::task::JoinHandle<std::io::Result<()>>,
+    grace: Duration,
+    abort_wait: Duration,
+) -> ApiStopOutcome {
+    control.begin_shutdown();
+    // Observe the join result separately inside the future so a timeout while
+    // awaiting pending upgrades cannot make us poll a completed JoinHandle twice.
+    let mut joined = None;
+    let graceful = tokio::time::timeout(grace, async {
+        joined = Some((&mut *handle).await);
+        control.wait_drained().await;
+    }).await;
+    if graceful.is_err() {
+        if joined.is_none() {
+            // Existing stop silently detached the listener task at 2s; now request
+            // forced abort and bound the additional wait. Do not claim graceful
+            // HTTP connection release from a forced abort of Axum's parent task.
+            handle.abort();
+            if let Ok(result) = tokio::time::timeout(abort_wait, &mut *handle).await {
+                joined = Some(result);
+            }
+        }
+        return ApiStopOutcome::TimedOut {
+            listener_task_joined: joined.is_some(),
+            websocket_drained: control.drained(),
+        };
+    }
+    match joined.expect("completed graceful wait records join result") {
+        Ok(Ok(())) if control.drained() => ApiStopOutcome::Released,
+        Ok(Ok(())) => ApiStopOutcome::Failed { reason: "WebSocket drain incomplete".into(), websocket_drained: false },
+        Ok(Err(e)) => ApiStopOutcome::Failed { reason: format!("API serve: {e}"), websocket_drained: control.drained() },
+        Err(e) => ApiStopOutcome::Failed { reason: format!("API listener task: {e}"), websocket_drained: control.drained() },
+    }
+}
+
+/// A running API server bound to 127.0.0.1.
+pub struct ApiServer {
+    pub addr: SocketAddr,
+    control: Arc<WsShutdown>,
+    handle: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl ApiServer {
+    pub async fn start(engine: Engine, port: u16) -> Result<ApiServer, CoreError> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|e| CoreError::Other(format!("could not bind API port {port}: {e}")))?;
+        let addr = listener.local_addr().map_err(|e| CoreError::Io(e.to_string()))?;
+        let control = WsShutdown::new();
+        let server_control = control.clone();
+        let app = router_with_lifecycle(engine, WsLifecycle(Some(control.clone())));
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { server_control.cancelled().await; })
+                .await
+        });
+        Ok(ApiServer { addr, control, handle })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    /// Compatibility wrapper retains the original unit return. New supervisors
+    /// should consume stop_checked() and never publish release on timeout.
+    pub async fn stop(self) {
+        let outcome = self.stop_checked().await;
+        if outcome != ApiStopOutcome::Released {
+            tracing::warn!(?outcome, "API shutdown did not complete gracefully");
+        }
+    }
+
+    #[must_use]
+    pub async fn stop_checked(mut self) -> ApiStopOutcome {
+        finish_service(&self.control, &mut self.handle, API_STOP_GRACE, API_STOP_ABORT_WAIT).await
+    }
+}
+
+impl Drop for ApiServer {
+    fn drop(&mut self) {
+        // Preserve existing drop-starts-graceful semantics, including early task cancellation.
+        // Only stop_checked awaits/proves the result.
+        self.control.begin_shutdown();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::future::pending;
+
+    #[tokio::test]
+    async fn admission_is_closed_and_late_callback_is_counted() {
+        let c = WsShutdown::new();
+        let pending_upgrade = c.admit().unwrap();
+        assert!(!c.drained());
+        c.begin_shutdown();
+        assert!(c.admit().is_none());
+        assert!(run_ws_until_shutdown(Some(&c), pending::<()>()).await);
+        let blocked = tokio::time::timeout(Duration::from_millis(1), c.wait_drained()).await;
+        assert!(blocked.is_err());
+        drop(pending_upgrade);
+        c.wait_drained().await;
+        assert!(c.drained());
+    }
+
+    #[tokio::test]
+    async fn cancellation_preempts_blocked_io_and_prevents_starting_ready_work() {
+        let c = WsShutdown::new();
+        let worker = c.clone();
+        let lease = c.admit().unwrap();
+        let task = tokio::spawn(async move {
+            let _lease = lease;
+            assert!(run_ws_until_shutdown(Some(&worker), pending::<()>()).await);
+        });
+        c.begin_shutdown();
+        task.await.unwrap();
+        c.wait_drained().await;
+        let work_started = std::sync::atomic::AtomicBool::new(false);
+        assert!(run_ws_until_shutdown(Some(&c), async {
+            work_started.store(true, std::sync::atomic::Ordering::SeqCst);
+        }).await);
+        assert!(!work_started.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!run_ws_until_shutdown(None, async {}).await);
+    }
+
+    #[tokio::test]
+    async fn pending_command_reply_waiter_is_cancelled_and_dropped() {
+        let c = WsShutdown::new();
+        let worker = c.clone();
+        let lease = c.admit().unwrap();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let socket = tokio::spawn(async move {
+            let _lease = lease;
+            assert!(run_ws_until_shutdown(Some(&worker), async move {
+                let _ = entered_tx.send(());
+                let _ = reply_rx.await;
+            }).await);
+        });
+        entered_rx.await.unwrap(); // Reply future now entered and pending.
+        c.begin_shutdown();
+        socket.await.unwrap();
+        assert!(reply_tx.send(()).is_err(), "reply receiver dropped on shutdown");
+        c.wait_drained().await;
+        assert!(c.drained());
+    }
+
+    #[tokio::test]
+    async fn graceful_join_plus_drain_is_the_only_success() {
+        let c = WsShutdown::new();
+        let worker = c.clone();
+        let lease = c.admit().unwrap();
+        let socket = tokio::spawn(async move {
+            let _lease = lease;
+            worker.cancelled().await;
+        });
+        let server = c.clone();
+        let mut handle = tokio::spawn(async move { server.cancelled().await; Ok(()) });
+        assert_eq!(finish_service(&c, &mut handle, Duration::from_millis(200), Duration::from_millis(100)).await, ApiStopOutcome::Released);
+        socket.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn joined_listener_with_pending_upgrade_reports_timeout_not_release() {
+        let c = WsShutdown::new();
+        let lease = c.admit().unwrap();
+        let mut handle = tokio::spawn(async { Ok(()) });
+        assert_eq!(finish_service(&c, &mut handle, Duration::from_millis(30), Duration::from_millis(50)).await,
+            ApiStopOutcome::TimedOut { listener_task_joined: true, websocket_drained: false });
+        drop(lease);
+        assert!(c.drained());
+    }
+
+    #[tokio::test]
+    async fn stuck_listener_is_aborted_but_not_claimed_released() {
+        let c = WsShutdown::new();
+        let mut handle = tokio::spawn(pending::<std::io::Result<()>>());
+        assert_eq!(finish_service(&c, &mut handle, Duration::from_millis(30), Duration::from_millis(200)).await,
+            ApiStopOutcome::TimedOut { listener_task_joined: true, websocket_drained: true });
+    }
+
+    #[tokio::test]
+    async fn completed_serve_failure_does_not_report_success() {
+        let c = WsShutdown::new();
+        let mut handle = tokio::spawn(async { Err(std::io::Error::other("synthetic failure")) });
+        assert!(matches!(finish_service(&c, &mut handle, Duration::from_millis(200), Duration::from_millis(100)).await,
+            ApiStopOutcome::Failed { websocket_drained: true, .. }));
+    }
+}

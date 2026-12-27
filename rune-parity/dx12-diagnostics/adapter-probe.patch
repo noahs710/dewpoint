@@ -1,0 +1,203 @@
+diff --git a/crates/rune-gpu/src/dx12/device/loader.rs b/crates/rune-gpu/src/dx12/device/loader.rs
+--- a/crates/rune-gpu/src/dx12/device/loader.rs
++++ b/crates/rune-gpu/src/dx12/device/loader.rs
+@@ -59,6 +59,37 @@
+     fn drop(&mut self) {
+         self.0.fetch_sub(1, Ordering::Relaxed);
+     }
++}
++
++/// Deliberately excludes LUID, adapter descriptions, driver paths, host names,
++/// pointers and other machine-specific identifiers. Vendor/device are PCI model
++/// IDs; multiple same-model adapters can produce identical receipts.
++#[derive(Clone, Copy)]
++pub(super) struct DeviceProbeIdentity {
++    pub vendor: u32,
++    pub device: u32,
++    pub software: bool,
++}
++
++fn device_probe_line(
++    identity: DeviceProbeIdentity,
++    minimum_feature_level: u32,
++    hresult: u32,
++    device_returned: bool,
++) -> String {
++    format!(
++        "rune: DX12 adapter probe stage=D3D12CreateDevice vendor=0x{:04x} device=0x{:04x} software={} min_feature_level=0x{:04x} hresult=0x{:08x} device_returned={}",
++        identity.vendor, identity.device, identity.software, minimum_feature_level, hresult, device_returned,
++    )
++}
++
++fn report_device_probe(identity: DeviceProbeIdentity, level: D3D_FEATURE_LEVEL, hr: HResult, device_returned: bool) {
++    use std::io::Write as _;
++    // Diagnostics must not panic or change selection when stderr is unavailable.
++    let _ = writeln!(
++        std::io::stderr().lock(), "{}",
++        device_probe_line(identity, level.0 as u32, hr.0 as u32, device_returned),
++    );
+ }
+ 
+ type D3D12CreateDeviceFn = unsafe extern "system" fn(
+@@ -187,6 +218,26 @@
+         adapter: &IDXGIAdapter1,
+         level: D3D_FEATURE_LEVEL,
+     ) -> Result<ID3D12Device, Dx12Error> {
++        self.create_device_inner(adapter, level, None)
++    }
++
++    /// Adapter selection has already obtained GetDesc1; carry exactly its
++    /// non-unique model IDs so diagnostics require no additional COM/GPU query.
++    pub(super) fn create_device_with_probe(
++        &self,
++        adapter: &IDXGIAdapter1,
++        level: D3D_FEATURE_LEVEL,
++        identity: DeviceProbeIdentity,
++    ) -> Result<ID3D12Device, Dx12Error> {
++        self.create_device_inner(adapter, level, Some(identity))
++    }
++
++    fn create_device_inner(
++        &self,
++        adapter: &IDXGIAdapter1,
++        level: D3D_FEATURE_LEVEL,
++        identity: Option<DeviceProbeIdentity>,
++    ) -> Result<ID3D12Device, Dx12Error> {
+         let (hr, raw) = with_device_creation_guard(
+             || {
+                 let mut raw: *mut c_void = ptr::null_mut();
+@@ -198,6 +249,11 @@
+             },
+             |&(hr, raw)| hr.is_ok() && !raw.is_null(),
+         );
++        // Record the real HRESULT before hr.ok()/from_win erase its numeric
++        // value, and outside the device-creation synchronization guard.
++        if let Some(identity) = identity {
++            report_device_probe(identity, level, hr, !raw.is_null());
++        }
+         hr.ok().map_err(|e| Dx12Error::from_win("D3D12CreateDevice", &e))?;
+         if raw.is_null() {
+             return Err(Dx12Error::OutOfMemory("D3D12CreateDevice returned null".into()));
+@@ -399,3 +455,24 @@
+         })
+     }
+ }
++
++
++#[cfg(test)]
++mod adapter_probe_diagnostic_tests {
++    use super::*;
++
++    #[test]
++    fn device_probe_receipts_preserve_exact_result_codes_and_only_model_ids() {
++        let hardware = DeviceProbeIdentity { vendor: 0x1002, device: 0x1234, software: false };
++        let warp = DeviceProbeIdentity { vendor: 0x1414, device: 0x008c, software: true };
++        assert_eq!(
++            device_probe_line(hardware, 0xb000, 0x80070057, false),
++            "rune: DX12 adapter probe stage=D3D12CreateDevice vendor=0x1002 device=0x1234 software=false min_feature_level=0xb000 hresult=0x80070057 device_returned=false",
++        );
++        assert_eq!(
++            device_probe_line(warp, 0xb000, 0, true),
++            "rune: DX12 adapter probe stage=D3D12CreateDevice vendor=0x1414 device=0x008c software=true min_feature_level=0xb000 hresult=0x00000000 device_returned=true",
++        );
++        assert!(device_probe_line(hardware, 0xb000, 0, false).ends_with("hresult=0x00000000 device_returned=false"));
++    }
++}
+diff --git a/crates/rune-gpu/src/dx12/device/adapter.rs b/crates/rune-gpu/src/dx12/device/adapter.rs
+--- a/crates/rune-gpu/src/dx12/device/adapter.rs
++++ b/crates/rune-gpu/src/dx12/device/adapter.rs
+@@ -22,7 +22,7 @@
+ 
+ use super::Dx12Device;
+ use super::loader::{
+-    D3d12Lib, DeviceKey, Dx12Counters, decode_adapter_name, query_allow_tearing,
++    D3d12Lib, DeviceKey, DeviceProbeIdentity, Dx12Counters, decode_adapter_name, query_allow_tearing,
+     query_driver_version, supports_d3d12_placed_suballocation,
+ };
+ 
+@@ -58,25 +58,45 @@
+ pub(crate) fn create_tier2_device(
+     lib: &D3d12Lib,
+     raw: &IDXGIAdapter1,
++    desc: &DXGI_ADAPTER_DESC1,
+     name: &str,
+ ) -> Result<PrecreatedDevice, Dx12Error> {
+-    let device = lib.create_device(raw, D3D_FEATURE_LEVEL_11_0)?;
++    let identity = DeviceProbeIdentity {
++        vendor: desc.VendorId,
++        device: desc.DeviceId,
++        software: is_software_desc(desc),
++    };
++    let device = lib.create_device_with_probe(raw, D3D_FEATURE_LEVEL_11_0, identity)?;
+ 
+     let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+     // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS` in type and size.
+-    let queried = unsafe {
++    let query_result = unsafe {
+         device.CheckFeatureSupport(
+             D3D12_FEATURE_D3D12_OPTIONS,
+             ptr::from_mut(&mut opts).cast(),
+             size_of_val(&opts) as u32,
+         )
+-    }
+-    .is_ok();
++    };
++    // CheckFeatureSupport's wrapper normalizes success to (), so report raw
++    // numeric HRESULT only on failure rather than fabricating a success code.
++    let queried = query_result.is_ok();
+     let tier = if queried {
+         opts.ResourceBindingTier
+     } else {
+         D3D12_RESOURCE_BINDING_TIER(0)
+     };
++    {
++        use std::io::Write as _;
++        let mut stderr = std::io::stderr().lock();
++        match query_result {
++            Ok(()) => {
++                let _ = writeln!(stderr, "rune: DX12 adapter probe stage=CheckFeatureSupport(D3D12_OPTIONS) vendor=0x{:04x} device=0x{:04x} software={} query=ok binding_tier={} accepted={}", identity.vendor, identity.device, identity.software, tier.0, supports_d3d12_resource_binding_tier(tier));
++            }
++            Err(hr) => {
++                let _ = writeln!(stderr, "rune: DX12 adapter probe stage=CheckFeatureSupport(D3D12_OPTIONS) vendor=0x{:04x} device=0x{:04x} software={} hresult=0x{:08x} binding_tier=unknown accepted=false", identity.vendor, identity.device, identity.software, hr.0 as u32);
++            }
++        }
++    }
+     if !supports_d3d12_resource_binding_tier(tier) {
+         drop(device);
+         return Err(Dx12Error::UnsupportedResourceBindingTier {
+@@ -232,7 +252,7 @@
+         let desc =
+             unsafe { raw.GetDesc1() }.map_err(|e| Dx12Error::from_win("GetDesc1(WARP)", &e))?;
+         let name = decode_adapter_name(&desc);
+-        let precreated = create_tier2_device(&self.lib, &raw, &name)?;
++        let precreated = create_tier2_device(&self.lib, &raw, &desc, &name)?;
+         Ok(self.wrap_adapter_inner(raw, desc, name, Some(precreated)))
+     }
+ 
+@@ -269,7 +289,7 @@
+         desc: DXGI_ADAPTER_DESC1,
+     ) -> Result<Dx12Adapter, Dx12Error> {
+         let name = decode_adapter_name(&desc);
+-        let precreated = create_tier2_device(&self.lib, &raw, &name)?;
++        let precreated = create_tier2_device(&self.lib, &raw, &desc, &name)?;
+         Ok(self.wrap_adapter_inner(raw, desc, name, Some(precreated)))
+     }
+ 
+@@ -347,7 +367,7 @@
+         if self.precreated.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+             return Ok(());
+         }
+-        let dev = create_tier2_device(&self.lib, &self.raw, &self.info.name)?;
++        let dev = create_tier2_device(&self.lib, &self.raw, &self.desc, &self.info.name)?;
+         let mut slot = self.precreated.lock().unwrap_or_else(|e| e.into_inner());
+         if slot.is_none() {
+             *slot = Some(dev);
+@@ -404,7 +424,7 @@
+     ) -> Result<(Dx12Device, Dx12Queue), Dx12Error> {
+         let (raw, opts) = match take_precreated(&self.precreated) {
+             Some(precreated) => precreated,
+-            None => create_tier2_device(&self.lib, &self.raw, &self.info.name)?,
++            None => create_tier2_device(&self.lib, &self.raw, &self.desc, &self.info.name)?,
+         };
+         set_debug_name(&raw, desc.label);
+ 

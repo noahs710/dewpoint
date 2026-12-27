@@ -1,0 +1,3358 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod action_receipts;
+mod action_feedback;
+mod ai_controls;
+mod appearance_controls;
+mod background;
+mod bound_pages;
+mod control_intents;
+mod core_bridge;
+mod curve_run_confirmation;
+mod curve_run_overlay;
+mod curve_run_state;
+mod curve_text_input_candidate;
+mod curve_transfer;
+mod curve_view_model;
+mod dashboard_view_model;
+mod device_picker_model;
+mod display_observer;
+mod engine_session;
+mod frontend_wake;
+mod glass_surface_candidate;
+mod updater;
+mod history_actions;
+mod history_backend_adapter;
+mod history_export;
+mod history_scoped_actions;
+mod hud_native;
+#[path = "hud_control_candidate.rs"]
+mod hud_view;
+mod lantern_view_model;
+mod live_control_state_candidate;
+mod live_device_control_candidate;
+mod live_device_picker_view;
+mod live_service_host_candidate;
+mod main_window_spec;
+mod native_opacity_candidate;
+mod navigation_model;
+mod opacity_model;
+mod overlays;
+mod physical_control_render;
+#[path = "live_binding_candidates/profile_text_input.rs"]
+mod profile_text_input_candidate;
+mod profile_view_model;
+mod read_views;
+mod result_overlay_model;
+mod rune_gpu_policy;
+mod scored_result_fixture;
+mod service_controls;
+mod service_lifecycle;
+mod settings_view_model;
+mod simulator_picker;
+mod simulator_picker_view;
+mod simulator_state;
+mod tray_lifecycle_candidate;
+mod ui_backend;
+
+mod palette;
+use palette::{Palette, THEMES};
+use rune::tok::Family;
+use rune::{AppSpec, Color, Cx, El, ScrollSpec, Shape, TextStyle, col, el, row, text};
+
+const BUILD_VERSION: &str = match option_env!("DEWPOINT_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+const NAV: [(&str, &str, &str, &str); 8] = [
+    (
+        "dashboard",
+        "Control Deck",
+        "Device readings and daily progress",
+        "\u{E628}",
+    ),
+    (
+        "curves",
+        "Heat Curve Studio",
+        "Design, share and run temperature curves",
+        "\u{E156}",
+    ),
+    (
+        "profiles",
+        "Flash Profiles",
+        "Tune the four on-device heating profiles",
+        "\u{E432}",
+    ),
+    (
+        "lights",
+        "Mood Lights",
+        "Ambient light effects and device appearance",
+        "\u{E2DC}",
+    ),
+    (
+        "history",
+        "Session History",
+        "Scores and temperature traces",
+        "\u{E1A0}",
+    ),
+    (
+        "achievements",
+        "Achievements",
+        "XP, levels and unlocked milestones",
+        "\u{E67E}",
+    ),
+    (
+        "settings",
+        "Settings",
+        "Device, API server, recording and data",
+        "\u{E272}",
+    ),
+    (
+        "appearance",
+        "Appearance",
+        "Themes, window glass and HUD opacity",
+        "\u{E6C8}",
+    ),
+];
+#[derive(Debug)]
+struct State {
+    page: usize,
+    theme: usize,
+    glass: glass_surface_candidate::Glass,
+    glass_file: Option<std::path::PathBuf>,
+    glass_save_failed: bool,
+    updater: Option<updater::Updater>,
+    ai: Option<ai_controls::AiService>,
+    ai_install_progress: Option<dewpoint_ai::InstallProgress>,
+    ai_status: Option<dewpoint_ai::Status>,
+    update_handoff: bool,
+    bridge: ui_backend::UiBackend,
+    live_launch: bool,
+    native_alpha_preview: bool,
+    setpoint_draft: Option<control_intents::SetpointDraft>,
+    physical_pending: std::collections::BTreeSet<core_bridge::ActionId>,
+    tray_lifecycle: tray_lifecycle_candidate::TrayLifecycle,
+    navigation: navigation_model::Navigation,
+    profile_model: profile_view_model::ProfileViewModel,
+    profile_text: profile_text_input_candidate::ProfileTextEditor,
+    lantern_model: lantern_view_model::LanternViewModel,
+    lantern_editor: bound_pages::lantern::StudioEditor,
+    curve_model: curve_view_model::CurveViewModel,
+    curve_text: curve_text_input_candidate::CurveTextEditor,
+    curve_transfer: curve_transfer::CurveTransfer,
+    curve_run_confirmation: curve_run_confirmation::CurveRunConfirmation,
+    curve_review_last_seconds: Option<u64>,
+    curve_scope_pending: Option<core_bridge::ActionId>,
+    service_ui: service_controls::ServiceUi,
+    history_filter: read_views::SessionFilter,
+    achievement_filter: read_views::AchievementFilter,
+    selected_session: Option<String>,
+    selected_session_detail: Option<dewpoint_core::session::SessionRecord>,
+    history_actions: history_scoped_actions::ScopedHistoryActions,
+    history_pending: Option<(
+        core_bridge::ActionId,
+        history_scoped_actions::ConfirmationView,
+    )>,
+    last_snapshot: std::sync::Arc<dewpoint_core::snapshot::Snapshot>,
+    display_observer: display_observer::DisplayObserver,
+    opacity_model: opacity_model::OpacityModel,
+    hud_lifecycle: hud_native::HudLifecycle,
+    /// HUD subtitle: voices heard in the last few seconds, or a short local-AI reply.
+    hud_subtitle: hud_native::HudSubtitleState,
+    /// Voice-requested timed dab in progress (active profile temperature, overridden length).
+    timed_dab: Option<service_controls::TimedDab>,
+    last_action: Option<core_bridge::ActionResult>,
+    action_tracker: action_receipts::ActionTracker,
+    last_tracked: Option<action_receipts::Finished>,
+    last_tracked_id: Option<core_bridge::ActionId>,
+    action_feedback: action_feedback::Feedback,
+    action_note: Option<String>,
+    result_overlay: result_overlay_model::ResultOverlay,
+    result_dismiss_pending: Option<(core_bridge::ActionId, String)>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self::from_preview_snapshot(dewpoint_core::snapshot::Snapshot::default())
+    }
+}
+impl State {
+    fn from_preview_snapshot(snapshot: dewpoint_core::snapshot::Snapshot) -> Self {
+        // No store/client/runtime creation: supplied snapshot is an explicit inert fixture.
+        let bridge = ui_backend::UiBackend::preview_with_snapshot(snapshot);
+        Self::from_backend(bridge)
+    }
+    fn from_owned_session(
+        session: engine_session::EngineSession,
+    ) -> (Self, ui_backend::SessionOwner) {
+        let (backend, owner) = ui_backend::UiBackend::owned(session);
+        (Self::from_backend(backend), owner)
+    }
+    fn from_backend(bridge: ui_backend::UiBackend) -> Self {
+        let snapshot = bridge.snapshot();
+        let mut profile_model = profile_view_model::ProfileViewModel::default();
+        profile_model.sync(&snapshot);
+        let mut profile_text = profile_text_input_candidate::ProfileTextEditor::default();
+        profile_text.sync(&profile_model, &snapshot);
+        let mut curve_model = curve_view_model::CurveViewModel::default();
+        curve_model.sync(&snapshot);
+        let lantern_model = lantern_view_model::LanternViewModel::new(&snapshot);
+        Self {
+            page: 7,
+            glass: glass_surface_candidate::Glass::DEFAULT,
+            glass_file: None,
+            glass_save_failed: false,
+            updater: None,
+            ai: None,
+            ai_install_progress: None,
+            ai_status: None,
+            update_handoff: false,
+            theme: THEMES
+                .iter()
+                .position(|p| p.id == snapshot.settings.theme)
+                .unwrap_or(0),
+            bridge,
+            live_launch: false,
+            native_alpha_preview: false,
+            setpoint_draft: None,
+            physical_pending: Default::default(),
+            tray_lifecycle: tray_lifecycle_candidate::TrayLifecycle::default(),
+            navigation: navigation_model::Navigation {
+                page: 7,
+                ..Default::default()
+            },
+            profile_model,
+            profile_text,
+            lantern_model,
+            lantern_editor: Default::default(),
+            curve_model,
+            curve_text: Default::default(),
+            curve_transfer: Default::default(),
+            curve_run_confirmation: Default::default(),
+            curve_review_last_seconds: None,
+            curve_scope_pending: None,
+            service_ui: Default::default(),
+            history_filter: Default::default(),
+            achievement_filter: Default::default(),
+            selected_session: None,
+            selected_session_detail: None,
+            history_actions: Default::default(),
+            history_pending: None,
+            last_snapshot: snapshot.clone(),
+            display_observer: Default::default(),
+            opacity_model: opacity_model::OpacityModel::new(&snapshot.settings),
+            hud_lifecycle: Default::default(),
+            hud_subtitle: Default::default(),
+            timed_dab: None,
+            last_action: None,
+            action_tracker: Default::default(),
+            last_tracked: None,
+            last_tracked_id: None,
+            action_feedback: Default::default(),
+            action_note: None,
+            result_overlay: Default::default(),
+            result_dismiss_pending: None,
+        }
+    }
+}
+impl State {
+    fn submit_preview_or_attached(
+        &mut self,
+        op: dewpoint_core::engine::Op,
+    ) -> Result<core_bridge::ActionId, ui_backend::UiDispatchError> {
+        let id = self.bridge.dispatch(op)?;
+        self.action_note = None;
+        self.last_tracked = None;
+        self.refresh();
+        Ok(id)
+    }
+    fn can_curve_persist(&self) -> bool {
+        // Save/Delete are local Store operations, not physical-device commands.
+        !self.bridge.is_closed()
+            && match self.bridge.owned_mode() {
+                Some(engine_session::SessionMode::SimulatorOnly) => true,
+                Some(engine_session::SessionMode::CallerOwnedStore) => self.live_launch,
+                None => false,
+            }
+    }
+    fn request_curve_persistence(&mut self, save: bool) {
+        if !self.can_curve_persist() || self.bridge.pending_count() != 0 {
+            return;
+        }
+        if save && !self.curve_text.permit_save(&self.curve_model) {
+            self.action_note = Some("Curve text or draft has not passed validation.".into());
+            return;
+        }
+        let snap = self.bridge.snapshot();
+        let request = if save {
+            self.curve_model.request_save(&snap)
+        } else {
+            self.curve_model.request_delete(&snap)
+        };
+        let (token, op) = match request {
+            Ok(req) => req,
+            Err(e) => {
+                self.action_note = Some(format!("Curve operation unavailable: {e:?}"));
+                return;
+            }
+        };
+        let id = match self.bridge.dispatch(op.clone()) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = self.curve_model.finish(token, Err(e.to_string()), &snap);
+                self.action_note = Some(e.to_string());
+                return;
+            }
+        };
+        if let Err(e) = self.action_tracker.curve(id, token, &op) {
+            // The admitted operation may still complete, but never claim success without tracking.
+            let _ = self.curve_model.finish(
+                token,
+                Err(format!("Untracked curve action: {e:?}")),
+                &snap,
+            );
+            self.action_note =
+                Some("Curve operation admitted but receipt tracking failed; verify state.".into());
+            return;
+        }
+        self.action_note = None;
+        self.last_tracked = None;
+        self.last_action = None;
+        self.refresh();
+    }
+    fn result_choose(&mut self, id: &str, choice: result_overlay_model::ResultChoice) {
+        let current = self.bridge.snapshot();
+        let previous = self.result_overlay.clone();
+        let attached = self.bridge.mode() == core_bridge::BridgeMode::Attached;
+        let Some(intent) = self.result_overlay.choose(&current, id, choice, attached) else {
+            return;
+        };
+        if let Some(op) = intent.operation {
+            match self.bridge.dispatch(op) {
+                Ok(action) => {
+                    self.result_dismiss_pending = Some((action, id.to_owned()));
+                    self.last_action = None;
+                    self.last_tracked = None;
+                    self.action_note = None;
+                    self.refresh();
+                }
+                Err(e) => {
+                    self.result_overlay = previous;
+                    self.action_note = Some(format!("Result dismissal not admitted: {e}"));
+                    return;
+                }
+            }
+        }
+        if let Some(page) = intent.page {
+            self.page(page);
+        }
+    }
+    fn request_live_device(&mut self, choice: device_picker_model::DeviceChoice) {
+        use device_picker_model::DeviceChoice;
+        if !self.live_launch
+            || !matches!(&choice, DeviceChoice::Scan | DeviceChoice::Connect { .. })
+        {
+            self.action_note =
+                Some("Live existing-device controls require serialized identity admission.".into());
+            return;
+        }
+        let snapshot = self.bridge.snapshot();
+        match device_picker_model::intent(
+            self.bridge.owned_mode(),
+            &snapshot,
+            self.bridge.pending_count(),
+            choice,
+        ) {
+            Ok(op) => {
+                if let Err(e) = self.submit_preview_or_attached(op) {
+                    self.action_note = Some(format!("Device action not admitted: {e}"));
+                }
+            }
+            Err(e) => {
+                self.action_note = Some(format!("Device action unavailable: {e:?}"));
+            }
+        }
+    }
+    fn request_live_device_scoped(
+        &mut self,
+        expected: &dewpoint_core::engine::PhysicalDeviceScope,
+        choice: device_picker_model::DeviceChoice,
+    ) {
+        if !self.live_launch || self.bridge.is_closed() {
+            return;
+        }
+        let snapshot = self.bridge.snapshot();
+        match device_picker_model::recheck_current_device(
+            expected,
+            self.bridge.owned_mode(),
+            &snapshot,
+            self.bridge.pending_count(),
+            choice,
+        ) {
+            Ok(op) => match self.bridge.dispatch_scoped(expected.clone(), op) {
+                Ok(_) => {
+                    self.action_note = None;
+                    self.last_action = None;
+                    self.last_tracked = None;
+                    self.refresh();
+                }
+                Err(e) => self.action_note = Some(format!("Device action not admitted: {e}")),
+            },
+            Err(e) => self.action_note = Some(format!("Current device scope changed: {e:?}")),
+        }
+    }
+    pub(crate) fn render_physical_control(
+        &self,
+        snapshot: &dewpoint_core::snapshot::Snapshot,
+    ) -> Option<physical_control_render::RenderControl> {
+        physical_control_render::RenderControl::capture(
+            self.bridge.owned_mode(),
+            self.live_launch,
+            self.bridge.is_closed(),
+            snapshot,
+        )
+    }
+    pub(crate) fn request_physical_control(
+        &mut self,
+        expected: physical_control_render::RenderControl,
+        intent: control_intents::ControlAction,
+    ) {
+        let snapshot = self.bridge.snapshot();
+        let result = expected.plan(
+            self.bridge.owned_mode(),
+            self.live_launch,
+            self.bridge.is_closed(),
+            &snapshot,
+            physical_control_render::now_ms(),
+            self.bridge.pending_count() != 0,
+            intent,
+        );
+        match result {
+            Ok((scope, op)) => match self.bridge.dispatch_control_scoped(scope, op) {
+                Ok(id) => {
+                    self.physical_pending.insert(id);
+                    self.action_note =
+                        Some("Control requested; awaiting verified core response.".into());
+                    self.last_action = None;
+                    self.setpoint_draft = None;
+                    self.refresh();
+                }
+                Err(e) => self.action_note = Some(e.to_string()),
+            },
+            Err(e) => self.action_note = Some(format!("Control not applied: {e:?}")),
+        }
+    }
+    pub(crate) fn edit_physical_target(
+        &mut self,
+        expected: physical_control_render::RenderControl,
+        edit: physical_control_render::TargetEdit,
+    ) {
+        let snap = self.bridge.snapshot();
+        match expected.edit_target(
+            self.bridge.owned_mode(),
+            self.live_launch,
+            self.bridge.is_closed(),
+            &snap,
+            physical_control_render::now_ms(),
+            self.bridge.pending_count() != 0,
+            self.setpoint_draft.as_ref(),
+            edit,
+        ) {
+            Ok(d) => {
+                self.setpoint_draft = Some(d);
+                self.action_note = None;
+            }
+            Err(e) => {
+                self.setpoint_draft = None;
+                self.action_note = Some(format!("Draft not changed: {e:?}"));
+            }
+        }
+    }
+    fn select_theme(&mut self, theme: usize) {
+        let Some(p) = THEMES.get(theme) else {
+            return;
+        };
+        if self.bridge.mode() == core_bridge::BridgeMode::Preview {
+            self.theme = theme;
+            return;
+        }
+        let snap = self.bridge.snapshot();
+        let ids = THEMES.map(|t| t.id);
+        if let Some(op) =
+            settings_view_model::SettingsView::from_snapshot(&snap).set_theme(p.id, &ids)
+        {
+            if let Err(e) = self.submit_preview_or_attached(op) {
+                self.action_note = Some(e.to_string());
+            }
+        }
+    }
+    fn request_opacity(&mut self, window: bool, value: f32) {
+        if self.bridge.owned_mode().is_none() {
+            return;
+        }
+        let snapshot = self.bridge.snapshot();
+        if let Some(op) =
+            settings_view_model::SettingsView::from_snapshot(&snapshot).set_opacity(window, value)
+        {
+            if let Err(e) = self.submit_preview_or_attached(op) {
+                self.action_note = Some(format!("Opacity setting not admitted: {e}"));
+            }
+        }
+    }
+    fn toggle_hud(&mut self, tx: &mut rune::Tx) {
+        if self.action_note.as_ref().is_some_and(|note| note.starts_with("HUD could not open:")) {
+            self.action_note = None;
+        }
+        self.hud_lifecycle.toggle::<State>(tx, hud_window_view);
+        self.navigation.hud_open = self.hud_lifecycle.wants_open();
+    }
+    pub(crate) fn start_updater(&mut self, waker: rune::Waker) {
+        if self.live_launch && cfg!(windows) {
+            self.updater = updater::start(waker);
+        }
+    }
+    pub(crate) fn start_ai(&mut self, waker: rune::Waker) {
+        if self.live_launch && cfg!(windows) {
+            self.ai = ai_controls::start(waker);
+        }
+    }
+    pub(crate) fn request_ai_install(&mut self) {
+        if let Some(ai) = &mut self.ai { ai.request_install(); }
+    }
+    pub(crate) fn request_ai_cancel(&mut self) {
+        if let Some(ai) = &mut self.ai { ai.cancel_install(); }
+    }
+    pub(crate) fn request_ai_uninstall(&mut self) {
+        if let Some(ai) = &mut self.ai { ai.request_uninstall(); }
+    }
+    pub(crate) fn toggle_ai_enabled(&mut self) {
+        if let Some(ai) = &mut self.ai { ai.toggle_enabled(); }
+    }
+    pub(crate) fn ai_service(&mut self) -> Option<&mut ai_controls::AiService> {
+        self.ai.as_mut()
+    }
+    pub(crate) fn request_update_check(&mut self) {
+        if let Some(updater) = &mut self.updater {
+            updater.service.check();
+        }
+    }
+    pub(crate) fn request_update_install(&mut self) {
+        if let Some(updater) = &mut self.updater {
+            updater.service.install();
+        }
+    }
+    fn refresh(&mut self) -> bool {
+        let update_changed = self.updater.as_mut().is_some_and(|updater| {
+            let changed = updater.service.poll();
+            self.update_handoff |= updater.service.take_handoff_quit();
+            changed
+        });
+        let ai_changed = if let Some(ai) = &mut self.ai {
+            let changed = ai.poll();
+            self.ai_install_progress = ai.install_progress();
+            self.ai_status = Some(ai.status());
+            changed
+        } else {
+            false
+        };
+        let service_changed = self.poll_service_receipt();
+        let evidence = self.bridge.poll_evidence();
+        let next = self.bridge.snapshot();
+        let old_hud = self.hud_lifecycle.phase();
+        self.hud_lifecycle.reconcile();
+        let report_hud_failure = self.hud_lifecycle.phase() == hud_native::HudPhase::Failed
+            && self.action_note.is_none();
+        if report_hud_failure {
+            self.action_note = Some(format!(
+                "HUD could not open: {}",
+                self.hud_lifecycle.failure().unwrap_or("Native window creation failed")
+            ));
+        }
+        self.navigation.hud_open = self.hud_lifecycle.wants_open();
+        let mut changed = update_changed | ai_changed | service_changed
+            | self.display_observer.update(
+                &next,
+                &self.bridge.temperature_display(),
+                std::time::Instant::now(),
+            )
+            || old_hud != self.hud_lifecycle.phase()
+            || report_hud_failure;
+        for item in evidence {
+            let result = self.action_tracker.finish(
+                &item.result,
+                item.snapshot_after_ack.as_deref(),
+                &next,
+                &mut self.profile_model,
+                &mut self.curve_model,
+            );
+            if result != action_receipts::Finished::Ignored {
+                if matches!(result, action_receipts::Finished::Curve(_)) {
+                    self.curve_text.sync(&self.curve_model);
+                }
+                if matches!(result, action_receipts::Finished::Profile(_)) {
+                    self.profile_text.sync(&self.profile_model, &next);
+                }
+                self.last_tracked = Some(result);
+                self.last_tracked_id = Some(item.result.id);
+            }
+            if self
+                .result_dismiss_pending
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item.result.id)
+            {
+                let (_, record) = self.result_dismiss_pending.take().unwrap();
+                if item.result.outcome.is_err()
+                    && next.last_result.as_ref().is_some_and(|r| r.id == record)
+                {
+                    self.result_overlay = Default::default();
+                }
+            }
+            if let Some(id) = self.curve_transfer.finish(&item, &next) {
+                self.curve_model.sync(&next);
+                let _ = self.curve_model.select(&next, &id);
+                if self.navigation.overlay == navigation_model::Overlay::CurveImport {
+                    self.navigation.open(navigation_model::Overlay::None);
+                }
+            }
+            if self
+                .history_pending
+                .as_ref()
+                .is_some_and(|(id, _)| *id == item.result.id)
+            {
+                let (_, confirmation) = self.history_pending.take().unwrap();
+                self.action_note = Some(match &item.result.outcome {
+                    Ok(core_bridge::ActionOutcome::EngineAccepted) => {
+                        let verified = item.snapshot_after_ack.as_deref().is_some_and(|post| {
+                            match &confirmation {
+                                history_scoped_actions::ConfirmationView::Record { id, .. } => {
+                                    !post.sessions.iter().any(|r| &r.id == id)
+                                }
+                                history_scoped_actions::ConfirmationView::Clear { .. } => {
+                                    post.sessions.is_empty() && post.stats.total_sessions == 0
+                                }
+                            }
+                        });
+                        if verified {
+                            "Scoped history change confirmed.".into()
+                        } else {
+                            "History change accepted; current readback differs or is incomplete."
+                                .into()
+                        }
+                    }
+                    Err(e) => format!("History not changed: {e}"),
+                    _ => "No history change was confirmed.".into(),
+                });
+                if self
+                    .selected_session
+                    .as_ref()
+                    .is_some_and(|id| !next.sessions.iter().any(|r| &r.id == id))
+                {
+                    self.selected_session = None;
+                    self.selected_session_detail = None;
+                }
+            }
+            if self.physical_pending.remove(&item.result.id) {
+                self.action_note=Some(match &item.result.outcome {
+                    Ok(core_bridge::ActionOutcome::EngineAccepted)=>"Physical control accepted by core; observed telemetry remains authoritative.".into(),
+                    Err(e)=>format!("Physical control not confirmed: {e}"),
+                    _=>"No physical control was confirmed.".into(),
+                });
+                // Voice timed dab: the accepted start is followed by the length override.
+                self.note_physical_result(item.result.id, &item.result.outcome);
+            }
+            if let Some(note) = self
+                .lantern_editor
+                .finish(&item, &next, &mut self.lantern_model)
+            {
+                self.action_note = Some(note);
+            }
+            self.curve_scope_receipt(&item);
+            self.finish_service_preference(&item, &next);
+            self.last_action = Some(item.result);
+            changed = true;
+        }
+        if !std::sync::Arc::ptr_eq(&self.last_snapshot, &next) {
+            self.profile_model.sync(&next);
+            self.profile_text.sync(&self.profile_model, &next);
+            if self.bridge.mode() == core_bridge::BridgeMode::Attached {
+                self.theme = THEMES
+                    .iter()
+                    .position(|p| p.id == next.settings.theme)
+                    .unwrap_or(0);
+            }
+            self.lantern_model.sync(&next);
+            self.curve_model.sync(&next);
+            self.result_overlay.synchronize(&next);
+            self.opacity_model.sync(&next.settings);
+            self.last_snapshot = next;
+            changed = true;
+        }
+        changed
+    }
+
+    fn poll_action_feedback(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let tracked = self.last_action.as_ref()
+            .filter(|r| self.last_tracked_id == Some(r.id))
+            .and(self.last_tracked.as_ref());
+        let next = action_feedback::candidate(
+            self.bridge.pending_count(), self.service_ui.control_pending(),
+            self.last_action.as_ref(), tracked, self.action_note.as_deref(),
+        );
+        let (changed, wake) = self.action_feedback.observe(next, now);
+        if let Some(delay) = wake { tx.wake_after(delay); }
+        changed
+    }
+    fn page(&mut self, i: usize) {
+        self.curve_run_confirmation.dismiss();
+        self.curve_review_last_seconds = None;
+        self.history_actions.cancel();
+        self.page = i;
+        self.navigation.page = i;
+        self.navigation.open(navigation_model::Overlay::None);
+    }
+    fn overlay(&mut self, overlay: navigation_model::Overlay) {
+        if overlay != navigation_model::Overlay::CurveRunConfirm {
+            self.curve_run_confirmation.dismiss();
+            self.curve_review_last_seconds = None;
+        }
+        if overlay != navigation_model::Overlay::HistoryConfirm {
+            self.history_actions.cancel();
+        }
+        self.navigation.open(overlay);
+    }
+}
+fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    use navigation_model::{Key, Modifiers, Outcome, Overlay};
+    use rune::Key as R;
+    s.navigation.page = s.page;
+    if s.navigation.overlay == Overlay::None
+        && !tx.text_focused()
+        && event.mods.cmd
+        && event.mods.alt
+        && !event.mods.shift
+        && matches!(event.key, R::Command('h' | 'H'))
+    {
+        if !tx.key_repeat() {
+            s.toggle_hud(tx);
+        }
+        return true;
+    }
+    // Palette text is purely local, without backend commands or synthetic input.
+    if s.navigation.overlay == Overlay::Palette && !event.mods.cmd && !event.mods.alt {
+        match &event.key {
+            R::Text(t) if !t.is_empty() => {
+                let mut q = s.navigation.query.clone();
+                q.push_str(t);
+                s.navigation.set_query(q);
+                return true;
+            }
+            R::Backspace => {
+                let mut q = s.navigation.query.clone();
+                q.pop();
+                s.navigation.set_query(q);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    let k = match &event.key {
+        R::Command('k' | 'K') => Key::K,
+        R::Command('h' | 'H') => Key::H,
+        R::Command(c) if ('1'..='8').contains(c) => Key::Digit(c.to_digit(10).unwrap() as u8),
+        R::Text(t) if t == "?" => Key::Question,
+        R::Escape => Key::Escape,
+        R::Up => Key::Up,
+        R::Down => Key::Down,
+        R::Enter => Key::Enter,
+        _ => Key::Other,
+    };
+    let list = navigation_model::filtered_commands(&s.navigation.query);
+    let outcome = s.navigation.key(
+        k,
+        Modifiers {
+            command: event.mods.cmd,
+            alt: event.mods.alt,
+            shift: event.mods.shift,
+        },
+        tx.text_focused(),
+        list.len(),
+    );
+    if let Outcome::ActivateSelection(i) = outcome {
+        if let Some(entry) = list.get(i) {
+            if entry.command == navigation_model::UiCommand::ToggleHud {
+                s.navigation.open(Overlay::None);
+                s.toggle_hud(tx);
+            } else {
+                s.navigation.apply_local_command(entry.command);
+            }
+        }
+    }
+    if s.navigation.overlay != Overlay::CurveRunConfirm {
+        s.curve_run_confirmation.dismiss();
+        s.curve_review_last_seconds = None;
+    }
+    if s.navigation.overlay != Overlay::HistoryConfirm {
+        s.history_actions.cancel();
+    }
+    s.page = s.navigation.page;
+    outcome != Outcome::Pass
+}
+
+// Explicit sRGB decode, not linearized hex values masquerading as linear channels.
+fn c(v: u32) -> Color {
+    let ch = |n| rune::color::srgb_decode(((v >> n) & 255u32) as f32 / 255.0);
+    Color {
+        r: ch(16),
+        g: ch(8),
+        b: ch(0),
+        a: 1.0,
+    }
+}
+fn ca(v: u32, opacity: f32) -> Color {
+    c(v).alpha(opacity)
+}
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |n| {
+        ((((a >> n) & 255u32) as f32 * (1.0 - t) + ((b >> n) & 255u32) as f32 * t).round() as u32)
+            << n
+    };
+    ch(16) | ch(8) | ch(0)
+}
+const TEXT: u32 = 0xf7f7fc;
+const MUTED: u32 = 0xc4ccde;
+const DIM: u32 = 0xaab4c8;
+fn label(txt: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
+    text(txt.into())
+        .font(TextStyle::new(size, weight))
+        .color(c(color))
+}
+fn mono(txt: impl Into<String>, size: f32, color: u32) -> El {
+    text(txt.into())
+        .font(TextStyle::new(size, 700.0).mono())
+        .color(c(color))
+}
+fn plain_panel(p: Palette) -> El {
+    col()
+        .radius(18.0)
+        .fill(ca(mix(p.tint, 0xffffff, 0.12), 23.0 / 255.0))
+        .border(1.0, ca(mix(p.tint, 0xffffff, 0.2), 48.0 / 255.0))
+}
+fn panel(p: Palette) -> El {
+    glass_surface_candidate::panel(p)
+}
+fn pill(txt: impl Into<String>, color: u32) -> El {
+    el().h(24.0)
+        .radius(12.0)
+        .px(9.0)
+        .center()
+        .fill(ca(color, 0.12))
+        .child(label(txt, 11.0, 600.0, color))
+}
+/// Paint-only interaction affordances for real enabled controls. Keep the caller's
+/// rest/selected fill, border width, radius, layout and handlers intact. A disabled
+/// control must look and behave disabled; don't add an interactive cursor or highlights.
+pub(crate) fn interactive_feedback(node: El, accent: u32, enabled: bool) -> El {
+    if !enabled {
+        return node;
+    }
+    let highlight = mix(accent, 0xffffff, 0.20);
+    node.cursor(rune::Cursor::Pointer)
+        .hover(ca(highlight, 0.16))
+        .press(ca(highlight, 0.34))
+        .hover_border(ca(highlight, 0.48))
+        .press_border(ca(highlight, 0.72))
+        .focus_fill(ca(highlight, 0.13))
+        .focus_ring(2.0, 1.0, ca(highlight, 0.93))
+}
+fn icon(glyph: &str, size: f32, color: u32, filled: bool) -> El {
+    text(glyph)
+        .font(TextStyle::new(size, 400.0).family(Family::Named(if filled {
+            "Phosphor-Fill"
+        } else {
+            "Phosphor"
+        })))
+        .color(c(color))
+}
+fn tile(glyph: &str, color: u32, size: f32) -> El {
+    el().size(size, size)
+        .radius(11.0)
+        .center()
+        .fill(ca(color, 0.15))
+        .child(
+            if glyph
+                .chars()
+                .next()
+                .is_some_and(|ch| (0xe000..=0xf8ff).contains(&(ch as u32)))
+            {
+                icon(glyph, size * 0.48, color, false)
+            } else {
+                label(glyph, size * 0.48, 600.0, color)
+            },
+        )
+}
+fn side(s: &State, p: Palette, height: f32) -> El {
+    let snap = s.bridge.snapshot();
+    use dewpoint_core::snapshot::ConnStatus;
+    let compact = height < 840.0;
+    let simulator = s.is_simulator_owner();
+    let live = s.live_launch && s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !s.bridge.is_closed();
+    let connected = snap.connection.status == ConnStatus::Connected;
+    let device_action = if snap.carta.as_ref().is_some_and(|v| v.connected) {
+        "Manage CARTA"
+    } else if connected && snap.device.is_some() {
+        "Manage Puffco"
+    } else {
+        "Connect device"
+    };
+    let family = snap.device_family();
+    let (device_title, device_detail): (String, String) = if let Some(carta) = &snap.carta {
+        ((if carta.name.is_empty() { "CARTA".to_string() } else { carta.name.clone() }),
+         String::from(if !live { "Read-only snapshot fixture" } else if !carta.connected { "CARTA disconnected" } else if carta.stale { "CARTA data paused" } else if carta.sample.is_none() { "Waiting for CARTA data" } else { "Read-only BLE telemetry" }))
+    } else if let Some(device) = &snap.device {
+        ((if device.name.is_empty() { device.family.label().to_string() } else { device.name.clone() }),
+         String::from(if simulator && device.is_demo && connected { "Connected simulator" } else if live && connected { "Connected via Bluetooth LE" } else if live && snap.connection.status == ConnStatus::Connecting { "Connecting via Bluetooth LE" } else if live { "Device disconnected" } else { "Read-only device snapshot" }))
+    } else {
+        ((match snap.connection.status { ConnStatus::Connecting => format!("Connecting {}", family.label()), ConnStatus::Error => "Connection failed".into(), _ => format!("No {} connected", family.label()) }),
+         String::from(if simulator { "In-memory simulator" } else if live { if family == dewpoint_core::fields::DeviceFamily::Carta { "Last connected: CARTA · read only" } else { "Bluetooth LE • Live mode" } } else { "Preview only - no hardware" }))
+    };
+    let xp_fraction = if snap.level.xp_needed == 0 {
+        0.0
+    } else {
+        (snap.level.xp_into_level as f32 / snap.level.xp_needed as f32).clamp(0.0, 1.0)
+    };
+    let mut nav = col().gap(if compact { 3.0 } else { 4.0 }).w_full();
+    for (i, (id, name, _, glyph)) in NAV.iter().enumerate() {
+        let active = s.page == i;
+        let entry = row()
+            .key(format!("nav-{id}"))
+            .role("button")
+            .label(*name)
+            .help(format!("{name}  ·  Ctrl {}", i + 1))
+            .checked(active)
+            .focusable(true)
+            .w_full()
+            .h(if compact { 36.0 } else { 44.0 })
+            .radius(if compact { 18. } else { 22. })
+            .px(13.)
+            .gap(10.)
+            .center_y();
+        let entry = if active {
+            glass_surface_candidate::lens(entry, p)
+        } else {
+            entry.fill(Color::TRANSPARENT)
+        };
+        nav = nav.child(
+            interactive_feedback(entry, p.primary, true)
+                .on_press(move |state: &mut State| state.page(i))
+                .child(icon(glyph, 20., if active { p.primary } else { DIM }, active))
+                .child(label(
+                    *name,
+                    13.5,
+                    if active { 650. } else { 500. },
+                    if active { TEXT } else { MUTED },
+                )),
+        );
+    }
+    panel(p)
+        .key("sidebar")
+        .radius(28.0)
+        .fill(ca(0x080d19, p.glass.tint() + 0.16))
+        .w(220.0)
+        .h_full()
+        .padding(12.0)
+        .gap(if compact { 8.0 } else { 12.0 })
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .h(38.0)
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(12.0)
+                        .center()
+                        .fill(c(mix(p.primary, p.secondary, 0.30)))
+                        .border(1.0, ca(0xffffff, 0.38))
+                        .child(
+                            el().absolute(3.0, 2.0)
+                                .size(30.0, 15.0)
+                                .radius(11.0)
+                                .fill(ca(0xffffff, 0.26)),
+                        )
+                        .child(icon("\u{E624}", 22.0, 0x0c1105, true)),
+                )
+                .child(
+                    col()
+                        .gap(1.0)
+                        .child(
+                            row()
+                                .gap(4.0)
+                                .center_y()
+                                .child(
+                                    text("DEWPOINT")
+                                        .font(
+                                            TextStyle::new(19.0, 700.0)
+                                                .family(Family::Named("Space Grotesk")),
+                                        )
+                                        .color(c(TEXT)),
+                                )
+                                .child(mono("v1", 9.5, p.primary)),
+                        )
+                        .child(label(match family {
+                            dewpoint_core::fields::DeviceFamily::Carta => "CARTA MONITOR",
+                            _ if snap.device.is_some() && connected => "PUFFCO CONTROL DECK",
+                            dewpoint_core::fields::DeviceFamily::Proxy => "PROXY DECK",
+                            dewpoint_core::fields::DeviceFamily::Peak => "PEAK PRO DECK",
+                        }, 9.0, 600.0, DIM)),
+                ),
+        )
+        .child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0))
+        .child(nav)
+        .child(label("DEVICE", 10.0, 500.0, DIM).pl(8.0))
+        .child(
+            interactive_feedback(row()
+                .center_y()
+                .gap(8.0)
+                .px(10.0)
+                .h(36.0)
+                .radius(10.0)
+                .fill(if s.navigation.overlay == navigation_model::Overlay::DevicePicker { ca(p.primary, 0.16) } else { Color::TRANSPARENT })
+                .child(icon("\u{E0DA}", 20.0, DIM, false))
+                .child(label(device_action, 13.0, 500.0, MUTED))
+                .key("open-device-picker")
+                .role("button")
+                .label(device_action)
+                .checked(s.navigation.overlay == navigation_model::Overlay::DevicePicker)
+                .focusable(true), p.primary, true)
+                .on_press(|s: &mut State| s.overlay(navigation_model::Overlay::DevicePicker)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            if compact { el().size(0.0, 0.0) } else {
+                plain_panel(p)
+                    .padding(10.0)
+                    .gap(8.0)
+                    .child(label("SHORTCUTS", 10.0, 600.0, DIM))
+                    .child(shortcut("Command palette", "Ctrl K", p))
+                    .child(shortcut("Shortcuts sheet", "?", p))
+                    .child(shortcut("Switch pages", "Ctrl 1–8", p))
+            },
+        )
+        .child(
+            plain_panel(p)
+                .padding(10.0)
+                .gap(7.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(el().size(8.0, 8.0).radius(4.0).fill(c(if connected { p.primary } else { DIM })))
+                        .child(label(device_title, 13.0, 600.0, TEXT).grow(1.0).truncate()),
+                )
+                .child(label(device_detail, 11.0, 400.0, DIM).wrap()),
+        )
+        .child(
+            col()
+                .gap(8.0)
+                .px(1.0)
+                .py(5.0)
+                .child(
+                    row()
+                        .justify_between()
+                        .child(label(
+                            format!("LV {} - {}", snap.level.level, snap.level.title),
+                            11.0,
+                            600.0,
+                            0xffd36e,
+                        ))
+                        .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM)),
+                )
+                .child(
+                    el().w_full()
+                        .h(6.0)
+                        .radius(3.0)
+                        .fill(ca(p.tint, 0.10))
+                        .border(1.0, ca(p.tint, 0.14))
+                        .child(
+                            el().w(196.0 * xp_fraction)
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(c(p.primary)),
+                        ),
+                )
+                .child(label(if simulator { "Dewpoint v0.3.0 - simulator" } else if live { "Dewpoint v0.3.0 - live" } else { "Dewpoint v0.3.0 - local preview" }, 10.5, 400.0, DIM)),
+        )
+}
+fn shortcut(title: &str, key: &str, p: Palette) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(label(title, 11.0, 400.0, MUTED))
+        .child(
+            el().radius(4.0)
+                .px(5.0)
+                .py(3.0)
+                .fill(ca(p.tint, 0.10))
+                .child(mono(key, 10.0, DIM)),
+        )
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceHeaderAction {
+    Setup,
+    Mute(bool),
+    Busy,
+}
+#[derive(Clone, Copy)]
+struct VoiceHeader {
+    action: VoiceHeaderAction,
+    glyph: &'static str,
+    title: &'static str,
+    help: &'static str,
+    color: u32,
+    active: bool,
+}
+fn voice_header(s: &State, compact: bool) -> VoiceHeader {
+    use dewpoint_voice::VoiceState;
+    use service_lifecycle::Phase;
+    const OFF: &str = "\u{E328}";
+    const ON: &str = "\u{E326}";
+    let setup = |help| VoiceHeader {
+        action: VoiceHeaderAction::Setup,
+        glyph: OFF,
+        title: if compact { "Voice" } else { "Voice setup" },
+        help,
+        color: DIM,
+        active: false,
+    };
+    let busy = || VoiceHeader {
+        action: VoiceHeaderAction::Busy,
+        glyph: OFF,
+        title: "Voice",
+        help: "Voice request in progress; wait for the current microphone state.",
+        color: 0xffd36e,
+        active: false,
+    };
+    if !s.can_live_services() {
+        return setup("Voice control: open Settings. Microphone is unavailable in this preview or simulator.");
+    }
+    if s.bridge.service_pending() {
+        return busy();
+    }
+    let Some(host) = s.service_ui.status.as_ref() else {
+        return setup("Voice control: open Settings to choose and explicitly enable the microphone.");
+    };
+    if host.closing || matches!(host.voice, Phase::Starting { .. } | Phase::Stopping { .. }) {
+        return busy();
+    }
+    if !matches!(host.voice, Phase::Running { .. }) {
+        return setup("Voice control: open Settings to configure or verify the microphone.");
+    }
+    match host.voice_status.as_ref().map(|status| status.state) {
+        Some(VoiceState::Listening) => VoiceHeader {
+            action: VoiceHeaderAction::Mute(true),
+            glyph: ON,
+            title: "Mute",
+            help: "Voice control is listening. Click to mute the microphone.",
+            color: 0x6ee7a0,
+            active: true,
+        },
+        Some(VoiceState::Muted) => VoiceHeader {
+            action: VoiceHeaderAction::Mute(false),
+            glyph: OFF,
+            title: "Unmute",
+            help: "Voice control is muted. Click to listen again.",
+            color: MUTED,
+            active: false,
+        },
+        Some(VoiceState::Starting) => busy(),
+        _ => setup("Voice control is unavailable or unconfirmed. Open Settings to review its status."),
+    }
+}
+// Legacy Phosphor icon, 30pt height and rounded active/hover treatment, with a short
+// explicit action label and a subtle inactive border so the two controls read as buttons.
+fn topbar_action(key: &'static str, glyph: &'static str, title: &'static str,
+                 help: &'static str, color: u32, active: bool, enabled: bool) -> El {
+    interactive_feedback(row().key(key)
+        .role("button")
+        .label(help)
+        .help(help)
+        .focusable(enabled)
+        .aria_disabled(!enabled)
+        .disabled(!enabled)
+        .no_window_drag()
+        .h(30.0)
+        .min_w(32.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(9.0)
+        .fill(ca(if active {color} else {0xffffff}, if active {0.16} else {0.06}))
+        .border(1.0, ca(if active {color} else {0xffffff}, if active {0.35} else {0.13}))
+        .child(icon(glyph, 14.0, color, false))
+        .child(label(title, 11.0, 600.0, color)), color, enabled)
+}
+fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
+    let snap = s.bridge.snapshot();
+    let api = if snap.api.running {
+        format!("API :{} online", snap.api.port)
+    } else {
+        format!("API :{} offline", snap.api.port)
+    };
+    let (_, title, subtitle, glyph) = NAV[s.page];
+    let family = snap.device_family();
+    let subtitle = if family == dewpoint_core::fields::DeviceFamily::Carta {
+        match s.page {
+            0 => "CARTA status and read-only telemetry".to_string(),
+            1 => "Local curve library · CARTA is read only".to_string(),
+            2 => "Profiles are managed on your CARTA".to_string(),
+            3 => "Lighting is managed on your CARTA".to_string(),
+            6 => "CARTA connection and app preferences".to_string(),
+            _ => subtitle.to_string(),
+        }
+    } else if s.page == 0 {
+        format!("{} readings and quick controls", family.label())
+    } else {
+        subtitle.to_string()
+    };
+    let compact = content_width(cx.window_size().0) < 1100.0;
+    use navigation_model::Overlay;
+    let action = |key: &str, title: &str, color: u32, overlay: Overlay| {
+        // Unlike the passive API/status pills, these are actual navigation actions.
+        let active = s.navigation.overlay == overlay;
+        let tint = if active { p.primary } else { color };
+        interactive_feedback(el().key(key.to_owned())
+            .role("button")
+            .label(title)
+            .checked(active)
+            .focusable(true)
+            .no_window_drag()
+            .h(24.0)
+            .radius(12.0)
+            .px(9.0)
+            .center()
+            .fill(ca(tint, if active { 0.24 } else { 0.12 }))
+            .child(label(title, 11.0, 600.0, tint)), p.primary, true)
+            .on_press(move |s: &mut State| s.overlay(overlay))
+    };
+    let mut controls = row()
+        .no_window_drag()
+        .gap(9.0)
+        .center_y()
+        .child(action(
+            "open-command-palette",
+            if compact {
+                "Search"
+            } else {
+                "Search    Ctrl K"
+            },
+            MUTED,
+            Overlay::Palette,
+        ))
+        .child(action("open-shortcuts", "?", MUTED, Overlay::Shortcuts));
+    let hud_open = s.hud_lifecycle.wants_open();
+    let hud = topbar_action(
+        "open-native-hud", "\u{E64C}", "HUD",
+        if hud_open { "Close floating HUD overlay" } else { "Open floating HUD overlay" },
+        if hud_open { p.secondary } else { MUTED }, hud_open, true,
+    ).checked(hud_open).on_press(|s: &mut State, tx: &mut rune::Tx| s.toggle_hud(tx));
+    let voice = voice_header(s, compact);
+    let voice_button = topbar_action(
+        "header-voice-control", voice.glyph, voice.title, voice.help,
+        voice.color, voice.active, voice.action != VoiceHeaderAction::Busy,
+    ).checked(voice.active).on_press(move |s: &mut State, tx: &mut rune::Tx| {
+        // Revalidate after the click against the current owned service and confirmed
+        // state. Never invert a stale visual status into an unintended unmute.
+        let current = voice_header(s, compact).action;
+        if current != voice.action { return; }
+        match current {
+            VoiceHeaderAction::Setup => {
+                s.page(6);
+                tx.scroll_center_in_instant("settings-page", "service-mic-enumerate");
+            }
+            VoiceHeaderAction::Mute(muted) => s.request_live_service(live_service_host_candidate::HostRequest::Mute(muted)),
+            VoiceHeaderAction::Busy => {}
+        }
+    });
+    controls = controls.child(hud).child(voice_button);
+    if !compact {
+        controls = controls.child(pill(api, 0xffd36e));
+    }
+    let device_pill: String = if compact {
+        "Device".into()
+    } else if snap.carta.as_ref().is_some_and(|c| c.connected) {
+        "CARTA read-only".into()
+    } else if snap.device.is_some() && snap.connection.status == dewpoint_core::snapshot::ConnStatus::Connected {
+        format!("{} connected", family.label())
+    } else if snap.connection.status == dewpoint_core::snapshot::ConnStatus::Connecting {
+        "Connecting".into()
+    } else {
+        format!("No {}", family.label())
+    };
+    controls = controls
+        .child(action(
+            "open-device-picker-top",
+            &device_pill,
+            DIM,
+            Overlay::DevicePicker,
+        ))
+        .child(pill(
+            if s.is_simulator_owner() {
+                if compact { "SIM" } else { "SIMULATOR MEMORY" }
+            } else if s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) {
+                "LIVE"
+            } else {
+                "PREVIEW"
+            },
+            p.primary,
+        ))
+        .child(main_window_spec::caption_controls::<State>(
+            cx.is_maximized(),
+            cx.is_full_screen(),
+        ));
+    main_window_spec::caption_band(
+        row()
+            .key("topbar")
+            .h(72.0)
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(12.0)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .center_y()
+                    .mt(-9.0)
+                    .gap(12.0)
+                    .child(tile(glyph, p.secondary, 44.0).border(1.0, ca(p.secondary, 0.30)))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(label(title, 24.0, 600.0, TEXT).truncate())
+                            .child(label(subtitle, 12.0, 400.0, MUTED).truncate()),
+                    ),
+            )
+            .child(controls),
+    )
+}
+fn arc_shape(t: Palette) -> Shape {
+    let arc = |part: f32| -> Vec<[f32; 2]> {
+        (0..=32)
+            .map(|i| {
+                let a = std::f32::consts::PI * (0.75 + 1.5 * part * i as f32 / 32.0);
+                [30.5 + 27.0 * a.cos(), 30.5 + 27.0 * a.sin()]
+            })
+            .collect()
+    };
+    Shape::new()
+        .stroke(arc(1.0), 4.0, ca(t.tint, 0.19))
+        .stroke(arc(0.73), 4.0, c(t.primary))
+        .view_box(61.0, 61.0)
+}
+fn preview(t: Palette, selected: bool, width: f32) -> El {
+    let mut bars = col().w(98.0).gap(7.0);
+    for (color, width) in [(t.primary, 86.0), (t.secondary, 70.0), (t.iris, 51.0)] {
+        bars = bars.child(
+            el().w_full()
+                .h(6.0)
+                .radius(3.0)
+                .fill(ca(t.tint, 0.14))
+                .child(el().size(width, 6.0).radius(3.0).fill(c(color))),
+        );
+    }
+    let mut body = row()
+        .w_full()
+        .h(92.0)
+        .padding(12.0)
+        .center_y()
+        .justify_between()
+        .radius(12.0)
+        .linear_gradient(
+            2.356,
+            [
+                (0.0, c(mix(t.base, t.blooms[0], 0.36))),
+                (0.5, c(mix(t.base, t.blooms[2], 0.25))),
+                (1.0, c(mix(t.bottom, t.blooms[1], 0.26))),
+            ],
+        )
+        .border(1.0, ca(t.tint, 0.24))
+        .child(
+            el().size(72.0, 72.0)
+                .ml(34.0)
+                .radius(36.0)
+                .fill(ca(t.tint, 0.09))
+                .child(el().absolute(0.0, 0.0).size(72.0, 72.0).shape(arc_shape(t)))
+                .center()
+                .child(mono("—°", 16.0, TEXT)),
+        )
+        .child(bars);
+    if selected {
+        body = body.child(
+            el().absolute((width - 20.0 - 20.0).max(3.0), 3.0)
+                .size(15.0, 15.0)
+                .radius(8.0)
+                .center()
+                .fill(c(t.primary))
+                .child(icon("\u{E182}", 11.0, 0x0c1105, false)),
+        );
+    }
+    body
+}
+fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
+    let t = THEMES[i];
+    let selected = i == current;
+    interactive_feedback(panel(p)
+        .radius(18.0)
+        .key(format!("theme-{}", t.id))
+        .role("button")
+        .label(t.name)
+        .checked(selected)
+        .focusable(true)
+        .w(width)
+        .min_w(0.0)
+        .h(158.0)
+        .padding(10.0)
+        .gap(4.0)
+        .fill(if selected {
+            ca(
+                mix(mix(p.tint, 0xffffff, 0.23), t.primary, 0.40),
+                36.0 / 255.0,
+            )
+        } else {
+            ca(mix(p.tint, 0xffffff, 0.12), 23.0 / 255.0)
+        })
+        .border(
+            if selected { 1.8 } else { 1.0 },
+            if selected {
+                ca(t.primary, 0.88)
+            } else {
+                ca(p.tint, 0.19)
+            },
+        ), t.primary, true)
+        .on_press(move |state: &mut State| state.select_theme(i))
+        .child(preview(t, selected, width))
+        .child(label(t.name, 13.5, 600.0, TEXT).pl(2.0))
+        .child(label(t.detail, 10.8, 400.0, MUTED).pl(2.0))
+}
+fn appearance(s: &State, p: Palette, width: f32) -> El {
+    let columns = catalogue_columns(width);
+    let card_w = ((width - 10.0 * (columns - 1) as f32) / columns as f32)
+        .floor()
+        .max(1.0);
+    let intro = panel(p)
+        .w_full()
+        .h(134.0)
+        .padding(18.0)
+        .justify_between()
+        .gap(10.0)
+        .child(
+            row()
+                .center_y()
+                .gap(11.0)
+                .child(tile("\u{E6C8}", p.primary, 44.0))
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(label("Your glass, your atmosphere", 20.0, 600.0, TEXT))
+                        .child(label(
+                            "Choose a crafted palette for the entire app and floating HUD.",
+                            12.0,
+                            400.0,
+                            MUTED,
+                        )),
+                ),
+        )
+        .child(
+            row()
+                .gap(9.0)
+                .center_y()
+                .child(pill("16 THEMES", p.primary))
+                .child(pill(format!("ACTIVE  •  {}", p.name), p.secondary))
+                .child(
+                    interactive_feedback(el().key("reset-theme")
+                        .role("button")
+                        .label("Reset to Aurora")
+                        .focusable(true)
+                        .px(10.0)
+                        .h(30.0)
+                        .radius(10.0)
+                        .center()
+                        .fill(ca(p.tint, 0.07)), p.primary, true)
+                        .on_press(|s: &mut State| s.select_theme(0))
+                        .child(label("Reset to Aurora", 12.0, 500.0, MUTED)),
+                ),
+        );
+    let mut grid = col().gap(12.0).w_full();
+    for start in (0..THEMES.len()).step_by(columns) {
+        let mut line = row().w_full().gap(10.0);
+        for i in start..(start + columns).min(THEMES.len()) {
+            line = line.child(theme_tile(i, s.theme, p, card_w));
+        }
+        grid = grid.child(line);
+    }
+    let half = (width - 12.) * 0.5;
+    col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).gap(12.)
+        .child(intro)
+        .child(row().w_full().gap(12.)
+            .child(appearance_controls::material(s, p).w(half))
+            .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half)))
+        .child(label("THEME CATALOGUE", 12., 600., MUTED))
+        .child(grid)
+}
+fn unported(s: &State, p: Palette) -> El {
+    panel(p)
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(10.0)
+        .child(label(NAV[s.page].1, 24.0, 600.0, TEXT))
+        .child(label(
+            "This view has not been ported. No live device or control access.",
+            13.0,
+            400.0,
+            MUTED,
+        ))
+}
+// Shared shell measurements, in Rune logical points. Keep the width computation and
+// shell geometry in lockstep so pages cannot expand the header/window via intrinsic width.
+fn content_width(window_width: f32) -> f32 {
+    (window_width - 12.0 - 26.0 - 38.0 - 220.0).max(1.0)
+}
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = Palette { glass: s.glass, ..THEMES[s.theme] };
+    let width = content_width(cx.window_size().0);
+    let snapshot = s.bridge.snapshot();
+    let base_root = col().w_full().h_full();
+    let base_root = if s.native_alpha_preview {
+        base_root.fill(rune::Color::TRANSPARENT)
+    } else {
+        base_root.gradient(c(p.base), c(p.bottom))
+    };
+    let mut root = base_root
+        .child(background::wallpaper(p))
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .padding(12.0)
+                .pr(26.0)
+                .gap(38.0)
+                .child(side(s, p, cx.window_size().1))
+                .child(
+                    col()
+                        .key("main-content")
+                        .w(width)
+                        .min_w(0.0)
+                        .h_full()
+                        .gap(8.0)
+                        .child(header(s, p, cx))
+                        .child(if s.page == 7 {
+                            appearance(s, p, width)
+                        } else if s.page == 0 {
+                            let deck = dashboard_view_model::DeckView::from_snapshot(
+                                &snapshot,
+                                &s.bridge.temperature_display(),
+                                std::time::Instant::now(),
+                            );
+                            let controls = bound_pages::dashboard::DashboardControls::capture(
+                                s.bridge.owned_mode(),
+                                s.live_launch,
+                                s.bridge.is_closed(),
+                                &snapshot,
+                                s.bridge.pending_count() != 0,
+                                s.setpoint_draft.as_ref(),
+                            );
+                            bound_pages::dashboard::view(p, &snapshot, &deck, controls.as_ref())
+                                .key("dashboard-page")
+                        } else if s.page == 1 {
+                            bound_pages::curves::view(
+                                p,
+                                &snapshot,
+                                &s.curve_model,
+                                &s.curve_text,
+                                s.can_curve_persist(),
+                                curve_run_confirmation::can_request(
+                                    s.bridge.owned_mode(),
+                                    s.live_launch,
+                                    s.bridge.is_closed(),
+                                    s.bridge.pending_count(),
+                                    &snapshot,
+                                ) && s.curve_review().is_none(),
+                                s.render_physical_control(&snapshot).as_ref(),
+                            )
+                            .key("curves-page")
+                        } else if s.page == 2 {
+                            bound_pages::profiles::view(
+                                p,
+                                &snapshot,
+                                &s.profile_model,
+                                s.can_simulator_device_control(),
+                                &s.profile_text,
+                                s.live_device_control_key(&snapshot).as_ref(),
+                                width,
+                            )
+                        } else if s.page == 3 {
+                            bound_pages::lantern::view(
+                                p,
+                                &snapshot,
+                                &s.lantern_model,
+                                s.can_simulator_device_control(),
+                                s.live_device_control_key(&snapshot).as_ref(),
+                                &s.lantern_editor,
+                            )
+                        } else if s.page == 4 {
+                            let history = read_views::history(
+                                &snapshot,
+                                s.history_filter,
+                                s.selected_session.as_deref(),
+                                s.selected_session_detail.as_ref(),
+                            );
+                            bound_pages::history::view(
+                                p,
+                                &history,
+                                s.can_curve_persist(),
+                                s.can_curve_persist(),
+                            )
+                        } else if s.page == 5 {
+                            let achievements = read_views::achievements(&snapshot, s.achievement_filter);
+                            bound_pages::achievements::view(p, &achievements)
+                        } else if s.page == 6 {
+                            let settings = settings_view_model::SettingsView::from_snapshot(&snapshot);
+                            bound_pages::settings::view(
+                                p,
+                                &snapshot,
+                                &settings,
+                                s.can_curve_persist(),
+                                s.can_curve_persist(),
+                                s,
+                                width,
+                            )
+                            .key("settings-page")
+                        } else {
+                            unported(s, p)
+                        }),
+                ),
+        );
+    use navigation_model::Overlay;
+    let result_visible =
+        s.navigation.overlay == Overlay::None && s.result_overlay.visible(&snapshot).is_some();
+    root = root.child(main_window_spec::resize_layer(
+        cx.window_size(),
+        cx.is_maximized(),
+        cx.is_full_screen(),
+        s.navigation.overlay != Overlay::None || result_visible,
+    ));
+    let content = match s.navigation.overlay {
+        Overlay::None => None,
+        Overlay::Shortcuts => Some(overlays::shortcuts(p)),
+        Overlay::CurveImport => Some(curve_transfer::import_view(p, s)),
+        Overlay::CurveShare => Some(curve_transfer::share_view(p, s)),
+        Overlay::CurveRunConfirm => s
+            .curve_review()
+            .as_ref()
+            .map(|review| curve_run_overlay::confirmation_view(p, review)),
+        Overlay::HistoryConfirm => Some(history_export::confirmation_view(p, s)),
+        Overlay::Palette => Some(overlays::command_palette(p, &s.navigation)),
+        Overlay::DevicePicker => {
+            let limit = (cx.window_size().1 - 88.).max(1.);
+            if let Some(simulator) = simulator_picker_view::view(
+                p,
+                &snapshot,
+                s.bridge.owned_mode(),
+                s.bridge.pending_count(),
+            ) {
+                Some(simulator.w(586.).max_h(limit))
+            } else if let Some(live) = live_device_picker_view::view(
+                p,
+                &snapshot,
+                if s.live_launch {
+                    s.bridge.owned_mode()
+                } else {
+                    None
+                },
+                s.bridge.pending_count(),
+            ) {
+                Some(live.max_h(limit))
+            } else {
+                Some(overlays::device_picker(p, &snapshot).max_h(limit))
+            }
+        }
+    };
+    if let Some(content) = content {
+        let close_label = if s.live_launch { "Done" } else { "Close dialog" };
+        root = root.child(
+            el().key("shell-modal")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .fill(ca(0, 0.60))
+                .child(
+                    col()
+                        .gap(8.0)
+                        .modal(true, |s: &mut State| s.overlay(Overlay::None))
+                        .child(content)
+                        .child(
+                            interactive_feedback(el().key("close-shell-modal")
+                                .label(close_label)
+                                .role("button")
+                                .focusable(true)
+                                .h(34.0)
+                                .center()
+                                .radius(12.0)
+                                .fill(ca(p.tint, 0.15)), p.secondary, true)
+                                .on_press(|s: &mut State| s.overlay(Overlay::None))
+                                .child(label(close_label, 12.0, 600.0, TEXT)),
+                        ),
+                ),
+        );
+    }
+    if result_visible {
+        if let Some(content) = overlays::session_result(p, &snapshot) {
+            root = root.child(
+                el().key("session-result-modal")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .fill(ca(0, 0.62))
+                    .child(
+                        col()
+                            .modal(true, |s: &mut State| {
+                                let snap = s.bridge.snapshot();
+                                if let Some(r) = &snap.last_result {
+                                    s.result_choose(
+                                        &r.id,
+                                        result_overlay_model::ResultChoice::Close,
+                                    );
+                                }
+                            })
+                            .child(content),
+                    ),
+            );
+        }
+    }
+    if let Some(notice) = s.action_feedback.visible() {
+        use action_feedback::Kind;
+        let accent = match notice.kind {
+            Kind::Confirmed => 0x6ee7a0,
+            Kind::Denied => 0xff6b7d,
+            Kind::Pending | Kind::Notice => 0xffd36e,
+            Kind::Accepted | Kind::Preview => p.secondary,
+        };
+        // Keep large external errors bounded visually; the full underlying note/receipt
+        // remains available to the owning page, and this overlay never dispatches actions.
+        let mut message: String = notice.message.chars().take(190).collect();
+        if notice.message.chars().count() > 190 { message.push('…'); }
+        let (w, h) = cx.window_size();
+        root = root.child(col().key("action-feedback-toast").role("status")
+            .absolute((w - 390.0).max(12.0), (h - 142.0).max(92.0))
+            .w(364.0).max_h(128.0).padding(12.0).gap(5.0).radius(14.0)
+            .fill(c(p.bottom)).border(1.0, ca(accent, 0.55))
+            .shadow(12.0, 24.0, ca(0, 0.35))
+            .child(row().center_y().gap(8.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(c(accent)))
+                .child(label(notice.kind.title(), 13.0, 600.0, accent))
+                .child(el().grow(1.0))
+                .child(el().key("dismiss-action-feedback").role("button").label("Dismiss status notification")
+                    .focusable(true).size(26.0, 24.0).radius(7.0).center().hover_fill(ca(accent,0.16))
+                    .child(label("×", 15.0, 600.0, MUTED))
+                    .on_press(|s: &mut State| s.action_feedback.dismiss())))
+            .child(label(message, 11.5, 400.0, TEXT).wrap_anywhere().min_w(0.0)));
+    }
+    if s.native_alpha_preview {
+        if s.bridge.owned_mode().is_none() {
+            root = root.child(
+            el().key("native-alpha-preview-notice")
+                .absolute(320., 22.)
+                .px(8.)
+                .py(4.)
+                .fill(ca(p.bottom, 0.9))
+                .child(label(
+                    "Native transparency requested / unverified",
+                    11.,
+                    500.,
+                    0xffd36e,
+                )),
+            );
+        }
+        native_opacity_candidate::OpacityIntent::new(
+            native_opacity_candidate::CompositionIntent::NativePerPixelRequested,
+            s.opacity_model.value(true),
+            s.opacity_model.value(false),
+        )
+        .apply_main_paint(root)
+    } else {
+        root
+    }
+}
+/// Synthetic fixture explicitly named and never copied from user settings/history/hardware.
+fn synthetic_fixture() -> dewpoint_core::snapshot::Snapshot {
+    use dewpoint_core::{
+        achievements::level_for,
+        curve::Curve,
+        snapshot::{CartaPreviewInfo, CartaStatusView, Snapshot},
+    };
+    let mut snap = Snapshot::default();
+    snap.connection.status = dewpoint_core::snapshot::ConnStatus::Connected;
+    snap.carta = Some(CartaPreviewInfo {
+        name: "CARTA SYNTHETIC FIXTURE".into(),
+        model_hint: Some("CARTA 2".into()),
+        connected: true,
+        stale: false,
+        sample: Some(CartaStatusView {
+            current_temp_f: Some(77.0),
+            reported_setting_f: 480.,
+            battery_percent: 73,
+            charging: false,
+            atomizer_present: true,
+            remaining_s: 0,
+            preset: Some(1),
+            age_ms: 0,
+        }),
+    });
+    snap.stats.total_xp = 1323;
+    snap.level = level_for(1323);
+    snap.stats.total_sessions = 7;
+    snap.daily.title = "Synthetic daily fixture".into();
+    snap.daily.id = "synthetic-daily".into();
+    snap.daily.date = "2000-01-01".into();
+    snap.daily.description = "Synthetic data only".into();
+    snap.daily.progress = 1.0;
+    snap.daily.goal = 1.0;
+    snap.daily.completed = true;
+    snap.daily.can_reroll = true;
+    snap.daily.round = 1;
+    snap.daily.reward_xp = 53;
+    snap.daily.earned_xp_today = 53;
+    let mut curve = Curve::builtin_presets()[0].clone();
+    curve.id = "synthetic-curve".into();
+    curve.name = "Synthetic curve fixture".into();
+    curve.builtin = false;
+    snap.curves.push(curve);
+    snap.settings.auto_record = false;
+    snap
+}
+impl hud_native::HudOwner for State {
+    fn hud_lifecycle(&self) -> &hud_native::HudLifecycle {
+        &self.hud_lifecycle
+    }
+    fn hud_lifecycle_mut(&mut self) -> &mut hud_native::HudLifecycle {
+        &mut self.hud_lifecycle
+    }
+}
+fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
+    let mut snapshot = (*s.bridge.snapshot()).clone();
+    snapshot.settings.hud_opacity = s.opacity_model.value(false);
+    // HUD glass opacity is independent of the native window composition.
+    let gate = hud_view::HudControls::capture(
+        s.bridge.owned_mode(),
+        s.live_launch,
+        s.bridge.is_closed(),
+        &snapshot,
+        physical_control_render::now_ms(),
+        s.bridge.pending_count() != 0,
+    );
+    let now = std::time::Instant::now();
+    let subtitle = s.hud_subtitle.current(now);
+    hud_view::view_with_controls_and_subtitle(
+        Palette { glass: s.glass, ..THEMES[s.theme] },
+        &snapshot,
+        &s.bridge.temperature_display(),
+        cx.window_size(),
+        now,
+        gate.as_ref(),
+        subtitle.as_ref(),
+    )
+}
+impl main_window_spec::MainWindowOwner for State {
+    fn close_inputs(&self) -> main_window_spec::CloseInputs {
+        main_window_spec::CloseInputs {
+            minimize_to_tray: self.bridge.snapshot().settings.minimize_to_tray,
+            tray_host_shown: self.tray_lifecycle.shown(),
+            keep_running_configured: self.tray_lifecycle.configured(),
+            quitting: self.tray_lifecycle.quitting(),
+            scripted_capture: false,
+        }
+    }
+}
+/// Explicit development capture harness: actual in-process virtual device readings only.
+/// Never called for a normal Preview/owned native app or for any physical device.
+fn prepare_hud_simulator_capture() -> Result<(State, ui_backend::SessionOwner), String> {
+    use std::time::{Duration, Instant};
+    let (mut state, owner) = State::from_owned_session(
+        engine_session::EngineSession::temporary_in_memory().map_err(|e| e.to_string())?,
+    );
+    state.request_connect_simulator(dewpoint_core::fields::Family::Peak);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        state.refresh();
+        let current = state.bridge.snapshot();
+        if current.device.as_ref().is_some_and(|d| d.is_demo)
+            && state.bridge.pending_count() == 0
+            && state.display_observer.current().is_some()
+        {
+            return Ok((state, owner));
+        }
+        if Instant::now() >= until {
+            drop(state);
+            let _ = owner.shutdown(Duration::from_secs(2));
+            return Err("No accepted simulator temperature sample; capture refused".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+fn main() {
+    // Rune's Windows updater spawns this exe as an out-of-process --apply-update helper that
+    // waits for us to exit, swaps the install folder, and relaunches. Must run before any
+    // argument handling, child-process policy, or window creation so the helper never boots the UI.
+    rune_update::windows::run_if_asked(|| Some(dewpoint_core::store::data_dir()));
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("Dewpoint {BUILD_VERSION} (stable)");
+        return;
+    }
+    if let Some(code) = rune_gpu_policy::start_child_if_needed() {
+        std::process::exit(code);
+    }
+    let mut spec = AppSpec::<State> {
+        fonts: &[
+            include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+            include_bytes!("../../assets/fonts/Inter-Medium.ttf"),
+            include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+            include_bytes!("../../assets/fonts/SpaceGrotesk-Medium.ttf"),
+            include_bytes!("../../assets/fonts/SpaceGrotesk-Bold.ttf"),
+            include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf"),
+            include_bytes!("../assets/phosphor/Phosphor.ttf"),
+            include_bytes!("../assets/phosphor/Phosphor-Fill.ttf"),
+        ],
+        families: ("Inter", "JetBrains Mono"),
+        min_size: Some((1180.0, 760.0)),
+        on_key: Some(on_key),
+        setup: Some(|s, wake| { s.bridge.install_wake(wake.clone()); s.start_updater(wake.clone()); s.start_ai(wake); }),
+        poll: Some(|s, now, tx| {
+            let changed = s.refresh();
+            if std::mem::take(&mut s.update_handoff) { tx.quit(); }
+            s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+        }),
+        scenes: &[
+            ("rose", |s| s.theme = 9),
+            ("nord", |s| s.theme = 1),
+            ("tokyo-night", |s| s.theme = 2),
+            ("dashboard", |s| s.page = 0),
+            ("curves", |s| s.page = 1),
+            ("profiles", |s| s.page = 2),
+            ("lantern", |s| s.page = 3),
+            ("history", |s| s.page = 4),
+            ("achievements", |s| s.page = 5),
+            ("settings", |s| s.page = 6),
+            ("graphite-switches", |s| {
+                let mut snap = dewpoint_core::snapshot::Snapshot::default();
+                snap.settings.live_scoring = false;
+                snap.settings.auto_record = false;
+                *s = State::from_preview_snapshot(snap);
+                s.theme = THEMES.iter().position(|t| t.id == "graphite").unwrap_or(0);
+                s.page(6);
+            }),
+            ("graphite-settings", |s| {
+                s.theme = THEMES.iter().position(|t| t.id == "graphite").unwrap_or(0);
+                s.page(6);
+            }),
+            ("graphite-dashboard", |s| {
+                s.theme = THEMES.iter().position(|t| t.id == "graphite").unwrap_or(0);
+                s.page(0);
+            }),
+            ("fixture-dashboard", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(0);
+            }),
+            ("fixture-achievements", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(5);
+            }),
+            ("fixture-curves", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(1);
+            }),
+            ("fixture-result", |s| {
+                let mut snap = synthetic_fixture();
+                snap.last_result = Some(dewpoint_core::session::SessionRecord::new(
+                    "synthetic-result",
+                    "2000-01-01T01:00:00Z",
+                    "2000-01-01T01:01:00Z",
+                ));
+                *s = State::from_preview_snapshot(snap);
+                s.page(0);
+            }),
+            ("fixture-result-scored", |s| {
+                *s = State::from_preview_snapshot(scored_result_fixture::scored_result_fixture(
+                    synthetic_fixture(),
+                ));
+                s.page(0);
+            }),
+            ("fixture-profiles", |s| {
+                use dewpoint_core::{
+                    fields::Family,
+                    profile::ProfileLightingFormat,
+                    snapshot::{ConnStatus, DeviceInfo, Snapshot},
+                };
+                let mut snap = Snapshot::default();
+                snap.connection.status = ConnStatus::Connected;
+                snap.device = Some(DeviceInfo {
+                    serial: "SYNTHETIC-PROFILE-FIXTURE".into(),
+                    family: Family::Peak,
+                    is_demo: true,
+                    ..Default::default()
+                });
+                snap.live.temp_display_epoch = Some(1);
+                snap.profiles[0].lighting_format = ProfileLightingFormat::CborMood;
+                snap.profiles[0].name = "Synthetic mood example".into();
+                snap.profiles[0].lighting = dewpoint_core::profile::ProfileLighting::Mood {
+                    kind: dewpoint_core::lantern::LanternKind::Aurora,
+                    params: dewpoint_core::lantern::LedParams::default(),
+                };
+                *s = State::from_preview_snapshot(snap);
+                s.page(2);
+            }),
+            ("fixture-hud-simulator", |_| {}), // data supplied only by the explicit headless harness
+            ("fixture-hud", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(0);
+            }),
+            ("fixture-settings", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(6);
+            }),
+        ],
+        ..AppSpec::new(
+            main_window_spec::TITLE,
+            (1440.0, 900.0),
+            State::default,
+            view,
+        )
+    };
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    use simulator_state::LaunchMode;
+    match simulator_state::launch_mode(&args, !cfg!(debug_assertions)) {
+        Ok(LaunchMode::Preview) => {
+            spec.title = "Dewpoint - Device-free Preview".into();
+            let hud_capture = cfg!(debug_assertions)
+                && args
+                    .windows(2)
+                    .any(|a| a[0] == "--window" && a[1] == hud_native::HUD_KEY)
+                && args.iter().any(|a| a == "--snap");
+            if hud_capture
+                && args
+                    .windows(2)
+                    .any(|a| a[0] == "--scene" && a[1] == "fixture-hud-simulator")
+            {
+                match prepare_hud_simulator_capture() {
+                    Ok((state, owner)) => {
+                        let mut app = main_window_spec::configure_main(
+                            spec.with_state(state),
+                            main_window_spec::WindowAlpha::OpaquePreview,
+                            false,
+                        );
+                        let _ = app
+                            .shared_window(hud_native::shared_hud_spec::<State>(hud_window_view));
+                        app.run();
+                        let report = owner.shutdown(std::time::Duration::from_secs(2));
+                        eprintln!(
+                            "HUD simulator capture shutdown: {:?}",
+                            report.map(|r| r.disconnect)
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return;
+                    }
+                }
+            }
+            let mut app = main_window_spec::configure_main(
+                rune::App::new(spec),
+                main_window_spec::WindowAlpha::OpaquePreview,
+                false,
+            );
+            // Register the same native secondary spec for explicit headless HUD capture only.
+            // Normal preview never auto-opens a window.
+            if hud_capture {
+                let _ = app.shared_window(hud_native::shared_hud_spec::<State>(hud_window_view));
+            }
+            if args.as_slice() == ["--preview"] {
+                app.args(Vec::<String>::new()).run();
+            } else {
+                app.run();
+            }
+        }
+        Ok(LaunchMode::NativeAlphaPreview) => {
+            let mut state = State::default();
+            state.native_alpha_preview = true;
+            state.hud_lifecycle.request_native_alpha(true);
+            main_window_spec::configure_main(
+                spec.with_state(state),
+                main_window_spec::WindowAlpha::NativeAlpha,
+                false,
+            )
+            .args(Vec::<String>::new())
+            .run();
+        }
+        Ok(mode @ (LaunchMode::SimulatorMemory | LaunchMode::CallerOwnedLive)) => {
+            // The optimized executable's normal entry point is the actual application.
+            // No device-free/diagnostic invocation can open the live Store.
+            // Coordinate with the installed legacy build before touching shared data.
+            let _instance = if mode == LaunchMode::CallerOwnedLive {
+                match dewpoint_rune_preview::LiveInstance::acquire() {
+                    Ok(guard) => Some(guard),
+                    Err(e) => {
+                        dewpoint_rune_preview::show_startup_error(&format!("Could not start Dewpoint: {e}"));
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                spec.title = "Dewpoint - Simulator".into();
+                None
+            };
+            let init = match mode {
+                LaunchMode::SimulatorMemory => engine_session::EngineSession::temporary_in_memory(),
+                LaunchMode::CallerOwnedLive => {
+                    engine_session::EngineSession::from_explicit_live_store(
+                        dewpoint_core::store::Store::load_default(),
+                    )
+                }
+                LaunchMode::Preview | LaunchMode::NativeAlphaPreview => unreachable!(),
+            };
+            let session = match init {
+                Ok(s) => s,
+                Err(e) => {
+                    dewpoint_rune_preview::show_startup_error(&format!("Requested Dewpoint mode could not initialize: {e}"));
+                    return;
+                }
+            };
+            let (mut state, owner) = State::from_owned_session(session);
+            state.live_launch = mode == LaunchMode::CallerOwnedLive;
+            if state.live_launch {
+                let path = dewpoint_core::store::data_dir().join("glass.json");
+                state.glass = glass_surface_candidate::Glass::load(&path);
+                state.glass_file = Some(path);
+            }
+            state.page(0);
+            state.native_alpha_preview = true;
+            state.hud_lifecycle.request_native_alpha(true);
+            if cfg!(feature = "native-tray") {
+                state.tray_lifecycle.configure();
+            }
+            let permit_tray = state.tray_lifecycle.configured();
+            let app = main_window_spec::configure_main(
+                spec.with_state(state),
+                main_window_spec::WindowAlpha::NativeAlpha,
+                permit_tray,
+            );
+            tray_lifecycle_candidate::run_owned(app.args(Vec::<String>::new()));
+            if let Some(report) = owner.shutdown(std::time::Duration::from_secs(2)) {
+                eprintln!(
+                    "Dewpoint owned engine shutdown: services={:?}, disconnect={:?}",
+                    report.services, report.disconnect
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+}
+fn catalogue_columns(width: f32) -> usize {
+    (((width + 10.0) / 258.0).floor() as usize).clamp(1, 4)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Runtime;
+    #[test]
+    fn action_feedback_toast_uses_exact_receipt_and_dismisses_without_undoing() {
+        use action_feedback::Kind;
+        use core_bridge::{ActionId, ActionOutcome, ActionResult};
+        let mut state = State::default();
+        state.last_tracked = Some(action_receipts::Finished::Profile(profile_view_model::Receipt::Confirmed));
+        state.last_tracked_id = Some(ActionId(1));
+        state.last_action = Some(ActionResult { id: ActionId(2), outcome: Ok(ActionOutcome::EngineAccepted) });
+        let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| { s.poll_action_feedback(0.0, tx); });
+        rt.frame(0.0);
+        assert_eq!(rt.state.action_feedback.visible().unwrap().kind, Kind::Accepted);
+        let elements = rt.elements();
+        let toast = elements.iter().find(|e| e.key.as_deref() == Some("action-feedback-toast")).unwrap();
+        assert!(toast.rect[0] >= 0. && toast.rect[0] + toast.rect[2] <= 1180. && toast.rect[1] + toast.rect[3] <= 760.);
+        rt.click("dismiss-action-feedback");
+        assert!(rt.state.action_feedback.visible().is_none());
+        assert_eq!(rt.state.last_action.as_ref().unwrap().id, ActionId(2));
+        rt.update(|s, tx| { assert!(!s.poll_action_feedback(0.5, tx)); });
+        assert!(rt.find("action-feedback-toast").is_none());
+        rt.update(|s, tx| {
+            s.last_action = Some(ActionResult { id: ActionId(3), outcome: Err("Fixture rejection".into()) });
+            s.poll_action_feedback(1.0, tx);
+        });
+        rt.frame(1.0);
+        assert_eq!(rt.state.action_feedback.visible().unwrap().kind, Kind::Denied);
+        assert!(rt.find("action-feedback-toast").is_some());
+        rt.update(|s, tx| { s.poll_action_feedback(8.0, tx); });
+        rt.frame(8.0);
+        assert!(rt.state.action_feedback.visible().is_none());
+    }
+    #[test]
+    fn scoped_bridge_admits_only_explicit_owned_live_then_core_rejects_wrong_host() {
+        use dewpoint_core::{
+            engine::{Op, PhysicalDeviceScope},
+            fields::Family,
+            snapshot::{ConnStatus, DeviceInfo, Snapshot},
+            store::Store,
+        };
+        use std::time::{Duration, Instant};
+        let mut fixture = Snapshot::default();
+        fixture.connection.status = ConnStatus::Connected;
+        fixture.connection.device_id = Some("fixture-transport".into());
+        fixture.device = Some(DeviceInfo {
+            serial: "fixture-serial".into(),
+            family: Family::Peak,
+            is_demo: false,
+            ..Default::default()
+        });
+        fixture.live.temp_display_epoch = Some(1);
+        let scope = PhysicalDeviceScope::from_snapshot(&fixture).unwrap();
+        let mut preview = ui_backend::UiBackend::preview_with_snapshot(fixture);
+        assert!(matches!(
+            preview.dispatch_scoped(scope.clone(), Op::LanternStop),
+            Err(ui_backend::UiDispatchError::Bridge(
+                core_bridge::DispatchError::PhysicalScopeRequiresOwnedLive
+            ))
+        ));
+        assert!(preview.poll_evidence().is_empty());
+        let (mut sim, owner) = ui_backend::UiBackend::owned(
+            engine_session::EngineSession::temporary_in_memory().unwrap(),
+        );
+        assert!(matches!(
+            sim.dispatch_scoped(scope.clone(), Op::LanternStop),
+            Err(ui_backend::UiDispatchError::Session(
+                engine_session::SessionError::SimulatorPhysicalAction
+            ))
+        ));
+        assert!(sim.poll_evidence().is_empty());
+        let _ = owner.shutdown(Duration::from_secs(2));
+        let (mut caller, owner) = ui_backend::UiBackend::owned(
+            engine_session::EngineSession::from_caller_store(Store::load_in_memory()).unwrap(),
+        );
+        let id = caller.dispatch_scoped(scope, Op::LanternStop).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        let receipt = loop {
+            if let Some(r) = caller.poll_evidence().into_iter().next() {
+                break r;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(receipt.result.id, id);
+        assert!(receipt.result.outcome.is_err());
+        assert!(receipt.snapshot_after_ack.is_none());
+        assert!(caller.snapshot().device.is_none());
+        assert!(!caller.snapshot().scan.scanning);
+        let _ = owner.shutdown(Duration::from_secs(2));
+    }
+    #[test]
+    fn explicit_hud_simulator_capture_uses_real_accepted_temperature_watch() {
+        let (state, owner) = prepare_hud_simulator_capture().unwrap();
+        let snap = state.bridge.snapshot();
+        assert!(snap.device.as_ref().is_some_and(|d| d.is_demo));
+        assert!(state.display_observer.current().is_some());
+        assert!(!snap.scan.scanning);
+        assert_eq!(state.bridge.pending_count(), 0);
+        drop(state);
+        assert!(matches!(
+            owner
+                .shutdown(std::time::Duration::from_secs(2))
+                .unwrap()
+                .disconnect,
+            engine_session::DisconnectReceipt::EngineAccepted { .. }
+        ));
+    }
+    #[test]
+    fn live_service_owner_starts_inert_and_checks_shutdown_without_binding_or_microphone() {
+        use crate::{
+            engine_session::{EngineSession, ServiceShutdown},
+            live_service_host_candidate::HostRequest,
+            service_lifecycle::Phase,
+        };
+        use std::time::{Duration, Instant};
+        let mut preview = State::default();
+        preview.request_live_service(HostRequest::Poll);
+        assert!(!preview.bridge.service_pending());
+        let (mut state, owner) = State::from_owned_session(
+            EngineSession::from_explicit_live_store(dewpoint_core::store::Store::load_in_memory())
+                .unwrap(),
+        );
+        assert!(!state.can_live_services());
+        state.live_launch = true;
+        assert!(state.can_live_services());
+        assert!(state.service_ui.status.is_none());
+        state.request_live_service(HostRequest::Poll);
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            state.refresh();
+            if state.service_ui.status.is_some() {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = state.service_ui.status.as_ref().unwrap();
+        assert!(matches!(status.api, Phase::Off));
+        assert!(matches!(status.voice, Phase::Off));
+        assert!(state.bridge.snapshot().device.is_none());
+        assert!(!state.bridge.snapshot().scan.scanning);
+        drop(state);
+        let report = owner.shutdown(Duration::from_secs(2)).unwrap();
+        assert_eq!(report.services, ServiceShutdown::Verified);
+    }
+    #[test]
+    fn actual_export_dialog_and_history_confirm_are_temporary_only() {
+        use dewpoint_core::{session::SessionRecord, store::Store};
+        use std::time::{Duration, Instant};
+        let mut store = Store::load_in_memory();
+        store.data.sessions.push(SessionRecord::new(
+            "fixture-history",
+            "2020-01-01T00:00:00Z",
+            "2020-01-01T00:00:01Z",
+        ));
+        let (state, owner) = State::from_owned_session(
+            engine_session::EngineSession::temporary_fixture_store(store).unwrap(),
+        );
+        let mut rt = Runtime::new(state, view, (1440., 1600.), rune::Env::new(true, 1.));
+        rt.update(|s, _| s.page(4));
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            rt.frame(0.0);
+            let (x, y) = rt.find(key).expect(key);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+        click(&mut rt, "history-row-fixture-history");
+        assert!(rt.state.selected_session_detail.is_some());
+        click(&mut rt, "history-export");
+        assert!(rt.file_dialog().is_some());
+        let path = std::env::temp_dir().join(format!(
+            "dewpoint-rune-explicit-fixture-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        rt.resolve_file_dialog(Some(path.clone())).unwrap();
+        rt.frame(0.0);
+        let bytes = std::fs::read(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(json.to_string().contains("fixture-history"));
+        std::fs::remove_file(&path).unwrap();
+        click(&mut rt, "history-delete-selected");
+        assert_eq!(
+            rt.state.navigation.overlay,
+            navigation_model::Overlay::HistoryConfirm
+        );
+        assert_eq!(rt.state.bridge.snapshot().sessions.len(), 1);
+        click(&mut rt, "history-cancel-delete");
+        assert_eq!(rt.state.bridge.snapshot().sessions.len(), 1);
+        assert!(rt.state.history_actions.confirmation().is_none());
+        click(&mut rt, "history-delete-selected");
+        click(&mut rt, "history-confirm-delete");
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            rt.update(|s, _| {
+                s.refresh();
+            });
+            rt.frame(0.0);
+            if rt.state.bridge.pending_count() == 0
+                && rt.state.bridge.snapshot().sessions.is_empty()
+            {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        assert!(rt.state.bridge.snapshot().device.is_none());
+        drop(rt);
+        let _ = owner.shutdown(Duration::from_secs(2));
+    }
+    #[test]
+    fn curve_scope_capture_denies_preview_simulator_and_disconnected_owner() {
+        let snap = dewpoint_core::snapshot::Snapshot::default();
+        let curve = dewpoint_core::curve::Curve::builtin_presets().remove(0);
+        let preview = ui_backend::UiBackend::preview_with_snapshot(snap.clone());
+        assert!(preview.capture_curve_run(&snap, &curve).is_err());
+        assert_eq!(preview.pending_count(), 0);
+        let (sim, owner) = ui_backend::UiBackend::owned(
+            engine_session::EngineSession::temporary_in_memory().unwrap(),
+        );
+        assert!(sim.capture_curve_run(&snap, &curve).is_err());
+        assert_eq!(sim.pending_count(), 0);
+        assert!(sim.snapshot().device.is_none());
+        let _ = owner.shutdown(std::time::Duration::from_secs(2));
+        let (caller, owner) = ui_backend::UiBackend::owned(
+            engine_session::EngineSession::from_caller_store(
+                dewpoint_core::store::Store::load_in_memory(),
+            )
+            .unwrap(),
+        );
+        assert!(caller.capture_curve_run(&snap, &curve).is_err());
+        assert_eq!(caller.pending_count(), 0);
+        assert!(caller.snapshot().device.is_none());
+        let _ = owner.shutdown(std::time::Duration::from_secs(2));
+    }
+    #[test]
+    fn catalogue_breakpoints() {
+        assert_eq!(catalogue_columns(0.0), 1);
+        assert_eq!(catalogue_columns(505.0), 1);
+        assert_eq!(catalogue_columns(506.0), 2);
+        assert_eq!(catalogue_columns(764.0), 3);
+        assert_eq!(catalogue_columns(884.0), 3);
+        assert_eq!(catalogue_columns(1144.0), 4);
+        assert_eq!(catalogue_columns(2000.0), 4);
+    }
+    #[test]
+    fn palette_switch_and_reset_are_local() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (1440.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("theme-nord").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.theme, 1);
+        let (x, y) = rt.find("reset-theme").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.theme, 0);
+    }
+    #[test]
+    fn owned_theme_pointer_selection_and_reset_confirm_snapshot() {
+        use std::time::{Duration, Instant};
+        let (state, owner) = State::from_owned_session(
+            engine_session::EngineSession::temporary_in_memory().unwrap(),
+        );
+        let mut rt = Runtime::new(state, view, (1440., 1600.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        for (key, expected, theme_idx) in [("theme-nord", "nord", 1), ("reset-theme", "aurora", 0)]
+        {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                rt.update(|s, _| {
+                    s.refresh();
+                });
+                rt.frame(0.0);
+                if rt.state.bridge.pending_count() == 0
+                    && rt.state.bridge.snapshot().settings.theme == expected
+                {
+                    break;
+                }
+                assert!(Instant::now() < until, "theme confirmation missing");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(rt.state.theme, theme_idx);
+            assert!(matches!(
+                rt.state.last_action.as_ref().unwrap().outcome,
+                Ok(core_bridge::ActionOutcome::EngineAccepted)
+            ));
+        }
+        assert!(rt.state.bridge.snapshot().device.is_none());
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        drop(rt);
+        let _ = owner.shutdown(Duration::from_secs(2));
+    }
+    #[test]
+    fn nav_preserves_palette_and_switches_page() {
+        let mut rt = Runtime::new(
+            State {
+                page: 7,
+                theme: 9,
+                ..Default::default()
+            },
+            view,
+            (1440.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("nav-dashboard").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.page, 0);
+        assert_eq!(rt.state.theme, 9);
+        assert!(rt.find("appearance-page").is_none());
+        assert!(rt.find("dashboard-page").is_some());
+    }
+    #[test]
+    fn default_and_minimum_viewports_keep_all_pages_inside_window() {
+        let pages = ["dashboard", "curves", "profiles", "lantern", "history", "achievements", "settings", "appearance"];
+        for (size, scale) in [((1180., 760.), 1.0), ((1440., 900.), 1.25), ((1720., 900.), 1.0)] {
+            for fixture in [false, true] {
+                for (page, name) in pages.iter().enumerate() {
+                    // Actual laid-out Rune tree, not merely mount/key existence.
+                    let mut state = if fixture { State::from_preview_snapshot(synthetic_fixture()) } else { State::default() };
+                    state.page(page);
+                    let mut rt = Runtime::new(state, view, size, rune::Env::new(true, scale));
+                    rt.frame(0.0);
+                    let elements = rt.elements();
+                    let contextual = format!("{name}, {size:?}, scale {scale}, fixture {fixture}");
+                    let page_key = format!("{name}-page");
+                    let viewport = elements.iter().find(|e| e.key.as_deref() == Some(&page_key)).expect(&contextual);
+                    assert_eq!(viewport.scroll_axes, [false, true], "{contextual}");
+                    assert!(viewport.rect[0] >= 0.0 && viewport.rect[0]+viewport.rect[2] <= size.0+1.0, "viewport horizontal overflow {contextual}: {:?}", viewport.rect);
+                    assert!(viewport.rect[1] >= 0.0 && viewport.rect[1]+viewport.rect[3] <= size.1+1.0, "viewport vertical overflow {contextual}: {:?}", viewport.rect);
+                    for e in &elements {
+                        assert!(e.rect.into_iter().all(f32::is_finite), "nonfinite element {contextual}: {:?}", e.key);
+                        if e.rect[0] >= 0. && e.rect[2] > 0.0 {
+                            assert!(e.rect[0] + e.rect[2] <= size.0 + 1.0, "horizontal crop: {contextual}: {:?} {:?} {:?}", e.key, e.text, e.rect);
+                        }
+                        if e.key.as_deref().is_some_and(|k| k.starts_with("main-caption-") || k.starts_with("nav-") || k == "open-native-hud" || k == "header-voice-control") {
+                            assert!(e.visible[2] + 1. >= e.rect[2] && e.visible[3] + 1. >= e.rect[3] && e.rect[1]+e.rect[3] <= size.1+1., "clipped control: {contextual} {:?} {:?}", e.key, e.rect);
+                        }
+                    }
+                    let footer = elements.iter().find(|e| e.text.as_deref().is_some_and(|v| v.starts_with("Dewpoint v0.3.0"))).expect("sidebar footer");
+                    assert!(footer.rect[1] + footer.rect[3] <= size.1 + 1., "sidebar footer cropped: {contextual} {:?}", footer.rect);
+                }
+            }
+        }
+    }
+    #[test]
+    fn long_settings_can_scroll_to_about_at_minimum_and_default() {
+        for size in [(1180., 760.), (1440., 900.)] {
+            let mut state = State::default();
+            state.page(6);
+            let mut rt = Runtime::new(state, view, size, rune::Env::new(true, 1.));
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_to_bottom_instant("settings-page"));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let about = elements.iter().find(|e| e.text.as_deref() == Some("ABOUT")).expect("About card mounted");
+            assert!(about.scrolled[1] > 0. && about.visible[3] + 1. >= about.rect[3] && about.rect[1]+about.rect[3] <= size.1+1., "About card unreachable after real scroll at {size:?}: {:?} {:?} {:?}", about.rect, about.visible, about.scrolled);
+        }
+    }
+    #[test]
+    fn interactive_feedback_resolves_distinct_hover_press_focus_and_disabled_paint() {
+        #[derive(Default)]
+        struct Fixture { selected: bool, disabled_hits: u32 }
+        let view = |state: &Fixture, _: &mut Cx<Fixture>| {
+            row().gap(14.0).child(interactive_feedback(
+                el().key("enabled").role("button").label("Enabled").checked(state.selected)
+                    .focusable(true).size(110.0, 40.0).radius(8.0)
+                    .fill(if state.selected { ca(0x95ebca, 0.36) } else { ca(0xffffff, 0.08) })
+                    .border(1.0, ca(0xffffff, 0.14))
+                    .on_press(|s: &mut Fixture| s.selected = !s.selected),
+                0x95ebca, true))
+                .child(interactive_feedback(
+                    el().key("disabled").role("button").label("Disabled").disabled(true)
+                        .focusable(false).size(110.0, 40.0).radius(8.0)
+                        .fill(ca(0xffffff, 0.04)).border(1.0, ca(0xffffff, 0.10))
+                        .on_press(|s: &mut Fixture| s.disabled_hits += 1),
+                    0x95ebca, false))
+        };
+        let mut rt = Runtime::new(Fixture::default(), view, (300.0, 100.0), rune::Env::new(true, 1.0));
+        let read = |rt: &Runtime<Fixture>, key: &str| {
+            rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key)
+        };
+        // Inspect emitted draw primitives for the effective border; the SDK tree's
+        // border_color field reports the authored rest color even while hovering.
+        let drawn_border = |rt: &Runtime<Fixture>, key: &str| {
+            let rect = read(rt,key).rect;
+            rt.instances().iter().find(|instance| instance.rect.iter().zip(rect).all(|(a,b)| (*a-b).abs()<0.01) && instance.border[3]>0.0)
+                .expect("drawn control border").border
+        };
+        rt.frame(0.0);
+        let rest = read(&rt, "enabled");
+        let rest_border = drawn_border(&rt,"enabled");
+        let (x,y) = rt.find("enabled").unwrap();
+        rt.pointer_move(x,y); rt.frame(0.2);
+        let hovered = read(&rt, "enabled");
+        assert!(hovered.hover > 0.8 && hovered.effective_fill.unwrap().a > rest.effective_fill.unwrap().a + 0.04, "hover paint must visibly change: {rest:?} {hovered:?}");
+        let hover_border = drawn_border(&rt,"enabled");
+        assert!(hover_border[3] > rest_border[3] + 0.1);
+        rt.pointer_down(x,y); rt.frame(0.4);
+        let pressed = read(&rt, "enabled");
+        assert!(pressed.press > 0.8 && pressed.effective_fill.unwrap().a > hovered.effective_fill.unwrap().a + 0.06, "pressed paint must stand apart from hover");
+        assert!(drawn_border(&rt,"enabled")[3] > hover_border[3] + 0.1);
+        assert!(!rt.state.selected, "press feedback must not fabricate a committed selection");
+        rt.pointer_up(x,y); rt.pointer_move(280.0,80.0); rt.frame(0.6);
+        assert!(rt.state.selected);
+        let committed = read(&rt, "enabled");
+        assert!(committed.fill.a > rest.fill.a + 0.10);
+        // Independent keyboard focus starts with a fresh runtime (no pointer focus).
+        let mut keyboard = Runtime::new(Fixture::default(), view, (300.0,100.0), rune::Env::new(true,1.0));
+        keyboard.frame(0.0);
+        let before = read(&keyboard,"enabled");
+        keyboard.key(rune::KeyEvent {key:rune::Key::Tab,mods:Default::default()});
+        keyboard.frame(0.2);
+        let focused = read(&keyboard,"enabled");
+        assert!(focused.focused && focused.focus_visible && focused.effective_fill.unwrap().a > before.effective_fill.unwrap().a + 0.02);
+        let disabled_before = read(&rt,"disabled");
+        let (dx,dy)=rt.find("disabled").unwrap();
+        rt.pointer_move(dx,dy);rt.frame(0.8);
+        rt.pointer_down(dx,dy);rt.frame(1.0);
+        let disabled_held = read(&rt,"disabled");
+        rt.pointer_up(dx,dy);rt.frame(1.2);
+        assert_eq!(disabled_held.effective_fill,disabled_before.effective_fill);
+        assert_eq!(disabled_held.border_color,disabled_before.border_color);
+        assert_eq!(rt.state.disabled_hits,0);
+    }
+    #[test]
+    fn actual_navigation_and_header_commit_visible_active_state() {
+        let mut state = State::default();
+        state.page(0);
+        let mut rt = Runtime::new(state, view, (1440.,900.), rune::Env::new(true,1.0));
+        let read = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
+        rt.frame(0.0);
+        let dashboard = read(&rt,"nav-dashboard");
+        let settings = read(&rt,"nav-settings");
+        assert!(dashboard.fill.a > settings.fill.a + 0.10);
+        let (x,y)=rt.find("nav-settings").unwrap();
+        rt.pointer_move(x,y);rt.frame(0.2);
+        let hovered=read(&rt,"nav-settings");
+        assert!(hovered.effective_fill.unwrap().a > 0.10);
+        rt.pointer_down(x,y);rt.frame(0.4);
+        let held=read(&rt,"nav-settings");
+        assert!(held.effective_fill.unwrap().a > hovered.effective_fill.unwrap().a + 0.06);
+        assert_eq!(rt.state.page,0);
+        rt.pointer_up(x,y);rt.pointer_move(1000.0,0.0);rt.frame(0.6);
+        assert_eq!(rt.state.page,6);
+        assert!(read(&rt,"nav-settings").fill.a > read(&rt,"nav-dashboard").fill.a + 0.10);
+        let before = read(&rt,"open-command-palette");
+        let (x,y)=rt.find("open-command-palette").unwrap();
+        rt.pointer_move(x,y);rt.frame(0.8);
+        assert!(read(&rt,"open-command-palette").effective_fill.unwrap().a > before.effective_fill.unwrap().a + 0.04);
+        rt.click("open-command-palette");
+        rt.pointer_move(1000.0,0.0);
+        rt.frame(0.25);
+        assert_eq!(rt.state.navigation.overlay,navigation_model::Overlay::Palette);
+        let active = read(&rt,"open-command-palette");
+        assert!(active.fill.a > before.fill.a + 0.07, "active header paint {:?}, before {:?}", active.fill, before.fill);
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+    #[test]
+    fn all_eight_page_layouts_mount() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (1440., 900.),
+            rune::Env::new(true, 1.),
+        );
+        for (i, key) in [
+            "dashboard-page",
+            "curves-page",
+            "profiles-page",
+            "lantern-page",
+            "history-page",
+            "achievements-page",
+            "settings-page",
+            "appearance-page",
+        ]
+        .iter()
+        .enumerate()
+        {
+            rt.update(move |s, _| s.page = i);
+            rt.frame(0.0);
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn synthetic_snapshot_values_render_and_preview_actions_remain_inert() {
+        let state = State::from_preview_snapshot(synthetic_fixture());
+        let mut rt = Runtime::new(state, view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.update(|s, _| s.page(0));
+        rt.frame(0.0);
+        let texts = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+        };
+        let t = texts(&rt);
+        assert!(
+            t.iter().any(|v| v.contains("CARTA SYNTHETIC FIXTURE")),
+            "{t:?}"
+        );
+        assert!(
+            t.iter().any(|v| v.contains("Synthetic daily fixture")),
+            "{t:?}"
+        );
+        rt.update(|s, _| s.page(5));
+        rt.frame(0.0);
+        assert!(texts(&rt).iter().any(|v| v.contains("1323")));
+        rt.update(|s, _| s.page(1));
+        rt.frame(0.0);
+        assert!(
+            texts(&rt)
+                .iter()
+                .any(|v| v.contains("Synthetic curve fixture"))
+        );
+        rt.update(|s, _| s.page(6));
+        rt.frame(0.0);
+        let before = rt.state.bridge.snapshot();
+        assert!(!before.settings.auto_record);
+        let (x, y) = rt.find("settings-toggle-AutoRecord").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.bridge.snapshot(), before);
+        assert!(matches!(
+            rt.state.last_action.as_ref().unwrap().outcome,
+            Ok(core_bridge::ActionOutcome::PreviewRecorded)
+        ));
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+    #[test]
+    fn preview_keyboard_palette_and_readonly_picker() {
+        let mut rt = rune::App::new(AppSpec {
+            on_key: Some(on_key),
+            ..AppSpec::new("Preview test", (1440., 900.), State::default, view)
+        })
+        .headless_runtime((1440., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.navigation.overlay,
+            navigation_model::Overlay::Palette
+        );
+        assert!(rt.find("shell-modal").is_some());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("history".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.navigation.query, "history");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.page, 4);
+        assert_eq!(rt.state.navigation.overlay, navigation_model::Overlay::None);
+        let (x, y) = rt.find("open-device-picker-top").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.navigation.overlay,
+            navigation_model::Overlay::DevicePicker
+        );
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        assert!(rt.state.last_action.is_none());
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+    }
+    #[test]
+    fn local_filters_do_not_dispatch() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (1440., 900.),
+            rune::Env::new(true, 1.),
+        );
+        rt.update(|s, _| s.page(4));
+        rt.frame(0.0);
+        let (x, y) = rt.find("history-filter-profile").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.history_filter, read_views::SessionFilter::Profile);
+        rt.update(|s, _| s.page(5));
+        rt.frame(0.0);
+        let (x, y) = rt.find("achievement-filter-curves").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_ne!(
+            rt.state.achievement_filter,
+            read_views::AchievementFilter::All
+        );
+        assert!(rt.state.last_action.is_none());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+    #[test]
+    fn actual_owned_simulator_settings_and_local_curve_via_rune_then_shutdown() {
+        use core_bridge::ActionOutcome;
+        use engine_session::{DisconnectReceipt, EngineSession, SessionMode};
+        use std::time::{Duration, Instant};
+        let (state, owner) =
+            State::from_owned_session(EngineSession::temporary_in_memory().unwrap());
+        assert_eq!(state.bridge.owned_mode(), Some(SessionMode::SimulatorOnly));
+        let mut rt = Runtime::new(state, view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.update(|s, _| s.page(6));
+        rt.frame(0.0);
+        let prior = rt.state.bridge.snapshot().settings.auto_record;
+        let (x, y) = rt.find("settings-toggle-AutoRecord").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let timeout = Instant::now() + Duration::from_secs(2);
+        loop {
+            rt.update(|s, _| {
+                s.refresh();
+            });
+            rt.frame(0.0);
+            if rt.state.last_action.is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < timeout,
+                "missing attached settings acknowledgment"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            rt.state.last_action.as_ref().unwrap().outcome,
+            Ok(ActionOutcome::EngineAccepted)
+        ));
+        assert_ne!(rt.state.bridge.snapshot().settings.auto_record, prior);
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        let before = rt.state.bridge.snapshot().curves.clone();
+        rt.update(|s, _| s.page(1));
+        rt.frame(0.0);
+        let (x, y) = rt.find("curve-new").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.curve_model.draft().is_some());
+        assert_eq!(rt.state.bridge.snapshot().curves, before);
+        let (x, y) = rt.find("curve-cancel").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.curve_model.draft().is_none());
+        assert_eq!(rt.state.bridge.snapshot().curves, before);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        drop(rt);
+        let report = owner.shutdown(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            report.disconnect,
+            DisconnectReceipt::EngineAccepted { .. }
+        ));
+    }
+    #[test]
+    fn explicit_caller_owned_curve_storage_pointer_roundtrip_without_physical_access() {
+        use std::time::{Duration, Instant};
+        let (mut state, owner) = State::from_owned_session(
+            engine_session::EngineSession::from_caller_store(
+                dewpoint_core::store::Store::load_in_memory(),
+            )
+            .unwrap(),
+        );
+        assert!(!state.can_curve_persist());
+        state.live_launch = true;
+        assert!(state.can_curve_persist());
+        let mut rt = Runtime::new(state, view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.update(|s, _| s.page(1));
+        let initial = rt.state.bridge.snapshot().curves.len();
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            rt.frame(0.0);
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+        fn wait(rt: &mut Runtime<State>) {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                rt.update(|s, _| {
+                    s.refresh();
+                });
+                rt.frame(0.0);
+                if rt.state.last_tracked.is_some() {
+                    break;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        click(&mut rt, "curve-new");
+        click(&mut rt, "curve-save");
+        wait(&mut rt);
+        assert_eq!(rt.state.bridge.snapshot().curves.len(), initial + 1);
+        assert!(matches!(
+            rt.state.last_tracked,
+            Some(action_receipts::Finished::Curve(
+                curve_view_model::Receipt::Saved(_)
+            ))
+        ));
+        click(&mut rt, "curve-delete");
+        wait(&mut rt);
+        assert_eq!(rt.state.bridge.snapshot().curves.len(), initial);
+        assert!(rt.state.bridge.snapshot().device.is_none());
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        drop(rt);
+        let _ = owner.shutdown(Duration::from_secs(2));
+    }
+    #[test]
+    fn native_curve_save_delete_confirm_only_owned_in_memory_readbacks() {
+        use action_receipts::Finished;
+        use curve_view_model::Receipt;
+        use engine_session::{DisconnectReceipt, EngineSession};
+        use std::time::{Duration, Instant};
+        fn click(rt: &mut Runtime<State>, key: &str) {
+            rt.frame(0.0);
+            let (x, y) = rt.find(key).expect(key);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+        fn wait(rt: &mut Runtime<State>) {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                rt.update(|s, _| {
+                    s.refresh();
+                });
+                rt.frame(0.0);
+                if rt.state.last_tracked.is_some() {
+                    break;
+                }
+                assert!(Instant::now() < until, "missing canonical curve receipt");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut preview = Runtime::new(
+            State::default(),
+            view,
+            (1440., 900.),
+            rune::Env::new(true, 1.),
+        );
+        preview.update(|s, _| s.page(1));
+        click(&mut preview, "curve-new");
+        click(&mut preview, "curve-save");
+        assert!(preview.state.curve_model.draft().is_some());
+        assert_eq!(preview.state.bridge.pending_count(), 0);
+        assert!(preview.state.last_tracked.is_none());
+        drop(preview);
+        let (state, owner) =
+            State::from_owned_session(EngineSession::temporary_in_memory().unwrap());
+        let mut rt = Runtime::new(state, view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.update(|s, _| s.page(1));
+        rt.frame(0.0);
+        let initial = rt.state.bridge.snapshot().curves.len();
+        click(&mut rt, "curve-new");
+        click(&mut rt, "curve-name-input");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("Native test named curve".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        click(&mut rt, "curve-description-input");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("Native editable metadata".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.curve_model.draft().unwrap().name,
+            "Native test named curve"
+        );
+        assert_eq!(
+            rt.state.curve_model.draft().unwrap().description,
+            "Native editable metadata"
+        );
+        assert!(rt.state.curve_text.permit_save(&rt.state.curve_model));
+        click(&mut rt, "curve-save");
+        wait(&mut rt);
+        let id = match rt.state.last_tracked.as_ref().unwrap() {
+            Finished::Curve(Receipt::Saved(id)) => id.clone(),
+            e => panic!("unexpected save receipt {e:?}"),
+        };
+        assert_eq!(rt.state.bridge.snapshot().curves.len(), initial + 1);
+        assert!(rt.state.bridge.snapshot().curves.iter().any(|c| c.id == id
+            && c.name == "Native test named curve"
+            && c.description == "Native editable metadata"));
+        assert!(rt.state.curve_model.draft().is_none());
+        click(&mut rt, "curve-delete");
+        wait(&mut rt);
+        assert!(
+            matches!(rt.state.last_tracked.as_ref().unwrap(),Finished::Curve(Receipt::Deleted(deleted)) if deleted==&id)
+        );
+        assert_eq!(rt.state.bridge.snapshot().curves.len(), initial);
+        assert!(!rt.state.bridge.snapshot().curves.iter().any(|c| c.id == id));
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        drop(rt);
+        assert!(matches!(
+            owner.shutdown(Duration::from_secs(2)).unwrap().disconnect,
+            DisconnectReceipt::EngineAccepted { .. }
+        ));
+    }
+
+    #[test]
+    fn result_modal_actual_pointer_dismisses_exact_preview_record_and_navigates() {
+        let mut snap = synthetic_fixture();
+        snap.last_result = Some(dewpoint_core::session::SessionRecord::new(
+            "synthetic-result",
+            "2000-01-01T01:00:00Z",
+            "2000-01-01T01:01:00Z",
+        ));
+        let mut rt = Runtime::new(
+            State::from_preview_snapshot(snap.clone()),
+            view,
+            (1440., 900.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("session-result-modal").is_some());
+        let (x, y) = rt.find("result-Sessions").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.page, 4);
+        assert!(rt.find("session-result-modal").is_none());
+        assert_eq!(*rt.state.bridge.snapshot(), snap);
+        assert!(rt.state.last_action.is_none());
+    }
+
+    #[test]
+    fn owned_picker_has_one_device_surface_and_visible_close_at_minimum() {
+        use engine_session::EngineSession;
+        for live in [false, true] {
+            let session = if live {
+                EngineSession::from_caller_store(dewpoint_core::store::Store::load_in_memory()).unwrap()
+            } else {
+                EngineSession::temporary_in_memory().unwrap()
+            };
+            let (mut state, owner) = State::from_owned_session(session);
+            state.live_launch = live;
+            state.overlay(navigation_model::Overlay::DevicePicker);
+            let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Bluetooth LE scan")).count(), usize::from(live));
+            assert_eq!(rt.find("live-device-scan").is_some(), live);
+            assert_eq!(rt.find("simulator-ConnectPeak").is_some(), !live);
+            let (x, y) = rt.find("close-shell-modal").unwrap();
+            assert!((17.0..=743.).contains(&y));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert!(rt.find("shell-modal").is_none());
+            assert!(!rt.state.bridge.snapshot().scan.scanning);
+            drop(rt);
+            owner.shutdown(std::time::Duration::from_secs(2)).unwrap();
+        }
+    }
+    #[test]
+    fn simulator_picker_actual_pointer_never_auto_connects_or_scans() {
+        use engine_session::{DisconnectReceipt, EngineSession};
+        use std::time::{Duration, Instant};
+        let (state, owner) =
+            State::from_owned_session(EngineSession::temporary_in_memory().unwrap());
+        let mut rt = Runtime::new(state, view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        assert!(rt.state.bridge.snapshot().device.is_none());
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        };
+        click(&mut rt, "open-device-picker-top");
+        click(&mut rt, "simulator-ConnectPeak");
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.update(|s, _| {
+                s.refresh();
+            });
+            rt.frame(0.0);
+            if rt.state.can_simulator_device_control() {
+                break;
+            }
+            assert!(
+                Instant::now() < until,
+                "virtual Peak connect did not confirm"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.state.bridge.snapshot().device.as_ref().unwrap().is_demo);
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        click(&mut rt, "simulator-Disconnect");
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.update(|s, _| {
+                s.refresh();
+            });
+            rt.frame(0.0);
+            if rt.state.bridge.pending_count() == 0 && rt.state.bridge.snapshot().device.is_none() {
+                break;
+            }
+            assert!(Instant::now() < until, "virtual disconnect did not confirm");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(rt);
+        assert!(matches!(
+            owner.shutdown(Duration::from_secs(2)).unwrap().disconnect,
+            DisconnectReceipt::EngineAccepted { .. }
+        ));
+    }
+
+    #[test]
+    fn owned_watch_and_action_completion_wake_real_frontend_without_device_polling() {
+        use engine_session::{DisconnectReceipt, EngineSession};
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+        let (mut state, owner) =
+            State::from_owned_session(EngineSession::temporary_in_memory().unwrap());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        state.bridge.install_wake(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        let prior = state.bridge.snapshot().settings.auto_record;
+        let _ = state
+            .submit_preview_or_attached(dewpoint_core::engine::Op::UpdateSettings(Box::new(
+                dewpoint_core::engine::SettingsPatch {
+                    auto_record: Some(!prior),
+                    ..Default::default()
+                },
+            )))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            state.refresh();
+            if state.last_action.is_some() && wakes.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(state.bridge.snapshot().settings.auto_record, !prior);
+        assert!(!state.bridge.snapshot().scan.scanning);
+        assert!(state.bridge.snapshot().device.is_none());
+        drop(state);
+        assert!(matches!(
+            owner.shutdown(Duration::from_secs(2)).unwrap().disconnect,
+            DisconnectReceipt::EngineAccepted { .. }
+        ));
+    }
+
+    #[test]
+    fn header_voice_setup_reveals_microphone_controls_without_starting_preview() {
+        for size in [(1180., 760.), (1440., 900.)] {
+            let mut rt = Runtime::new(State::default(), view, size, rune::Env::new(true, 1.));
+            rt.frame(0.0);
+            for key in ["open-native-hud", "header-voice-control"] {
+                let elements = rt.elements();
+                let button = elements.iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
+                assert_eq!(button.role, "button");
+                assert!(button.focusable && button.border_color.is_some() && button.rect[3] >= 30.0, "{key} is not an explicit bordered control");
+            }
+            rt.click("header-voice-control");
+            assert_eq!(rt.state.page, 6);
+            let elements = rt.elements();
+            let mic = elements.iter().find(|e| e.key.as_deref() == Some("service-mic-enumerate")).expect("microphone picker");
+            assert!(mic.visible[3] + 1.0 >= mic.rect[3] && mic.rect[1] >= 0.0 && mic.rect[1]+mic.rect[3] <= size.1+1.0, "setup was not revealed: {size:?}: {:?} {:?}", mic.rect, mic.visible);
+            assert!(!rt.state.bridge.service_pending());
+            assert!(rt.state.service_ui.status.is_none());
+        }
+    }
+    #[test]
+    fn header_voice_pointer_setup_mute_and_unmute_use_fake_owned_host_only() {
+        use dewpoint_voice::VoiceState;
+        use engine_session::{EngineSession, ServiceShutdown};
+        use std::time::{Duration, Instant};
+        let (session, observed) = EngineSession::fake_service_fixture().unwrap();
+        let (mut state, owner) = State::from_owned_session(session);
+        state.live_launch = true;
+        let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        assert!(observed().is_empty());
+        rt.click("header-voice-control");
+        assert_eq!(rt.state.page, 6);
+        assert!(observed().is_empty(), "opening setup must not start capture or enumerate devices");
+        let wait = |rt: &mut Runtime<State>, desired: VoiceState| {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                rt.update(|s, _| { s.refresh(); });
+                rt.frame(0.0);
+                let status = rt.state.service_ui.status.as_ref().and_then(|h| h.voice_status.as_ref());
+                if !rt.state.bridge.service_pending() && status.is_some_and(|v| v.state == desired) { return; }
+                assert!(Instant::now() < until, "fake service receipt did not reach {desired}: {:?}", rt.state.service_ui.note);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Explicit user press on the existing Settings start control admits capture.
+        let (_, y) = rt.find("service-voice-toggle").expect("voice start visible from setup navigation");
+        assert!(y < 760. && y >= 0.);
+        rt.click("service-voice-toggle");
+        wait(&mut rt, VoiceState::Listening);
+        assert_eq!(observed(), ["voice-start"]);
+        assert_eq!(voice_header(&rt.state, true).action, VoiceHeaderAction::Mute(true));
+        rt.click("header-voice-control");
+        wait(&mut rt, VoiceState::Muted);
+        assert_eq!(observed(), ["voice-start", "mute"]);
+        assert_eq!(voice_header(&rt.state, true).action, VoiceHeaderAction::Mute(false));
+        rt.click("header-voice-control");
+        wait(&mut rt, VoiceState::Listening);
+        assert_eq!(observed(), ["voice-start", "mute", "mute"]);
+        assert!(rt.state.bridge.snapshot().device.is_none());
+        drop(rt);
+        assert_eq!(owner.shutdown(Duration::from_secs(2)).unwrap().services, ServiceShutdown::Verified);
+        assert_eq!(observed(), ["voice-start", "mute", "mute", "voice-stop"]);
+    }
+    #[test]
+    fn actual_hud_shared_window_opens_and_closes_in_headless_only() {
+        let spec = AppSpec {
+            on_key: Some(on_key),
+            poll: Some(|s, _, _| s.refresh()),
+            ..AppSpec::new("HUD test", (1440., 900.), State::default, view)
+        };
+        let mut rt = rune::App::new(spec).headless_runtime((1440., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        assert!(rt.shared_window_keys().is_empty());
+        rt.click("open-native-hud");
+        assert!(rt.shared_window_keys().contains(&hud_native::HUD_KEY));
+        assert!(rt.state.hud_lifecycle.wants_open());
+        rt.click("open-native-hud");
+        assert!(rt.shared_window_keys().is_empty());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('h'),
+            mods: rune::Mods {
+                cmd: true,
+                alt: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.0);
+        assert!(rt.shared_window_keys().contains(&hud_native::HUD_KEY));
+        assert_eq!(
+            rt.with_window(hud_native::HUD_KEY, |w| {
+                w.frame(0.0);
+                w.find("hud-card").is_some()
+            }),
+            Some(true)
+        );
+        let (x, y) = rt.find("open-native-hud").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.shared_window_keys().is_empty());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+    #[test]
+    fn actual_opacity_drag_changes_local_preview_and_owned_setting_only() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (1440., 1600.),
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("opacity-window-slider").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x - 240., y);
+        rt.pointer_up(x - 240., y);
+        rt.frame(0.0);
+        assert!(rt.state.opacity_model.value(true) < 1.0);
+        assert_eq!(rt.state.bridge.snapshot().settings.window_opacity, 1.0);
+        assert!(rt.state.last_action.is_none());
+        let (state, owner) = State::from_owned_session(
+            engine_session::EngineSession::temporary_in_memory().unwrap(),
+        );
+        let mut rt = Runtime::new(state, view, (1440., 1600.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        let (x, y) = rt.find("opacity-window-slider").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x - 220., y);
+        rt.pointer_up(x - 220., y);
+        rt.frame(0.0);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            rt.update(|s, _| {
+                s.refresh();
+            });
+            rt.frame(0.0);
+            if rt.state.last_action.is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.state.bridge.snapshot().settings.window_opacity < 1.0);
+        assert_eq!(rt.state.bridge.snapshot().settings.hud_opacity, 1.0);
+        assert!(matches!(
+            rt.state.last_action.as_ref().unwrap().outcome,
+            Ok(core_bridge::ActionOutcome::EngineAccepted)
+        ));
+        drop(rt);
+        let _ = owner.shutdown(std::time::Duration::from_secs(2));
+    }
+}
+#[cfg(test)]
+mod glass_checks {
+    use super::*;
+    use rune::Runtime;
+
+    #[test]
+    fn liquid_material_choices_drive_actual_runtime_and_survive_navigation() {
+        let mut rt = Runtime::new(State::default(), view, (1180., 780.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        for key in ["glass-blur-0", "glass-tint-2", "glass-light-0", "nav-dashboard", "nav-appearance"] {
+            let (x, y) = rt.find(key).expect(key);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        }
+        assert_eq!(rt.state.glass.0, [0, 2, 0]);
+        assert_eq!(rt.state.glass.sigma(), 0.);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        let (x, y) = rt.find("glass-reset").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert_eq!(rt.state.glass, glass_surface_candidate::Glass::DEFAULT);
+    }
+
+    #[test]
+    fn malformed_glass_settings_never_enter_the_renderer() {
+        use glass_surface_candidate::Glass;
+        assert_eq!(Glass::decode("[1,2,0]").unwrap().0, [1,2,0]);
+        for bad in ["[3,0,0]", "[0,255,0]", "[-1,1,1]", "[]", "null"] {
+            assert!(Glass::decode(bad).is_none());
+        }
+    }
+}

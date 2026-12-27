@@ -1,0 +1,232 @@
+--- a/crates/dewpoint-core/src/engine.rs
++++ b/crates/dewpoint-core/src/engine.rs
+@@ -370,10 +370,70 @@
+     Ok(one)
+ }
+ 
++/// Single-use, owner-bound permission for one canonical stored curve.
++/// Construct at display/confirmation time, not after the user confirms.
++pub struct CurveRunScope {
++    owner: std::sync::Weak<StdMutex<Store>>,
++    device: PhysicalDeviceScope,
++    curve: Curve,
++    active: Profile,
++    scratch: Profile,
++    observed_live_updated_ms: u64,
++    curve_driver_live: bool,
++    emergency_cutoff: bool,
++    emergency_cutoff_f: f64,
++}
++impl CurveRunScope {
++    fn matches_operation(&self, op: &Op) -> bool {
++        matches!(op, Op::RunCurve { id } if id == &self.curve.id)
++    }
++    fn belongs_to(&self, store: &Arc<StdMutex<Store>>) -> bool {
++        self.owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, store))
++    }
++}
++fn curve_scope_error(reason:&str)->CoreError {
++    CoreError::Invalid(format!("Scoped curve run denied: {reason}. Nothing was applied."))
++}
++fn canonical_curve(data:&StoreData, expected:&Curve)->Result<(),CoreError>{
++    if expected.id.is_empty(){return Err(curve_scope_error("missing curve identity"));}
++    expected.validate()?;
++    let mut matching=data.all_curves().into_iter().filter(|curve|curve.id==expected.id);
++    let current=matching.next().ok_or_else(||curve_scope_error("stored curve missing"))?;
++    current.validate()?;
++    // Compare complete serialized structures, including float representation,
++    // metadata and order; no normalization or id-only re-fetch at admission.
++    let current_bytes=serde_json::to_vec(&current).map_err(|_|curve_scope_error("invalid current curve serialization"))?;
++    let expected_bytes=serde_json::to_vec(expected).map_err(|_|curve_scope_error("invalid expected curve serialization"))?;
++    if matching.next().is_some() || current_bytes!=expected_bytes{
++        return Err(curve_scope_error("stored curve changed or ambiguous"));
++    }
++    if data.curve_vault.is_some(){return Err(curve_scope_error("previous scratch backup still pending"));}
++    Ok(())
++}
++fn check_curve_scope(scope:&CurveRunScope,op:&Op,observed:ControlObservation<'_>,now:u64)->Result<(),CoreError>{
++    if !scope.matches_operation(op){return Err(curve_scope_error("operation/curve mismatch"));}
++    let live=observed.live;
++    if live.stale || !control_fresh(scope.observed_live_updated_ms,now) || !control_fresh(live.updated_ms,now)
++        || live.updated_ms<scope.observed_live_updated_ms{return Err(curve_scope_error("stale telemetry"));}
++    if observed.scanning || observed.pending_start || observed.curve || observed.recording.is_some()
++        || live.heating || !matches!(live.state,OpState::Idle|OpState::TempSelect){return Err(curve_scope_error("device busy or not idle"));}
++    if observed.active_slot!=Some(scope.active.slot) || control_profile(observed.profiles,scope.active.slot)?!=&scope.active
++        || control_profile(observed.profiles,CURVE_SLOT)?!=&scope.scratch{return Err(curve_scope_error("active or scratch profile changed"));}
++    let settings=observed.settings;
++    if settings.curve_driver_live!=scope.curve_driver_live || settings.emergency_cutoff!=scope.emergency_cutoff
++        || settings.emergency_cutoff_f!=scope.emergency_cutoff_f{return Err(curve_scope_error("curve driver or thermal settings changed"));}
++    if !live.battery_pct.is_finite() || !(12.0..=100.0).contains(&live.battery_pct)
++        || matches!(observed.chamber,ChamberType::Unknown|ChamberType::None){return Err(curve_scope_error("battery or chamber unavailable"));}
++    control_thermal(settings,live.temp_f,live.heater_raw_f,true)?;
++    for key in &scope.curve.keyframes {control_target(settings,key.temp_f,SAFE_TEMP_MIN_F)?;}
++    Ok(())
++}
++
+ enum ScopedAdmission {
+     Device(PhysicalDeviceScope),
+     Control(PhysicalControlScope),
+     History(HistoryScope),
++    Curve(CurveRunScope),
+ }
+ 
+ struct ControlObservation<'a> {
+@@ -617,6 +677,34 @@
+         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
+     }
+ 
++
++    /// Capture the exact displayed curve and device basis before confirmation.
++    pub fn curve_run_scope(&self, displayed:&Snapshot,curve:&Curve)->Result<CurveRunScope,CoreError>{
++        let device=PhysicalDeviceScope::from_snapshot(displayed).ok_or_else(||curve_scope_error("physical device unavailable"))?;
++        if displayed.session.active || displayed.curve_run.is_some(){return Err(curve_scope_error("active session"));}
++        let expected=displayed.curves.iter().filter(|c|c.id==curve.id).collect::<Vec<_>>();
++        if expected.len()!=1 || serde_json::to_vec(expected[0]).map_err(|_|curve_scope_error("invalid displayed curve serialization"))?!=serde_json::to_vec(curve).map_err(|_|curve_scope_error("invalid selected curve serialization"))?{return Err(curve_scope_error("curve not displayed exactly"));}
++        let active=displayed.active_slot.ok_or_else(||curve_scope_error("active slot unavailable"))?;
++        let scope=CurveRunScope{owner:Arc::downgrade(&self.store),device,curve:curve.clone(),
++            active:control_profile(&displayed.profiles,active)?.clone(),scratch:control_profile(&displayed.profiles,CURVE_SLOT)?.clone(),
++            observed_live_updated_ms:displayed.live.updated_ms, curve_driver_live:displayed.settings.curve_driver_live,
++            emergency_cutoff:displayed.settings.emergency_cutoff,emergency_cutoff_f:displayed.settings.emergency_cutoff_f};
++        let op=Op::RunCurve{id:curve.id.clone()};
++        check_curve_scope(&scope,&op,ControlObservation{active_slot:displayed.active_slot,profiles:&displayed.profiles,live:&displayed.live,
++            settings:&displayed.settings,chamber:displayed.device.as_ref().map(|d|d.chamber).unwrap_or(ChamberType::Unknown),
++            recording:None,pending_start:false,curve:displayed.curve_run.is_some(),scanning:displayed.scan.scanning},now_ms())?;
++        let guard=self.store.lock().unwrap_or_else(|p|p.into_inner());
++        canonical_curve(&guard.data,curve)?;
++        Ok(scope)
++    }
++    /// Opt-in single-use admission. Legacy API remains unchanged.
++    pub async fn call_curve_scoped(&self,scope:CurveRunScope,op:Op)->Result<(),CoreError>{
++        if !scope.matches_operation(&op)||!scope.belongs_to(&self.store){return Err(curve_scope_error("wrong operation or owner"));}
++        let(tx,rx)=oneshot::channel();
++        self.tx.send(Cmd{scope:Some(ScopedAdmission::Curve(scope)),op,reply:Some(tx)})
++            .map_err(|_|CoreError::Other("engine is not running".into()))?;
++        rx.await.map_err(|_|CoreError::Other("engine dropped the request".into()))?
++    }
+ 
+     pub fn snapshot(&self) -> Arc<Snapshot> {
+         self.snap_rx.borrow().clone()
+@@ -1168,6 +1256,10 @@
+                                     Err(e) => Err(e),
+                                 },
+                                 Some(ScopedAdmission::History(scope)) => self.handle_history_scoped(scope, cmd.op),
++                                Some(ScopedAdmission::Curve(scope)) => match self.admit_curve_scope(&scope,&cmd.op).await {
++                                    Ok(()) => self.handle_op(cmd.op).await,
++                                    Err(e) => Err(e),
++                                },
+                                 None => self.handle_op(cmd.op).await,
+                             };
+                             if let Some(reply) = cmd.reply {
+@@ -1428,6 +1520,42 @@
+             .map_err(|_|control_denied("device verification timed out"))??;
+         self.admit_physical_identity(&scope.device)?;
+         check_control_observation(scope,op,self.control_observation(),now_ms())
++    }
++
++    async fn admit_curve_scope(&self,scope:&CurveRunScope,op:&Op)->Result<(),CoreError>{
++        self.check_curve_scope_local(scope,op)?;
++        // Read-only preflight; no scratch backup or write until the existing
++        // handler. The command loop remains serialized throughout the awaits.
++        tokio::time::timeout(Duration::from_millis(1500), self.read_curve_scope_wire(scope)).await
++            .map_err(|_|curve_scope_error("device verification timed out"))??;
++        self.check_curve_scope_local(scope,op)
++    }
++    fn check_curve_scope_local(&self,scope:&CurveRunScope,op:&Op)->Result<(),CoreError>{
++        if !scope.belongs_to(&self.store){return Err(curve_scope_error("wrong store owner"));}
++        self.admit_physical_identity(&scope.device)?;
++        check_curve_scope(scope,op,self.control_observation(),now_ms())?;
++        let guard=self.store.lock().unwrap_or_else(|p|p.into_inner());
++        canonical_curve(&guard.data,&scope.curve)
++    }
++    async fn read_curve_scope_wire(&self,scope:&CurveRunScope)->Result<(),CoreError>{
++        let dev=self.require_dev()?;
++        if dev.family!=scope.device.family || dev.identity.serial!=scope.device.serial{return Err(curve_scope_error("transport identity changed"));}
++        // Confirm profile/scratch preconditions without modifying either slot.
++        self.control_wire_profile(&dev,&scope.active,&Op::Start{slot:Some(scope.active.slot)}).await?;
++        if scope.active.slot!=CURVE_SLOT{self.control_wire_profile(&dev,&scope.scratch,&Op::Start{slot:Some(CURVE_SLOT)}).await?;}
++        for leaf in ["name","temp","time","colr","btmp","btim","intn"] {
++            // The legacy handler treats some reads as optional; scoped
++            // admission instead requires a complete restorable scratch slot.
++            let _=dev.read_leaf_raw(CURVE_SLOT,leaf).await?;
++        }
++        let chamber=dev.read_chamber_type().await?;
++        let battery=dev.read_f("battery").await?;
++        let temp=dev.read_f("user_temp").await?;
++        let heater=if control_cutoff(&self.settings)?.is_some(){dev.read_f("heater_raw").await?}else{0.0};
++        if matches!(chamber,ChamberType::Unknown|ChamberType::None)||!battery.is_finite()||!(12.0..=100.0).contains(&battery){return Err(curve_scope_error("battery or chamber unavailable"));}
++        control_thermal(&self.settings,temp,heater,true)?;
++        if dev.read_f("active_slot").await?!=scope.active.slot as f64 || !matches!(dev.read_state().await?,OpState::Idle|OpState::TempSelect){return Err(curve_scope_error("slot or operating state changed"));}
++        Ok(())
+     }
+ 
+     /// Serialized Host-only action. The confirmation evidence and mutation share
+@@ -5554,3 +5682,69 @@
+         assert!(e.store_data().sessions.is_empty());
+     }
+ }
++
++#[cfg(test)]
++mod curve_scope_tests {
++    use super::*;
++    const NOW:u64=20_000;
++    fn fixture()->(Snapshot,StoreData,Curve){
++        let mut s=Snapshot::default();
++        s.connection.status=ConnStatus::Connected;s.connection.device_id=Some("scope-fixture-id".into());
++        s.device=Some(DeviceInfo{serial:"scope-fixture-serial".into(),family:Family::Peak,chamber:ChamberType::Xl,..Default::default()});
++        s.active_slot=Some(0);s.live.temp_display_epoch=Some(1);s.live.updated_ms=NOW;s.live.state=OpState::Idle;
++        s.live.temp_f=74.0;s.live.heater_raw_f=80.0;s.live.battery_pct=82.0;
++        s.profiles=(0..4).map(Profile::default_slot).collect();
++        let data=StoreData::default();let curve=data.all_curves()[0].clone();
++        s.curves=data.all_curves();(s,data,curve)
++    }
++    fn scope(s:&Snapshot,curve:&Curve)->CurveRunScope {
++        CurveRunScope{owner:std::sync::Weak::new(),device:PhysicalDeviceScope::from_snapshot(s).unwrap(),curve:curve.clone(),
++        active:s.profiles[0].clone(),scratch:s.profiles[3].clone(),observed_live_updated_ms:s.live.updated_ms,
++        curve_driver_live:s.settings.curve_driver_live,emergency_cutoff:s.settings.emergency_cutoff,emergency_cutoff_f:s.settings.emergency_cutoff_f}
++    }
++    fn obs(s:&Snapshot)->ControlObservation<'_>{ControlObservation{active_slot:s.active_slot,profiles:&s.profiles,live:&s.live,settings:&s.settings,
++        chamber:s.device.as_ref().unwrap().chamber,recording:s.session.started_at.as_deref().map(|s|(s,None,false)),pending_start:false,
++        curve:s.curve_run.is_some(),scanning:s.scan.scanning}}
++    #[test]fn matching_scope_and_canonical_data_admit_without_dispatch(){
++        let (s,data,curve)=fixture();let scope=scope(&s,&curve);
++        assert!(scope.device.matches_snapshot(&s));assert!(canonical_curve(&data,&curve).is_ok());
++        assert!(check_curve_scope(&scope,&Op::RunCurve{id:curve.id.clone()},obs(&s),NOW).is_ok());
++        assert!(check_curve_scope(&scope,&Op::PowerOff,obs(&s),NOW).is_err());
++        assert!(check_curve_scope(&scope,&Op::RunCurve{id:"bad".into()},obs(&s),NOW).is_err());
++    }
++    #[test]fn stale_curve_or_vault_denied(){
++        let (_,mut data,curve)=fixture();let mut changed=curve.clone();changed.description.push_str(" stale");
++        assert!(canonical_curve(&data,&changed).is_err());
++        data.curves.push(curve.clone());assert!(canonical_curve(&data,&curve).is_err());data.curves.clear();
++        data.curve_vault=Some(VaultBackup{curve_id:curve.id.clone(),slot:3,original_slot:0,leaves:vec![],created_at:"fixture".into()});
++        assert!(canonical_curve(&data,&curve).is_err());
++    }
++    #[test]fn busy_telemetry_profile_and_settings_denied(){
++        let (s,_,curve)=fixture();let scope=scope(&s,&curve);let op=Op::RunCurve{id:curve.id.clone()};
++        for change in 0..12 {let mut other=s.clone();match change{
++            0=>other.live.heating=true,1=>other.live.stale=true,2=>other.active_slot=Some(1),3=>other.profiles[3].name.push('x'),
++            4=>other.profiles[0].name.push('x'),5=>other.scan.scanning=true,6=>other.session.started_at=Some("active".into()),
++            7=>other.settings.curve_driver_live=!s.settings.curve_driver_live,8=>other.settings.emergency_cutoff_f=500.0,
++            9=>other.live.battery_pct=0.0,10=>other.live.temp_f=600.0,_=>other.live.state=OpState::Unknown};
++            assert!(check_curve_scope(&scope,&op,obs(&other),NOW).is_err(),"change {change}");}
++        let mut pending=obs(&s);pending.pending_start=true;assert!(check_curve_scope(&scope,&op,pending,NOW).is_err());
++        let mut active=obs(&s);active.curve=true;assert!(check_curve_scope(&scope,&op,active,NOW).is_err());
++        assert!(check_curve_scope(&scope,&op,obs(&s),NOW+4001).is_err());
++    }
++    #[test]fn single_use_scope_owner_is_exact_and_weak(){
++        let (s,_,curve)=fixture();let mut scope=scope(&s,&curve);
++        let owner=Arc::new(StdMutex::new(Store::load_in_memory()));
++        let other=Arc::new(StdMutex::new(Store::load_in_memory()));
++        scope.owner=Arc::downgrade(&owner);
++        assert!(scope.belongs_to(&owner));assert!(!scope.belongs_to(&other));
++        drop(owner);assert!(!scope.belongs_to(&other));
++    }
++    #[test]fn stale_identity_and_nonphysical_devices_denied(){
++        let (s,_,curve)=fixture();let scope=scope(&s,&curve);
++        let mut other=s.clone();other.live.temp_display_epoch=Some(2);assert!(!scope.device.matches_snapshot(&other));
++        other=s.clone();other.device.as_mut().unwrap().serial.push('x');assert!(!scope.device.matches_snapshot(&other));
++        other=s.clone();other.device.as_mut().unwrap().is_demo=true;assert!(PhysicalDeviceScope::from_snapshot(&other).is_none());
++        other=s.clone();other.connection.status=ConnStatus::Disconnected;assert!(PhysicalDeviceScope::from_snapshot(&other).is_none());
++        assert!(PhysicalDeviceScope::from_parts(&s.connection,s.device.as_ref(),true,s.live.temp_display_epoch).is_none());
++    }
++}

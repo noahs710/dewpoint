@@ -1,0 +1,96 @@
+diff --git a/crates/rune-update/src/feed/mod.rs b/crates/rune-update/src/feed/mod.rs
+index 25f41cf..2f10318 100644
+--- a/crates/rune-update/src/feed/mod.rs
++++ b/crates/rune-update/src/feed/mod.rs
+@@ -586,8 +586,9 @@ pub(crate) fn infer_payload_format(target_key: &str, url: &str) -> PayloadFormat
+ }
+ 
+ /// Compares two semantic version strings (`v`-prefixed allowed, numeric `major.minor.patch` plus
+-/// optional prerelease comparison per SemVer 2.0.0). Returns `None` if either string is not valid
+-/// numeric semver.
++/// optional prerelease comparison per SemVer 2.0.0). A `-rN` suffix is a post-release revision:
++/// `0.3.0 < 0.3.0-r1 < 0.3.0-r2 < 0.3.1`. Returns `None` if either string is not valid numeric
++/// semver.
+ pub fn compare_semver(a: &str, b: &str) -> Option<Ordering> {
+     let pa = parse_semver(a)?;
+     let pb = parse_semver(b)?;
+@@ -595,14 +596,38 @@ pub fn compare_semver(a: &str, b: &str) -> Option<Ordering> {
+     if core != Ordering::Equal {
+         return Some(core);
+     }
++    let rev_a = pa.1.and_then(revision_suffix);
++    let rev_b = pb.1.and_then(revision_suffix);
++    if let (Some(na), Some(nb)) = (rev_a, rev_b) {
++        return Some(na.cmp(&nb));
++    }
+     Some(match (pa.1, pb.1) {
+         (None, None) => Ordering::Equal,
++        (None, Some(_)) if rev_b.is_some() => Ordering::Less,
++        (Some(_), None) if rev_a.is_some() => Ordering::Greater,
+         (None, Some(_)) => Ordering::Greater,
+         (Some(_), None) => Ordering::Less,
+-        (Some(pre_a), Some(pre_b)) => compare_prerelease(pre_a, pre_b),
++        (Some(pre_a), Some(pre_b)) => {
++            if rev_a.is_some() {
++                Ordering::Greater
++            } else if rev_b.is_some() {
++                Ordering::Less
++            } else {
++                compare_prerelease(pre_a, pre_b)
++            }
++        }
+     })
+ }
+ 
++/// Parses a Dewpoint hotfix revision suffix such as `r1` or `r12`.
++fn revision_suffix(pre: &str) -> Option<u64> {
++    let digits = pre.strip_prefix('r')?;
++    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    digits.parse().ok()
++}
++
+ fn parse_semver(raw: &str) -> Option<((u64, u64, u64), Option<&str>)> {
+     let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+     let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+diff --git a/crates/rune-update/src/tests/mod.rs b/crates/rune-update/src/tests/mod.rs
+index affcc68..dc5b1f4 100644
+--- a/crates/rune-update/src/tests/mod.rs
++++ b/crates/rune-update/src/tests/mod.rs
+@@ -3,6 +3,7 @@
+ #![forbid(unsafe_code)]
+ 
+ pub(crate) mod rng;
++mod revision_version_tests;
+ 
+ mod crypto_provider_tests;
+ mod handoff_machine_torture;
+diff --git a/new/crates/rune-update/src/tests/revision_version_tests.rs b/crates/rune-update/src/tests/revision_version_tests.rs
+new file mode 100644
+index 0000000..0686632
+--- /dev/null
++++ b/crates/rune-update/src/tests/revision_version_tests.rs
+@@ -0,0 +1,22 @@
++use crate::feed::compare_semver;
++use std::cmp::Ordering::{Equal, Greater, Less};
++
++#[test]
++fn revision_suffix_sorts_after_its_release() {
++    assert_eq!(compare_semver("0.3.0-r1", "0.3.0"), Some(Greater));
++    assert_eq!(compare_semver("0.3.0", "0.3.0-r1"), Some(Less));
++    assert_eq!(compare_semver("0.3.0-r2", "0.3.0-r1"), Some(Greater));
++    assert_eq!(compare_semver("0.3.0-r1", "0.3.0-r1"), Some(Equal));
++    assert_eq!(compare_semver("0.3.0-r10", "0.3.0-r2"), Some(Greater));
++    assert_eq!(compare_semver("v0.3.0-r1", "0.3.0"), Some(Greater));
++}
++
++#[test]
++fn revision_suffix_stays_between_release_and_next_version() {
++    assert_eq!(compare_semver("0.3.1", "0.3.0-r2"), Some(Greater));
++    assert_eq!(compare_semver("0.3.0-r1", "0.4.0"), Some(Less));
++    assert_eq!(compare_semver("0.3.0-r1", "0.3.0-rc1"), Some(Greater));
++    assert_eq!(compare_semver("0.3.0-rc1", "0.3.0"), Some(Less));
++    assert_eq!(compare_semver("0.3.0-rc1", "0.3.0-rc2"), Some(Less));
++    assert_eq!(compare_semver("0.3.0-r01", "0.3.0-r1"), Some(Less));
++}

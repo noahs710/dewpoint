@@ -1,0 +1,100 @@
+//! OS-boundary helpers for the native Dewpoint executable.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+/// Legacy and Rune use the same mutex. Keep the handle alive until the engine
+/// and its services have shut down; never open the Store on a duplicate launch.
+pub struct LiveInstance {
+    #[cfg(windows)]
+    handle: std::num::NonZeroIsize,
+}
+
+#[cfg(windows)]
+mod windows_instance {
+    use super::LiveInstance;
+    use std::{ffi::c_void, io, num::NonZeroIsize, ptr};
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(parent: isize, text: *const u16, title: *const u16, style: u32) -> i32;
+    }
+
+    pub(super) fn acquire(name: &str) -> io::Result<LiveInstance> {
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: The UTF-16 string is terminated and alive for both OS calls. Read
+        // GetLastError immediately, before allocation or any other OS call.
+        let (raw, error) = unsafe {
+            let raw = CreateMutexW(ptr::null(), 0, name.as_ptr());
+            (raw, GetLastError())
+        };
+        let handle =
+            NonZeroIsize::new(raw).ok_or_else(|| io::Error::from_raw_os_error(error as i32))?;
+        let instance = LiveInstance { handle };
+        if error == ERROR_ALREADY_EXISTS {
+            // ERROR_ALREADY_EXISTS: drop this reference only, not the other process's.
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Dewpoint is already running. Close the other instance (including its tray icon), then try again.",
+            ));
+        }
+        Ok(instance)
+    }
+
+    impl Drop for LiveInstance {
+        fn drop(&mut self) {
+            // SAFETY: Exactly one valid handle owned by this RAII guard; not a mutex ownership lock.
+            unsafe { CloseHandle(self.handle.get()) };
+        }
+    }
+
+    pub(super) fn startup_error(message: &str) {
+        let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        let title: Vec<u16> = "Dewpoint".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: Both UTF-16 buffers are terminated and alive during the synchronous call;
+        // null owner is supported. No pointer escapes the call.
+        unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), 0x10) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn duplicate_handle_is_rejected_and_name_reusable_after_drop() {
+            let name = format!("Local\\DewpointRuneUnitTest-{}", std::process::id());
+            let first = acquire(&name).unwrap();
+            assert!(
+                matches!(acquire(&name), Err(err) if err.kind() == io::ErrorKind::AlreadyExists)
+            );
+            drop(first);
+            assert!(acquire(&name).is_ok());
+        }
+    }
+}
+
+impl LiveInstance {
+    /// Acquire exclusive normal-app instance admission on Windows before opening data.
+    /// Returns an error if a legacy or current UI already owns the named mutex.
+    pub fn acquire() -> std::io::Result<Self> {
+        #[cfg(windows)]
+        {
+            windows_instance::acquire("Local\\DewpointSingleInstance")
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
+/// Report a launch rejection visibly even from a Windows GUI-subsystem executable.
+pub fn show_startup_error(message: &str) {
+    eprintln!("{message}");
+    #[cfg(windows)]
+    windows_instance::startup_error(message);
+}

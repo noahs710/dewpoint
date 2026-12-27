@@ -1,0 +1,147 @@
+# Dewpoint v0.2.0 - UX / product audit (read-only)
+
+Scope: public release readiness for a careful Puffco owner. Reviewed docs/screenshots/01-11 (pre-glass "Nocturne Acid" shots), README.md, and crates/dewpoint-desktop/src. The glass + palette + Daily Challenge wave was landing while this ran (theme.rs/widgets.rs already partially glass at 18:33), so line numbers for app.rs/dashboard.rs/widgets.rs are from the audited build; symbol names are given for files still changing. Issues below focus on flows, hierarchy, copy, interaction and accessibility that survive the reskin.
+Severity: P0 = blocks first use / data loss / release blocker; P1 = real friction or confusion for a Puffco owner; P2 = polish.
+
+## 1. First-run, pairing, connection
+
+| # | Sev | Issue | Fix | Evidence |
+|---|---|---|---|---|
+| F1 | P0 | Blue-blink pairing step is invisible on open: subtitle only says "awake and in pairing mode"; "hold the button until it blinks blue" is an 11px DIM footnote below the list, cut off once the list fills or with the old demo block. | Persistent 3-step strip above the list: 1) Hold button until LED blinks blue 2) Keep device awake and nearby 3) Press Connect. Keep it visible when empty, scanning and populated. | app.rs:652; screenshot 01 |
+| F2 | P0 | Every BLE device in range gets the same bright primary "Connect" button as a Puffco. A 12-device scan (headphones, TVs, unnamed) buries the 1-3 real devices. | Group non-Puffco devices under a collapsed "Other Bluetooth devices (n)" with secondary "Try anyway"; Puffco first with model name; add "hide unnamed". | app.rs:620-645; screenshot 01 rows 4-5 |
+| F3 | P1 | Scan has no progress beyond a swapped label on the disabled button (5 s), no cancel, and BT-off is reported twice (error line + empty-state text). | "Scanning... 3s left" progress line, Cancel button, single BT-off message with "Open Bluetooth settings". | engine.rs op_scan (5 s scan); app.rs:580-600 |
+| F4 | P1 | Five routes/names to the same picker: sidebar "Connect device" (auto-scans), sidebar mini card (auto-scans), top pill "No device", Settings "Device picker" (does NOT scan), Dashboard "All devices". | One open_connect() helper that scans if the last scan is stale; rename all to "Devices" / "Pair a device"; show scanning state on the nav item. | app.rs:300-330, 500-512; settings.rs Bluetooth card |
+| F5 | P1 | Pairing failure is raw text ("The device rejected the command (code 0x12)." or CoreError text); no Retry, no Windows Bluetooth removal hint even though README has it. | Map Lorax codes to plain cause + fix; error card with Retry and "Pairing help" (README steps). | engine.rs friendly_error; app.rs:610-615 |
+| F6 | P1 | Device sleep/drop flips the Dashboard to "Connection failed" with raw detail; no "Reconnect to <name>", and no word on whether the partial session was saved, scored or lost. | Remember the last device, one-click "Reconnect <name>", and state the outcome ("Session ended at 2:10 - saved to History" / "not scored"); keep last telemetry greyed with "last seen". | engine.rs drop_device 1728-1735; dashboard.rs dashboard_disconnected |
+| F7 | P1 | Connecting is a single text line under the list; no per-row spinner, no step ("Pairing...", "Reading profiles..."), no timeout guidance. | Show inline state on the chosen row, disable other Connect buttons, allow Cancel. | app.rs:636, 647-651 |
+| F8 | P2 | First launch lands on Dashboard and never offers pairing; empty-state hero sells features ("Your Puffco, fully unlocked.") instead of leading with "Pair your Puffco" + steps + scan. | Auto-open the pairing sheet once on first launch (skippable); lead the disconnected Dashboard with pairing steps, feature cards secondary. | app.rs new() show_connect=false; screenshot 01 background |
+
+## 2. Control Deck
+
+| # | Sev | Issue | Fix | Evidence |
+|---|---|---|---|---|
+| C1 | P0 | During heating the Target Setpoint slider, +-5 buttons and preset chips stay enabled while "Apply to active profile" is disabled: edits are accepted, can never be applied, and vanish on the next slot switch. | Disable the whole edit group while heating (read-only value + "Stop session to change setpoint") or apply/queue changes. | dashboard.rs dash_setpoint; screenshot 09 |
+| C2 | P1 | "Apply to active profile" is enabled when draft equals the device value and after applying; no dirty label, no success feedback; switching profile cards discards an unsaved draft silently. | Disable unless changed; label "Apply 500F to Evening Session"; saved check/toast; warn before switching with an unsaved draft. | dashboard.rs dash_setpoint; screenshot 09 |
+| C3 | P1 | Gauge is hard-coded 400-640F, but setpoint/profiles allow 400-644, curves 350-590, and a cold chamber reads 75F: the needle clamps to 400 while the number says 75; targets above 640 pin to the end. | One shared domain (e.g. 70-650F or dynamic) or an explicit "below scale" state; derive labels from constants; never show a needle that contradicts the number. | widgets.rs:275 paint_gauge; screenshot 02 (75F, needle at 400) |
+| C4 | P1 | Chart y-axis is fixed 70-620F so setpoints 621-644 and overshoot clip; idle target line is drawn in accent lime though the legend defines Target = aqua; Session detail curve chart has no legend and uses a violet trace. | y_max >= 650; all target lines AQUA; add shared legend and axis units (F, s). | widgets.rs:420 fallback uses c.accent; dashboard.rs:301-302; screenshots 02, 06 |
+| C5 | P1 | Idle shows three equal buttons with Boost/Stop near-invisible ghost boxes; live shows Start ghosted. Clicking a profile card silently calls SelectSlot (changes the active profile on the device, no confirm/undo) and the cards look like static tiles. | Idle: Start (with "on <profile>" selector) + clearly disabled secondaries with tooltips; live: Boost/Stop/Fine tune. Hover hint "Set active on device" + toast + undo on cards. | dashboard.rs controls + dash_profiles; screenshot 02 |
+| C6 | P1 | At 1440x900 Recent Activity and the Hardware footer sit below the fold; live view cuts Hardware mid-tile; Activity is never visible without scrolling. | Put battery/charging compactly beside the gauge; move Activity to a short collapsible strip or right column end; compress gauge card so gauge+chart+controls fit on one screen. | screenshots 02, 09; dashboard.rs page_dashboard |
+| C7 | P1 | Idle chart footer says "Ready at 480F" when 480 is the target and the chamber is cold; "LIVE TELEMETRY - 280 ms" and "{} events" expose polling internals. | "Target 480F - Chamber 75F"; show "Live" / "Updated 0.3s ago"; keep poll ms in diagnostics/About. | dashboard.rs:312; screenshot 02 |
+| C8 | P2 | Duplication eats the fold: setpoint appears 3x (gauge, active card, Target Setpoint), level/XP appears in sidebar and Achievements hero, battery in topbar + Hardware + Settings; raw MAC/serial/hw/uptime sits at 10px DIM on the main screen. | One source per fact; drop raw identifiers from Dashboard (keep in Settings > Device); keep battery where it is actionable. | screenshots 02, 08; dashboard.rs dash_hardware |
+| C9 | P2 | Topbar shows "API :8137" (green) to every user with no explanation; device and battery pills duplicate the sidebar mini card and "No device" duplicates "Connect device". | Show API chip only when running with a client or on error, linking to Settings > API; let the device pill be the single status. | app.rs topbar 518-535; screenshots 02-08 |
+| C10 | P2 | Activity feed is a flat truncated list with count and no expand/clear; "Profiles reloaded", "Time +10s" etc. add noise next to real events. | Show 3 newest with icon + relative time, "View all" sheet, pin errors until dismissed, group repeated temp/time nudges. | dashboard.rs dash_activity |
+| C11 | P2 | Presets "450 - Terps", "485 - Balanced", "520 - Vapor", "550 - Heavy" are unexplained, do not persist until Apply, and never highlight off-grid values. | Tooltip ("Terp-forward, lower temp"), label as "Quick temp", tie highlight to the draft and the Apply dirty state. | dashboard.rs chips; screenshot 09 |
+| C12 | P1 | Result modal has no ScrollArea; fixed ~700px content is cut at the 1180x760 minimum window, worse with 3+ unlocks, putting buttons off-screen. No focus trap, Enter/Esc, or focus ring; score lacks "/100". | Modal shell with max-height + scrolling body + pinned footer; Esc=Done, Enter=primary; show 98.7 / 100. | app.rs:897 modal(); screenshot 10; main.rs min_inner_size |
+| C13 | P1 | "Nice" is odd microcopy; "Open Heat Curve Studio" is offered after a profile session; "View in Sessions" switches tabs without selecting the new session (selection stays on the previous one). | "Done", "View session", contextual third action ("Edit Evening Session" / "Tune curve"); set selected_session = res.id before switching tabs. | app.rs:725-742; sync_state session selection |
+| C14 | P2 | "DAB SCORED" + profile name as title; the only plain-language takeaway is the summary paragraph; dismiss leaves no "last result" affordance. | Title "Session complete - Evening Session"; one line "What went well / try next"; link "How scoring works"; keep a small Last result chip on the Deck. | screenshot 10; app.rs result_modal |
+
+## 3. Heat Curve Studio
+
+| # | Sev | Issue | Fix | Evidence |
+|---|---|---|---|---|
+| H1 | P0 | Keyframe editing is mouse-gesture only: drag, double-click add, right-click remove (deletes immediately, no confirm, no undo); hints are 11-12px text. Touchpad and keyboard users cannot remove/add. | Right-click opens a small menu (Remove, Duplicate, Interpolation) or removes with Undo; "+" handle on selected keyframe; arrow keys nudge, Delete removes; keep Add/Remove buttons. | curves.rs editor legend; screenshot 03 |
+| H2 | P1 | Unsaved edits vanish: clicking another curve in the library drops the editor with no prompt; starting a curve run drops the editor in sync_state; Save/Cancel close the editor before the engine confirms persistence, so a failed write loses edits behind a 5 s toast. | Dirty-guard prompt; keep editor open with Saving state until ack/failure; Undo stack (Ctrl+Z). | app.rs:293 sync_state; curves.rs EdResult::Save/Cancel |
+| H3 | P1 | "Segment leaves as" is opaque: users cannot tell which segment it controls or what Linear/Smooth/Hold do. | "From this keyframe to the next" with three tiny shape glyphs and tooltips ("Hold: stays here until the next keyframe"). | curves.rs editor; screenshot 03 |
+| H4 | P1 | "Governor" jargon everywhere: "governor idle/running", "DRIVER - LIVE", "the governor uses slot 4 as a scratch profile" (clipped at card edge in 03), subtitle, Settings toggle. | User term "Curve driver"; "Dewpoint adjusts the chamber automatically to follow the curve. Profile 4 is borrowed and restored afterwards." Put raw driver/slot detail in a "How it works" tooltip. | app.rs:58; curves.rs:49, 273-277; screenshot 03, 11 |
+| H5 | P1 | "Remove" stays enabled on the pinned first keyframe or when only 2 remain, then rejects with a toast. | Disable with reason tooltip ("First keyframe stays at 0s", "A curve needs 2 keyframes"). | curves.rs remove arm |
+| H6 | P1 | Share modal dumps a long wrapped DAB1- blob with only Copy; no decoded preview, no summary text, "Import as copy" inside Share is confusing. | Curve preview + "Copy code" primary + "Copy summary"; move self-import out of Share; state version compatibility. | curves.rs share_modal |
+| H7 | P2 | Import button enabled on empty input, no Paste button; success closes with no toast; errors are raw parser strings. | Disable until DAB1- prefix, Paste button, success toast "Imported <name>", friendly error text. | curves.rs import_modal |
+| H8 | P2 | Delete curve is immediate (no confirm, no undo), unlike Clear history which confirms. | Same confirm pattern as Settings, or 8 s Undo toast. | curves.rs delete arm; settings.rs confirm_clear |
+| H9 | P2 | Name/description edits are frameless and look like static titles; duplicate names are auto-suffixed (" 2") silently; editor canvas is 350-600 while clamp is 350-590 and the gauge starts at 400. | Field affordance/focus ring; tell user when renamed; align limits across gauge, canvas, profiles and copy. | curves.rs editor; screenshot 03 |
+| H10 | P2 | "Abort Curve" is lime Primary while the equivalent "Stop" is red Danger; "Preheat timed out" is dumped raw in the info line. | Red Danger treatment on Abort; rewrite timeout copy with next step. | screenshot 11; curves.rs buttons row |
+
+## 4. Profiles, Mood Lights, Sessions, Achievements, Settings
+
+| # | Sev | Issue | Fix | Evidence |
+|---|---|---|---|---|
+| P1 | P1 | Every value is drag-only: setpoint, profile temp/duration/intensity/boost, keyframe time/temp, RGB, brightness. Setting 512F or 47 s is trial and error. | Click a value to type it; arrow keys step 1; keep slider for coarse moves. | profiles.rs form_slider; screenshots 04, 05, 09 |
+| P2 | P1 | Save is lime Primary on every profile card even when clean; no saving/saved state; Activate appears only when clean and inactive, so after editing a profile the user must discover Save then Activate. | One primary per state: dirty = "Save" (+ "Save & activate" if inactive); clean inactive = "Activate"; clean active = none. Toast on save. | profiles.rs card footer; screenshot 04 |
+| P3 | P1 | Demo leftovers in copy: "Connect a Puffco (or a demo device)"; remove with the demo mode. | "Connect a Puffco to read and edit its four stored profiles." | profiles.rs:39-43 |
+| P4 | P1 | Each profile card is ~530px; only 2 of 4 fit at 900px. Boost and LED crowd the two values people change. | 2x2 grid all visible: temp, duration, intensity primary; Boost + LED colour behind a per-card "More" disclosure. | screenshot 04 |
+| P5 | P2 | Swatch hit area is 22px; selection is a 1.6px white ring (invisible on the white swatch, colour-only). | 32px hit box, check glyph or scale for selection, colour names in tooltips. | profiles.rs swatch; screenshot 04 |
+| P6 | P1 | Mood Light descriptions truncate mid-word at 10-12 chars ("Candle-like jitter with warm amber s...", "A cyan wave that rises and falls lik...") in 10/11px MUTED. | Descriptions <= 42 chars or 2 lines + tooltip; never cut mid-word; 12px minimum. | lantern.rs:110, 182; screenshot 05 |
+| P7 | P1 | Same feature has three names: nav "Mood Lights", title "Lantern & Mood Lights", "LANTERN STAGE", "Turn On Lantern". | One name: "Mood Lights" (subtitle "The light ring on your Puffco"), button "Turn on mood lights". | app.rs:36, 48; lantern.rs; screenshot 05 |
+| P8 | P2 | Brightness shows raw "200 / 255" with range 38-255 and commits only on release; no reason for the 38 floor. | Show percent or Low/Med/High with % secondary; explain the floor if it protects the LEDs; commit feedback. | lantern.rs:253; screenshot 05 |
+| P9 | P2 | Preview runs at UI framerate and is not the frame actually streamed; only 3 effects pulse the glow; no note on battery cost or auto-off for long runs. | Preview the sent frame (frame_rgb), show "streaming at N fps", note battery/auto-stop. | lantern.rs stage; engine lantern tick |
+| S1 | P1 | Red "Delete" (28px tall) sits within a few px of the score in the detail header and deletes permanently on one click, no confirm/undo, unlike Clear history. | Move to an overflow "..." menu; confirm "Delete this session?" or 8 s Undo toast. | sessions.rs:234; screenshot 06 |
+| S2 | P1 | List and detail share one page scroll: clicking a lower session scrolls the detail header out of view; breakdown and tiles are cut at 900px. | Independent scroll for list; sticky detail header with grade and actions; collapse chart/breakdown. | sessions.rs page_sessions; screenshot 06 |
+| S3 | P1 | Session kind (profile vs curve) is encoded only by tag colour; only 2 tags shown; no search; hard cap of 80 rows. | Explicit "Profile"/"Curve" chip + icon per row, "+N" tags, search/filter field, paginate or virtualize after 80. | sessions.rs:131, 155 |
+| S4 | P2 | Detail chart has no legend or axis units; Smoothness bar is pushed to the fold. | Shared legend + axis titles; score breakdown above the chart or chart collapsible. | screenshot 06 |
+| A1 | P1 | Achievement cards use click sense + pointing-hand cursor but clicking does nothing. | Open a detail sheet (how to earn, tip, progress) or remove the click/hand affordance. | achievements.rs:122 |
+| A2 | P2 | Description text hard-clipped at 46px with no ellipsis; "Marathon 84.6 / 85" shows fractional seconds; no "In progress" sort; progress shown twice. | Ellipsis or wrap; format time goals as 1:25; add "In progress / Almost there" filter; one progress readout. | achievements.rs:154, 271; screenshot 07 |
+| A3 | P2 | No explanation of XP, levels, grades or unlock rules; Daily Challenge (in-flight) has nothing to explain it. | "How XP and grades work" sheet; Daily Challenge card with goal sentence, today's progress, reset countdown, reward, completed state. | screenshot 07 |
+| T1 | P1 | Settings is one long page: raw serial/MAC/hw/protocol uptime rows first, 19 endpoint pills dominate the right column, About is below the fold, pairing sits here while "Connect device" is global. | Sections or tabs: General, Device, API, Data, About; endpoint list behind an "API reference" disclosure; pairing lives in the Devices sheet. | settings.rs; screenshot 08 |
+| T2 | P1 | "Battery health 86%" is the live charge level (battery_pct), not health. | Rename "Battery level"; show max-charge and low-warn thresholds as separate settings, omit health until known. | settings.rs:76; screenshot 08 |
+| T3 | P1 | "Not running - port busy?" is a guess; "Apply port" silently enables the API if it was off; no success/failure message; port error is a bare red "1024-65535". | Store and show the real bind error ("Port 8137 is in use by another app") with Retry; never auto-enable on Apply port; toast "API running on :port". | settings.rs:193, 226-240; main.rs api_supervisor |
+| T4 | P2 | Power off and Disconnect are adjacent red Danger buttons next to Wake/Sleep; Power off has no confirm. | Confirm Power off ("Heater and radio off"); move Disconnect to overflow; tooltips on all five. | settings.rs device action row; screenshot 08 |
+| T5 | P2 | Data card exports whole-store JSON with no explanation or in-app import/restore; About has no license/OFL notices, source link, update check or diagnostics; copy calls Dewpoint "a native replacement for the official web app". | Export + Import, "Open data folder", "Copy diagnostics", license + third-party notices, update/source link; soften competitor phrasing; keep the non-affiliation disclaimer. | settings.rs DATA / ABOUT cards; screenshot 08 |
+
+## 5. Global, accessibility, copy, release gaps
+
+| # | Sev | Issue | Fix | Evidence |
+|---|---|---|---|---|
+| G1 | P0 | DIM rgb(112,112,142) fails AA everywhere: measured 4.2:1 on BG, 3.75:1 on 6% glass over BG, ~2.6:1 on glass over one aurora bloom. It is used for 9.5-11.5px helpers, timestamps, section labels and footers. | Secondary text >= 4.5:1 in the worst-case glass-over-aurora composite (raise DIM toward #C8C8DC or keep blooms away from text); add an automated contrast check. | theme.rs:31; computed ratios; screenshots 02, 08 |
+| G2 | P1 | 9-10px uppercase labels ("SLOT 1", "LIVE TELEMETRY", "SESSION PROGRESS", stat captions) are below practical legibility. | Metadata >= 11px, actionable text >= 12px; use weight/spacing instead of shrinking. | widgets.rs mini_stat 9.5px; screenshots 02, 09 |
+| G3 | P1 | Hit targets too small: 22px swatches, 24px toggles, 26-30px chips and small buttons (Edit, Delete, Refresh, Close, Fine tune). | >= 36px hit height (40px primary), 32px hit box for swatches, >= 8px gaps. | widgets.rs swatch/toggle; screenshots 05, 09 |
+| G4 | P1 | Pre-wave build has no Esc/Enter modal handling, focus trap, or visible focus ring on custom-painted widgets. Wave shortcuts: '?' and single-key shortcuts must not fire while a TextEdit has focus or a modal is open; palette must not run destructive ops unconfirmed. | ctx.wants_keyboard_input() guard; one shortcut router with precedence palette > shortcuts sheet > top modal > page; Esc closes only the top layer; 2px focus ring on all custom widgets; restore focus on close. | app.rs modal(); wave acceptance list |
+| G5 | P1 | Toasts: errors auto-dismiss after 5 s like successes, up to 5 stack bottom-right over right-column controls, no close button, no pause on hover, no dedupe. | Errors sticky with close; successes 3-4 s; max 3; top-center under the topbar or bottom-center; dedupe repeats; optional action ("Retry"). | app.rs:252, 274, 758 |
+| G6 | P1 | Fire-and-forget ops: Save profile, Save curve, Apply setpoint, Delete, Import clear or close UI before the engine confirms; failures appear only as a transient toast. | Track pending/ack per op; disable button while pending; keep editor/draft on failure; inline error. | app.rs cmd(); curves.rs EdResult::Save |
+| G7 | P1 | Terminology ladder: "slot", "Flash Profile", "profile", "active profile" interchange; "governor"; "Mood Lights" vs "Lantern"; "Heat curves" vs "Curves"; curve run vs session. | One glossary enforced in code: Profile 1-4, Mood Lights, Curve, Session, Curve driver. Update UI, README and screenshots. | app.rs titles; screenshots 02-08 |
+| G8 | P1 | Missing public-release basics: no tray, OS notifications, window size/position restore, auto-launch, license/third-party notices, update check, source link, diagnostics copy. Min window 1180x760 logical exceeds 1366x768 at 125% scaling (1093x614) and 1080p at 150% (1280x720). | Window-state persistence; responsive stacking with lower min size and tests at 125%/150%; About with version/license/source/update; "Copy diagnostics"; tray + notifications. | main.rs options; no window-state code |
+| G9 | P2 | Hype or awkward microcopy: "Your Puffco, fully unlocked.", "DAB SCORED", "Nice", "port busy?", "Unlocked" on every card. | Calm, specific, verb-led copy as proposed per finding above. | dashboard.rs; app.rs:729; settings.rs:193 |
+| G10 | P2 | Colour-only state: slot colour dots unlabeled, session kind by tag tint, swatch selection by ring, selection by lime tint. | Add text/shape/icon redundancy (kind chip, check glyph, scale, explicit "Active" label). | screenshots 02, 04, 06 |
+| G11 | P2 | Each page rolls its own ScrollArea/layout; cards cut at the fold vary; empty states differ in quality (Sessions good, Achievements none). | Shared page shell (header actions + scroll body + optional pinned footer) and one EmptyState component with a single action. | pages/*.rs |
+
+## 6. In-flight wave checks before release
+
+| Check | Pass condition |
+|---|---|
+| Command palette | Visible topbar entry "Search or jump to... (Ctrl K)"; grouped results (Pages, Actions, Devices, Curves, Settings); shortcut hints per row; disabled rows state why ("Connect a device to start"); no-results and empty states; recent items; Esc closes palette only; Power off / Disconnect / Clear history / Delete never run without confirm. |
+| Keyboard shortcuts | Ctrl+1..7 matches nav order (1 Control Deck ... 7 Settings) and is listed in the '?' sheet with a Settings button that opens it; typing in curve name/description, port, import/share code, palette or any search field never triggers '?' or other single-key shortcuts; no clash with built-in zoom (Ctrl +/-/0). |
+| Modals | Scroll body + pinned footer at 1180x760; focus trapped; Enter = primary, Esc = dismiss; focus returns to trigger; backdrop click closes connect/import/share but not the result modal. |
+| Daily Challenge card | One-sentence goal, "x / y today", "Resets in 6h 12m" (local midnight), reward, completed state, defined disconnected state, one CTA; does not push the chart further below the fold or crowd the gauge. |
+| Demo removal | No "demo" strings left in UI (profiles.rs:39-43, connect modal, Settings, seed-only paths); docs/screenshots regenerated from the glass build with no "(Demo)" labels. |
+| Glass regression | Worst-case contrast measured on the real aurora composite; chart and gauge lines readable on glass; result modal readable; idle CPU and 60 fps verified while heating + aurora animate; layout verified at 125% and 150% scaling. |
+
+## Top 12 UX fixes for release (ranked)
+
+1. Pairing sheet rewrite: persistent blue-blink steps, Puffco-first grouping, scan progress + cancel, BT-off help, friendly pairing errors with Retry. (F1-F5, F7)
+2. Confirm or Undo on Delete curve, Delete session and Power off; never close the curve editor before save is acknowledged. (H8, S1, T4, G6)
+3. Modal shell: scrolling body, pinned footer, focus trap, Esc/Enter, "Done" instead of "Nice", contextual third action, "/100", and fix "View in Sessions" to select the new session. (C12-C14)
+4. Click-to-type numeric entry (plus arrow-key steps) on every slider. (P1)
+5. Reconnect-last-device plus a clear statement of what happened to the session on disconnect. (F6)
+6. Control Deck state logic: lock setpoint edits while heating, dirty-state Apply, explicit "Set active on device" for profile cards. (C1, C2, C5)
+7. Plain-language terminology pass: retire "governor", unify slot/Profile, Mood Lights, Curve; purge demo copy. (H4, P3, P7, G7)
+8. Curve editor safety: Undo, right-click menu instead of instant delete, dirty guard, disabled Remove with reason. (H1-H3, H5)
+9. Accessibility gate: secondary text >= 4.5:1 worst case, metadata >= 11px, hit targets >= 36px. (G1-G3)
+10. Shortcut/palette guardrails plus a visible topbar palette entry. (G4, wave checks)
+11. Session History: independent list scroll, kind label per row, Delete moved to overflow. (S1-S3)
+12. Toast system: sticky errors with close, max 3, dedupe, no overlap with primary controls. (G5)
+
+## Glass-specific pitfalls to avoid
+
+- Contrast collapse over aurora: glass is white 6% over moving blooms. Measurements for the landed palette: DIM 3.75:1 on glass over BG and ~2.6:1 over one bloom; MUTED 7.7:1 over BG but 2.6:1 over three overlapping blooms. Keep blooms out of text columns or darken the glass under text; re-measure MUTED/DIM against the real composite and raise them until worst case >= 4.5:1.
+- egui has no backdrop blur: fake glass with translucent fill + 1px top specular edge + soft shadow; if a frosted look is required, pre-blur the aurora once into a texture at resize, never per-frame.
+- Cap glass nesting at two levels. Inner tiles must use dark recess fills (FIELD-like), not another white-alpha layer: stacked 6% layers brighten the background and cut contrast on charts and captions.
+- Hairline white borders (17% alpha) are ~1.5:1 against BG, below the 3:1 non-text contrast for control boundaries. Sliders, inputs, toggles and selected states need visible fill/shape contrast, not just a border.
+- Charts and gauge must sit on a darker recessed "well": lime/aqua traces over bright aurora glass lose contrast; keep plot backgrounds consistent across pages so trace colours read the same everywhere.
+- Modals and the command palette need near-opaque fills (>= 92%) with a >= 70% scrim; glass over moving charts or the lantern preview makes text shimmer and breaks focus.
+- Keep primary buttons as dark INK on lime; never white text on lime or on bright aurora. Ghost/icon-only buttons over aurora need a scrim or solid fill.
+- Focus state on glass: 2px high-contrast ring with 2px offset plus a fill shift; a brighter hairline is not a focus indicator.
+- Motion budget: aurora drift + lantern preview + heating pulse + status dots can run together. Cap animation at 30 fps, pause when unfocused or minimized, add a Reduce motion setting, and never animate the backdrop while a modal is open.
+- Shadows: one soft shadow per top-level card only; nested shadows and large blur radii in egui's glow renderer are expensive on integrated GPUs while telemetry repaints at 30 Hz.
+
+## Creative advancement ideas (top 10 by value/effort)
+
+| Rank | Idea | Value | Effort | Note |
+|---|---|---|---|---|
+| 1 | Session result share card | High | Low-Med | Render the existing result modal to PNG plus "Copy summary" text for Discord/Reddit; reuses painted UI. |
+| 2 | Battery warnings and pre-flight | High | Low | Toast at 20%/10%, block Start below safe charge, nudge to charge to 80% for session accuracy. |
+| 3 | F / C unit toggle everywhere | High | Low | Already computed as secondary text on one card; make it a stored setting applied to gauge, charts, profiles, curves. |
+| 4 | Reconnect last device + offline last-session summary | High | Low | Remember MAC and name; offline Dashboard shows last result and "Reconnect" primary. |
+| 5 | OS notifications | High | Med | "Session scored S+ 96.1", "Curve finished", "Battery low"; only when window is unfocused. |
+| 6 | Tray icon + quick actions | High | Med | Start active profile, Stop, battery %, open window, quit; minimizes to tray optional. |
+| 7 | First-run onboarding (3 steps) | High | Med | Pair, pick Profile, Start; ends with a "How slots, scoring and curves work" card. |
+| 8 | Guided curve recommendations | Med-High | Med | "Start from a goal" (Terps, Clouds, Long session) maps to a preset with plain-language why and one-tap preview. |
+| 9 | Accessibility and preferences panel | Med-High | Low-Med | Motion: Full/Reduced, text size, high-contrast text, unit, start page, confirm destructive actions. |
+| 10 | Copy diagnostics / export log bundle | Med | Low | Version, OS, Bluetooth adapter, device fw, store path, last 100 log lines for support without exposing serial. |

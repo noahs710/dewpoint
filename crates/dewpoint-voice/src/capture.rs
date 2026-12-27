@@ -1,0 +1,290 @@
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+use windows::{
+    core::{implement, Ref, Result, GUID, HRESULT, PCWSTR},
+    Win32::{
+        Foundation::{E_NOTIMPL, E_POINTER, S_FALSE, S_OK},
+        Media::{
+            Audio::*,
+            Speech::{ISpStream, SpStream},
+        },
+        System::Com::*,
+    },
+};
+
+const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
+    wFormatTag: 1,
+    nChannels: 1,
+    nSamplesPerSec: 16000,
+    nAvgBytesPerSec: 32000,
+    nBlockAlign: 2,
+    wBitsPerSample: 16,
+    cbSize: 0,
+};
+
+pub struct Capture {
+    client: IAudioClient,
+    reader: IAudioCaptureClient,
+    volume: Option<Endpoints::IAudioEndpointVolume>,
+}
+
+impl Capture {
+    pub fn open(id: &str) -> Result<Self> {
+        let endpoint: Vec<_> = id
+            .rsplit('\\')
+            .next()
+            .unwrap_or(id)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe {
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDevice(PCWSTR(endpoint.as_ptr()))?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000,
+                0,
+                &FORMAT,
+                None,
+            )?;
+            let reader = client.GetService()?;
+            client.Start()?;
+            let volume = device.Activate(CLSCTX_ALL, None).ok();
+            Ok(Self {
+                client,
+                reader,
+                volume,
+            })
+        }
+    }
+
+    pub fn warning(&self, silent: bool) -> &'static str {
+        if let Some(volume) = &self.volume {
+            unsafe {
+                if volume.GetMute().is_ok_and(|v| v.as_bool()) {
+                    return "Windows has muted this microphone. Unmute it in Sound settings.";
+                }
+                if volume.GetMasterVolumeLevelScalar().is_ok_and(|v| v <= 0.) {
+                    return "Windows input volume is zero. Raise it in Sound settings.";
+                }
+            }
+        }
+        if silent {
+            "No usable sound detected. Check the headset mute switch, boom position and input volume."
+        } else {
+            ""
+        }
+    }
+
+    pub fn pump(&self, output: &mut Feed) -> Result<bool> {
+        let mut received = false;
+        unsafe {
+            while self.reader.GetNextPacketSize()? != 0 {
+                let (mut data, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
+                self.reader
+                    .GetBuffer(&mut data, &mut count, &mut flags, None, None)?;
+                if count == 0 {
+                    break;
+                }
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                    output.push(&vec![0; count as usize]);
+                } else {
+                    output.push(std::slice::from_raw_parts(
+                        data.cast::<i16>(),
+                        count as usize,
+                    ));
+                }
+                self.reader.ReleaseBuffer(count)?;
+                received = true;
+            }
+        }
+        Ok(received)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Buffer {
+    pcm: VecDeque<u8>,
+    closed: bool,
+    offset: u64,
+}
+
+#[derive(Default)]
+struct Pipe {
+    state: Mutex<Buffer>,
+    ready: Condvar,
+}
+
+#[derive(Default, Clone)]
+pub struct Feed {
+    pipe: Arc<Pipe>,
+    pub level: f32,
+    pub signal: bool,
+    gain: f32,
+    floor: f32,
+}
+
+impl Feed {
+    pub fn stream(&self) -> Result<ISpStream> {
+        let base: IStream = Reader(self.pipe.clone()).into();
+        unsafe {
+            let stream: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_INPROC_SERVER)?;
+            stream.SetBaseStream(
+                &base,
+                &GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c),
+                &FORMAT,
+            )?;
+            Ok(stream)
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.pipe.state.lock().unwrap().closed
+    }
+    pub fn close(&self) {
+        let mut b = self.pipe.state.lock().unwrap();
+        b.closed = true;
+        b.pcm.clear();
+        self.pipe.ready.notify_all();
+    }
+
+    pub fn push(&mut self, samples: &[i16]) {
+        let mut b = self.pipe.state.lock().unwrap();
+        for block in samples.chunks(160) {
+            let rms = (block.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / block.len() as f32)
+                .sqrt();
+            self.signal |= rms > 2.;
+            self.floor += (rms - self.floor) * if rms < self.floor { 0.12 } else { 0.002 };
+            let target = if rms > (self.floor * 2.2).max(12.) {
+                (2700. / rms).clamp(0.25, 25.)
+            } else {
+                1.
+            };
+            let old = self.gain.max(0.25);
+            self.gain = old + (target - old) * if target < old { 0.65 } else { 0.18 };
+            self.level = (self.level * 0.96).max((rms - 1.).max(1.).log10() / 4.52);
+            for (i, &sample) in block.iter().enumerate() {
+                let gain = old + (self.gain - old) * (i + 1) as f32 / block.len() as f32;
+                b.pcm.extend(((sample as f32 * gain) as i16).to_le_bytes());
+            }
+        }
+        let excess = b.pcm.len().saturating_sub(32000);
+        b.pcm.drain(..excess);
+        self.pipe.ready.notify_one();
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[implement(IStream)]
+struct Reader(Arc<Pipe>);
+
+impl ISequentialStream_Impl for Reader_Impl {
+    fn Read(&self, dst: *mut c_void, count: u32, read: *mut u32) -> HRESULT {
+        if !read.is_null() {
+            unsafe {
+                *read = 0;
+            }
+        }
+        if count == 0 {
+            return S_OK;
+        }
+        if dst.is_null() {
+            return E_POINTER;
+        }
+        let pipe = &self.0;
+        let mut b = pipe.state.lock().unwrap();
+        let mut done = 0;
+        while done < count && !b.closed {
+            if b.pcm.is_empty() {
+                let (next, wait) = pipe.ready.wait_timeout(b, Duration::from_secs(2)).unwrap();
+                b = next;
+                if wait.timed_out() {
+                    break;
+                }
+                continue;
+            }
+            let src = b.pcm.as_slices().0;
+            let n = src.len().min((count - done) as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>().add(done as usize), n);
+            }
+            b.pcm.drain(..n);
+            done += n as u32;
+            b.offset += n as u64;
+        }
+        if !read.is_null() {
+            unsafe {
+                *read = done;
+            }
+        }
+
+        if done == count {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    }
+    fn Write(&self, _: *const c_void, _: u32, _: *mut u32) -> HRESULT {
+        E_NOTIMPL
+    }
+}
+
+impl IStream_Impl for Reader_Impl {
+    fn Seek(&self, delta: i64, origin: STREAM_SEEK, pos: *mut u64) -> Result<()> {
+        let offset = self.0.state.lock().unwrap().offset;
+        if delta != 0 || !(origin == STREAM_SEEK_CUR || (origin == STREAM_SEEK_SET && offset == 0))
+        {
+            return Err(E_NOTIMPL.into());
+        }
+        if !pos.is_null() {
+            unsafe {
+                *pos = offset;
+            }
+        }
+        Ok(())
+    }
+    fn SetSize(&self, _: u64) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn CopyTo(&self, _: Ref<IStream>, _: u64, _: *mut u64, _: *mut u64) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn Commit(&self, _: &STGC) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn Revert(&self) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn Stat(&self, _: *mut STATSTG, _: &STATFLAG) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+    fn Clone(&self) -> Result<IStream> {
+        Err(E_NOTIMPL.into())
+    }
+}

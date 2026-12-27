@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = ["crates/dewpoint-core", "crates/dewpoint-api", "crates/dewpoint-desktop", "crates/dewpoint-voice"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+dewpoint-core = { path = "crates/dewpoint-core" }
+dewpoint-api = { path = "crates/dewpoint-api" }
+dewpoint-voice = { path = "crates/dewpoint-voice" }
+tray-icon = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sha2 = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+btleplug = "0.13.7"
+futures = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "glow", "x11", "wayland"] }
+egui-phosphor = { version = "0.15", features = ["regular", "fill", "bold"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"

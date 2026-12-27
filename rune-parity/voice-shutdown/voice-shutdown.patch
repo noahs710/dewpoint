@@ -1,0 +1,531 @@
+--- a/crates/dewpoint-voice/src/engine.rs
++++ b/crates/dewpoint-voice/src/engine.rs
+@@ -1,7 +1,7 @@
+ //! Voice engine: worker thread lifecycle, status snapshots, command fan-out and mute/stop control.
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
++use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+ use std::thread::{self, JoinHandle};
+ use std::time::{Duration, Instant, SystemTime};
+ 
+@@ -10,7 +10,7 @@
+ use crate::parser::parse_command;
+ use crate::types::{command_label, VoiceCommand, VoiceEvent, VoiceState, VoiceStatus};
+ 
+-/// How long `stop()` and `Drop` wait for the worker thread before detaching it.
++/// How long a checked stop waits before returning unconfirmed; the handle is retained.
+ const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
+ /// Broadcast buffer; slow subscribers lag instead of blocking the recognizer.
+ const EVENT_CHANNEL_CAPACITY: usize = 64;
+@@ -30,6 +30,30 @@
+     pub stop: bool,
+ }
+ 
++/// Worker ownership evidence. A timeout is not a successful stop. A joined
++/// panic means the worker exited, but normal backend cleanup was not proved.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum VoiceStopReceipt {
++    NotSpawned,
++    Joined,
++    TimedOut,
++    InProgress,
++    WorkerPanicked,
++}
++impl VoiceStopReceipt {
++    /// Confirms normal worker completion and backend destruction (or no spawn).
++    /// This does not independently query the OS microphone privacy indicator.
++    pub fn verified_released(self) -> bool {
++        matches!(self, Self::NotSpawned | Self::Joined)
++    }
++}
++enum WorkerSlot {
++    NeverStarted,
++    Running(JoinHandle<()>),
++    Joined,
++    Panicked,
++}
++
+ /// State shared by the public engine handle, the worker thread and recognizer callbacks.
+ pub(crate) struct Inner {
+     status: Mutex<VoiceStatus>,
+@@ -38,7 +62,7 @@
+     signal: Condvar,
+     muted: AtomicBool,
+     stopped: AtomicBool,
+-    worker: Mutex<Option<JoinHandle<()>>>,
++    worker: Mutex<WorkerSlot>,
+ }
+ 
+ impl Inner {
+@@ -60,7 +84,7 @@
+             signal: Condvar::new(),
+             muted: AtomicBool::new(false),
+             stopped: AtomicBool::new(false),
+-            worker: Mutex::new(None),
++            worker: Mutex::new(WorkerSlot::NeverStarted),
+         }
+     }
+ 
+@@ -86,6 +110,10 @@
+ 
+     pub(crate) fn set_state(&self, state: VoiceState, detail: impl Into<String>) {
+         let mut st = self.lock_status();
++        // A worker returning late may not overwrite pending-stop status.
++        if self.is_stopped() {
++            return;
++        }
+         st.state = state;
+         st.detail = detail.into();
+         if state != VoiceState::Listening {
+@@ -97,6 +125,9 @@
+     /// Marks the engine as actively listening with the given engine identifier and detail line.
+     pub(crate) fn set_listening(&self, engine: &str, detail: impl Into<String>) {
+         let mut st = self.lock_status();
++        if self.is_stopped() || self.is_muted() {
++            return;
++        }
+         st.state = VoiceState::Listening;
+         st.detail = detail.into();
+         st.engine = engine.to_string();
+@@ -106,8 +137,10 @@
+ 
+     pub(crate) fn input_warning(&self, warning: &str) {
+         let mut st = self.lock_status();
+-        if st.state == VoiceState::Listening {
+-            if let Some(index) = st.detail.find("\nInput check: ") { st.detail.truncate(index); }
++        if !self.is_stopped() && !self.is_muted() && st.state == VoiceState::Listening {
++            if let Some(index) = st.detail.find("\nInput check: ") {
++                st.detail.truncate(index);
++            }
+             if !warning.is_empty() {
+                 st.detail.push_str("\nInput check: ");
+                 st.detail.push_str(warning);
+@@ -150,6 +183,9 @@
+         }
+         let text = text.trim();
+         let mut st = self.lock_status();
++        if self.is_stopped() || self.is_muted() {
++            return;
++        }
+         if text.is_empty() {
+             st.partial_phrase = None;
+         } else {
+@@ -164,6 +200,9 @@
+         }
+         let level = level.clamp(0.0, 1.0);
+         let mut st = self.lock_status();
++        if self.is_stopped() || self.is_muted() {
++            return;
++        }
+         st.input_level = level;
+     }
+ 
+@@ -180,6 +219,9 @@
+         let label = command.as_ref().map(command_label);
+         {
+             let mut st = self.lock_status();
++            if self.is_stopped() || self.is_muted() {
++                return;
++            }
+             st.last_phrase = Some(text.to_string());
+             st.partial_phrase = None;
+             st.input_level = 0.0;
+@@ -189,8 +231,14 @@
+             }
+         }
+         if let Some(command) = command {
++            if self.is_stopped() || self.is_muted() {
++                return;
++            }
+             tracing::info!(phrase = text, command = %command_label(&command), "voice command recognized");
+-            let _ = self.events.send(VoiceEvent { command: command.clone(), phrase: text.to_string() });
++            let _ = self.events.send(VoiceEvent {
++                command: command.clone(),
++                phrase: text.to_string(),
++            });
+             if matches!(command, VoiceCommand::Mute) {
+                 self.mute();
+             }
+@@ -200,50 +248,109 @@
+     }
+ 
+     fn mute(&self) {
++        if self.is_stopped() {
++            return;
++        }
+         if self.muted.swap(true, Ordering::SeqCst) {
+             return;
+         }
+         self.bump_control(|c| c.muted = true);
+         let mut st = self.lock_status();
+-        if st.state != VoiceState::Off {
++        if !self.is_stopped() && st.state != VoiceState::Off {
+             st.state = VoiceState::Muted;
+-            st.detail = "Muted. Microphone released.".to_string();
++            st.detail = "Mute requested; waiting for microphone release.".to_string();
+             st.input_level = 0.0;
+             st.partial_phrase = None;
+         }
+     }
+ 
+     fn unmute(&self) {
++        if self.is_stopped() {
++            return;
++        }
+         if !self.muted.swap(false, Ordering::SeqCst) {
+             return;
+         }
+         self.bump_control(|c| c.muted = false);
+         let mut st = self.lock_status();
+-        if st.state == VoiceState::Muted {
++        if !self.is_stopped() && st.state == VoiceState::Muted {
+             st.state = VoiceState::Starting;
+             st.detail = "Resuming voice control...".to_string();
+         }
+     }
+ 
+-    fn stop(&self) {
++    fn stop_checked(&self, timeout: Duration) -> VoiceStopReceipt {
+         self.stopped.store(true, Ordering::SeqCst);
+-        self.bump_control(|c| c.stop = true);
+-        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+-        if let Some(handle) = handle {
+-            let deadline = Instant::now() + STOP_JOIN_TIMEOUT;
+-            while !handle.is_finished() {
+-                if Instant::now() >= deadline {
+-                    break;
+-                }
+-                thread::sleep(Duration::from_millis(10));
+-            }
++        self.muted.store(true, Ordering::SeqCst);
++        self.bump_control(|c| {
++            c.stop = true;
++            c.muted = true;
++        });
++        // Preserve the handle across timeouts and serialize ownership of join.
++        // A concurrent caller must not publish Off just because another is waiting.
++        let mut worker = match self.worker.try_lock() {
++            Ok(guard) => guard,
++            Err(TryLockError::WouldBlock) => return VoiceStopReceipt::InProgress,
++            Err(TryLockError::Poisoned(e)) => e.into_inner(),
++        };
++        match &*worker {
++            WorkerSlot::NeverStarted => {
++                self.finish_stop();
++                return VoiceStopReceipt::NotSpawned;
++            }
++            WorkerSlot::Joined => {
++                self.finish_stop();
++                return VoiceStopReceipt::Joined;
++            }
++            WorkerSlot::Panicked => {
++                self.stop_unconfirmed(
++                    "Voice worker panicked; microphone cleanup was not confirmed.",
++                );
++                return VoiceStopReceipt::WorkerPanicked;
++            }
++            WorkerSlot::Running(_) => {}
++        }
++        self.stop_unconfirmed("Voice stop requested; waiting for worker and microphone release.");
++        let start = Instant::now();
++        loop {
++            let WorkerSlot::Running(handle) = &*worker else {
++                unreachable!()
++            };
+             if handle.is_finished() {
+-                let _ = handle.join();
+-            } else {
+-                tracing::warn!("voice worker did not stop within {STOP_JOIN_TIMEOUT:?}; detaching it");
+-            }
+-        }
+-        self.finish_stop();
++                break;
++            }
++            let remaining = timeout.saturating_sub(start.elapsed());
++            if remaining.is_zero() {
++                self.stop_unconfirmed("Voice stop timed out; microphone release is unconfirmed. Retry Stop before reopening.");
++                return VoiceStopReceipt::TimedOut;
++            }
++            thread::sleep(remaining.min(Duration::from_millis(10)));
++        }
++        let WorkerSlot::Running(handle) = std::mem::replace(&mut *worker, WorkerSlot::Panicked)
++        else {
++            unreachable!()
++        };
++        match handle.join() {
++            Ok(()) => {
++                *worker = WorkerSlot::Joined;
++                self.finish_stop();
++                VoiceStopReceipt::Joined
++            }
++            Err(_) => {
++                self.stop_unconfirmed(
++                    "Voice worker panicked; microphone cleanup was not confirmed.",
++                );
++                VoiceStopReceipt::WorkerPanicked
++            }
++        }
++    }
++
++    fn stop_unconfirmed(&self, detail: &str) {
++        let mut st = self.lock_status();
++        st.state = VoiceState::Error;
++        st.detail = detail.into();
++        st.input_level = 0.0;
++        st.partial_phrase = None;
+     }
+ 
+     fn finish_stop(&self) {
+@@ -334,7 +441,15 @@
+             }
+         }
+     }
+-    inner.finish_stop();
++    // Backend destruction is part of worker cleanup. Only the owner, after a
++    // successful JoinHandle::join, may publish the confirmed Off state.
++    drop(backend);
++    if !inner.is_stopped() {
++        inner.set_state(
++            VoiceState::Error,
++            "Voice worker exited; stop or restart explicitly to confirm release.",
++        );
++    }
+ }
+ 
+ /// Hands-free voice control engine.
+@@ -371,20 +486,37 @@
+             .name("dewpoint-voice".to_string())
+             .spawn(move || worker_loop(worker_inner, make_backend()));
+         match spawned {
+-            Ok(handle) => *inner.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle),
+-            Err(error) => inner.set_state(VoiceState::Error, format!("Could not start the voice worker thread: {error}")),
++            Ok(handle) => {
++                *inner.worker.lock().unwrap_or_else(|e| e.into_inner()) =
++                    WorkerSlot::Running(handle)
++            }
++            Err(error) => inner.set_state(
++                VoiceState::Error,
++                format!("Could not start the voice worker thread: {error}"),
++            ),
+         }
+         VoiceEngine { inner }
+     }
+ 
+-    /// Stops listening, releases the microphone and waits (bounded) for the worker to exit.
++    /// Stop request with an explicit worker-join receipt. On timeout retain this
++    /// engine and retry; do not create a replacement recognizer yet.
++    pub fn stop_checked(&self) -> VoiceStopReceipt {
++        self.inner.stop_checked(STOP_JOIN_TIMEOUT)
++    }
++
++    /// Compatibility wrapper. Check `stop_checked()` before opening a replacement
++    /// recognizer: `stop()` alone cannot promise capture resources were released.
+     pub fn stop(&self) {
+-        self.inner.stop();
++        let receipt = self.stop_checked();
++        if !receipt.verified_released() {
++            tracing::warn!(?receipt, "voice stop remains unconfirmed");
++        }
+     }
+ 
+     /// Mutes (`true`) or unmutes (`false`).
+     ///
+-    /// Muting stops the recognition session and releases the microphone; unmuting restarts it.
++    /// Muting requests the worker release the microphone asynchronously; only
++    /// the worker's completed-session state confirms it. Unmuting restarts it.
+     /// Saying "mute" does the same as `set_muted(true)` after the [`VoiceCommand::Mute`] event is sent.
+     pub fn set_muted(&self, muted: bool) {
+         if muted {
+@@ -396,7 +528,7 @@
+ 
+     /// Whether the engine is currently muted.
+     pub fn is_muted(&self) -> bool {
+-        self.inner.is_muted()
++        self.inner.is_muted() || self.inner.is_stopped()
+     }
+ 
+     /// Subscribes to accepted voice commands.
+@@ -416,7 +548,7 @@
+ 
+ impl Drop for VoiceEngine {
+     fn drop(&mut self) {
+-        self.inner.stop();
++        self.stop();
+     }
+ }
+ 
+@@ -729,6 +861,119 @@
+     }
+ 
+     #[test]
++    fn checked_stop_retains_slow_worker_and_never_reports_off_before_join() {
++        struct GatedBackend {
++            release: std::sync::mpsc::Receiver<()>,
++            entered: std::sync::mpsc::Sender<()>,
++        }
++        impl Backend for GatedBackend {
++            fn run(&mut self, inner: &Arc<Inner>) -> SessionOutcome {
++                inner.set_listening("fake gated", "fixture");
++                self.entered.send(()).unwrap();
++                self.release.recv().unwrap();
++                // Deliberate late backend callback must not resurrect listening.
++                inner.set_listening("late", "must not overwrite stop");
++                SessionOutcome::Stopped
++            }
++        }
++        let (release_tx, release) = std::sync::mpsc::channel();
++        let (entered, entered_rx) = std::sync::mpsc::channel();
++        let engine = VoiceEngine::start_with(move || Box::new(GatedBackend { release, entered }));
++        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
++        assert_eq!(
++            engine.inner.stop_checked(Duration::from_millis(5)),
++            VoiceStopReceipt::TimedOut
++        );
++        assert_eq!(engine.status().state, VoiceState::Error);
++        assert!(engine.status().detail.contains("unconfirmed"));
++        assert!(matches!(
++            &*engine.inner.worker.lock().unwrap(),
++            WorkerSlot::Running(_)
++        ));
++        engine.set_muted(false);
++        assert!(engine.is_muted());
++        release_tx.send(()).unwrap();
++        assert_eq!(
++            engine.inner.stop_checked(Duration::from_secs(1)),
++            VoiceStopReceipt::Joined
++        );
++        assert_eq!(engine.status().state, VoiceState::Off);
++        assert_eq!(engine.stop_checked(), VoiceStopReceipt::Joined);
++    }
++    #[test]
++    fn concurrent_stop_is_unconfirmed_and_panicked_worker_does_not_claim_release() {
++        struct GatedPanic {
++            release: std::sync::mpsc::Receiver<()>,
++            entered: std::sync::mpsc::Sender<()>,
++        }
++        impl Backend for GatedPanic {
++            fn run(&mut self, inner: &Arc<Inner>) -> SessionOutcome {
++                inner.set_listening("fake panic", "fixture");
++                self.entered.send(()).unwrap();
++                self.release.recv().unwrap();
++                panic!("mock panic");
++            }
++        }
++        let (release_tx, release) = std::sync::mpsc::channel();
++        let (entered, entered_rx) = std::sync::mpsc::channel();
++        let engine = VoiceEngine::start_with(move || Box::new(GatedPanic { release, entered }));
++        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
++        let guard = engine.inner.worker.lock().unwrap();
++        assert_eq!(
++            engine.inner.stop_checked(Duration::from_millis(1)),
++            VoiceStopReceipt::InProgress
++        );
++        assert_ne!(engine.status().state, VoiceState::Off);
++        drop(guard);
++        release_tx.send(()).unwrap();
++        assert_eq!(
++            engine.inner.stop_checked(Duration::from_secs(1)),
++            VoiceStopReceipt::WorkerPanicked
++        );
++        assert_eq!(engine.status().state, VoiceState::Error);
++        assert!(!engine.stop_checked().verified_released());
++    }
++    #[test]
++    fn backend_destructor_must_finish_before_off_or_released_receipt() {
++        struct DropGate {
++            entered: std::sync::mpsc::Sender<()>,
++            dropping: std::sync::mpsc::Sender<()>,
++            release: std::sync::mpsc::Receiver<()>,
++        }
++        impl Backend for DropGate {
++            fn run(&mut self,inner:&Arc<Inner>)->SessionOutcome {
++                inner.set_listening("fake drop gate","fixture");
++                self.entered.send(()).unwrap();
++                while !inner.is_stopped(){thread::sleep(Duration::from_millis(1));}
++                SessionOutcome::Stopped
++            }
++        }
++        impl Drop for DropGate {
++            fn drop(&mut self){self.dropping.send(()).unwrap();self.release.recv().unwrap();}
++        }
++        let(entered,entered_rx)=std::sync::mpsc::channel();
++        let(dropping,dropping_rx)=std::sync::mpsc::channel();
++        let(release_tx,release)=std::sync::mpsc::channel();
++        let engine=VoiceEngine::start_with(move||Box::new(DropGate{entered,dropping,release}));
++        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
++        assert_eq!(engine.inner.stop_checked(Duration::from_millis(30)),VoiceStopReceipt::TimedOut);
++        dropping_rx.recv_timeout(Duration::from_secs(1)).unwrap();
++        assert_ne!(engine.status().state,VoiceState::Off);
++        release_tx.send(()).unwrap();
++        assert_eq!(engine.inner.stop_checked(Duration::from_secs(1)),VoiceStopReceipt::Joined);
++        assert_eq!(engine.status().state,VoiceState::Off);
++    }
++
++    #[test]
++    fn not_spawned_stop_is_verified() {
++        let engine = VoiceEngine {
++            inner: Arc::new(Inner::new()),
++        };
++        assert_eq!(engine.stop_checked(), VoiceStopReceipt::NotSpawned);
++        assert_eq!(engine.status().state, VoiceState::Off);
++    }
++
++    #[test]
+     fn multiple_subscribers_get_every_command() {
+         let mock = Mock::start(false);
+         mock.wait_state(VoiceState::Listening);
+--- a/crates/dewpoint-voice/src/lib.rs
++++ b/crates/dewpoint-voice/src/lib.rs
+@@ -54,7 +54,7 @@
+ #[cfg(windows)]
+ pub mod sapi;
+ 
+-pub use engine::VoiceEngine;
++pub use engine::{VoiceEngine,VoiceStopReceipt};
+ pub use parser::{parse_command, parse_number_words, DEFAULT_TIME_STEP};
+ pub use types::{command_label, HudPosition, VoiceCommand, VoiceEvent, VoiceState, VoiceStatus};
+ #[cfg(windows)]
+--- a/crates/dewpoint-desktop/src/app.rs
++++ b/crates/dewpoint-desktop/src/app.rs
+@@ -571,9 +571,26 @@
+         }
+     }
+ 
++    // Keep the old owner alive and discard buffered commands on a stop request.
++    // A timeout/error must not open a second recognizer on microphone reconfiguration.
++    fn stop_voice_checked(&mut self)->bool {
++        self.voice_cmds=None;
++        if let Some(previous)=&self.voice {
++            let receipt=previous.stop_checked();
++            if !receipt.verified_released(){
++                self.voice_status=Some(previous.status());
++                self.toast("Microphone release is unconfirmed. Retry turning voice off before restarting.",GOLD);
++                return false;
++            }
++        }
++        self.voice=None;
++        self.voice_status=None;
++        true
++    }
++
+     pub(crate) fn start_voice(&mut self) {
+         self.voice_input_pending = false;
+-        if let Some(previous) = self.voice.take() { previous.stop(); }
++        if !self.stop_voice_checked(){return;}
+         let engine = dewpoint_voice::VoiceEngine::start_with_device(self.voice_online, self.voice_input.clone());
+         self.voice_cmds = Some(engine.subscribe_commands());
+         self.voice_status = Some(engine.status());
+@@ -583,11 +600,7 @@
+ 
+     pub fn disable_voice(&mut self) {
+         self.voice_input_pending = false;
+-        if let Some(v) = self.voice.take() {
+-            v.stop();
+-        }
+-        self.voice_cmds = None;
+-        self.voice_status = None;
++        if !self.stop_voice_checked(){return;}
+         self.toast("Voice control off", MUTED);
+     }
+ 

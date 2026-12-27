@@ -1,0 +1,35 @@
+[package]
+name = "dewpoint-rune-preview"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+exclude = ["sdk", "sdk/**"]
+
+[dependencies]
+rune = { path = "sdk/crates/rune", default-features = false, features = ["full-runtime", "text-full", "text-edit", "cpu-boot", "accessibility", "retained-paint", "partial-damage", "layer-effects"] }
+
+
+dewpoint-core = { path = "../crates/dewpoint-core" }
+dewpoint-api = { path = "../crates/dewpoint-api" }
+dewpoint-voice = { path = "../crates/dewpoint-voice" }
+dewpoint-ai = { path = "../crates/dewpoint-ai" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
+rune-update = { path = "sdk/crates/rune-update", features = ["net", "in-app", "tar-zst", "ed25519"] }
+
+[features]
+default = ["native-tray"]
+native-tray = ["rune/desktop-shell"]
+# Development, test capture and profiling only: Rune devtools (implies headless + json), PNG
+# snapshot encoding and release-build CLI tooling (--snap, --tree, --trace, ...).
+# Not enabled for release builds; use: cargo build --features devtools
+devtools = ["rune/devtools", "rune/png", "rune/tooling"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+

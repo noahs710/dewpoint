@@ -1,0 +1,372 @@
+--- a/crates/dewpoint-core/src/engine.rs
++++ b/crates/dewpoint-core/src/engine.rs
+@@ -379,6 +379,7 @@
+     active: Profile,
+     scratch: Profile,
+     observed_live_updated_ms: u64,
++    captured_ms: u64,
+     curve_driver_live: bool,
+     emergency_cutoff: bool,
+     emergency_cutoff_f: f64,
+@@ -410,11 +411,51 @@
+     if data.curve_vault.is_some(){return Err(curve_scope_error("previous scratch backup still pending"));}
+     Ok(())
+ }
++/// Validate bytes without re-encoding: only this exact proven scratch image
++/// may become the scoped vault. Unknown complete color bytes remain opaque.
++fn check_curve_backup_leaf(family:Family,expected:&Profile,leaf:&str,raw:&[u8])->Result<(),CoreError>{
++    use crate::profile::ProfileLightingFormat as F;
++    let denied=||curve_scope_error("scratch/active profile wire leaf invalid or changed");
++    if raw.is_empty(){return Err(denied());}
++    match leaf {
++        "name"=>{
++            let text=std::str::from_utf8(raw).map_err(|_|denied())?.trim_end_matches('\0');
++            if text!=expected.name||text.trim().is_empty(){return Err(denied());}
++        }
++        "colr"=>{
++            if !crate::codec::complete_profile_lamp_if_recognized(raw){return Err(denied());}
++            let(format,color)=crate::codec::profile_lighting_format(raw);
++            if format!=expected.lighting_format || matches!(format,F::Unknown)
++                || color.is_some_and(|value|value!=expected.color){return Err(denied());}
++            // Opaque is accepted as complete raw bytes, never normalized or
++            // inferred from the tolerant display color. read_complete owns
++            // its stat/offset/size checks and write_profile_color_raw restores
++            // exact bytes (including valid unrecognized mood objects).
++        }
++        "temp"|"time"|"btmp"|"btim"|"intn"=>{
++            // Actual profile numeric encoders emit one 32-bit scalar; the
++            // tolerant decoder may otherwise substitute 0 for malformed boost
++            // temperature/intensity. Reject invalid before decode.
++            if raw.len()!=4 || (family==Family::Peak&&crate::codec::read_f32(raw).is_none())
++                || (family==Family::Proxy&&crate::codec::read_i32(raw).is_none()){return Err(denied());}
++            let want=match leaf{"temp"=>expected.temp_f,"time"=>expected.duration_s,"btmp"=>expected.boost_temp_f,
++                "btim"=>expected.boost_time_s,_=>expected.intensity};
++            let kind=crate::fields::profile_kind(leaf,family).ok_or_else(denied)?;
++            let value=crate::codec::decode(kind,family,raw)?.as_f64().ok_or_else(denied)?;
++            if !value.is_finite()||value!=want{return Err(denied());}
++        }
++        _=>return Err(denied()),
++    }
++    Ok(())
++}
++
++const CURVE_REVIEW_MAX_MS:u64=30_000;
+ fn check_curve_scope(scope:&CurveRunScope,op:&Op,observed:ControlObservation<'_>,now:u64)->Result<(),CoreError>{
+     if !scope.matches_operation(op){return Err(curve_scope_error("operation/curve mismatch"));}
+     let live=observed.live;
+-    if live.stale || !control_fresh(scope.observed_live_updated_ms,now) || !control_fresh(live.updated_ms,now)
+-        || live.updated_ms<scope.observed_live_updated_ms{return Err(curve_scope_error("stale telemetry"));}
++    if live.stale || !control_fresh(scope.observed_live_updated_ms,scope.captured_ms)
++        || !now.checked_sub(scope.captured_ms).is_some_and(|age|age<=CURVE_REVIEW_MAX_MS)
++        || !control_fresh(live.updated_ms,now) || live.updated_ms<scope.observed_live_updated_ms{return Err(curve_scope_error("stale telemetry"));}
+     if observed.scanning || observed.pending_start || observed.curve || observed.recording.is_some()
+         || live.heating || !matches!(live.state,OpState::Idle|OpState::TempSelect){return Err(curve_scope_error("device busy or not idle"));}
+     if observed.active_slot!=Some(scope.active.slot) || control_profile(observed.profiles,scope.active.slot)?!=&scope.active
+@@ -687,7 +728,7 @@
+         let active=displayed.active_slot.ok_or_else(||curve_scope_error("active slot unavailable"))?;
+         let scope=CurveRunScope{owner:Arc::downgrade(&self.store),device,curve:curve.clone(),
+             active:control_profile(&displayed.profiles,active)?.clone(),scratch:control_profile(&displayed.profiles,CURVE_SLOT)?.clone(),
+-            observed_live_updated_ms:displayed.live.updated_ms, curve_driver_live:displayed.settings.curve_driver_live,
++            observed_live_updated_ms:displayed.live.updated_ms,captured_ms:now_ms(),curve_driver_live:displayed.settings.curve_driver_live,
+             emergency_cutoff:displayed.settings.emergency_cutoff,emergency_cutoff_f:displayed.settings.emergency_cutoff_f};
+         let op=Op::RunCurve{id:curve.id.clone()};
+         check_curve_scope(&scope,&op,ControlObservation{active_slot:displayed.active_slot,profiles:&displayed.profiles,live:&displayed.live,
+@@ -1257,7 +1298,7 @@
+                                 },
+                                 Some(ScopedAdmission::History(scope)) => self.handle_history_scoped(scope, cmd.op),
+                                 Some(ScopedAdmission::Curve(scope)) => match self.admit_curve_scope(&scope,&cmd.op).await {
+-                                    Ok(()) => self.handle_op(cmd.op).await,
++                                    Ok(backup) => self.op_run_curve_with_backup(&scope.curve.id,Some(backup)).await,
+                                     Err(e) => Err(e),
+                                 },
+                                 None => self.handle_op(cmd.op).await,
+@@ -1522,13 +1563,14 @@
+         check_control_observation(scope,op,self.control_observation(),now_ms())
+     }
+ 
+-    async fn admit_curve_scope(&self,scope:&CurveRunScope,op:&Op)->Result<(),CoreError>{
++    async fn admit_curve_scope(&self,scope:&CurveRunScope,op:&Op)->Result<(u8,Vec<(String,Vec<u8>)>),CoreError>{
+         self.check_curve_scope_local(scope,op)?;
+-        // Read-only preflight; no scratch backup or write until the existing
+-        // handler. The command loop remains serialized throughout the awaits.
+-        tokio::time::timeout(Duration::from_millis(1500), self.read_curve_scope_wire(scope)).await
++        // Retain the validated image instead of making the legacy handler
++        // reread an unvalidated backup after admission.
++        let backup=tokio::time::timeout(Duration::from_millis(1500), self.read_curve_scope_wire(scope)).await
+             .map_err(|_|curve_scope_error("device verification timed out"))??;
+-        self.check_curve_scope_local(scope,op)
++        self.check_curve_scope_local(scope,op)?;
++        Ok((scope.active.slot,backup))
+     }
+     fn check_curve_scope_local(&self,scope:&CurveRunScope,op:&Op)->Result<(),CoreError>{
+         if !scope.belongs_to(&self.store){return Err(curve_scope_error("wrong store owner"));}
+@@ -1537,17 +1579,21 @@
+         let guard=self.store.lock().unwrap_or_else(|p|p.into_inner());
+         canonical_curve(&guard.data,&scope.curve)
+     }
+-    async fn read_curve_scope_wire(&self,scope:&CurveRunScope)->Result<(),CoreError>{
++    async fn read_curve_backup_profile(&self,dev:&PuffcoDevice,expected:&Profile)->Result<Vec<(String,Vec<u8>)>,CoreError>{
++        let mut leaves=Vec::new();
++        for leaf in ["name","temp","time","colr","btmp","btim","intn"] {
++            let raw=dev.read_scoped_backup_leaf(expected.slot,leaf).await?;
++            check_curve_backup_leaf(dev.family,expected,leaf,&raw)?;
++            leaves.push((leaf.to_string(),raw));
++        }
++        Ok(leaves)
++    }
++    async fn read_curve_scope_wire(&self,scope:&CurveRunScope)->Result<Vec<(String,Vec<u8>)>,CoreError>{
+         let dev=self.require_dev()?;
+         if dev.family!=scope.device.family || dev.identity.serial!=scope.device.serial{return Err(curve_scope_error("transport identity changed"));}
+-        // Confirm profile/scratch preconditions without modifying either slot.
+-        self.control_wire_profile(&dev,&scope.active,&Op::Start{slot:Some(scope.active.slot)}).await?;
+-        if scope.active.slot!=CURVE_SLOT{self.control_wire_profile(&dev,&scope.scratch,&Op::Start{slot:Some(CURVE_SLOT)}).await?;}
+-        for leaf in ["name","temp","time","colr","btmp","btim","intn"] {
+-            // The legacy handler treats some reads as optional; scoped
+-            // admission instead requires a complete restorable scratch slot.
+-            let _=dev.read_leaf_raw(CURVE_SLOT,leaf).await?;
+-        }
++        // A single pass over each distinct profile minimizes round trips.
++        if scope.active.slot!=CURVE_SLOT{self.read_curve_backup_profile(&dev,&scope.active).await?;}
++        let scratch=self.read_curve_backup_profile(&dev,&scope.scratch).await?;
+         let chamber=dev.read_chamber_type().await?;
+         let battery=dev.read_f("battery").await?;
+         let temp=dev.read_f("user_temp").await?;
+@@ -1555,7 +1601,7 @@
+         if matches!(chamber,ChamberType::Unknown|ChamberType::None)||!battery.is_finite()||!(12.0..=100.0).contains(&battery){return Err(curve_scope_error("battery or chamber unavailable"));}
+         control_thermal(&self.settings,temp,heater,true)?;
+         if dev.read_f("active_slot").await?!=scope.active.slot as f64 || !matches!(dev.read_state().await?,OpState::Idle|OpState::TempSelect){return Err(curve_scope_error("slot or operating state changed"));}
+-        Ok(())
++        Ok(scratch)
+     }
+ 
+     /// Serialized Host-only action. The confirmation evidence and mutation share
+@@ -2457,6 +2503,9 @@
+     // ---------------------------------------------------------------- curves (governor)
+ 
+     async fn op_run_curve(&mut self, id: &str) -> Result<(), CoreError> {
++        self.op_run_curve_with_backup(id,None).await
++    }
++    async fn op_run_curve_with_backup(&mut self,id:&str,scoped_backup:Option<(u8,Vec<(String,Vec<u8>)>)>)->Result<(),CoreError>{
+         let dev = self.require_dev()?;
+         if self.curve_run.is_some() {
+             return Err(CoreError::Invalid("A curve run is already in progress.".into()));
+@@ -2476,35 +2525,43 @@
+         let initial_temp_f = curve.sample(0.0).clamp(SAFE_TEMP_MIN_F, SAFE_TEMP_MAX_F);
+         let duration = curve.duration_s.clamp(15.0, 120.0);
+ 
+-        if !matches!(self.live.state, OpState::Idle | OpState::TempSelect) {
+-            let _ = dev.wake().await;
+-            tokio::time::sleep(Duration::from_millis(150)).await;
+-        }
+-        // A previous run whose restore failed still owns slot 4: recover it before backing up
+-        // again, otherwise the new backup would capture the scratch profile instead of the user's.
+-        self.recover_pending_vault(&dev).await?;
+-        let original_slot = dev
+-            .read_f("active_slot")
+-            .await
+-            .ok()
+-            .map(|v| v.round() as i64)
+-            .filter(|s| (0..SLOT_COUNT as i64).contains(s))
+-            .unwrap_or(0) as u8;
+-
+-        // Backup the dedicated curve slot raw leaves so the user's profiles stay untouched.
+-        let mut leaves = Vec::new();
+-        for leaf in ["name", "temp", "time", "colr", "btmp", "btim", "intn"] {
+-            if let Ok(raw) = dev.read_leaf_raw(CURVE_SLOT, leaf).await {
+-                leaves.push((leaf.to_string(), raw));
+-            }
+-        }
+-        for required in ["name", "temp", "time", "colr"] {
+-            if !leaves.iter().any(|(leaf, _)| leaf == required) {
+-                return Err(CoreError::Invalid(
+-                    "Could not back up slot 4 before starting the curve. Nothing was changed; try again.".into(),
+-                ));
+-            }
+-        }
++        let (original_slot,leaves)=if let Some(backup)=scoped_backup{
++            // Serialized scoped admission just captured exact bytes + active
++            // slot and denied outstanding vault/unknown/busy state. Do not
++            // apply legacy pending-vault recovery or tolerant re-read here.
++            backup
++        }else{
++            if !matches!(self.live.state, OpState::Idle | OpState::TempSelect) {
++                let _ = dev.wake().await;
++                tokio::time::sleep(Duration::from_millis(150)).await;
++            }
++            // A previous run whose restore failed still owns slot 4: recover it before backing up
++            // again, otherwise the new backup would capture the scratch profile instead of the user's.
++            self.recover_pending_vault(&dev).await?;
++            let original_slot = dev
++                .read_f("active_slot")
++                .await
++                .ok()
++                .map(|v| v.round() as i64)
++                .filter(|s| (0..SLOT_COUNT as i64).contains(s))
++                .unwrap_or(0) as u8;
++
++            // Backup the dedicated curve slot raw leaves so the user's profiles stay untouched.
++            let mut leaves = Vec::new();
++            for leaf in ["name", "temp", "time", "colr", "btmp", "btim", "intn"] {
++                if let Ok(raw) = dev.read_leaf_raw(CURVE_SLOT, leaf).await {
++                    leaves.push((leaf.to_string(), raw));
++                }
++            }
++            for required in ["name", "temp", "time", "colr"] {
++                if !leaves.iter().any(|(leaf, _)| leaf == required) {
++                    return Err(CoreError::Invalid(
++                        "Could not back up slot 4 before starting the curve. Nothing was changed; try again.".into(),
++                    ));
++                }
++            }
++            (original_slot,leaves)
++        };
+         let backup = VaultBackup { curve_id: curve.id.clone(), slot: CURVE_SLOT, original_slot, leaves, created_at: fresh_vault_stamp() };
+         // Persist the vault before touching the device so an interrupted run can always be undone.
+         let backup_saved = backup.clone();
+@@ -5699,7 +5756,7 @@
+     }
+     fn scope(s:&Snapshot,curve:&Curve)->CurveRunScope {
+         CurveRunScope{owner:std::sync::Weak::new(),device:PhysicalDeviceScope::from_snapshot(s).unwrap(),curve:curve.clone(),
+-        active:s.profiles[0].clone(),scratch:s.profiles[3].clone(),observed_live_updated_ms:s.live.updated_ms,
++        active:s.profiles[0].clone(),scratch:s.profiles[3].clone(),observed_live_updated_ms:s.live.updated_ms,captured_ms:NOW,
+         curve_driver_live:s.settings.curve_driver_live,emergency_cutoff:s.settings.emergency_cutoff,emergency_cutoff_f:s.settings.emergency_cutoff_f}
+     }
+     fn obs(s:&Snapshot)->ControlObservation<'_>{ControlObservation{active_slot:s.active_slot,profiles:&s.profiles,live:&s.live,settings:&s.settings,
+@@ -5739,6 +5796,39 @@
+         assert!(scope.belongs_to(&owner));assert!(!scope.belongs_to(&other));
+         drop(owner);assert!(!scope.belongs_to(&other));
+     }
++    #[test]fn fresh_current_telemetry_allows_human_review_but_review_still_expires(){
++        let (s,_,curve)=fixture();let scope=scope(&s,&curve);let op=Op::RunCurve{id:curve.id.clone()};
++        let mut current=s.clone();current.live.updated_ms=NOW+14_800;
++        assert!(check_curve_scope(&scope,&op,obs(&current),NOW+15_000).is_ok());
++        current.live.updated_ms=NOW+30_100;
++        assert!(check_curve_scope(&scope,&op,obs(&current),NOW+30_100).is_err());
++        let mut invalid=scope;invalid.captured_ms=NOW+5_000;
++        assert!(check_curve_scope(&invalid,&op,obs(&current),NOW+15_000).is_err());
++    }
++    #[test]fn malformed_backup_leaves_denied_and_opaque_bytes_preserved(){
++        use crate::profile::ProfileLightingFormat as F;
++        let mut profile=Profile::default_slot(3); profile.lighting_format=F::Compact;
++        assert!(check_curve_backup_leaf(Family::Peak,&profile,"name",profile.name.as_bytes()).is_ok());
++        for raw in [&[][..],b"wrong",&[0xff,0x00]]{assert!(check_curve_backup_leaf(Family::Peak,&profile,"name",raw).is_err());}
++        // A zero fallback from a short or NaN intensity field is not proof.
++        profile.intensity=0.0;
++        for raw in [&[][..],&[0,0,0],&[0,0,0,0,0],&f32::NAN.to_le_bytes()]{assert!(check_curve_backup_leaf(Family::Peak,&profile,"intn",raw).is_err());}
++        assert!(check_curve_backup_leaf(Family::Peak,&profile,"intn",&0f32.to_le_bytes()).is_ok());
++        assert!(check_curve_backup_leaf(Family::Proxy,&profile,"intn",&0i32.to_le_bytes()).is_ok());
++        let raw=crate::codec::encode_rgb(&profile.color); assert!(check_curve_backup_leaf(Family::Peak,&profile,"colr",&raw).is_ok());
++        assert!(check_curve_backup_leaf(Family::Peak,&profile,"colr",&raw[..5]).is_err());
++        // Known lamp truncation is not accepted even when rendered as opaque.
++        profile.lighting_format=F::Opaque;
++        let cbor=crate::codec::encode_color_cbor(&profile.color);
++        assert!(check_curve_backup_leaf(Family::Peak,&profile,"colr",&cbor[..cbor.len()-1]).is_err());
++        let mut opaque=cbor.clone();let name_pos=opaque.windows(5).position(|x|x==b"solid").unwrap();
++        opaque[name_pos..name_pos+5].copy_from_slice(b"other");
++        // A recognized but unfamiliar complete CBOR lamp may still round-trip raw.
++        assert!(check_curve_backup_leaf(Family::Peak,&profile,"colr",&opaque).is_ok());
++        // Arbitrary non-lamp opaque raw payload remains byte preserving; its
++        // actual bounded complete read & writeability are device responsibilities.
++        assert!(check_curve_backup_leaf(Family::Peak,&profile,"colr",b"opaque native mood").is_ok());
++    }
+     #[test]fn stale_identity_and_nonphysical_devices_denied(){
+         let (s,_,curve)=fixture();let scope=scope(&s,&curve);
+         let mut other=s.clone();other.live.temp_display_epoch=Some(2);assert!(!scope.device.matches_snapshot(&other));
+--- a/crates/dewpoint-core/src/codec.rs
++++ b/crates/dewpoint-core/src/codec.rs
+@@ -347,6 +347,9 @@
+ }
+ 
+ fn cbor_read(b: &[u8], pos: &mut usize, depth: u8) -> Option<Cbor> {
++    cbor_read_mode(b,pos,depth,false)
++}
++fn cbor_read_mode(b:&[u8],pos:&mut usize,depth:u8,strict:bool)->Option<Cbor>{
+     if depth > 12 { return None }
+     let head = *b.get(*pos)?;
+     *pos += 1;
+@@ -372,28 +375,40 @@
+             if l > b.len().saturating_sub(*pos) { return None; }
+             let slice = &b[*pos..*pos + l];
+             *pos += l;
+-            if major == 2 { Some(Cbor::Bytes(slice.to_vec())) } else { Some(Cbor::Text(String::from_utf8_lossy(slice).to_string())) }
++            if major == 2 { Some(Cbor::Bytes(slice.to_vec())) } else if strict { Some(Cbor::Text(std::str::from_utf8(slice).ok()?.to_string())) } else { Some(Cbor::Text(String::from_utf8_lossy(slice).to_string())) }
+         }
+         4 => {
+             let mut items = Vec::new();
+-            for _ in 0..len.min(64) { items.push(cbor_read(b, pos, depth + 1)?); }
++            let count=if strict { if len>b.len().saturating_sub(*pos) as u64{return None;} len }else{len.min(64)};
++            for _ in 0..count { items.push(cbor_read_mode(b,pos,depth+1,strict)?); }
+             Some(Cbor::Array(items))
+         }
+         5 => {
+             let mut items = Vec::new();
+-            for _ in 0..len.min(64) {
+-                let k = cbor_read(b, pos, depth + 1)?;
+-                let v = cbor_read(b, pos, depth + 1)?;
++            let count=if strict { if len>(b.len().saturating_sub(*pos)/2) as u64{return None;} len }else{len.min(64)};
++            for _ in 0..count {
++                let k = cbor_read_mode(b,pos,depth+1,strict)?;
++                let v = cbor_read_mode(b,pos,depth+1,strict)?;
+                 items.push((k, v));
+             }
+             Some(Cbor::Map(items))
+         }
++        7 => Some(Cbor::Other),
++        _ if strict => None,
+         _ => Some(Cbor::Other),
+     }
+ }
+ 
+ fn cbor_get<'a>(m: &'a [(Cbor, Cbor)], key: &str) -> Option<&'a Cbor> {
+     m.iter().find_map(|(k, v)| match k { Cbor::Text(t) if t == key => Some(v), _ => None })
++}
++
++/// For a recognized lamp wire header, require the entire bounded CBOR map.
++/// This does not interpret an unknown mood or change its raw bytes.
++pub(crate) fn complete_profile_lamp_if_recognized(b:&[u8])->bool {
++    if !has_lamp_header(b) {return true;}
++    let mut pos=0;
++    matches!(cbor_read_mode(b,&mut pos,0,true),Some(Cbor::Map(_))) && pos==b.len()
+ }
+ 
+ /// Parse a CBOR colour map. Returns None when the bytes are not a CBOR map.
+@@ -707,3 +722,16 @@
+         assert!((decode_percent(&frac, Family::Peak).unwrap() - 86.0).abs() < 0.01);
+     }
+ }
++
++#[cfg(test)]
++mod scoped_lamp_wire_tests {
++    use super::*;
++    #[test]fn declared_container_count_cannot_be_silently_truncated(){
++        // a1 64'lamp' a2 64'name' 65'other' 65'param' 98 41 (65 items), only 64 present
++        let mut lamp=b"\xa1dlamp\xa2dnameeothereparam\x98\x41".to_vec();
++        lamp.extend(std::iter::repeat(0u8).take(64));
++        assert!(!complete_profile_lamp_if_recognized(&lamp));
++        lamp.push(0);
++        assert!(complete_profile_lamp_if_recognized(&lamp));
++    }
++}
+--- a/crates/dewpoint-core/src/device.rs
++++ b/crates/dewpoint-core/src/device.rs
+@@ -199,6 +199,20 @@
+         } else {
+             self.client.read(&path, 48).await
+         }
++    }
++
++    /// Scoped curve backup only: a variable-length name must have a complete
++    /// stat/offset read; numeric fields are checked against their exact fixed
++    /// wire representation by the caller. Verify the existing short-write
++    /// restore path can hold each non-color raw value without writing it.
++    pub(crate) async fn read_scoped_backup_leaf(&self,slot:u8,leaf:&str)->Result<Vec<u8>,CoreError>{
++        if slot as usize>=SLOT_COUNT||profile_kind(leaf,self.family).is_none(){return Err(CoreError::Invalid("invalid profile leaf".into()));}
++        let path=profile_path(slot,leaf);
++        let raw=if leaf=="name"{self.client.read_complete(&path,120).await?}else{self.read_leaf_raw(slot,leaf).await?};
++        if leaf!="colr"&&write_short_payload(&path,WRITE_FLAG_TRUNCATE,&raw).len()+3>self.limits.max_payload as usize{
++            return Err(CoreError::Unsupported("profile backup does not fit existing restore write".into()));
++        }
++        Ok(raw)
+     }
+ 
+     pub async fn write_leaf_f(&self, slot: u8, leaf: &str, v: f64) -> Result<(), CoreError> {

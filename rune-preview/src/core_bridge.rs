@@ -1,0 +1,822 @@
+//! Toolkit-independent Rune adapter for the existing Dewpoint engine.
+//! Preview is the default and never creates a runtime, Store or BLE session.
+//! Live attachment borrows an already-owned Engine; no startup scan is issued.
+//! Only explicit UI action handlers should call dispatch. Rendering, polling and
+//! navigation must never dispatch operations. All actual validation stays in core.
+use dewpoint_core::{
+    display_temp::DisplayTemperatureState,
+    engine::{
+        CurveRunScope, Engine, HistoryClearEvidence, HistoryScope, Op, PhysicalControlScope,
+        PhysicalDeviceScope, friendly_error,
+    },
+    snapshot::Snapshot,
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+    sync::{Arc, Mutex, mpsc},
+};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc as async_mpsc, oneshot},
+};
+
+const NORMAL_PENDING_LIMIT: usize = 32;
+
+/// Unique within one bridge instance. Exhaustion fails instead of wrapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ActionId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BridgeMode {
+    Preview,
+    Attached,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActionOutcome {
+    /// Dry-run receipt only: no snapshot mutation, hardware, file or simulated
+    /// session action actually occurred.
+    PreviewRecorded,
+    /// Engine::call returned Ok. The core published its accepted snapshot before
+    /// replying; this does not imply a long-running operation is finished.
+    EngineAccepted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActionResult {
+    pub id: ActionId,
+    pub outcome: Result<ActionOutcome, String>,
+}
+
+/// Volatile, in-memory receipt evidence. The snapshot is read immediately
+/// after this bridge receives the successful Engine::call acknowledgment and
+/// before it submits its next queued action. The engine publishes its accepted
+/// snapshot before replying, but another independent client or core telemetry
+/// update may publish a newer snapshot before this read. This is therefore an
+/// observed post-ack snapshot, not an atomic transaction/version receipt.
+/// Preview and all failed/unknown outcomes deliberately have no snapshot.
+#[derive(Clone, Debug)]
+pub struct ActionEvidence {
+    pub result: ActionResult,
+    pub snapshot_after_ack: Option<Arc<Snapshot>>,
+}
+
+impl ActionEvidence {
+    fn without_snapshot(result: ActionResult) -> Self {
+        Self {
+            result,
+            snapshot_after_ack: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DispatchError {
+    AutomaticStartupForbidden,
+    PhysicalScopeRequiresOwnedLive,
+    Busy,
+    DuplicateControl,
+    Closed,
+    SequenceExhausted,
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::AutomaticStartupForbidden => {
+                "Startup auto-scan is disabled in the Rune bridge; use an explicit Scan instead."
+            }
+            Self::PhysicalScopeRequiresOwnedLive => {
+                "Physical scoped operation requires an explicitly owned live engine."
+            }
+            Self::Busy => "Too many pending actions; wait for the current operations.",
+            Self::DuplicateControl => "This control action is already pending.",
+            Self::Closed => "The engine action bridge is closed.",
+            Self::SequenceExhausted => "The bridge action sequence is exhausted.",
+        };
+        f.write_str(msg)
+    }
+}
+impl std::error::Error for DispatchError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingKind {
+    Normal,
+    Stop,
+    Disconnect,
+}
+
+impl PendingKind {
+    fn for_op(op: &Op) -> Self {
+        match op {
+            Op::Stop => Self::Stop,
+            Op::Disconnect | Op::DisconnectCarta { .. } => Self::Disconnect,
+            _ => Self::Normal,
+        }
+    }
+}
+
+enum Scope {
+    Device(PhysicalDeviceScope),
+    Control(PhysicalControlScope),
+    History(HistoryScope),
+    Curve(CurveRunScope),
+}
+struct Request {
+    id: ActionId,
+    op: Op,
+    scope: Option<Scope>,
+}
+
+struct Attached {
+    engine: Engine,
+    requests: async_mpsc::UnboundedSender<Request>,
+    completions: mpsc::Receiver<ActionEvidence>,
+    stop: Option<oneshot::Sender<()>>,
+    completion_wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+enum Backend {
+    Preview {
+        snapshot: Arc<Snapshot>,
+        completions: VecDeque<ActionEvidence>,
+    },
+    Attached(Attached),
+}
+
+/// A UI-thread-owned adapter; methods do not wait on Bluetooth or engine I/O.
+///
+/// An attached engine and runtime remain owned by the caller. The owner must
+/// request Disconnect and await its acknowledgment before dropping the engine
+/// or runtime. Dropping just this bridge cancels queued-but-unsubmitted actions;
+/// an in-flight Engine::call cannot be retracted and no automatic operation is
+/// introduced on detach. The caller may attach a replacement bridge to the
+/// same engine only after accounting for an already in-flight call.
+pub struct CoreBridge {
+    backend: Backend,
+    next_id: u64,
+    pending: BTreeMap<ActionId, PendingKind>,
+    closed: bool,
+}
+
+impl fmt::Debug for CoreBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreBridge")
+            .field("mode", &self.mode())
+            .field("pending", &self.pending.len())
+            .field("closed", &self.closed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for CoreBridge {
+    fn default() -> Self {
+        Self::preview()
+    }
+}
+
+impl CoreBridge {
+    /// Inert preview. Uses only synthetic/default data, never the user's store.
+    pub fn preview() -> Self {
+        Self::preview_with_snapshot(Snapshot::default())
+    }
+
+    /// Caller's explicitly provided fixture, not a real connection or safety state.
+    pub fn preview_with_snapshot(snapshot: Snapshot) -> Self {
+        Self {
+            backend: Backend::Preview {
+                snapshot: Arc::new(snapshot),
+                completions: VecDeque::new(),
+            },
+            next_id: 1,
+            pending: BTreeMap::new(),
+            closed: false,
+        }
+    }
+
+    /// Attach to an engine already created by the application owner. Merely
+    /// attaching does not execute any operation or inspect private StoreData.
+    pub fn attach(engine: Engine, runtime: &Handle) -> Self {
+        let (requests, mut request_rx) = async_mpsc::unbounded_channel::<Request>();
+        let (completed, completions) = mpsc::channel::<ActionEvidence>();
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let worker_engine = engine.clone();
+        let completion_wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(Mutex::new(None));
+        let worker_wake = completion_wake.clone();
+        runtime.spawn(async move {
+            loop {
+                // Check stop before taking a queued request so close does not
+                // accidentally drain queued actions after UI teardown.
+                let request = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    request = request_rx.recv() => match request {
+                        Some(request) => request,
+                        None => break,
+                    },
+                };
+                // Serialize through Engine::call. No retries, optimistic
+                // updates, delayed replays, or issuing parallel controls.
+                let accepted = match request.scope {
+                    Some(Scope::Device(scope)) => {
+                        worker_engine.call_scoped(scope, request.op).await
+                    }
+                    Some(Scope::Control(scope)) => {
+                        worker_engine.call_control_scoped(scope, request.op).await
+                    }
+                    Some(Scope::History(scope)) => {
+                        worker_engine.call_history_scoped(scope, request.op).await
+                    }
+                    Some(Scope::Curve(scope)) => {
+                        worker_engine.call_curve_scoped(scope, request.op).await
+                    }
+                    None => worker_engine.call(request.op).await,
+                };
+                let (outcome, snapshot_after_ack) = match accepted {
+                    Ok(()) => (
+                        Ok(ActionOutcome::EngineAccepted),
+                        Some(worker_engine.snapshot()),
+                    ),
+                    Err(e) => (Err(friendly_error(&e)), None),
+                };
+                if completed
+                    .send(ActionEvidence {
+                        result: ActionResult {
+                            id: request.id,
+                            outcome,
+                        },
+                        snapshot_after_ack,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                // A rejected action may not publish a new engine snapshot; wake on receipt too.
+                let callback = worker_wake
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
+        });
+        Self {
+            backend: Backend::Attached(Attached {
+                engine,
+                requests,
+                completions,
+                stop: Some(stop_tx),
+                completion_wake,
+            }),
+            next_id: 1,
+            pending: BTreeMap::new(),
+            closed: false,
+        }
+    }
+
+    /// Read-only subscriptions for owner-scoped UI wake registration. Never expose Engine itself.
+    pub(crate) fn watch_subscriptions(
+        &self,
+    ) -> Option<(
+        tokio::sync::watch::Receiver<Arc<Snapshot>>,
+        tokio::sync::watch::Receiver<DisplayTemperatureState>,
+    )> {
+        match &self.backend {
+            Backend::Preview { .. } => None,
+            Backend::Attached(a) => Some((
+                a.engine.subscribe(),
+                a.engine.subscribe_display_temperature(),
+            )),
+        }
+    }
+    pub(crate) fn set_completion_wake(&mut self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Backend::Attached(a) = &self.backend {
+            *a.completion_wake.lock().unwrap_or_else(|p| p.into_inner()) = callback;
+        }
+    }
+    pub fn mode(&self) -> BridgeMode {
+        match self.backend {
+            Backend::Preview { .. } => BridgeMode::Preview,
+            Backend::Attached(_) => BridgeMode::Attached,
+        }
+    }
+
+    /// Authoritative current snapshot. Do not copy it into an optimistic UI
+    /// model or treat a dry-run fixture as connected hardware.
+    pub(crate) fn owned_store_copy(&self) -> Option<dewpoint_core::store::StoreData> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => Some(a.engine.store_data()),
+            _ => None,
+        }
+    }
+    pub(crate) fn owned_session_detail(
+        &self,
+        id: &str,
+    ) -> Option<dewpoint_core::session::SessionRecord> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => a.engine.session_detail(id),
+            _ => None,
+        }
+    }
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        match &self.backend {
+            Backend::Preview { snapshot, .. } => Arc::clone(snapshot),
+            Backend::Attached(attached) => attached.engine.snapshot(),
+        }
+    }
+
+    /// Display-only accepted temperature stream from core. A real UI should call
+    /// DisplayTemperatureState::visible with the actual Snapshot epoch, sequence,
+    /// connected status and monotonic time. No derived heater/target state here.
+    pub fn temperature_display(&self) -> DisplayTemperatureState {
+        match &self.backend {
+            Backend::Preview { .. } => DisplayTemperatureState::default(),
+            Backend::Attached(attached) => attached.engine.display_temperature_state(),
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+    pub fn is_pending(&self, id: ActionId) -> bool {
+        self.pending.contains_key(&id)
+    }
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Explicit user action only. Preserves dispatch order and correlates actual
+    /// core acknowledgment/errors. Existing engine owns validation and side
+    /// effects, including read-only Carta rejection. Dry run records but never
+    /// pretends to have applied an operation. StartupScan is intentionally not
+    /// dispatchable: it can automatically connect a remembered device.
+    pub fn dispatch(&mut self, op: Op) -> Result<ActionId, DispatchError> {
+        self.dispatch_inner(op, None)
+    }
+    pub fn dispatch_scoped(
+        &mut self,
+        scope: PhysicalDeviceScope,
+        op: Op,
+    ) -> Result<ActionId, DispatchError> {
+        if self.mode() != BridgeMode::Attached {
+            return Err(DispatchError::PhysicalScopeRequiresOwnedLive);
+        }
+        self.dispatch_inner(op, Some(Scope::Device(scope)))
+    }
+    pub(crate) fn dispatch_control_scoped(
+        &mut self,
+        scope: PhysicalControlScope,
+        op: Op,
+    ) -> Result<ActionId, DispatchError> {
+        if self.mode() != BridgeMode::Attached {
+            return Err(DispatchError::PhysicalScopeRequiresOwnedLive);
+        }
+        self.dispatch_inner(op, Some(Scope::Control(scope)))
+    }
+    pub(crate) fn dispatch_curve_scoped(
+        &mut self,
+        scope: CurveRunScope,
+        op: Op,
+    ) -> Result<ActionId, DispatchError> {
+        if self.mode() != BridgeMode::Attached {
+            return Err(DispatchError::PhysicalScopeRequiresOwnedLive);
+        }
+        self.dispatch_inner(op, Some(Scope::Curve(scope)))
+    }
+    pub(crate) fn capture_curve_run(
+        &self,
+        displayed: &Snapshot,
+        curve: &dewpoint_core::curve::Curve,
+    ) -> Result<CurveRunScope, String> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => a
+                .engine
+                .curve_run_scope(displayed, curve)
+                .map_err(|e| e.to_string()),
+            _ => Err("No attached curve owner".into()),
+        }
+    }
+    pub(crate) fn dispatch_history_scoped(
+        &mut self,
+        scope: HistoryScope,
+        op: Op,
+    ) -> Result<ActionId, DispatchError> {
+        if self.mode() != BridgeMode::Attached {
+            return Err(DispatchError::PhysicalScopeRequiresOwnedLive);
+        }
+        self.dispatch_inner(op, Some(Scope::History(scope)))
+    }
+    pub(crate) fn history_delete_scope(
+        &self,
+        displayed: &dewpoint_core::session::SessionRecord,
+    ) -> Result<HistoryScope, String> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => a
+                .engine
+                .history_delete_scope(displayed)
+                .map_err(|e| e.to_string()),
+            _ => Err("No attached history owner".into()),
+        }
+    }
+    pub(crate) fn history_clear_evidence(&self) -> Result<HistoryClearEvidence, String> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => {
+                a.engine.history_clear_evidence().map_err(|e| e.to_string())
+            }
+            _ => Err("No attached history owner".into()),
+        }
+    }
+    fn dispatch_inner(&mut self, op: Op, scope: Option<Scope>) -> Result<ActionId, DispatchError> {
+        if self.closed {
+            return Err(DispatchError::Closed);
+        }
+        if matches!(&op, Op::StartupScan) {
+            return Err(DispatchError::AutomaticStartupForbidden);
+        }
+        let kind = PendingKind::for_op(&op);
+        // Keep normal backpressure bounded but never reject a distinct Stop or
+        // Disconnect solely because normal queue slots are full. These remain
+        // serialized in submission order, not a claimed emergency control path.
+        if kind == PendingKind::Normal {
+            if self.pending.len() >= NORMAL_PENDING_LIMIT {
+                return Err(DispatchError::Busy);
+            }
+        } else if self.pending.values().any(|pending| *pending == kind) {
+            return Err(DispatchError::DuplicateControl);
+        }
+        let id = ActionId(self.next_id);
+        let next = self
+            .next_id
+            .checked_add(1)
+            .ok_or(DispatchError::SequenceExhausted)?;
+        match &mut self.backend {
+            Backend::Preview { completions, .. } => {
+                completions.push_back(ActionEvidence::without_snapshot(ActionResult {
+                    id,
+                    outcome: Ok(ActionOutcome::PreviewRecorded),
+                }));
+            }
+            Backend::Attached(attached) => {
+                if attached.requests.send(Request { id, op, scope }).is_err() {
+                    self.closed = true;
+                    return Err(DispatchError::Closed);
+                }
+            }
+        }
+        self.next_id = next;
+        self.pending.insert(id, kind);
+        Ok(id)
+    }
+
+    /// Request app-owned disconnect explicitly (not automatically on Drop).
+    /// Wait for its ActionResult before dropping an engine/runtime you own.
+    pub fn request_disconnect(&mut self) -> Result<ActionId, DispatchError> {
+        self.dispatch(Op::Disconnect)
+    }
+
+    /// Backwards-compatible, nonblocking UI poll. Consumes the same receipts
+    /// as poll_evidence, intentionally discarding snapshot evidence. Callers
+    /// must choose one poll method per receipt; there is only one drain.
+    pub fn poll_completions(&mut self) -> Vec<ActionResult> {
+        self.poll_evidence().into_iter().map(|e| e.result).collect()
+    }
+
+    /// Nonblocking UI-frame poll with observed post-ack snapshots for successful
+    /// actual engine actions. Every admitted action has one receipt; errors
+    /// and broken-worker unknown outcomes carry no snapshot evidence.
+    pub fn poll_evidence(&mut self) -> Vec<ActionEvidence> {
+        let mut out = Vec::new();
+        match &mut self.backend {
+            Backend::Preview { completions, .. } => out.extend(completions.drain(..)),
+            Backend::Attached(attached) => loop {
+                match attached.completions.try_recv() {
+                    Ok(result) => out.push(result),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.closed = true;
+                        break;
+                    }
+                }
+            },
+        }
+        for evidence in &out {
+            self.pending.remove(&evidence.result.id);
+        }
+        if self.closed {
+            out.extend(std::mem::take(&mut self.pending).into_keys().map(|id| {
+                ActionEvidence::without_snapshot(ActionResult {
+                    id, outcome: Err("Action bridge closed before engine acknowledgment; outcome unknown. Check the current snapshot before retrying.".into()),
+                })
+            }));
+        }
+        out
+    }
+}
+
+impl Drop for CoreBridge {
+    fn drop(&mut self) {
+        if let Backend::Attached(attached) = &mut self.backend {
+            if let Some(stop) = attached.stop.take() {
+                let _ = stop.send(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dewpoint_core::{engine::SettingsPatch, store::Store};
+    use std::time::Duration;
+
+    #[test]
+    fn preview_receipts_do_not_mutate_or_claim_hardware() {
+        let mut bridge = CoreBridge::preview();
+        let before = bridge.snapshot();
+        let first = bridge.dispatch(Op::Scan).unwrap();
+        let second = bridge.request_disconnect().unwrap();
+        assert_eq!(bridge.mode(), BridgeMode::Preview);
+        assert!(Arc::ptr_eq(&before, &bridge.snapshot()));
+        assert!(bridge.temperature_display().epoch().is_none());
+        assert_eq!(bridge.pending_count(), 2);
+        assert_eq!(
+            bridge.poll_completions(),
+            [
+                ActionResult {
+                    id: first,
+                    outcome: Ok(ActionOutcome::PreviewRecorded)
+                },
+                ActionResult {
+                    id: second,
+                    outcome: Ok(ActionOutcome::PreviewRecorded)
+                },
+            ]
+        );
+        assert!(!bridge.is_pending(first));
+        assert!(bridge.poll_completions().is_empty());
+    }
+
+    #[test]
+    fn startup_disabled_and_no_action_id_reuse() {
+        let mut bridge = CoreBridge::preview();
+        assert_eq!(
+            bridge.dispatch(Op::StartupScan),
+            Err(DispatchError::AutomaticStartupForbidden)
+        );
+        assert_eq!(bridge.dispatch(Op::Scan), Ok(ActionId(1)));
+        bridge.next_id = u64::MAX;
+        assert_eq!(
+            bridge.dispatch(Op::Scan),
+            Err(DispatchError::SequenceExhausted)
+        );
+        assert_eq!(bridge.pending_count(), 1);
+    }
+
+    #[test]
+    fn bounded_normal_queue_reserves_distinct_stop_and_disconnect() {
+        let mut bridge = CoreBridge::preview();
+        for _ in 0..NORMAL_PENDING_LIMIT {
+            bridge.dispatch(Op::Scan).unwrap();
+        }
+        assert_eq!(bridge.dispatch(Op::Scan), Err(DispatchError::Busy));
+        assert!(bridge.dispatch(Op::Stop).is_ok());
+        assert_eq!(
+            bridge.dispatch(Op::Stop),
+            Err(DispatchError::DuplicateControl)
+        );
+        assert!(bridge.request_disconnect().is_ok());
+        assert_eq!(
+            bridge.request_disconnect(),
+            Err(DispatchError::DuplicateControl)
+        );
+        assert_eq!(bridge.poll_completions().len(), NORMAL_PENDING_LIMIT + 2);
+        assert_eq!(bridge.pending_count(), 0);
+        assert!(bridge.dispatch(Op::Scan).is_ok());
+    }
+
+    /// Exercises the real engine command contract using only an in-memory settings
+    /// store. No startup/scan/connect/simulator/device operations occur.
+    #[tokio::test]
+    async fn attached_engine_settings_acknowledgment_is_ordered_and_current() {
+        let engine = Engine::spawn(Store::load_in_memory());
+        let mut bridge = CoreBridge::attach(engine.clone(), &Handle::current());
+        assert_eq!(bridge.mode(), BridgeMode::Attached);
+        let a = bridge
+            .dispatch(Op::UpdateSettings(Box::new(SettingsPatch {
+                theme: Some("rune-fixture-a".into()),
+                ..Default::default()
+            })))
+            .unwrap();
+        let b = bridge
+            .dispatch(Op::UpdateSettings(Box::new(SettingsPatch {
+                theme: Some("rune-fixture-b".into()),
+                ..Default::default()
+            })))
+            .unwrap();
+        let mut results = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while results.len() < 2 {
+                results.extend(bridge.poll_completions());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("in-memory engine did not acknowledge settings");
+        assert_eq!(
+            results,
+            [
+                ActionResult {
+                    id: a,
+                    outcome: Ok(ActionOutcome::EngineAccepted)
+                },
+                ActionResult {
+                    id: b,
+                    outcome: Ok(ActionOutcome::EngineAccepted)
+                },
+            ]
+        );
+        assert_eq!(bridge.snapshot().settings.theme, "rune-fixture-b");
+        assert!(engine.store_path().as_os_str().is_empty());
+        assert_eq!(bridge.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_bridge_before_worker_runs_cancels_unsubmitted_actions() {
+        let engine = Engine::spawn(Store::load_in_memory());
+        let original = engine.snapshot().settings.theme.clone();
+        let mut bridge = CoreBridge::attach(engine.clone(), &Handle::current());
+        bridge
+            .dispatch(Op::UpdateSettings(Box::new(SettingsPatch {
+                theme: Some("must-not-apply".into()),
+                ..Default::default()
+            })))
+            .unwrap();
+        drop(bridge);
+        // Current-thread test: worker first runs after yielding; biased stop
+        // must win over the queued settings operation.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(engine.snapshot().settings.theme, original);
+    }
+
+    #[test]
+    fn preview_evidence_is_absent_and_legacy_drain_is_not_a_second_copy() {
+        let mut fixture = Snapshot::default();
+        fixture.settings.theme = "fixture-only".into();
+        let mut bridge = CoreBridge::preview_with_snapshot(fixture);
+        let first = bridge.dispatch(Op::DismissResult).unwrap();
+        let evidence = bridge.poll_evidence();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(
+            evidence[0].result,
+            ActionResult {
+                id: first,
+                outcome: Ok(ActionOutcome::PreviewRecorded)
+            }
+        );
+        assert!(evidence[0].snapshot_after_ack.is_none());
+        assert!(bridge.poll_completions().is_empty());
+        let second = bridge.dispatch(Op::DismissResult).unwrap();
+        assert_eq!(bridge.poll_completions()[0].id, second);
+        assert!(bridge.poll_evidence().is_empty());
+        assert_eq!(bridge.snapshot().settings.theme, "fixture-only");
+    }
+
+    #[tokio::test]
+    async fn ordered_setting_receipts_hold_their_observed_post_ack_snapshots() {
+        let engine = Engine::spawn(Store::load_in_memory());
+        let mut bridge = CoreBridge::attach(engine.clone(), &Handle::current());
+        let a = bridge
+            .dispatch(Op::UpdateSettings(Box::new(SettingsPatch {
+                theme: Some("evidence-a".into()),
+                ..Default::default()
+            })))
+            .unwrap();
+        let b = bridge
+            .dispatch(Op::UpdateSettings(Box::new(SettingsPatch {
+                theme: Some("evidence-b".into()),
+                ..Default::default()
+            })))
+            .unwrap();
+
+        // Wait for the second setting before draining. Reading the latest snapshot
+        // at UI poll instead of worker ack would incorrectly label both receipts B.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.snapshot().settings.theme != "evidence-b" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut evidence = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while evidence.len() < 2 {
+                evidence.extend(bridge.poll_evidence());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            evidence[0].result,
+            ActionResult {
+                id: a,
+                outcome: Ok(ActionOutcome::EngineAccepted)
+            }
+        );
+        assert_eq!(
+            evidence[1].result,
+            ActionResult {
+                id: b,
+                outcome: Ok(ActionOutcome::EngineAccepted)
+            }
+        );
+        assert_eq!(
+            evidence[0]
+                .snapshot_after_ack
+                .as_ref()
+                .unwrap()
+                .settings
+                .theme,
+            "evidence-a"
+        );
+        assert_eq!(
+            evidence[1]
+                .snapshot_after_ack
+                .as_ref()
+                .unwrap()
+                .settings
+                .theme,
+            "evidence-b"
+        );
+        assert_eq!(bridge.snapshot().settings.theme, "evidence-b");
+        assert!(bridge.poll_completions().is_empty());
+        assert_eq!(bridge.pending_count(), 0);
+        assert!(engine.store_path().as_os_str().is_empty());
+    }
+
+    #[tokio::test]
+    async fn engine_error_does_not_claim_post_ack_snapshot() {
+        let engine = Engine::spawn(Store::load_in_memory());
+        let mut bridge = CoreBridge::attach(engine, &Handle::current());
+        // No connected device; core rejects this host-side remember setting
+        // without issuing a device or network operation.
+        let id = bridge.dispatch(Op::RememberDevice(true)).unwrap();
+        let mut evidence = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while evidence.is_empty() {
+                evidence.extend(bridge.poll_evidence());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].result.id, id);
+        assert!(evidence[0].result.outcome.is_err());
+        assert!(evidence[0].snapshot_after_ack.is_none());
+        assert!(bridge.poll_completions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_worker_unknown_receipt_is_emitted_once_without_evidence() {
+        let engine = Engine::spawn(Store::load_in_memory());
+        // Deterministic channel failure fixture: no Engine operation is submitted.
+        let (requests, _request_rx) = async_mpsc::unbounded_channel();
+        let (completed, completions) = mpsc::channel();
+        let pending_id = ActionId(17);
+        drop(completed);
+        let mut bridge = CoreBridge {
+            backend: Backend::Attached(Attached {
+                engine,
+                requests,
+                completions,
+                stop: None,
+                completion_wake: Arc::new(Mutex::new(None)),
+            }),
+            next_id: 18,
+            pending: BTreeMap::from([(pending_id, PendingKind::Normal)]),
+            closed: false,
+        };
+        let result = bridge.poll_evidence();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].result.id, pending_id);
+        assert!(
+            result[0]
+                .result
+                .outcome
+                .as_ref()
+                .unwrap_err()
+                .contains("outcome unknown")
+        );
+        assert!(result[0].snapshot_after_ack.is_none());
+        assert!(bridge.is_closed());
+        assert_eq!(bridge.pending_count(), 0);
+        assert!(bridge.poll_completions().is_empty());
+        assert!(bridge.poll_evidence().is_empty());
+    }
+}

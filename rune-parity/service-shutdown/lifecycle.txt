@@ -1,0 +1,100 @@
+use std::future::Future;
+use std::sync::Mutex;
+use tokio::sync::watch;
+
+/// Separate ownership from the public ApiState and the independently usable router(engine).
+#[derive(Debug)]
+struct WsShutdown {
+    gate: Mutex<WsGate>,
+    cancel: watch::Sender<bool>,
+    active: watch::Sender<usize>,
+}
+
+#[derive(Debug, Default)]
+struct WsGate {
+    closing: bool,
+    active: usize,
+}
+
+impl WsShutdown {
+    fn new() -> Arc<Self> {
+        let (cancel, _) = watch::channel(false);
+        let (active, _) = watch::channel(0);
+        Arc::new(Self { gate: Mutex::new(WsGate::default()), cancel, active })
+    }
+
+    /// Register at HTTP upgrade admission, not in the later spawned callback.
+    /// A shutdown racing an admitted callback therefore cannot report a false empty set.
+    fn admit(self: &Arc<Self>) -> Option<WsLease> {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.closing {
+            return None;
+        }
+        gate.active = gate.active.checked_add(1)?;
+        self.active.send_replace(gate.active);
+        Some(WsLease { service: self.clone() })
+    }
+
+    fn begin_shutdown(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.closing = true;
+        self.cancel.send_replace(true);
+    }
+
+    async fn cancelled(&self) {
+        let mut rx = self.cancel.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn drained(&self) -> bool {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).active == 0
+    }
+
+    async fn wait_drained(&self) {
+        let mut rx = self.active.subscribe();
+        // Caller has closed admission, so zero cannot become nonzero.
+        while *rx.borrow_and_update() != 0 {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+struct WsLease {
+    service: Arc<WsShutdown>,
+}
+impl Drop for WsLease {
+    fn drop(&mut self) {
+        let mut gate = self.service.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.active = gate.active.checked_sub(1).expect("one registered lease per drop");
+        self.service.active.send_replace(gate.active);
+    }
+}
+
+/// An absent controller is the ordinary independent public Router; it has no
+/// ApiServer lifecycle owner. A present controller cancels blocked send, receive,
+/// snapshot waits and command reply waits, all through one outer biased select.
+async fn run_ws_until_shutdown(
+    service: Option<&WsShutdown>,
+    work: impl Future<Output = ()>,
+) -> bool {
+    if let Some(service) = service {
+        tokio::select! {
+            biased;
+            _ = service.cancelled() => true,
+            _ = work => false,
+        }
+    } else {
+        work.await;
+        false
+    }
+}
+
+/// Tracks only this ApiServer's own upgrade callbacks. Never added to public ApiState.
+#[derive(Clone)]
+struct WsLifecycle(Option<Arc<WsShutdown>>);

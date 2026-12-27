@@ -1,0 +1,38 @@
+diff --git a/crates/rune-host/src/window/spec/options/windows.rs b/crates/rune-host/src/window/spec/options/windows.rs
+index 301f1ae5..70b2089c 100644
+--- a/crates/rune-host/src/window/spec/options/windows.rs
++++ b/crates/rune-host/src/window/spec/options/windows.rs
+@@ -27,6 +27,7 @@ pub struct WindowsWindowOptions {
+     #[doc(hidden)] pub skip_taskbar: bool,
+     #[doc(hidden)] pub undecorated_shadow: Option<bool>,
+     #[doc(hidden)] pub composition_topmost: bool,
++    #[doc(hidden)] pub hide_native_border: bool,
+ }
+ 
+ impl WindowsWindowOptions {
+@@ -118,6 +119,14 @@ impl WindowsWindowOptions {
+         self
+     }
+ 
++    /// Suppresses the OS-generated DWM accent border on a custom-drawn window.
++    /// Does not affect caption buttons, resize/drag hit targets, taskbar or window alpha.
++    /// Win32 applies the official DWMWA_COLOR_NONE sentinel where supported.
++    pub fn hide_native_border(mut self, enabled: bool) -> Self {
++        self.hide_native_border = enabled;
++        self
++    }
++
+     /// Places a transparent DX12 DirectComposition window's swap chain in the HWND's
+     /// `topmost = true` target slot (`IDCompositionDevice::CreateTargetForHwnd(hwnd, true)`),
+     /// leaving the `topmost = false` slot exclusively free for an external
+@@ -156,6 +165,10 @@ impl WindowsWindowOptions {
+             use winit::platform::windows::WindowAttributesExtWindows;
+             attrs = attrs.with_undecorated_shadow(shadow);
+         }
++        if self.hide_native_border {
++            use winit::platform::windows::{WindowAttributesExtWindows, Color};
++            attrs = attrs.with_border_color(Some(Color::NONE));
++        }
+         attrs
+     }
+ }

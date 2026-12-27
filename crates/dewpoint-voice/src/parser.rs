@@ -1,0 +1,2512 @@
+//! Pure phrase parsing for voice commands.
+//!
+//! Normalizes dictated text (case, punctuation, fillers, wake words, number words) and maps it to a
+//! [`VoiceCommand`]. Every matcher validates that *all* tokens belong to the pattern, so unrelated
+//! speech such as "stop the music" is rejected instead of triggering a partial match.
+
+use crate::types::{HudPosition, VoiceCommand};
+
+/// Delta applied by "more time" / "less time" / "add time" when no number is spoken.
+pub const DEFAULT_TIME_STEP: f64 = 30.0;
+
+const FILLER_TOKENS: &[&str] = &["please", "kindly", "lets"];
+const LEAD_IN_TOKENS: &[&str] = &["hey", "ok", "okay", "yo", "um", "uh", "just"];
+
+/// A selectable wake word. The engine only accepts a command that starts with the active word
+/// (optionally preceded by a lead-in such as "hey"), or follows a wake-only phrase within the
+/// armed phrase window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeWord {
+    /// Stable id persisted in voice preferences.
+    pub id: &'static str,
+    /// Human-readable name shown in the UI.
+    pub label: &'static str,
+    /// Normalized tokens (after phrase merging) accepted as this wake word.
+    pub aliases: &'static [&'static str],
+}
+
+/// Wake word ids the user can select.
+pub const WAKE_WORDS: &[WakeWord] = &[
+    WakeWord { id: "dewpoint", label: "Dewpoint", aliases: &["dewpoint", "dave", "davy", "davey"] },
+    WakeWord { id: "dewp", label: "Dewp", aliases: &["dewp"] },
+    WakeWord { id: "dab", label: "Dab AI", aliases: &["dabai", "dabi", "dabby", "dobby", "dab"] },
+];
+
+/// Default wake word id.
+pub const DEFAULT_WAKE_WORD: &str = "dewpoint";
+
+/// Every normalized token that can act as a wake word (including recognizer variants).
+const WAKE_NAMES: &[&str] = &["dewpoint", "dewp", "dabai", "dabi", "dabby", "dobby", "davey", "davy", "dave", "dab"];
+
+/// Looks up a selectable wake word by id.
+pub fn wake_word(id: &str) -> Option<&'static WakeWord> {
+    WAKE_WORDS.iter().find(|w| w.id == id)
+}
+
+fn is_wake_alias(tok: &str) -> bool {
+    WAKE_NAMES.contains(&tok)
+}
+
+const TEMP_UNITS: &[&str] = &["degrees", "degree", "deg", "f", "fahrenheit"];
+const TEMP_NOUNS: &[&str] = &["temp", "temperature", "heat"];
+const TIME_NOUNS: &[&str] = &["time", "timer", "duration"];
+const TIME_UNIT_WORDS: &[&str] = &["second", "seconds", "sec", "secs", "minute", "minutes", "min", "mins", "hour", "hours", "hr", "hrs"];
+
+/// Parse a spoken number (digits or English words) that makes up the entire input.
+///
+/// Handles "ten", "twenty five", "twenty-five", "five hundred", "one hundred and five",
+/// "two thousand five", "2.5", "two point five", "half", "a half", "one and a half",
+/// "minus five" and "negative ten". Returns `None` when the input is not a number or has
+/// leftover words ("ten degrees").
+pub fn parse_number_words(input: &str) -> Option<f64> {
+    let tokens = tokenize(input);
+    if tokens.is_empty() {
+        return None;
+    }
+    let (value, next) = scan_number(&tokens, 0)?;
+    if next == tokens.len() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Result of checking a finalized phrase against the wake word gate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WakePhrase {
+    /// The phrase does not start with the configured wake word.
+    NoWake,
+    /// Only the wake word was spoken; the engine may arm the phrase window for a follow-up command.
+    WakeOnly,
+    /// The wake word was followed by speech naming this command.
+    Command(VoiceCommand),
+    /// The wake word was followed by speech that is not a command.
+    Unparsed,
+}
+
+/// Parse a dictated phrase into a command, or `None` when it is not a command.
+///
+/// This is the raw command grammar: fillers and a leading wake word are ignored, and no wake
+/// word is required. The engine only calls it after the wake gate ([`parse_wake_phrase`] or the
+/// armed follow-up phrase window).
+pub fn parse_command(input: &str) -> Option<VoiceCommand> {
+    let tokens = normalize(input);
+    if tokens.is_empty() {
+        return None;
+    }
+    parse_tokens(&strip_leading_wake(tokens))
+}
+
+fn strip_leading_wake(mut tokens: Vec<String>) -> Vec<String> {
+    while tokens.len() > 1 && is_wake_alias(&tokens[0]) {
+        tokens.remove(0);
+    }
+    tokens
+}
+
+/// Applies the wake word gate. With `wake_id` active, a command is returned only when the phrase
+/// starts with that wake word (after fillers/lead-ins) and the remaining words form a command.
+pub fn parse_wake_phrase(input: &str, wake_id: &str) -> WakePhrase {
+    let tokens = normalize(input);
+    let Some(first) = tokens.first() else {
+        return WakePhrase::NoWake;
+    };
+    let wake = wake_word(wake_id).unwrap_or(&WAKE_WORDS[0]);
+    if !wake.aliases.contains(&first.as_str()) {
+        return WakePhrase::NoWake;
+    }
+    let mut rest = &tokens[1..];
+    // Fillers and lead-ins between the wake word and the command are not part of the command.
+    while let Some(first) = rest.first() {
+        if LEAD_IN_TOKENS.contains(&first.as_str()) || is_wake_alias(first) {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    if rest.is_empty() {
+        return WakePhrase::WakeOnly;
+    }
+    match parse_tokens(rest) {
+        Some(command) => WakePhrase::Command(command),
+        None => WakePhrase::Unparsed,
+    }
+}
+
+fn parse_tokens(tokens: &[String]) -> Option<VoiceCommand> {
+    if tokens.is_empty() {
+        return None;
+    }
+    parse_mute(tokens)
+        .or_else(|| parse_hud(&tokens))
+        .or_else(|| parse_scores(&tokens))
+        .or_else(|| parse_stop_curve(&tokens))
+        .or_else(|| parse_stop_led_show(&tokens))
+        .or_else(|| parse_run_led_show(&tokens))
+        .or_else(|| parse_set_palette(&tokens))
+        .or_else(|| parse_auto_session_glow(&tokens))
+        .or_else(|| parse_set_brightness(&tokens))
+        .or_else(|| parse_brightness_up(&tokens))
+        .or_else(|| parse_brightness_down(&tokens))
+        .or_else(|| parse_led_speed_up(&tokens))
+        .or_else(|| parse_led_speed_down(&tokens))
+        .or_else(|| parse_lantern(&tokens))
+        .or_else(|| parse_stop_session(&tokens))
+        .or_else(|| parse_power(&tokens))
+        .or_else(|| parse_sleep(&tokens))
+        .or_else(|| parse_scan(&tokens))
+        .or_else(|| parse_disconnect(&tokens))
+        .or_else(|| parse_slot(&tokens))
+        .or_else(|| parse_run_curve(&tokens))
+        .or_else(|| parse_open_tab(&tokens))
+        .or_else(|| parse_boost(&tokens))
+        .or_else(|| parse_set_temp(&tokens))
+        .or_else(|| parse_add_temp(&tokens))
+        .or_else(|| parse_set_time(&tokens))
+        .or_else(|| parse_start_timed(&tokens))
+        .or_else(|| parse_add_time(&tokens))
+        .or_else(|| parse_start_session(&tokens))
+}
+
+// -------------------------------------------------------------------------------------------------
+// Normalization
+// -------------------------------------------------------------------------------------------------
+
+fn tokenize(input: &str) -> Vec<String> {
+    let lower = input.to_lowercase().replace('\u{00b0}', " degrees ");
+    let chars: Vec<char> = lower.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        if c.is_alphanumeric() {
+            cur.push(c);
+        } else if c == '\'' || c == '\u{2019}' {
+            // Drop apostrophes so "what's" becomes "whats" and "let's" becomes "lets".
+        } else if c == '.' && next.is_some_and(|n| n.is_ascii_digit()) && cur.chars().last().is_none_or(|p| p.is_ascii_digit()) {
+            cur.push('.');
+        } else if c == ',' && next.is_some_and(|n| n.is_ascii_digit()) && cur.chars().last().is_some_and(|p| p.is_ascii_digit()) {
+            // Thousands separator ("1,000"); drop it.
+        } else if c == '-' && cur.is_empty() && next.is_some_and(|n| n.is_ascii_digit()) && prev.is_none_or(|p| !p.is_alphanumeric()) {
+            cur.push('-');
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn phrase_merge(rest: &[String]) -> Option<(Option<&'static str>, usize)> {
+    let t = |i: usize| rest.get(i).map(String::as_str);
+    let three = (t(0), t(1), t(2));
+    let four = (t(0), t(1), t(2), t(3));
+    if four == (Some("i"), Some("would"), Some("like"), Some("to")) {
+        return Some((None, 4));
+    }
+    match three {
+        (Some("take"), Some("me"), Some("to")) => return Some((Some("open"), 3)),
+        (Some("heads"), Some("up"), Some("display")) | (Some("head"), Some("up"), Some("display")) => {
+            return Some((Some("hud"), 3));
+        }
+        (Some("dab"), Some("a"), Some("i")) => return Some((Some("dabai"), 3)),
+        (Some("i"), Some("want"), Some("to")) | (Some("i"), Some("need"), Some("to")) | (Some("i"), Some("would"), Some("like")) => {
+            return Some((None, 3));
+        }
+        _ => {}
+    }
+    match (t(0), t(1)) {
+        (Some("dab"), Some("ai")) => Some((Some("dabai"), 2)),
+        (Some("go"), Some("to")) | (Some("switch"), Some("to")) | (Some("navigate"), Some("to")) | (Some("jump"), Some("to")) => {
+            Some((Some("open"), 2))
+        }
+        (Some("pull"), Some("up")) | (Some("bring"), Some("up")) => Some((Some("open"), 2)),
+        (Some("shut"), Some("down")) => Some((Some("shutdown"), 2)),
+        (Some("un"), Some("mute")) => Some((Some("unmute"), 2)),
+        (Some("re"), Some("scan")) => Some((Some("rescan"), 2)),
+        (Some("night"), Some("light")) | (Some("night"), Some("lights")) => Some((Some("nightlight"), 2)),
+        (Some("camp"), Some("fire")) | (Some("camp"), Some("fires")) => Some((Some("campfire"), 2)),
+        (Some("water"), Some("fall")) | (Some("water"), Some("falls")) => Some((Some("waterfall"), 2)),
+        (Some("fire"), Some("works")) | (Some("fire"), Some("work")) => Some((Some("fireworks"), 2)),
+        (Some("shooting"), Some("star")) | (Some("shooting"), Some("stars")) => Some((Some("meteor"), 2)),
+        (Some("color"), Some("palette")) | (Some("colour"), Some("palette")) => Some((Some("palette"), 2)),
+        (Some("curve"), Some("studio")) => Some((Some("curvestudio"), 2)),
+        (Some("session"), Some("history")) => Some((Some("sessions"), 2)),
+        (Some("good"), Some("night")) | (Some("night"), Some("night")) => Some((Some("goodnight"), 2)),
+        (Some("dew"), Some("point")) | (Some("due"), Some("point")) | (Some("do"), Some("point")) => Some((Some("dewpoint"), 2)),
+        (Some("can"), Some("you"))
+        | (Some("could"), Some("you"))
+        | (Some("would"), Some("you"))
+        | (Some("will"), Some("you"))
+        | (Some("do"), Some("you"))
+        | (Some("let"), Some("us"))
+        | (Some("i"), Some("wanna"))
+        | (Some("i"), Some("want"))
+        | (Some("i"), Some("need"))
+        | (Some("id"), Some("like")) => Some((None, 2)),
+        _ => None,
+    }
+}
+
+fn normalize(input: &str) -> Vec<String> {
+    let raw = tokenize(input);
+    let mut merged: Vec<String> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match phrase_merge(&raw[i..]) {
+            Some((replacement, consumed)) => {
+                if let Some(r) = replacement {
+                    merged.push(r.to_string());
+                }
+                i += consumed;
+            }
+            None => {
+                merged.push(raw[i].clone());
+                i += 1;
+            }
+        }
+    }
+    merged.retain(|t| !FILLER_TOKENS.contains(&t.as_str()));
+    while merged.len() > 1 {
+        let first = merged[0].as_str();
+        if LEAD_IN_TOKENS.contains(&first) {
+            merged.remove(0);
+        } else {
+            break;
+        }
+    }
+    merged
+}
+
+// -------------------------------------------------------------------------------------------------
+// Shared helpers
+// -------------------------------------------------------------------------------------------------
+
+fn any(s: &[String], words: &[&str]) -> bool {
+    s.iter().any(|t| words.contains(&t.as_str()))
+}
+
+fn all_in(s: &[String], allowed: &[&str]) -> bool {
+    s.iter().all(|t| allowed.contains(&t.as_str()))
+}
+
+// -------------------------------------------------------------------------------------------------
+// Number parsing
+// -------------------------------------------------------------------------------------------------
+
+fn small_word(tok: &str) -> Option<f64> {
+    Some(match tok {
+        "zero" => 0.0,
+        "one" => 1.0,
+        "two" => 2.0,
+        "three" => 3.0,
+        "four" => 4.0,
+        "five" => 5.0,
+        "six" => 6.0,
+        "seven" => 7.0,
+        "eight" => 8.0,
+        "nine" => 9.0,
+        "ten" => 10.0,
+        "eleven" => 11.0,
+        "twelve" => 12.0,
+        "thirteen" => 13.0,
+        "fourteen" => 14.0,
+        "fifteen" => 15.0,
+        "sixteen" => 16.0,
+        "seventeen" => 17.0,
+        "eighteen" => 18.0,
+        "nineteen" => 19.0,
+        _ => return None,
+    })
+}
+
+fn tens_word(tok: &str) -> Option<f64> {
+    Some(match tok {
+        "twenty" => 20.0,
+        "thirty" => 30.0,
+        "forty" => 40.0,
+        "fifty" => 50.0,
+        "sixty" => 60.0,
+        "seventy" => 70.0,
+        "eighty" => 80.0,
+        "ninety" => 90.0,
+        _ => return None,
+    })
+}
+
+fn decimal_digit(tok: &str) -> Option<f64> {
+    match tok {
+        "zero" | "oh" | "0" => Some(0.0),
+        "one" | "1" => Some(1.0),
+        "two" | "2" => Some(2.0),
+        "three" | "3" => Some(3.0),
+        "four" | "4" => Some(4.0),
+        "five" | "5" => Some(5.0),
+        "six" | "6" => Some(6.0),
+        "seven" | "7" => Some(7.0),
+        "eight" | "8" => Some(8.0),
+        "nine" | "9" => Some(9.0),
+        _ => None,
+    }
+}
+
+fn parse_number_literal(tok: &str) -> Option<f64> {
+    let body = tok.strip_prefix('-').unwrap_or(tok);
+    if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit() || c == '.') || !body.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    tok.parse::<f64>().ok()
+}
+
+/// Scans one numeric expression starting at `start`. Returns the value and the index after it.
+fn scan_number(tokens: &[String], start: usize) -> Option<(f64, usize)> {
+    let mut i = start;
+    let mut sign = 1.0;
+    while let Some(tok) = tokens.get(i).map(String::as_str) {
+        if tok == "minus" || tok == "negative" {
+            if scan_number(tokens, i + 1).is_some() {
+                sign = -sign;
+                i += 1;
+            } else {
+                return None;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let mut total = 0.0f64;
+    let mut chunk = 0.0f64;
+    let mut saw = false;
+    let mut unit_set = false;
+    let mut tens_set = false;
+    let mut hundred_set = false;
+
+    while let Some(tok) = tokens.get(i).map(String::as_str) {
+        if let Some(v) = parse_number_literal(tok) {
+            if saw {
+                break;
+            }
+            chunk = v;
+            saw = true;
+            i += 1;
+            break;
+        }
+        if tok == "and" && saw {
+            let n1 = tokens.get(i + 1).map(String::as_str);
+            let n2 = tokens.get(i + 2).map(String::as_str);
+            if matches!(n1, Some("a") | Some("an")) && matches!(n2, Some("half") | Some("quarter")) {
+                chunk += if n2 == Some("half") { 0.5 } else { 0.25 };
+                i += 3;
+                break;
+            }
+            let joins = n1
+                .is_some_and(|n| small_word(n).is_some() || tens_word(n).is_some() || matches!(n, "hundred" | "thousand" | "a" | "an" | "half" | "quarter"));
+            if joins {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if tok == "a" || tok == "an" {
+            match tokens.get(i + 1).map(String::as_str) {
+                Some("hundred") | Some("thousand") => {
+                    if chunk != 0.0 || unit_set || tens_set || hundred_set {
+                        break;
+                    }
+                    chunk = 1.0;
+                    saw = true;
+                    unit_set = true;
+                    i += 1;
+                    continue;
+                }
+                Some(word @ ("half" | "quarter")) => {
+                    if saw || chunk != 0.0 {
+                        break;
+                    }
+                    chunk += if word == "half" { 0.5 } else { 0.25 };
+                    saw = true;
+                    i += 2;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        if let Some(v) = small_word(tok) {
+            if unit_set {
+                break;
+            }
+            chunk += v;
+            saw = true;
+            unit_set = true;
+            i += 1;
+            continue;
+        }
+        if let Some(v) = tens_word(tok) {
+            if tens_set || unit_set {
+                break;
+            }
+            chunk += v;
+            saw = true;
+            tens_set = true;
+            i += 1;
+            continue;
+        }
+        if tok == "hundred" {
+            if hundred_set {
+                break;
+            }
+            if chunk == 0.0 {
+                chunk = 1.0;
+            }
+            chunk *= 100.0;
+            saw = true;
+            hundred_set = true;
+            tens_set = false;
+            unit_set = false;
+            i += 1;
+            continue;
+        }
+        if tok == "thousand" {
+            let v = if chunk == 0.0 { 1.0 } else { chunk };
+            total += v * 1000.0;
+            chunk = 0.0;
+            saw = true;
+            hundred_set = false;
+            tens_set = false;
+            unit_set = false;
+            i += 1;
+            continue;
+        }
+        if tok == "half" || tok == "quarter" {
+            let v = if tok == "half" { 0.5 } else { 0.25 };
+            if !saw {
+                chunk += v;
+                saw = true;
+                i += 1;
+            } else if total == 0.0 && !hundred_set && !tens_set && !unit_set && chunk > 0.0 {
+                chunk += v;
+                i += 1;
+            }
+            break;
+        }
+        if tok == "point" || tok == "dot" {
+            let mut j = i + 1;
+            let mut scale = 0.1;
+            let mut frac = 0.0;
+            let mut digits = 0;
+            while let Some(d) = tokens.get(j).and_then(|t| decimal_digit(t)) {
+                frac += d * scale;
+                scale *= 0.1;
+                digits += 1;
+                j += 1;
+            }
+            if digits == 0 {
+                break;
+            }
+            chunk += frac;
+            saw = true;
+            i = j;
+            break;
+        }
+        break;
+    }
+
+    if !saw {
+        return None;
+    }
+    Some((sign * (total + chunk), i))
+}
+
+fn find_number(tokens: &[String]) -> Option<(f64, usize, usize)> {
+    (0..tokens.len()).find_map(|i| scan_number(tokens, i).map(|(v, end)| (v, i, end)))
+}
+
+// -------------------------------------------------------------------------------------------------
+// Time quantities
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum TimeUnit {
+    Second,
+    Minute,
+    Hour,
+}
+
+impl TimeUnit {
+    fn from_token(tok: &str) -> Option<Self> {
+        match tok {
+            "second" | "seconds" | "sec" | "secs" => Some(Self::Second),
+            "minute" | "minutes" | "min" | "mins" => Some(Self::Minute),
+            "hour" | "hours" | "hr" | "hrs" => Some(Self::Hour),
+            _ => None,
+        }
+    }
+
+    fn seconds(self) -> f64 {
+        match self {
+            Self::Second => 1.0,
+            Self::Minute => 60.0,
+            Self::Hour => 3600.0,
+        }
+    }
+}
+
+fn is_time_unit(tok: &str) -> bool {
+    TIME_UNIT_WORDS.contains(&tok)
+}
+
+/// Scans compound durations such as "1 minute 30 seconds", "half a minute", "a minute and a half".
+/// Returns (seconds, index after duration, whether any component had a unit).
+fn scan_duration(tokens: &[String], start: usize, allow_unitless: bool) -> Option<(f64, usize, bool)> {
+    let mut i = start;
+    let mut secs = 0.0;
+    let mut any = false;
+    let mut had_unit = false;
+    while let Some(tok) = tokens.get(i).map(String::as_str) {
+        if tok == "and" && any {
+            if scan_number(tokens, i + 1).is_some() {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        let (value, mut j) = if let Some((v, next)) = scan_number(tokens, i) {
+            let mut after = next;
+            // "half a minute": skip the article between value and unit.
+            if matches!(tokens.get(after).map(String::as_str), Some("a") | Some("an"))
+                && tokens.get(after + 1).and_then(|t| TimeUnit::from_token(t)).is_some()
+            {
+                after += 1;
+            }
+            // "one more minute" / "30 extra seconds": keep the intensifier inside the quantity.
+            if matches!(tokens.get(after).map(String::as_str), Some("more") | Some("extra"))
+                && tokens.get(after + 1).and_then(|t| TimeUnit::from_token(t)).is_some()
+            {
+                after += 1;
+            }
+            (v, after)
+        } else if matches!(tok, "a" | "an" | "another") {
+            match tokens.get(i + 1).and_then(|t| TimeUnit::from_token(t)) {
+                Some(_) => (1.0, i + 1),
+                None => break,
+            }
+        } else {
+            break;
+        };
+        if let Some(unit) = tokens.get(j).and_then(|t| TimeUnit::from_token(t)) {
+            secs += value * unit.seconds();
+            had_unit = true;
+            any = true;
+            j += 1;
+            // "a minute and a half" / "an hour and a half"
+            if tokens.get(j).map(String::as_str) == Some("and")
+                && matches!(tokens.get(j + 1).map(String::as_str), Some("a") | Some("an"))
+                && tokens.get(j + 2).map(String::as_str) == Some("half")
+            {
+                secs += unit.seconds() * 0.5;
+                j += 3;
+            }
+            i = j;
+            continue;
+        }
+        if allow_unitless && !any {
+            secs += value;
+            any = true;
+            i = j;
+        }
+        break;
+    }
+    if any {
+        Some((secs, i, had_unit))
+    } else {
+        None
+    }
+}
+
+fn find_duration(tokens: &[String]) -> Option<(f64, usize, usize, bool)> {
+    for i in 0..tokens.len() {
+        if let Some((secs, end, true)) = scan_duration(tokens, i, false) {
+            return Some((secs, i, end, true));
+        }
+    }
+    for i in 0..tokens.len() {
+        if let Some((secs, end, had_unit)) = scan_duration(tokens, i, true) {
+            return Some((secs, i, end, had_unit));
+        }
+    }
+    None
+}
+
+// -------------------------------------------------------------------------------------------------
+// Matchers (checked in parse_command order)
+// -------------------------------------------------------------------------------------------------
+
+fn parse_mute(s: &[String]) -> Option<VoiceCommand> {
+    const UNMUTE: &[&str] = &[
+        "unmute", "resume", "start", "back", "on", "turn", "switch", "again", "now", "the", "my", "it", "mic", "microphone", "voice",
+        "listening", "input", "audio",
+    ];
+    if all_in(s, UNMUTE) {
+        let direct = any(s, &["unmute"]);
+        let resume = any(s, &["resume", "start"]) && any(s, &["listening"]);
+        let switch_on = any(s, &["on"]) && any(s, &["mic", "microphone", "voice", "listening", "input", "audio"]);
+        if direct || resume || switch_on {
+            return Some(VoiceCommand::Unmute);
+        }
+    }
+    const MUTE: &[&str] = &[
+        "mute", "stop", "turn", "switch", "off", "be", "quiet", "silence", "silent", "the", "my", "it", "now", "mic", "microphone",
+        "voice", "yourself", "listening", "input", "audio", "sound",
+    ];
+    if all_in(s, MUTE) {
+        let direct = any(s, &["mute"]);
+        let stop_listening = any(s, &["stop"]) && any(s, &["listening"]);
+        let switch_off = any(s, &["off"]) && any(s, &["mic", "microphone", "voice", "listening", "input", "audio", "sound"]);
+        let quiet = (any(s, &["be"]) && any(s, &["quiet"])) || any(s, &["silence", "silent"]);
+        if direct || stop_listening || switch_off || quiet {
+            return Some(VoiceCommand::Mute);
+        }
+    }
+    None
+}
+
+fn parse_hud_position(s: &[String]) -> Option<HudPosition> {
+    let top = any(s, &["top", "upper"]);
+    let bottom = any(s, &["bottom", "lower"]);
+    let left = any(s, &["left"]);
+    let right = any(s, &["right"]);
+    let center = any(s, &["center", "middle"]);
+    match (top, bottom, left, right, center) {
+        (true, false, true, false, false) => Some(HudPosition::TopLeft),
+        (true, false, false, true, false) => Some(HudPosition::TopRight),
+        (false, true, true, false, false) => Some(HudPosition::BottomLeft),
+        (false, true, false, true, false) => Some(HudPosition::BottomRight),
+        (false, false, false, false, true) => Some(HudPosition::Center),
+        _ => None,
+    }
+}
+
+fn hud_direction(tok: &str) -> Option<(i32, i32)> {
+    Some(match tok {
+        "left" | "leftward" | "leftwards" => (-1, 0),
+        "right" | "rightward" | "rightwards" => (1, 0),
+        "up" | "upward" | "upwards" => (0, -1),
+        "down" | "downward" | "downwards" => (0, 1),
+        _ => return None,
+    })
+}
+
+/// "move the hud 2 pixels to the left", "move hud up 5 pixels", "nudge hud right 10",
+/// "reset hud position". Presets such as "move the hud to the top left" stay in [`parse_hud`].
+fn parse_hud_move(s: &[String]) -> Option<VoiceCommand> {
+    if let Some(first) = s.first() {
+        if first == "reset" {
+            let mut rest = &s[1..];
+            if rest.first().map(String::as_str) == Some("the") {
+                rest = &rest[1..];
+            }
+            if rest.first().map(String::as_str) != Some("hud") {
+                return None;
+            }
+            rest = &rest[1..];
+            return match rest {
+                [] => Some(VoiceCommand::ResetHudPosition),
+                [tail] if matches!(tail.as_str(), "position" | "placement" | "location" | "now") => {
+                    Some(VoiceCommand::ResetHudPosition)
+                }
+                _ => None,
+            };
+        }
+    }
+    let verb = s.first()?.as_str();
+    if !matches!(verb, "move" | "nudge" | "shift" | "push" | "slide" | "budge") {
+        return None;
+    }
+    let mut i = 1;
+    if s.get(i).map(String::as_str) == Some("the") {
+        i += 1;
+    }
+    if s.get(i).map(String::as_str) != Some("hud") {
+        return None;
+    }
+    i += 1;
+    if s.get(i).map(String::as_str) == Some("by") {
+        i += 1;
+    }
+    let skip_to = |mut j: usize| {
+        while matches!(s.get(j).map(String::as_str), Some("to") | Some("the")) {
+            j += 1;
+        }
+        j
+    };
+    // Direction may come before ("up 5 pixels") or after ("2 pixels to the left") the number.
+    let mut direction: Option<(i32, i32)> = None;
+    let j = skip_to(i);
+    if let Some(dir) = s.get(j).and_then(|t| hud_direction(t)) {
+        direction = Some(dir);
+        i = j + 1;
+        if s.get(i).map(String::as_str) == Some("by") {
+            i += 1;
+        }
+    }
+    let (value, next) = scan_number(s, i)?;
+    if next == i || !value.is_finite() || value.fract() != 0.0 {
+        return None;
+    }
+    i = next;
+    if matches!(s.get(i).map(String::as_str), Some("pixel") | Some("pixels") | Some("px")) {
+        i += 1;
+    }
+    if direction.is_none() {
+        let j = skip_to(i);
+        direction = Some(hud_direction(s.get(j)?)?);
+        i = j + 1;
+    }
+    if i != s.len() {
+        return None;
+    }
+    let magnitude = value as i64;
+    if !(1..=2000).contains(&magnitude) {
+        return None;
+    }
+    let (ux, uy) = direction?;
+    let magnitude = magnitude as i32;
+    Some(VoiceCommand::NudgeHud { dx: ux * magnitude, dy: uy * magnitude })
+}fn parse_hud(s: &[String]) -> Option<VoiceCommand> {
+    if let Some(command) = parse_hud_move(s) {
+        return Some(command);
+    }
+    const CLOSE_ALLOWED: &[&str] = &[
+        "close", "hide", "dismiss", "turn", "shut", "shutdown", "switch", "off", "remove", "exit", "the", "my", "a", "it", "now", "down",
+        "hud", "overlay", "stats", "statistics", "panel",
+    ];
+    if all_in(s, CLOSE_ALLOWED) {
+        let target = any(s, &["hud", "overlay", "stats", "statistics", "panel"]);
+        let verb = any(s, &["close", "hide", "dismiss", "off", "remove", "exit", "shutdown", "shut"]);
+        if target && verb {
+            return Some(VoiceCommand::CloseHud);
+        }
+    }
+    const HUD_POS_ALLOWED: &[&str] = &[
+        "open", "show", "display", "enable", "view", "see", "launch", "start", "turn", "switch", "on", "bring", "up", "put", "place",
+        "move", "send", "dock", "snap", "position", "set", "the", "my", "a", "it", "now", "mode", "hud", "overlay", "stats", "statistics",
+        "panel", "to", "in", "at", "on", "corner", "screen", "top", "upper", "bottom", "lower", "left", "right", "center", "middle",
+    ];
+    if all_in(s, HUD_POS_ALLOWED) {
+        let target = any(s, &["hud", "overlay", "stats", "statistics", "panel"]);
+        if target {
+            if let Some(pos) = parse_hud_position(s) {
+                let verb = any(s, &["open", "show", "display", "enable", "view", "see", "launch", "start", "on", "up", "put", "place", "move", "send", "dock", "snap", "position", "set"]);
+                if verb || s.len() <= 4 {
+                    return Some(VoiceCommand::MoveHud(pos));
+                }
+            }
+        }
+    }
+    const OPEN_ALLOWED: &[&str] = &[
+        "open", "show", "display", "enable", "view", "see", "launch", "start", "turn", "switch", "on", "bring", "up", "the", "my", "a",
+        "it", "now", "mode", "hud", "overlay", "stats", "statistics", "panel",
+    ];
+    if all_in(s, OPEN_ALLOWED) {
+        let target = any(s, &["hud", "overlay", "stats", "statistics", "panel"]);
+        let verb = any(s, &["open", "show", "display", "enable", "view", "see", "launch", "start", "on", "up"]);
+        if target && (verb || s.len() == 1) {
+            return Some(VoiceCommand::OpenHud);
+        }
+    }
+    None
+}
+
+fn parse_scores(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "show", "display", "open", "view", "see", "live", "the", "my", "score", "scores", "whats", "what", "is", "now", "me", "tab",
+        "window", "panel",
+    ];
+    if !all_in(s, ALLOWED) || !any(s, &["score", "scores"]) {
+        return None;
+    }
+    let bare = s.iter().all(|t| matches!(t.as_str(), "score" | "scores" | "live" | "the"));
+    let verb = any(s, &["show", "display", "open", "view", "see", "live", "whats"]);
+    if bare || verb {
+        Some(VoiceCommand::ShowScores)
+    } else {
+        None
+    }
+}
+
+fn parse_stop_curve(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "stop", "halt", "end", "cancel", "abort", "kill", "exit", "quit", "pause", "finish", "terminate", "the", "a", "an", "it", "now",
+        "curve", "curves", "current", "active", "running", "my", "this",
+    ];
+    if any(s, &["curve", "curves"])
+        && all_in(s, ALLOWED)
+        && any(s, &["stop", "halt", "end", "cancel", "abort", "kill", "exit", "quit", "pause", "finish", "terminate"])
+    {
+        Some(VoiceCommand::StopCurve)
+    } else {
+        None
+    }
+}
+
+fn lantern_effect(tok: &str) -> Option<&'static str> {
+    Some(match tok {
+        "nightlight" => "night_light",
+        "campfire" => "campfire",
+        "waterfall" => "waterfall",
+        "static" | "steady" | "solid" => "static",
+        "breathing" | "breathe" => "breathing",
+        "flicker" | "flickering" => "flicker",
+        "rainbow" => "rainbow",
+        "disco" => "disco",
+        "aurora" => "aurora",
+        "pulse" | "pulsing" | "pulses" | "heartbeat" => "pulse",
+        "strobe" | "strobes" | "strobing" => "strobe",
+        "fireworks" | "firework" => "fireworks",
+        "meteor" | "meteors" | "meteorite" => "meteor",
+        "tide" | "tides" | "tidal" | "wave" | "waves" => "tide",
+        "glitter" | "glittering" | "sparkle" | "sparkles" | "shimmer" => "glitter",
+        _ => return None,
+    })
+}
+
+fn parse_stop_led_show(s: &[String]) -> Option<VoiceCommand> {
+    const VERBS: &[&str] = &["stop", "halt", "end", "cancel", "abort", "kill", "exit", "quit", "pause", "finish", "terminate"];
+    const ALLOWED: &[&str] = &[
+        "stop", "halt", "end", "cancel", "abort", "kill", "exit", "quit", "pause", "finish", "terminate", "the", "a", "an", "it", "now", "led",
+        "leds", "light", "lights", "lantern", "lanterns", "show", "shows", "sequence", "current", "active", "running", "my", "this", "that", "mode",
+    ];
+    if all_in(s, ALLOWED) && any(s, &["show", "shows", "sequence"]) && any(s, VERBS) {
+        Some(VoiceCommand::StopLedShow)
+    } else {
+        None
+    }
+}
+
+fn parse_run_led_show(s: &[String]) -> Option<VoiceCommand> {
+    const VERBS: &[&str] = &["run", "start", "play", "launch", "begin", "activate", "execute", "put"];
+    const FILLERS: &[&str] = &["the", "a", "an", "my", "this", "that", "now", "on", "called", "named", "to", "for", "of"];
+    const LED_WORDS: &[&str] = &["led", "leds", "light", "lights", "lantern", "lanterns", "lamp", "mood"];
+    let show_idx = s.iter().position(|t| matches!(t.as_str(), "show" | "shows" | "sequence"))?;
+    let verb_idx = s[..show_idx].iter().position(|t| VERBS.contains(&t.as_str()))?;
+    let mut name: Vec<&str> = Vec::new();
+    for (i, tok) in s[..show_idx].iter().enumerate() {
+        if i == verb_idx || FILLERS.contains(&tok.as_str()) || LED_WORDS.contains(&tok.as_str()) {
+            continue;
+        }
+        if !tok.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+            return None;
+        }
+        name.push(tok.as_str());
+    }
+    let post: Vec<&str> = s[show_idx + 1..]
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !matches!(*t, "now" | "please"))
+        .collect();
+    let mut post_start = 0;
+    while post.get(post_start).is_some_and(|t| matches!(*t, "the" | "a" | "an" | "my" | "called" | "named" | "to" | "for" | "of")) {
+        post_start += 1;
+    }
+    for tok in &post[post_start..] {
+        if !tok.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+            return None;
+        }
+        name.push(tok);
+    }
+    const ACTIVE: &[&str] = &["active", "current", "default", "running", "last", "selected", "it"];
+    if name.is_empty() || (name.len() == 1 && ACTIVE.contains(&name[0])) {
+        return Some(VoiceCommand::RunLedShow(None));
+    }
+    if name.len() > 6 {
+        return None;
+    }
+    Some(VoiceCommand::RunLedShow(Some(name.join(" ").to_lowercase())))
+}
+
+fn parse_set_palette(s: &[String]) -> Option<VoiceCommand> {
+    const PREFIX: &[&str] = &[
+        "set", "change", "switch", "use", "put", "apply", "pick", "select", "turn", "lantern", "lanterns", "led", "leds", "light", "lights", "lamp",
+        "palette", "colors", "colours", "color", "colour", "scheme", "theme", "mode", "to", "at", "on", "the", "a", "an", "my", "it", "now", "for",
+    ];
+    const TRIGGER: &[&str] = &[
+        "set", "change", "switch", "use", "put", "apply", "pick", "select", "turn", "lantern", "lanterns", "led", "leds", "light", "lights", "lamp",
+        "palette",
+    ];
+    let idx = s.iter().position(|t| matches!(t.as_str(), "palette" | "colors" | "colours"))?;
+    if !s[..idx].iter().all(|t| PREFIX.contains(&t.as_str())) {
+        return None;
+    }
+    if !s[..idx].is_empty() && !s[..idx].iter().any(|t| TRIGGER.contains(&t.as_str())) {
+        return None;
+    }
+    let mut name: Vec<&str> = s[idx + 1..].iter().map(String::as_str).collect();
+    while name.first().is_some_and(|t| matches!(*t, "to" | "at" | "on" | "the" | "a" | "an" | "my" | "called" | "named" | "for")) {
+        name.remove(0);
+    }
+    while name.last().is_some_and(|t| matches!(*t, "now" | "mode" | "please" | "colors" | "colours" | "scheme" | "theme")) {
+        name.pop();
+    }
+    if name.is_empty() || name.len() > 3 {
+        return None;
+    }
+    if !name.iter().all(|w| w.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')) {
+        return None;
+    }
+    Some(VoiceCommand::SetPalette(name.join(" ").to_lowercase()))
+}
+
+fn parse_auto_session_glow(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "session", "auto", "automatic", "automatically", "glow", "on", "off", "enable", "disable", "turn", "switch", "put", "the", "my", "it", "now",
+        "back", "mode", "led", "leds", "light", "lights", "lantern",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let has_glow = any(s, &["glow"]);
+    let has_auto_session = any(s, &["auto", "automatic", "automatically"]) && any(s, &["session"]);
+    if !has_glow && !has_auto_session {
+        return None;
+    }
+    if any(s, &["off", "disable"]) {
+        return Some(VoiceCommand::AutoSessionGlow(false));
+    }
+    if any(s, &["on", "enable", "back"]) {
+        return Some(VoiceCommand::AutoSessionGlow(true));
+    }
+    None
+}
+
+fn parse_set_brightness(s: &[String]) -> Option<VoiceCommand> {
+    if !any(s, &["brightness", "level"]) {
+        return None;
+    }
+    let (value, start, end) = find_number(s)?;
+    if !(0.0..=255.0).contains(&value) {
+        return None;
+    }
+    const ALLOWED: &[&str] = &[
+        "set", "change", "adjust", "make", "put", "dial", "turn", "to", "at", "the", "a", "an", "my", "it", "now", "for", "brightness", "level", "led",
+        "light", "lights", "lantern", "lamp", "percent", "out", "of", "on", "up", "down",
+    ];
+    for (i, tok) in s.iter().enumerate() {
+        if i >= start && i < end {
+            continue;
+        }
+        if !ALLOWED.contains(&tok.as_str()) {
+            return None;
+        }
+    }
+    Some(VoiceCommand::SetBrightness(value.round().clamp(0.0, 255.0) as u8))
+}
+
+fn parse_brightness_up(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "brighter", "brighten", "bright", "brightness", "up", "increase", "raise", "turn", "crank", "bump", "higher", "the", "lights", "light", "led",
+        "leds", "lantern", "lanterns", "lamp", "it", "a", "bit", "little", "now", "more", "make", "go", "please",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let direct = any(s, &["brighter", "brighten", "bright"]);
+    let via_brightness = any(s, &["brightness"]) && any(s, &["up", "increase", "raise", "crank", "bump", "higher", "more"]);
+    let switch_up = any(s, &["turn", "crank", "bump"]) && any(s, &["up"]) && any(s, &["lights", "light", "led", "leds", "lantern", "lanterns", "lamp"]);
+    if direct || via_brightness || switch_up {
+        Some(VoiceCommand::BrightnessUp)
+    } else {
+        None
+    }
+}
+
+fn parse_brightness_down(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "dimmer", "dim", "darken", "darker", "brightness", "down", "lower", "decrease", "drop", "reduce", "turn", "the", "lights", "light", "led", "leds",
+        "lantern", "lanterns", "lamp", "it", "a", "bit", "little", "now", "more", "make", "go", "crank", "less", "take", "please",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let direct = any(s, &["dimmer", "dim", "darken", "darker"]);
+    let via_brightness = any(s, &["brightness"]) && any(s, &["down", "lower", "decrease", "drop", "reduce", "less"]);
+    let switch_down = any(s, &["turn", "crank", "take"]) && any(s, &["down"]) && any(s, &["lights", "light", "led", "leds", "lantern", "lanterns", "lamp"]);
+    if direct || via_brightness || switch_down {
+        Some(VoiceCommand::BrightnessDown)
+    } else {
+        None
+    }
+}
+
+fn parse_led_speed_up(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "faster", "quicker", "quick", "speed", "up", "on", "increase", "raise", "crank", "bump", "boost", "turn", "higher", "the", "lights", "light", "led",
+        "leds", "lantern", "lanterns", "lamp", "effect", "effects", "animation", "animations", "mode", "show", "it", "a", "bit", "little", "now", "more",
+        "make", "go", "please",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let direct = any(s, &["faster", "quicker"]) || (any(s, &["quick"]) && any(s, &["speed", "up", "lights", "light", "led", "lantern"]));
+    let via_speed = any(s, &["speed"]) && any(s, &["up", "increase", "raise", "crank", "bump", "boost", "higher", "more"]);
+    let switch_up = any(s, &["turn", "crank", "bump"]) && any(s, &["up"]) && any(s, &["lights", "light", "led", "leds", "lantern", "lanterns", "lamp"]);
+    if direct || via_speed || switch_up {
+        Some(VoiceCommand::LedSpeedUp)
+    } else {
+        None
+    }
+}
+
+fn parse_led_speed_down(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "slower", "slow", "speed", "down", "on", "lower", "decrease", "drop", "reduce", "less", "turn", "soften", "calm", "the", "lights", "light", "led",
+        "leds", "lantern", "lanterns", "lamp", "effect", "effects", "animation", "animations", "mode", "show", "it", "a", "bit", "little", "now", "more",
+        "make", "go", "crank", "take", "please",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let direct = any(s, &["slower"]);
+    let slow_down = any(s, &["slow"]) && any(s, &["down", "lower", "decrease", "drop", "reduce", "less", "calm", "soften"]);
+    let via_speed = any(s, &["speed"]) && any(s, &["down", "lower", "decrease", "drop", "reduce", "less"]);
+    let switch_down = any(s, &["turn", "crank", "take"]) && any(s, &["down"]) && any(s, &["lights", "light", "led", "leds", "lantern", "lanterns", "lamp"]);
+    if direct || slow_down || via_speed || switch_down {
+        Some(VoiceCommand::LedSpeedDown)
+    } else {
+        None
+    }
+}
+
+fn parse_lantern(s: &[String]) -> Option<VoiceCommand> {
+    const NOUNS: &[&str] = &["lantern", "lanterns", "lamp", "light", "lights"];
+    let has_noun = any(s, NOUNS);
+
+    if let Some(effect) = s.iter().find_map(|t| lantern_effect(t)) {
+        const ALLOWED: &[&str] = &[
+            "lantern", "lanterns", "lamp", "light", "lights", "turn", "switch", "set", "change", "put", "open", "mode", "effect", "to",
+            "on", "the", "a", "an", "my", "it", "now", "enable", "start", "activate", "go", "into", "use",
+        ];
+        let mut skipped = false;
+        let mut rest_ok = true;
+        for tok in s {
+            if !skipped && lantern_effect(tok) == Some(effect) {
+                skipped = true;
+                continue;
+            }
+            if !ALLOWED.contains(&tok.as_str()) {
+                rest_ok = false;
+                break;
+            }
+        }
+        let switch_cue = any(s, &["turn", "switch", "set"]) && any(s, &["on", "to"]);
+        if rest_ok && skipped && (has_noun || switch_cue) {
+            return Some(VoiceCommand::LanternSelect(effect.to_string()));
+        }
+    }
+
+    const OFF_WORDS: &[&str] = &["off", "out", "stop", "disable", "kill", "shutdown", "hide", "dismiss"];
+    const OFF_ALLOWED: &[&str] = &[
+        "lantern", "lanterns", "lamp", "light", "lights", "turn", "switch", "shut", "put", "shutdown", "off", "out", "stop", "disable",
+        "kill", "hide", "dismiss", "the", "a", "an", "my", "it", "now", "down",
+    ];
+    if has_noun && all_in(s, OFF_ALLOWED) && any(s, OFF_WORDS) {
+        return Some(VoiceCommand::LanternOff);
+    }
+
+    const ON_ALLOWED: &[&str] = &[
+        "lantern", "lanterns", "lamp", "light", "lights", "turn", "switch", "put", "on", "enable", "start", "activate", "back", "the", "a",
+        "an", "my", "it", "now", "up",
+    ];
+    if has_noun && all_in(s, ON_ALLOWED) && (any(s, &["on", "enable", "start", "activate", "back"]) || s.len() == 1) {
+        return Some(VoiceCommand::LanternOn);
+    }
+    None
+}
+
+fn parse_stop_session(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "stop", "abort", "kill", "end", "cancel", "finish", "terminate", "halt", "the", "a", "an", "this", "my", "it", "now", "session",
+        "heat", "dab", "heating", "dabbing", "current", "everything", "all", "immediately", "right", "away",
+    ];
+    const VERBS: &[&str] = &["stop", "abort", "kill", "end", "cancel", "finish", "terminate", "halt"];
+    if all_in(s, ALLOWED) && any(s, VERBS) {
+        return Some(VoiceCommand::StopSession);
+    }
+    const TURN_ALLOWED: &[&str] = &["turn", "switch", "shut", "off", "the", "a", "my", "it", "heat", "heating", "heater", "dab", "session", "now"];
+    if all_in(s, TURN_ALLOWED)
+        && any(s, &["turn", "switch", "shut"])
+        && any(s, &["off"])
+        && (any(s, &["heat", "heating", "heater"]) || any(s, &["session"]))
+    {
+        return Some(VoiceCommand::StopSession);
+    }
+    None
+}
+
+fn parse_power(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "power", "off", "down", "shutdown", "shut", "turn", "switch", "device", "dab", "unit", "machine", "everything", "it", "the", "this",
+        "now", "completely", "all", "full",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let shutdown = any(s, &["shutdown"]);
+    let power_off = any(s, &["power"]) && any(s, &["off", "down"]);
+    let switch_off = any(s, &["turn", "switch", "shut"]) && any(s, &["off"]);
+    if shutdown || power_off || switch_off {
+        Some(VoiceCommand::PowerOff)
+    } else {
+        None
+    }
+}
+
+fn parse_sleep(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "sleep", "goodnight", "mode", "go", "open", "to", "enter", "put", "it", "device", "dab", "unit", "into", "the", "now", "my", "on",
+    ];
+    if all_in(s, ALLOWED) && any(s, &["sleep", "goodnight"]) {
+        Some(VoiceCommand::Sleep)
+    } else {
+        None
+    }
+}
+
+fn parse_scan(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "scan", "rescan", "again", "now", "for", "devices", "device", "dabs", "dab", "bluetooth", "bt", "my", "the", "a", "new", "start",
+        "find", "search", "look", "pair", "nearby",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let direct = any(s, &["scan", "rescan"]);
+    let search = any(s, &["find", "search", "look"]) && any(s, &["devices", "device", "dabs", "dab"]);
+    if direct || search {
+        Some(VoiceCommand::Scan)
+    } else {
+        None
+    }
+}
+
+fn parse_disconnect(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "disconnect", "the", "my", "a", "it", "from", "device", "devices", "dab", "heater", "lantern", "bluetooth", "bt", "connection", "now",
+        "this", "that", "fully", "completely",
+    ];
+    if all_in(s, ALLOWED) && any(s, &["disconnect"]) {
+        Some(VoiceCommand::Disconnect)
+    } else {
+        None
+    }
+}
+
+fn slot_value(tok: &str) -> Option<u8> {
+    Some(match tok {
+        "one" | "1" | "first" | "1st" => 0,
+        "two" | "2" | "second" | "2nd" => 1,
+        "three" | "3" | "third" | "3rd" => 2,
+        "four" | "4" | "fourth" | "4th" => 3,
+        _ => return None,
+    })
+}
+
+fn parse_slot(s: &[String]) -> Option<VoiceCommand> {
+    const NOUNS: &[&str] = &["profile", "profiles", "slot", "slots", "preset", "presets"];
+    const VERBS: &[&str] = &["select", "open", "load", "use", "choose", "activate", "pick", "set", "apply", "change"];
+    const FILLERS: &[&str] = &["the", "a", "an", "my", "number", "no", "now", "to"];
+    let noun_idx = s.iter().position(|t| NOUNS.contains(&t.as_str()))?;
+    let (slot_idx, value) = s
+        .iter()
+        .enumerate()
+        .find_map(|(i, t)| if i == noun_idx { None } else { slot_value(t).map(|v| (i, v)) })?;
+    for (i, tok) in s.iter().enumerate() {
+        if i == noun_idx || i == slot_idx {
+            continue;
+        }
+        if !(VERBS.contains(&tok.as_str()) || FILLERS.contains(&tok.as_str())) {
+            return None;
+        }
+    }
+    Some(VoiceCommand::SelectSlot(value))
+}
+
+fn parse_run_curve(s: &[String]) -> Option<VoiceCommand> {
+    const VERBS: &[&str] = &["run", "start", "play", "launch", "execute", "load", "activate", "begin", "apply", "use"];
+    let curve_idx = s.iter().position(|t| t == "curve")?;
+    let verb_idx = s[..curve_idx].iter().position(|t| VERBS.contains(&t.as_str()))?;
+    for tok in &s[..verb_idx] {
+        if !matches!(tok.as_str(), "the" | "a" | "an" | "now" | "just" | "and") {
+            return None;
+        }
+    }
+    let mut name: Vec<&str> = s
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != verb_idx && *i != curve_idx)
+        .map(|(_, t)| t.as_str())
+        .collect();
+    while name
+        .first()
+        .is_some_and(|t| matches!(*t, "the" | "a" | "an" | "my" | "this" | "that" | "its" | "to" | "on"))
+    {
+        name.remove(0);
+    }
+    while name.last().is_some_and(|t| matches!(*t, "the" | "a" | "an" | "now")) {
+        name.pop();
+    }
+    const ACTIVE: &[&str] = &["active", "current", "default", "running", "last", "selected", "same", "it"];
+    if name.is_empty() || (name.len() == 1 && ACTIVE.contains(&name[0])) {
+        return Some(VoiceCommand::RunCurve(None));
+    }
+    if name.len() > 6 {
+        return None;
+    }
+    Some(VoiceCommand::RunCurve(Some(name.join(" "))))
+}
+
+fn parse_open_tab(s: &[String]) -> Option<VoiceCommand> {
+    const VERBS: &[&str] = &["open", "show", "view", "display", "launch", "load"];
+    const FILLERS: &[&str] = &["the", "my", "a", "an", "now", "me"];
+    const SUFFIXES: &[&str] = &["tab", "page", "screen", "view", "window", "section", "panel"];
+    // (alias, tab id, needs a verb or tab suffix)
+    const ALIASES: &[(&str, &str, bool)] = &[
+        ("dashboard", "dashboard", false),
+        ("home", "dashboard", true),
+        ("curvestudio", "curves", false),
+        ("curves", "curves", false),
+        ("curve", "curves", true),
+        ("profiles", "profiles", false),
+        ("profile", "profiles", true),
+        ("lantern", "lantern", true),
+        ("lanterns", "lantern", true),
+        ("sessions", "sessions", false),
+        ("session", "sessions", true),
+        ("history", "sessions", true),
+        ("achievements", "achievements", false),
+        ("achievement", "achievements", true),
+        ("settings", "settings", false),
+        ("setting", "settings", true),
+        ("preferences", "settings", true),
+        ("appearance", "appearance", false),
+        ("themes", "appearance", true),
+        ("theme", "appearance", true),
+    ];
+    let (idx, tab, needs_verb) = s.iter().enumerate().find_map(|(i, tok)| {
+        ALIASES
+            .iter()
+            .find(|(alias, _, _)| *alias == tok.as_str())
+            .map(|(_, tab, needs_verb)| (i, *tab, *needs_verb))
+    })?;
+    let mut has_verb = false;
+    let mut has_suffix = false;
+    for (i, tok) in s.iter().enumerate() {
+        if i == idx {
+            continue;
+        }
+        let t = tok.as_str();
+        if SUFFIXES.contains(&t) {
+            has_suffix = true;
+        } else if VERBS.contains(&t) {
+            has_verb = true;
+        } else if !FILLERS.contains(&t) {
+            return None;
+        }
+    }
+    if needs_verb && !has_verb && !has_suffix {
+        return None;
+    }
+    Some(VoiceCommand::OpenTab(tab.to_string()))
+}
+
+fn parse_boost(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "boost", "it", "now", "full", "max", "maximum", "the", "heat", "heater", "temp", "temperature", "a", "give", "me", "quick",
+        "quickly", "mode", "power", "on", "up",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let direct = any(s, &["boost"]);
+    let maxed = any(s, &["full", "max", "maximum"]) && any(s, &["power", "heat", "mode"]);
+    if direct || maxed {
+        Some(VoiceCommand::Boost)
+    } else {
+        None
+    }
+}
+
+const HEAT_UP: &[&str] = &[
+    "add", "increase", "raise", "up", "plus", "higher", "bump", "more", "warmer", "hotter", "another", "warm", "boost", "elevate",
+];
+const HEAT_DOWN: &[&str] = &[
+    "subtract", "deduct", "decrease", "lower", "reduce", "drop", "minus", "down", "less", "cooler", "colder", "cool", "cut", "decrement",
+];
+
+fn parse_set_temp(s: &[String]) -> Option<VoiceCommand> {
+    const SET_VERBS: &[&str] = &["set", "change", "adjust", "make", "target", "preset", "put", "dial"];
+    const LINK: &[&str] = &["to", "at", "equals", "equal"];
+    const ALLOWED: &[&str] = &[
+        "set", "change", "adjust", "make", "target", "preset", "put", "dial", "to", "at", "equals", "equal", "up", "down", "turn", "it",
+        "the", "a", "an", "now", "for", "temp", "temperature", "heat", "degrees", "degree", "deg", "f", "fahrenheit",
+    ];
+    let has_temp = any(s, TEMP_NOUNS) || any(s, TEMP_UNITS);
+    if !has_temp {
+        return None;
+    }
+    let (value, start, end) = find_number(s)?;
+    let before_link = start > 0 && LINK.contains(&s[start - 1].as_str());
+    let mut has_set_verb = false;
+    let mut bare_temp_only = true;
+    for (i, tok) in s.iter().enumerate() {
+        if i >= start && i < end {
+            continue;
+        }
+        let t = tok.as_str();
+        if !ALLOWED.contains(&t) {
+            return None;
+        }
+        if SET_VERBS.contains(&t) {
+            has_set_verb = true;
+        }
+        if !(TEMP_NOUNS.contains(&t) || matches!(t, "the" | "a" | "an" | "now" | "it")) {
+            bare_temp_only = false;
+        }
+    }
+    if has_set_verb || before_link || bare_temp_only {
+        Some(VoiceCommand::SetTemp(value))
+    } else {
+        None
+    }
+}
+
+fn parse_add_temp(s: &[String]) -> Option<VoiceCommand> {
+    const NEUTRAL: &[&str] = &[
+        "the", "a", "an", "by", "to", "of", "it", "now", "turn", "some", "bit", "little", "just", "heat", "temp", "temperature", "degrees",
+        "degree", "deg", "f", "fahrenheit",
+    ];
+    let has_temp = any(s, TEMP_NOUNS) || any(s, TEMP_UNITS);
+    if !has_temp {
+        return None;
+    }
+    if any(s, &["set", "change", "adjust", "target", "at", "make", "preset", "equals", "equal"]) {
+        return None;
+    }
+    let (value, start, end) = find_number(s)?;
+    let mut up_idx: Option<usize> = None;
+    let mut down_idx: Option<usize> = None;
+    let mut has_unit = false;
+    for (i, tok) in s.iter().enumerate() {
+        if i >= start && i < end {
+            continue;
+        }
+        let t = tok.as_str();
+        if HEAT_UP.contains(&t) {
+            if t == "up" && s.get(i + 1).map(String::as_str) == Some("to") {
+                return None;
+            }
+            if up_idx.is_none() {
+                up_idx = Some(i);
+            }
+        } else if HEAT_DOWN.contains(&t) {
+            if t == "down" && s.get(i + 1).map(String::as_str) == Some("to") {
+                return None;
+            }
+            if down_idx.is_none() {
+                down_idx = Some(i);
+            }
+        } else if !NEUTRAL.contains(&t) {
+            return None;
+        }
+        if TEMP_UNITS.contains(&t) {
+            has_unit = true;
+        }
+    }
+    if up_idx.is_none() && down_idx.is_none() && !has_unit && value >= 0.0 {
+        return None;
+    }
+    let magnitude = value.abs();
+    let delta = match (up_idx, down_idx) {
+        (Some(u), Some(d)) => {
+            if u < d {
+                magnitude
+            } else {
+                -magnitude
+            }
+        }
+        (Some(_), None) => {
+            if value < 0.0 {
+                value
+            } else {
+                magnitude
+            }
+        }
+        (None, Some(_)) => -magnitude,
+        (None, None) => value,
+    };
+    Some(VoiceCommand::AddTemp(delta))
+}
+
+fn parse_set_time(s: &[String]) -> Option<VoiceCommand> {
+    const SET_VERBS: &[&str] = &["set", "start", "change", "adjust", "make", "give", "put", "dial"];
+    const LINK: &[&str] = &["to", "at", "for", "of"];
+    const NEUTRAL: &[&str] = &[
+        "the", "a", "an", "now", "new", "it", "me", "time", "timer", "duration", "countdown", "to", "at", "for", "of", "set", "start",
+        "change", "adjust", "make", "give", "put", "dial", "i", "want", "need",
+    ];
+    const DELTA_CUES: &[&str] = &[
+        "add", "more", "extra", "another", "plus", "longer", "extend", "subtract", "deduct", "decrease", "remove", "less", "minus",
+        "shorter", "reduce", "cut", "take", "off",
+    ];
+    if !any(s, TIME_NOUNS) {
+        return None;
+    }
+    let (secs, start, end, had_unit) = find_duration(s)?;
+    let before_link = start > 0 && LINK.contains(&s[start - 1].as_str());
+    let mut has_set_verb = false;
+    for (i, tok) in s.iter().enumerate() {
+        if i >= start && i < end {
+            continue;
+        }
+        let t = tok.as_str();
+        if DELTA_CUES.contains(&t) {
+            return None;
+        }
+        if SET_VERBS.contains(&t) {
+            has_set_verb = true;
+        } else if !NEUTRAL.contains(&t) {
+            return None;
+        }
+    }
+    if has_set_verb || before_link || had_unit {
+        Some(VoiceCommand::SetTime(secs))
+    } else {
+        None
+    }
+}
+
+fn parse_add_time(s: &[String]) -> Option<VoiceCommand> {
+    const NEUTRAL: &[&str] = &[
+        "the", "a", "an", "by", "to", "of", "it", "now", "some", "little", "bit", "just", "time", "timer", "duration", "me", "i", "please",
+    ];
+    const UP: &[&str] = &["add", "increase", "more", "extra", "another", "plus", "longer", "extend", "grant", "gimme", "give", "want", "need"];
+    const DOWN: &[&str] = &["subtract", "deduct", "decrease", "remove", "less", "minus", "shorter", "reduce", "cut", "take", "off"];
+
+    if let Some((secs, start, end, _)) = find_duration(s) {
+        if any(s, &["set", "change", "adjust", "target", "at", "for", "preset"]) {
+            return None;
+        }
+        let mut up_idx: Option<usize> = None;
+        let mut down_idx: Option<usize> = None;
+        for (i, tok) in s.iter().enumerate() {
+            if i >= start && i < end {
+                continue;
+            }
+            let t = tok.as_str();
+            if UP.contains(&t) {
+                if up_idx.is_none() {
+                    up_idx = Some(i);
+                }
+            } else if DOWN.contains(&t) {
+                if down_idx.is_none() {
+                    down_idx = Some(i);
+                }
+            } else if !NEUTRAL.contains(&t) {
+                return None;
+            }
+        }
+        let had_unit = s[start..end].iter().any(|t| is_time_unit(t));
+        let has_time_noun = any(s, TIME_NOUNS);
+        if !had_unit && !has_time_noun {
+            return None;
+        }
+        if up_idx.is_none() && down_idx.is_none() && !had_unit && !has_time_noun {
+            return None;
+        }
+        let magnitude = secs.abs();
+        let delta = match (up_idx, down_idx) {
+            (Some(u), Some(d)) => {
+                if u < d {
+                    magnitude
+                } else {
+                    -magnitude
+                }
+            }
+            (Some(_), None) => {
+                if secs < 0.0 {
+                    secs
+                } else {
+                    magnitude
+                }
+            }
+            (None, Some(_)) => -magnitude,
+            (None, None) => secs,
+        };
+        return Some(VoiceCommand::AddTime(delta));
+    }
+
+    if !any(s, TIME_NOUNS) {
+        return None;
+    }
+    let mut up_idx: Option<usize> = None;
+    let mut down_idx: Option<usize> = None;
+    for (i, tok) in s.iter().enumerate() {
+        let t = tok.as_str();
+        if UP.contains(&t) {
+            if up_idx.is_none() {
+                up_idx = Some(i);
+            }
+        } else if DOWN.contains(&t) {
+            if down_idx.is_none() {
+                down_idx = Some(i);
+            }
+        } else if !NEUTRAL.contains(&t) {
+            return None;
+        }
+    }
+    let positive = match (up_idx, down_idx) {
+        (Some(u), Some(d)) => u < d,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => return None,
+    };
+    Some(VoiceCommand::AddTime(if positive { DEFAULT_TIME_STEP } else { -DEFAULT_TIME_STEP }))
+}
+
+/// "start a dab for 2 minutes", "start dab for 90 seconds", "start a session for 1 minute 30 seconds".
+/// Length is the only override; temperature stays the active profile's own.
+fn parse_start_timed(s: &[String]) -> Option<VoiceCommand> {
+    const PREFIX_ALLOWED: &[&str] = &[
+        "start", "begin", "launch", "heat", "fire", "kick", "a", "an", "the", "my", "this", "new", "fresh",
+        "dab", "dabs", "session", "sessions", "heating", "heat", "warmup", "dabbing", "up", "it", "now", "one",
+    ];
+    let split = s.iter().position(|t| t == "for")?;
+    let prefix = &s[..split];
+    if prefix.is_empty()
+        || !all_in(prefix, PREFIX_ALLOWED)
+        || !any(prefix, &["start", "begin", "launch", "heat", "fire", "kick"])
+        || !any(prefix, &["dab", "dabs", "session", "sessions", "heat", "heating", "warmup", "dabbing"])
+    {
+        return None;
+    }
+    let rest = &s[split + 1..];
+    let (seconds, end, had_unit) = scan_duration(rest, 0, false)?;
+    if !had_unit || end != rest.len() || !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let rounded = seconds.round();
+    if !(1.0..=3600.0).contains(&rounded) {
+        return None;
+    }
+    Some(VoiceCommand::StartDabTimed { duration_s: rounded as u32 })
+}fn parse_start_session(s: &[String]) -> Option<VoiceCommand> {
+    const ALLOWED: &[&str] = &[
+        "start", "begin", "launch", "new", "commence", "session", "sessions", "heat", "dab", "heating", "dabbing", "warmup", "the", "a",
+        "an", "my", "this", "fresh", "it", "now", "up", "one", "time",
+    ];
+    if !all_in(s, ALLOWED) {
+        return None;
+    }
+    let verb_and_object = any(s, &["start", "begin", "launch", "new", "commence"]) && any(s, &["session", "sessions", "heat", "dab", "heating", "dabbing", "warmup"]);
+    let bare_verb = any(s, &["start", "begin", "launch"])
+        && s.iter().all(|t| matches!(t.as_str(), "start" | "begin" | "launch" | "the" | "a" | "an" | "my" | "it" | "now" | "this" | "fresh"));
+    let heat_up = any(s, &["up"]) && any(s, &["heat", "dab", "heating", "warmup"]);
+    if verb_and_object || bare_verb || heat_up {
+        Some(VoiceCommand::StartSession)
+    } else {
+        None
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use VoiceCommand::*;
+
+    fn assert_parse(phrases: &[&str], expected: VoiceCommand) {
+        for phrase in phrases {
+            assert_eq!(parse_command(phrase), Some(expected.clone()), "phrase: {phrase}");
+        }
+    }
+
+    fn assert_none(phrases: &[&str]) {
+        for phrase in phrases {
+            assert_eq!(parse_command(phrase), None, "phrase: {phrase}");
+        }
+    }
+
+    #[test]
+    fn start_session_variants() {
+        assert_parse(
+            &[
+                "start session",
+                "Start the dab!",
+                "begin heat",
+                "start",
+                "Let's start a new dab session",
+                "Dewpoint, start heating",
+                "can you start a session please",
+                "heat up",
+                "begin heating",
+                "start a dab",
+                "i want to start the session",
+            ],
+            StartSession,
+        );
+    }
+
+    #[test]
+    fn stop_session_variants() {
+        assert_parse(
+            &[
+                "stop",
+                "stop the session",
+                "abort",
+                "kill it",
+                "end the dab",
+                "cancel session",
+                "STOP EVERYTHING NOW",
+                "turn off the heat",
+                "stop heating",
+                "terminate dab session",
+                "halt",
+                "turn off the dab session",
+            ],
+            StopSession,
+        );
+    }
+
+    #[test]
+    fn stop_session_false_positives() {
+        assert_none(&[
+            "stop the music",
+            "stop the video",
+            "stop talking",
+            "stop the timer",
+            "dont stop the music",
+        ]);
+    }
+
+    #[test]
+    fn boost_variants() {
+        assert_parse(
+            &[
+                "boost",
+                "Boost it now",
+                "full boost",
+                "give me a boost",
+                "max heat",
+                "full power",
+                "boost the heater",
+                "maximum boost",
+            ],
+            Boost,
+        );
+    }
+
+    #[test]
+    fn boost_false_positives() {
+        assert_none(&["boost the music", "that gave me a boost", "the booster is broken"]);
+    }
+
+    #[test]
+    fn add_temp_variants() {
+        assert_parse(
+            &[
+                "add 10 degrees",
+                "add ten degrees",
+                "add ten degrees fahrenheit",
+                "temp up 10",
+                "turn up the heat by 10",
+                "add 10 degrees to the temp",
+                "another 10 degrees",
+                "10 degrees warmer",
+                "boost temp by 10",
+                "add ten degrees",
+            ],
+            AddTemp(10.0),
+        );
+        assert_parse(&["increase temperature by 15 degrees"], AddTemp(15.0));
+        assert_parse(&["raise temp 5"], AddTemp(5.0));
+        assert_parse(&["heat up 5 degrees"], AddTemp(5.0));
+        assert_parse(&["bump temp by 2.5"], AddTemp(2.5));
+        assert_parse(&["add two and a half degrees"], AddTemp(2.5));
+        assert_parse(&["add a hundred degrees"], AddTemp(100.0));
+        assert_parse(&["add one hundred and five degrees"], AddTemp(105.0));
+    }
+
+    #[test]
+    fn subtract_temp_variants() {
+        assert_parse(
+            &[
+                "lower the temperature by 10 degrees",
+                "decrease the heat by 10 degrees",
+                "cool down 10 degrees",
+                "ten degrees cooler",
+                "subtract ten degrees",
+            ],
+            AddTemp(-10.0),
+        );
+        assert_parse(&["subtract 5 degrees"], AddTemp(-5.0));
+        assert_parse(&["minus five degrees"], AddTemp(-5.0));
+        assert_parse(&["5 degrees less"], AddTemp(-5.0));
+        assert_parse(&["temp down 5"], AddTemp(-5.0));
+        assert_parse(&["drop temp 5"], AddTemp(-5.0));
+    }
+
+    #[test]
+    fn set_temp_variants() {
+        assert_parse(
+            &[
+                "set temp to 500",
+                "Set Temp To 500!",
+                "set temperature to five hundred",
+                "set the temp to 500 degrees",
+                "change temp to 500",
+                "turn temp up to 500",
+                "turn the temperature up to 500",
+                "make it 500 degrees",
+                "heat to 500 degrees",
+                "temperature 500",
+            ],
+            SetTemp(500.0),
+        );
+        assert_parse(&["target temp 480"], SetTemp(480.0));
+        assert_parse(&["set the temp to 450 degrees"], SetTemp(450.0));
+        assert_parse(&["set temp to -5"], SetTemp(-5.0));
+        assert_parse(&["set temp to minus 5"], SetTemp(-5.0));
+        assert_parse(&["set temp to 2.5"], SetTemp(2.5));
+    }
+
+    #[test]
+    fn set_temp_is_not_add_temp() {
+        assert_eq!(parse_command("turn temp up to 500"), Some(SetTemp(500.0)));
+        assert_eq!(parse_command("add 10 degrees to the temp"), Some(AddTemp(10.0)));
+        assert_eq!(parse_command("turn down the temp to 400"), Some(SetTemp(400.0)));
+    }
+
+    #[test]
+    fn temp_false_positives() {
+        assert_none(&[
+            "the temperature is 70 degrees",
+            "its ten degrees outside",
+            "add 10",
+            "turn up the volume by 10",
+            "add 10 minutes to the temp",
+        ]);
+    }
+
+    #[test]
+    fn add_time_variants() {
+        assert_parse(&["add 15 seconds"], AddTime(15.0));
+        assert_parse(&["add two minutes"], AddTime(120.0));
+        assert_parse(&["add a minute"], AddTime(60.0));
+        assert_parse(&["add one minute thirty seconds"], AddTime(90.0));
+        assert_parse(&["add 1 minute and 30 seconds"], AddTime(90.0));
+        assert_parse(&["add half a minute"], AddTime(30.0));
+        assert_parse(&["add 2.5 minutes"], AddTime(150.0));
+        assert_parse(&["add two point five minutes"], AddTime(150.0));
+        assert_parse(&["more time", "add time", "give me more time", "i need more time", "a little more time", "give me 30 more seconds", "add 30 seconds to the timer"], AddTime(30.0));
+        assert_parse(&["another minute", "one more minute"], AddTime(60.0));
+        assert_parse(&["a minute and a half"], AddTime(90.0));
+    }
+
+    #[test]
+    fn subtract_time_variants() {
+        assert_parse(&["subtract 10 seconds", "take 10 seconds off", "10 seconds shorter"], AddTime(-10.0));
+        assert_parse(&["remove 30 seconds"], AddTime(-30.0));
+        assert_parse(&["two minutes less"], AddTime(-120.0));
+        assert_parse(&["minus 5 seconds"], AddTime(-5.0));
+        assert_parse(&["less time"], AddTime(-30.0));
+    }
+
+    #[test]
+    fn set_time_variants() {
+        assert_parse(&["set time to 90 seconds", "timer 1 minute 30 seconds", "set time 90", "set timer for 1 minute and 30 seconds"], SetTime(90.0));
+        assert_parse(&["set timer to 2 minutes", "start a 2 minute timer"], SetTime(120.0));
+        assert_parse(&["set a timer for 5 minutes", "timer to 5 minutes"], SetTime(300.0));
+        assert_parse(&["set time to 2 minutes and 30 seconds"], SetTime(150.0));
+        assert_parse(&["set time to 45"], SetTime(45.0));
+        assert_parse(&["set the timer to one hour"], SetTime(3600.0));
+    }
+
+    #[test]
+    fn time_false_positives() {
+        assert_none(&["time", "what time is it", "stop the timer", "timer", "set time", "time flies"]);
+    }
+
+    #[test]
+    fn slot_variants() {
+        assert_parse(&["profile one", "select profile number one", "first profile", "load the first slot", "slot 1", "profile 1st"], SelectSlot(0));
+        assert_parse(&["Profile two", "second profile", "select profile 2", "profile number two", "slot 2"], SelectSlot(1));
+        assert_parse(&["select profile number three", "third slot", "profile 3", "switch to profile three"], SelectSlot(2));
+        assert_parse(&["switch to profile 4", "fourth profile", "load slot four", "use profile four"], SelectSlot(3));
+    }
+
+    #[test]
+    fn slot_invalid() {
+        assert_none(&["profile five", "profile zero", "profile", "slot 5"]);
+    }
+
+    #[test]
+    fn run_curve_variants() {
+        assert_parse(
+            &["run curve step down", "run the step down curve", "start the step down curve", "run curve: Step Down!"],
+            RunCurve(Some("step down".into())),
+        );
+        assert_parse(&["run the cold start curve", "play the cold start curve", "run cold start curve"], RunCurve(Some("cold start".into())));
+        assert_parse(
+            &["run curve", "run the curve", "run active curve", "run the active curve", "run current curve", "start the curve"],
+            RunCurve(None),
+        );
+    }
+
+    #[test]
+    fn stop_curve_variants() {
+        assert_parse(
+            &[
+                "stop curve",
+                "stop the curve",
+                "stop the active curve",
+                "stop the running curve",
+                "halt curve",
+                "kill the curve",
+                "end the curve",
+                "cancel curve",
+            ],
+            StopCurve,
+        );
+    }
+
+    #[test]
+    fn lantern_on_variants() {
+        assert_parse(
+            &[
+                "lantern on",
+                "lantern",
+                "turn on the lantern",
+                "turn the lantern on",
+                "enable the lantern",
+                "switch on the lantern",
+                "lights on",
+                "lantern on please",
+            ],
+            LanternOn,
+        );
+    }
+
+    #[test]
+    fn lantern_off_variants() {
+        assert_parse(
+            &[
+                "lantern off",
+                "turn off the lantern",
+                "turn the lantern off",
+                "kill the lantern",
+                "stop the lantern",
+                "shut off the lantern",
+                "lights out",
+                "disable the lantern",
+            ],
+            LanternOff,
+        );
+    }
+
+    #[test]
+    fn lantern_effect_variants() {
+        assert_parse(
+            &["lantern rainbow", "lantern mode rainbow", "set the lantern to rainbow", "turn on the rainbow lantern", "lantern: rainbow"],
+            LanternSelect("rainbow".into()),
+        );
+        assert_parse(&["lantern disco", "switch lantern to disco"], LanternSelect("disco".into()));
+        assert_parse(&["lantern campfire", "lantern camp fire", "lantern effect campfire"], LanternSelect("campfire".into()));
+        assert_parse(&["lantern night light", "lantern nightlight", "set the lantern to night light"], LanternSelect("night_light".into()));
+        assert_parse(&["lantern breathing", "lantern breathe"], LanternSelect("breathing".into()));
+        assert_parse(&["lantern flicker", "lantern flickering"], LanternSelect("flicker".into()));
+        assert_parse(&["lantern static", "lantern steady"], LanternSelect("static".into()));
+        assert_parse(&["lantern waterfall", "lantern water fall"], LanternSelect("waterfall".into()));
+        assert_parse(&["lantern aurora"], LanternSelect("aurora".into()));
+    }
+
+    #[test]
+    fn lantern_false_positives() {
+        assert_none(&["rainbow", "disco", "the lantern is pretty", "lantern effect", "set the lantern", "campfire stories are fun"]);
+    }
+
+    #[test]
+    fn scan_and_disconnect() {
+        assert_parse(&["scan", "scan for devices", "rescan", "re scan", "scan again", "find my dab", "start scan", "look for devices"], Scan);
+        assert_parse(&["disconnect", "Disconnect the device", "disconnect from dab", "disconnect bluetooth", "disconnect the lantern"], Disconnect);
+        assert_none(&["scan the room", "scanner", "disconnect the call", "reconnect"]);
+    }
+
+    #[test]
+    fn open_tab_variants() {
+        assert_parse(
+            &["open dashboard", "open the dashboard tab", "dashboard", "go to dashboard", "show me the dashboard", "take me to dashboard"],
+            OpenTab("dashboard".into()),
+        );
+        assert_parse(
+            &["open curves", "show me the curves", "navigate to curves", "open curve studio", "open the curve studio", "curves", "switch to curves"],
+            OpenTab("curves".into()),
+        );
+        assert_parse(&["open profiles", "switch to profiles", "show profiles", "profiles", "pull up profiles"], OpenTab("profiles".into()));
+        assert_parse(&["open the lantern tab", "show the lantern", "open lantern", "go to the lantern page"], OpenTab("lantern".into()));
+        assert_parse(&["open sessions", "open session history", "sessions", "open the sessions tab"], OpenTab("sessions".into()));
+        assert_parse(&["open achievements", "show achievements", "achievements"], OpenTab("achievements".into()));
+        assert_parse(
+            &["open settings", "go to settings", "show me settings", "settings", "open preferences", "Can you please open settings?"],
+            OpenTab("settings".into()),
+        );
+        assert_parse(&["open appearance", "show the appearance tab", "open themes", "go to the theme page"], OpenTab("appearance".into()));
+    }
+
+    #[test]
+    fn open_tab_false_positives() {
+        assert_none(&[
+            "open the pod bay doors",
+            "open profiles and settings",
+            "settings are weird",
+            "history of dabs",
+            "profile",
+            "open the music",
+            "close the tab",
+        ]);
+    }
+
+    #[test]
+    fn hud_variants() {
+        assert_eq!(parse_command("close hud"), Some(VoiceCommand::CloseHud));
+        assert_eq!(parse_command("show hud"), Some(VoiceCommand::OpenHud));
+        assert_eq!(parse_command("open hud"), Some(VoiceCommand::OpenHud));
+        assert_eq!(parse_command("put the hud in the top left"), Some(VoiceCommand::MoveHud(HudPosition::TopLeft)));
+        assert_eq!(parse_command("open hud in the bottom left"), Some(VoiceCommand::MoveHud(HudPosition::BottomLeft)));
+        assert_eq!(parse_command("move hud to the top right"), Some(VoiceCommand::MoveHud(HudPosition::TopRight)));
+        assert_eq!(parse_command("move hud to center"), Some(VoiceCommand::MoveHud(HudPosition::Center)));
+        assert_eq!(parse_command("center hud"), Some(VoiceCommand::MoveHud(HudPosition::Center)));
+    }
+
+    #[test]
+    fn hud_variants_legacy() {
+        assert_parse(
+            &["show hud", "open the hud", "show overlay", "show the overlay", "show heads up display", "hud on", "turn on the hud", "hud"],
+            OpenHud,
+        );
+        assert_parse(
+            &[
+                "close hud",
+                "hide the hud",
+                "close the overlay",
+                "hide overlay",
+                "hud off",
+                "turn off the hud",
+                "dismiss overlay",
+                "hide stats",
+                "close the hud please",
+            ],
+            CloseHud,
+        );
+    }
+
+    #[test]
+    fn scores_variants() {
+        assert_parse(
+            &["show scores", "show the scores", "show live score", "live scores", "show the score", "what's the score", "display scores", "scores"],
+            ShowScores,
+        );
+    }
+
+    #[test]
+    fn power_and_sleep() {
+        assert_parse(
+            &["power off", "turn off", "shut down", "shut down the device", "turn off the dab", "power down", "switch off", "turn it off"],
+            PowerOff,
+        );
+        assert_parse(&["sleep", "go to sleep", "goodnight", "good night", "sleep mode", "put it to sleep", "enter sleep mode", "sleep dab"], Sleep);
+        assert_none(&["turn off the music", "i need some sleep", "sleepy", "power", "shutdown the music"]);
+    }
+
+    #[test]
+    fn mute_and_unmute_variants() {
+        assert_parse(
+            &["mute", "mute the mic", "mute yourself", "mute microphone", "stop listening", "mic off", "be quiet", "turn off the mic"],
+            Mute,
+        );
+        assert_parse(
+            &["unmute", "un mute", "unmute the microphone", "resume listening", "start listening", "turn on the mic", "microphone on"],
+            Unmute,
+        );
+        assert_none(&["mute button is broken", "the microphone is expensive"]);
+    }
+
+    #[test]
+    fn fillers_and_wake_words() {
+        assert_parse(&["Hey Dewpoint, stop the session please!", "Dewpoint, stop the session"], StopSession);
+        assert_parse(&["Dewpoint, open dashboard", "hey dab ai open dashboard"], OpenTab("dashboard".into()));
+        assert_parse(&["OK Dab AI, boost", "hey dabby, boost"], Boost);
+        assert_parse(&["Dab AI, add ten degrees", "Dewpoint add 10 degrees"], AddTemp(10.0));
+        assert_parse(&["I want to stop the curve", "hey davey stop the curve"], StopCurve);
+        assert_parse(&["Dab AI, lantern rainbow"], LanternSelect("rainbow".into()));
+        assert_parse(&["dab start session"], StartSession);
+    }
+
+    #[test]
+    fn case_and_punctuation() {
+        assert_parse(&["STOP!", "Stop."], StopSession);
+        assert_parse(&["Add 10 degrees.", "ADD TEN DEGREES!"], AddTemp(10.0));
+        assert_parse(&["add 500\u{00b0}"], AddTemp(500.0));
+        assert_parse(&["set temp to 500\u{00b0}F"], SetTemp(500.0));
+        assert_parse(&["Dewpoint... mute?"], Mute);
+        assert_none(&["", "   ", "...", "please", "hey dewpoint", "thank you"]);
+    }
+
+    #[test]
+    fn unrecognized_chatter_is_ignored() {
+        assert_none(&[
+            "what's the weather",
+            "hello",
+            "how are the curves",
+            "one two three",
+            "add a profile",
+            "play some music",
+            "open the window",
+            "turn it up",
+            "the dab was great",
+            "i love this lamp",
+            "can we talk later",
+            "five",
+        ]);
+    }
+
+    #[test]
+    fn temp_and_time_units_do_not_cross() {
+        assert_eq!(parse_command("add 10 degrees"), Some(AddTemp(10.0)));
+        assert_eq!(parse_command("add 10 seconds"), Some(AddTime(10.0)));
+        assert_eq!(parse_command("add 2 minutes"), Some(AddTime(120.0)));
+        assert_none(&["add 10 minutes to the temp"]);
+    }
+
+    #[test]
+    fn negative_and_decimal_temps() {
+        assert_parse(&["add -5 degrees"], AddTemp(-5.0));
+        assert_parse(&["set temp to -5"], SetTemp(-5.0));
+        assert_parse(&["set temp to minus 5"], SetTemp(-5.0));
+        assert_parse(&["add 2.5 degrees"], AddTemp(2.5));
+        assert_parse(&["add 1.5 degrees"], AddTemp(1.5));
+    }
+
+    #[test]
+    fn number_words_basic() {
+        assert_eq!(parse_number_words("ten"), Some(10.0));
+        assert_eq!(parse_number_words("zero"), Some(0.0));
+        assert_eq!(parse_number_words("twenty five"), Some(25.0));
+        assert_eq!(parse_number_words("twenty-five"), Some(25.0));
+        assert_eq!(parse_number_words("ninety nine"), Some(99.0));
+        assert_eq!(parse_number_words("forty two"), Some(42.0));
+        assert_eq!(parse_number_words("nineteen"), Some(19.0));
+        assert_eq!(parse_number_words("Fifteen"), Some(15.0));
+    }
+
+    #[test]
+    fn number_words_large() {
+        assert_eq!(parse_number_words("five hundred"), Some(500.0));
+        assert_eq!(parse_number_words("one hundred and five"), Some(105.0));
+        assert_eq!(parse_number_words("one hundred five"), Some(105.0));
+        assert_eq!(parse_number_words("two hundred fifty"), Some(250.0));
+        assert_eq!(parse_number_words("one thousand nine hundred ninety nine"), Some(1999.0));
+        assert_eq!(parse_number_words("two thousand five"), Some(2005.0));
+        assert_eq!(parse_number_words("five thousand"), Some(5000.0));
+        assert_eq!(parse_number_words("a hundred"), Some(100.0));
+        assert_eq!(parse_number_words("hundred"), Some(100.0));
+        assert_eq!(parse_number_words("five hundred thousand"), Some(500_000.0));
+    }
+
+    #[test]
+    fn number_words_decimals_and_fractions() {
+        assert_eq!(parse_number_words("half"), Some(0.5));
+        assert_eq!(parse_number_words("a half"), Some(0.5));
+        assert_eq!(parse_number_words("quarter"), Some(0.25));
+        assert_eq!(parse_number_words("two and a half"), Some(2.5));
+        assert_eq!(parse_number_words("one and a quarter"), Some(1.25));
+        assert_eq!(parse_number_words("point five"), Some(0.5));
+        assert_eq!(parse_number_words("two point five"), Some(2.5));
+        assert_eq!(parse_number_words("zero point two five"), Some(0.25));
+        assert_eq!(parse_number_words("2.5"), Some(2.5));
+        assert_eq!(parse_number_words("42"), Some(42.0));
+        assert_eq!(parse_number_words("1,000"), Some(1000.0));
+    }
+
+    #[test]
+    fn number_words_signed() {
+        assert_eq!(parse_number_words("minus five"), Some(-5.0));
+        assert_eq!(parse_number_words("negative ten"), Some(-10.0));
+        assert_eq!(parse_number_words("-5"), Some(-5.0));
+        assert_eq!(parse_number_words("-2.5"), Some(-2.5));
+    }
+
+    #[test]
+    fn number_words_rejects_non_numbers() {
+        assert_eq!(parse_number_words(""), None);
+        assert_eq!(parse_number_words("ten degrees"), None);
+        assert_eq!(parse_number_words("five six"), None);
+        assert_eq!(parse_number_words("abc"), None);
+        assert_eq!(parse_number_words("million"), None);
+        assert_eq!(parse_number_words("minus"), None);
+        assert_eq!(parse_number_words("point"), None);
+        assert_eq!(parse_number_words("1st"), None);
+        assert_eq!(parse_number_words("a"), None);
+    }
+
+    #[test]
+    fn default_time_step_constant() {
+        assert_eq!(DEFAULT_TIME_STEP, 30.0);
+        assert_eq!(parse_command("more time"), Some(AddTime(DEFAULT_TIME_STEP)));
+        assert_eq!(parse_command("less time"), Some(AddTime(-DEFAULT_TIME_STEP)));
+    }
+
+    #[test]
+    fn set_brightness_variants() {
+        assert_parse(
+            &[
+                "set brightness to 150",
+                "Set Brightness To 150!",
+                "set the brightness to one hundred fifty",
+                "change the led brightness to 150",
+                "adjust brightness 150",
+                "brightness 150 percent",
+            ],
+            SetBrightness(150),
+        );
+        assert_parse(&["brightness 80", "Brightness 80!", "set brightness to 80", "led brightness 80", "set the brightness to eighty"], SetBrightness(80));
+        assert_parse(&["brightness 38", "set brightness to 38"], SetBrightness(38));
+        assert_parse(&["brightness 255", "set brightness 255"], SetBrightness(255));
+        assert_parse(&["brightness 0"], SetBrightness(0));
+    }
+
+    #[test]
+    fn set_brightness_false_positives() {
+        assert_none(&["brightness", "set brightness", "the brightness is nice", "brightness 300", "brightness -5", "brightness 80 degrees"]);
+        assert_eq!(parse_command("brightness up"), Some(BrightnessUp));
+        assert_eq!(parse_command("brightness down"), Some(BrightnessDown));
+        assert_eq!(parse_command("set temp to 500"), Some(SetTemp(500.0)));
+    }
+
+    #[test]
+    fn brightness_up_variants() {
+        assert_parse(
+            &["brighter", "brightness up", "brighten", "make it brighter", "turn up the lights", "increase brightness", "raise the brightness", "a little brighter now"],
+            BrightnessUp,
+        );
+    }
+
+    #[test]
+    fn brightness_down_variants() {
+        assert_parse(
+            &["dimmer", "brightness down", "dim the lights", "turn the lights down", "lower brightness", "decrease brightness", "make the lights dimmer", "take the lights down"],
+            BrightnessDown,
+        );
+        assert_parse(&["dim", "dim it"], BrightnessDown);
+        assert_none(&["the lights", "lower the heat", "turn down the temperature"]);
+    }
+
+    #[test]
+    fn led_speed_variants() {
+        assert_parse(
+            &["faster", "speed up the lights", "speed up", "make the lights faster", "faster lights", "turn up the speed on the lantern", "quicker"],
+            LedSpeedUp,
+        );
+        assert_parse(
+            &["slower", "slow down the lights", "slow the lights down", "speed down the lights", "slow down", "make the lantern slower", "reduce the led speed"],
+            LedSpeedDown,
+        );
+    }
+
+    #[test]
+    fn led_speed_false_positives() {
+        assert_none(&["slow", "speed", "the lights", "quick", "fast", "run faster to the store"]);
+        assert_eq!(parse_command("boost"), Some(Boost));
+        assert_eq!(parse_command("temp up 10"), Some(AddTemp(10.0)));
+    }
+
+    #[test]
+    fn run_led_show_variants() {
+        assert_parse(&["run show chill vibe", "run the chill vibe show", "play chill vibe show", "Run Show: Chill Vibe!"], RunLedShow(Some("chill vibe".into())));
+        assert_parse(&["start led show party mode", "run led show party mode", "play the party mode show", "run the led show party mode"], RunLedShow(Some("party mode".into())));
+        assert_parse(&["play the aurora show", "run aurora show"], RunLedShow(Some("aurora".into())));
+        assert_parse(
+            &["run led show", "run the led show", "start show", "play show", "put on a light show", "run active show", "run the current led show"],
+            RunLedShow(None),
+        );
+    }
+
+    #[test]
+    fn run_led_show_false_positives() {
+        assert_none(&["at the show", "the show was great", "run the lights", "show me the show", "the show"]);
+        assert_eq!(parse_command("show hud"), Some(OpenHud));
+        assert_eq!(parse_command("show scores"), Some(ShowScores));
+        assert_eq!(parse_command("show me the lantern"), Some(OpenTab("lantern".into())));
+    }
+
+    #[test]
+    fn stop_led_show_variants() {
+        assert_parse(
+            &["stop the led show", "stop show", "stop the light show", "end the show", "halt led show", "cancel the running show", "stop the lantern sequence"],
+            StopLedShow,
+        );
+        assert_eq!(parse_command("stop the lantern"), Some(LanternOff));
+        assert_eq!(parse_command("stop"), Some(StopSession));
+        assert_none(&["stop the music", "pause the music", "show"]);
+    }
+
+    #[test]
+    fn auto_session_glow_variants() {
+        assert_parse(
+            &["session glow on", "turn session glow on", "auto session glow on", "enable session glow", "turn on the session glow", "automatic session glow on"],
+            AutoSessionGlow(true),
+        );
+        assert_parse(
+            &["session glow off", "turn the session glow off", "auto session glow off", "disable session glow", "switch off session glow", "auto session glow disable"],
+            AutoSessionGlow(false),
+        );
+    }
+
+    #[test]
+    fn auto_session_glow_false_positives() {
+        assert_none(&["session glow", "glow", "toggle session glow", "the glow is nice"]);
+        assert_eq!(parse_command("turn on the lights"), Some(LanternOn));
+        assert_eq!(parse_command("lights on"), Some(LanternOn));
+        assert_eq!(parse_command("turn off the lights"), Some(LanternOff));
+        assert_eq!(parse_command("stop the session"), Some(StopSession));
+    }
+
+    #[test]
+    fn set_palette_variants() {
+        assert_parse(&["lantern palette ocean", "set palette to ocean", "palette ocean", "led palette ocean", "lantern palette ocean mode"], SetPalette("ocean".into()));
+        assert_parse(&["set palette to neon", "lantern palette neon", "change the palette to neon", "set the lantern palette to neon"], SetPalette("neon".into()));
+        assert_parse(&["set the lantern palette to deep sea", "lantern palette deep sea"], SetPalette("deep sea".into()));
+        assert_parse(&["set color palette to fire"], SetPalette("fire".into()));
+    }
+
+    #[test]
+    fn set_palette_false_positives() {
+        assert_none(&["palette", "set palette", "the palette is nice", "set palette to the", "lantern palette to the"]);
+        assert_eq!(parse_command("set the lantern to rainbow"), Some(LanternSelect("rainbow".into())));
+        assert_eq!(parse_command("lantern rainbow"), Some(LanternSelect("rainbow".into())));
+    }
+
+    #[test]
+    fn lantern_new_effect_variants() {
+        assert_parse(&["lantern pulse", "lantern pulsing", "set the lantern to pulse"], LanternSelect("pulse".into()));
+        assert_parse(&["lantern strobe", "lantern strobing", "switch the lights to strobe"], LanternSelect("strobe".into()));
+        assert_parse(&["lantern fireworks", "lantern firework", "lantern fire works"], LanternSelect("fireworks".into()));
+        assert_parse(&["lantern meteor", "lantern meteors", "lantern shooting star", "turn on the meteor lantern"], LanternSelect("meteor".into()));
+        assert_parse(&["lantern tide", "lantern tidal", "lantern wave", "lantern waves"], LanternSelect("tide".into()));
+        assert_parse(&["lantern glitter", "lantern sparkle", "lantern shimmer", "lantern glittering"], LanternSelect("glitter".into()));
+    }
+
+    #[test]
+    fn lantern_effect_covers_all_fifteen_kinds() {
+        let expected = [
+            ("static", "lantern static"),
+            ("breathing", "lantern breathing"),
+            ("flicker", "lantern flicker"),
+            ("campfire", "lantern campfire"),
+            ("night_light", "lantern night light"),
+            ("rainbow", "lantern rainbow"),
+            ("waterfall", "lantern waterfall"),
+            ("disco", "lantern disco"),
+            ("aurora", "lantern aurora"),
+            ("pulse", "lantern pulse"),
+            ("strobe", "lantern strobe"),
+            ("fireworks", "lantern fireworks"),
+            ("meteor", "lantern meteor"),
+            ("tide", "lantern tide"),
+            ("glitter", "lantern glitter"),
+        ];
+        assert_eq!(expected.len(), 15);
+        for (id, phrase) in expected {
+            assert_eq!(parse_command(phrase), Some(LanternSelect(id.to_string())), "phrase: {phrase}");
+            let spaced = format!("lantern {}", id.replace('_', " "));
+            assert_eq!(parse_command(&spaced), Some(LanternSelect(id.to_string())), "phrase: {spaced}");
+        }
+    }
+
+    #[test]
+    fn led_commands_keep_existing_priorities_and_are_deterministic() {
+        let cases = [
+            ("turn off the lights", LanternOff),
+            ("stop the lantern", LanternOff),
+            ("turn on the lantern", LanternOn),
+            ("stop the curve", StopCurve),
+            ("run the active curve", RunCurve(None)),
+            ("run curve step down", RunCurve(Some("step down".into()))),
+            ("boost", Boost),
+            ("show scores", ShowScores),
+            ("show hud", OpenHud),
+        ];
+        for (phrase, expected) in cases {
+            assert_eq!(parse_command(phrase), Some(expected), "phrase: {phrase}");
+        }
+        for phrase in [
+            "brightness 80",
+            "brighter",
+            "dimmer",
+            "faster",
+            "slower",
+            "run show chill vibe",
+            "stop the led show",
+            "session glow on",
+            "lantern palette ocean",
+            "lantern pulse",
+        ] {
+            let first = parse_command(phrase);
+            assert!(first.is_some(), "phrase: {phrase}");
+            for _ in 0..3 {
+                assert_eq!(parse_command(phrase), first, "non-deterministic phrase: {phrase}");
+            }
+        }
+        assert_eq!(parse_command("Dewpoint, set brightness to 150 please!"), Some(SetBrightness(150)));
+        assert_eq!(parse_command("Hey Dab AI, run show chill vibe"), Some(RunLedShow(Some("chill vibe".into()))));
+        assert_eq!(parse_command("OK Dewpoint, session glow off"), Some(AutoSessionGlow(false)));
+        assert_eq!(parse_command("Dewpoint, set palette to neon"), Some(SetPalette("neon".into())));
+    }
+    #[test]
+    fn wake_catalog_exposes_selectable_words() {
+        assert_eq!(wake_word(DEFAULT_WAKE_WORD).unwrap().label, "Dewpoint");
+        assert_eq!(wake_word("dewp").unwrap().label, "Dewp");
+        assert_eq!(wake_word("dab").unwrap().label, "Dab AI");
+        assert!(wake_word("nope").is_none());
+        // Every selectable wake word is also recognized by the ungated legacy parser.
+        for wake in WAKE_WORDS {
+            assert!(WAKE_NAMES.contains(&wake.id) || wake.id == "dewp");
+            for alias in wake.aliases {
+                assert!(WAKE_NAMES.contains(alias), "alias {alias} missing from WAKE_NAMES");
+                assert!(parse_command(&format!("{alias} boost")).is_some(), "alias {alias}");
+            }
+        }
+    }
+
+    #[test]
+    fn wake_gate_requires_the_leading_wake_word() {
+        use WakePhrase::*;
+        // Commands without the wake word never pass the gate, even valid ones.
+        for phrase in ["boost", "stop", "start session", "mute", "open dashboard", "Dewpoint", "stop the music"] {
+            assert_eq!(parse_wake_phrase(phrase, "dewpoint"), if phrase == "Dewpoint" { WakeOnly } else { NoWake }, "phrase: {phrase}");
+        }
+        assert_eq!(parse_wake_phrase("Dewpoint, boost", "dewpoint"), Command(Boost));
+        assert_eq!(parse_wake_phrase("Hey Dewpoint, stop the session please!", "dewpoint"), Command(StopSession));
+        assert_eq!(parse_wake_phrase("okay dew point add ten degrees", "dewpoint"), Command(AddTemp(10.0)));
+        assert_eq!(parse_wake_phrase("hey davey stop the curve", "dewpoint"), Command(StopCurve));
+        assert_eq!(parse_wake_phrase("Dewpoint please open dashboard", "dewpoint"), Command(OpenTab("dashboard".into())));
+        assert_eq!(parse_wake_phrase("Dewpoint, um, boost", "dewpoint"), Command(Boost));
+        // The speech after the wake word is parsed on its own, not by finding keywords anywhere.
+        assert_eq!(parse_wake_phrase("Dewpoint stop the music", "dewpoint"), Unparsed);
+        assert_eq!(parse_wake_phrase("Dewpoint, add a profile", "dewpoint"), Unparsed);
+    }
+
+    #[test]
+    fn wake_gate_respects_the_selected_wake_word() {
+        use WakePhrase::*;
+        assert_eq!(parse_wake_phrase("Dewp, boost", "dewp"), Command(Boost));
+        assert_eq!(parse_wake_phrase("Dewpoint, boost", "dewp"), NoWake);
+        assert_eq!(parse_wake_phrase("Dewp, boost", "dewpoint"), NoWake);
+        assert_eq!(parse_wake_phrase("Hey Dab AI, boost", "dab"), Command(Boost));
+        assert_eq!(parse_wake_phrase("hey dabby lantern rainbow", "dab"), Command(LanternSelect("rainbow".into())));
+        assert_eq!(parse_wake_phrase("dab start session", "dab"), Command(StartSession));
+        assert_eq!(parse_wake_phrase("Dewpoint, boost", "dab"), NoWake);
+        assert_eq!(parse_wake_phrase("Dab AI, boost", "dewpoint"), NoWake);
+        // Unknown ids fall back to the default wake word.
+        assert_eq!(parse_wake_phrase("Dewpoint, boost", "missing"), Command(Boost));
+    }
+
+    #[test]
+    fn wake_gate_wake_only_phrases_with_fillers() {
+        use WakePhrase::*;
+        for phrase in ["Dewpoint", "dewpoint!", "Hey Dewpoint", "Hey, Dewpoint...", "please Dewpoint", "OK Dewpoint please", "hey dew point"] {
+            assert_eq!(parse_wake_phrase(phrase, "dewpoint"), WakeOnly, "phrase: {phrase}");
+        }
+        for phrase in ["Dewp", "okay dewp"] {
+            assert_eq!(parse_wake_phrase(phrase, "dewp"), WakeOnly, "phrase: {phrase}");
+        }
+        for phrase in ["Dab AI", "hey dab", "dabby", "Dobby"] {
+            assert_eq!(parse_wake_phrase(phrase, "dab"), WakeOnly, "phrase: {phrase}");
+        }
+        assert_eq!(parse_wake_phrase("Dewpoint", "dab"), NoWake);
+        assert_eq!(parse_wake_phrase("hello", "dewpoint"), NoWake);
+        assert_eq!(parse_wake_phrase("", "dewpoint"), NoWake);
+    }
+    #[test]
+    fn hud_pixel_movement_variants() {
+        assert_parse(
+            &[
+                "move the hud 2 pixels to the left",
+                "move the hud 2 pixels left",
+                "move hud left 2 pixels",
+                "move the hud to the left 2 pixels",
+                "move the hud left by 2 pixels",
+                "nudge hud left 2",
+                "shift the hud two pixels leftwards",
+                "push hud 2 px to the left",
+                "slide the hud 2 pixels to the left",
+                "Dewpoint, move the HUD 2 pixels to the left",
+            ],
+            NudgeHud { dx: -2, dy: 0 },
+        );
+        assert_parse(&["move hud up 5 pixels", "nudge the hud up 5", "Dewpoint, move hud up 5 pixels", "move hud 5 pixels up"], NudgeHud { dx: 0, dy: -5 });
+        assert_parse(&["nudge hud right 10", "move the hud 10 pixels to the right"], NudgeHud { dx: 10, dy: 0 });
+        assert_parse(&["move hud down 25 pixels", "shift the hud downward twenty five pixels"], NudgeHud { dx: 0, dy: 25 });
+        assert_parse(&["Dewpoint, reset hud position", "reset hud", "reset the hud placement"], ResetHudPosition);
+        // Pixel moves never steal preset placement phrases or unrelated speech.
+        assert_parse(&["move the hud to the top left", "put the hud in the top left"], MoveHud(HudPosition::TopLeft));
+        assert_parse(&["put the hud in the bottom right"], MoveHud(HudPosition::BottomRight));
+        assert_parse(&["open hud in the bottom left"], MoveHud(HudPosition::BottomLeft));
+        assert_none(&[
+            "move hud 0 pixels left",
+            "move hud 5000 pixels left",
+            "move hud 2.5 pixels left",
+            "move hud left",
+            "move the map 2 pixels left",
+            "reset hud and start",
+            "move hud 2 pixels left and up",
+        ]);
+        assert_eq!(parse_wake_phrase("Dewpoint move the hud 2 pixels to the left", "dewpoint"), WakePhrase::Command(NudgeHud { dx: -2, dy: 0 }));
+        assert_eq!(parse_wake_phrase("move the hud 2 pixels to the left", "dewpoint"), WakePhrase::NoWake);
+    }
+
+    #[test]
+    fn timed_dab_variants_and_limits() {
+        assert_parse(
+            &[
+                "start a dab for 2 minutes",
+                "start dab for 2 minutes",
+                "start a dab for two minutes",
+                "start the session for 2 minutes",
+                "start a session for 120 seconds",
+                "Dewpoint, start a dab for 2 minutes",
+            ],
+            StartDabTimed { duration_s: 120 },
+        );
+        assert_parse(&["start a dab for 90 seconds", "start dab for ninety seconds", "begin a session for 1 minute 30 seconds"], StartDabTimed { duration_s: 90 });
+        assert_parse(&["start a dab for 1 minute", "heat up for 60 seconds", "start dabbing for one minute"], StartDabTimed { duration_s: 60 });
+        // Out-of-range lengths parse; the label and host clamp them to 15..=120 s.
+        assert_parse(&["start a dab for 10 seconds"], StartDabTimed { duration_s: 10 });
+        assert_parse(&["start a dab for 30 seconds"], StartDabTimed { duration_s: 30 });
+        assert_eq!(parse_command("start a dab for 5 minutes"), Some(StartDabTimed { duration_s: 300 }));
+        assert_eq!(crate::clamp_dab_duration(300), 120);
+        // Plain start commands are unchanged and never carry a duration.
+        assert_parse(&["start", "start a dab", "start session", "start heating"], StartSession);
+        assert_none(&[
+            "start a dab for",
+            "start a dab for long",
+            "start a dab for 2",
+            "for 2 minutes",
+            "start a dab for 4 hours",
+            "start a dab for 0 seconds",
+        ]);
+    }
+}

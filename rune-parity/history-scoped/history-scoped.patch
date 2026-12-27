@@ -1,0 +1,397 @@
+--- a/crates/dewpoint-core/src/engine.rs
++++ b/crates/dewpoint-core/src/engine.rs
+@@ -264,9 +264,116 @@
+     }
+ }
+ 
++// A single-use history authorization ties the exact displayed/confirmed evidence
++// to this Engine/Store instance. The host compares it again under the same
++// Store lock used for the destructive mutation. It is not permission by itself.
++#[derive(Debug, PartialEq, Eq)]
++struct HistoryFingerprint {
++    id: String,
++    sha256: [u8; 32],
++}
++
++#[derive(Debug)]
++enum HistoryExpectation {
++    Delete(HistoryFingerprint),
++    Clear(Vec<HistoryFingerprint>),
++}
++
++pub struct HistoryScope {
++    owner: std::sync::Weak<StdMutex<Store>>,
++    expectation: HistoryExpectation,
++}
++
++/// Authoritative full list, NOT the 300-summary Snapshot window. A frontend must
++/// display the complete count and confirm the captured scope before consuming it.
++pub struct HistoryClearEvidence {
++    pub sessions: Vec<SessionSummary>,
++    scope: HistoryScope,
++}
++impl HistoryClearEvidence {
++    pub fn into_scope(self) -> HistoryScope { self.scope }
++}
++
++impl HistoryScope {
++    fn matches_operation(&self, op: &Op) -> bool {
++        match (&self.expectation, op) {
++            (HistoryExpectation::Delete(record), Op::DeleteSession { id }) => record.id == *id,
++            (HistoryExpectation::Clear(_), Op::ClearSessions) => true,
++            _ => false,
++        }
++    }
++    fn belongs_to(&self, store: &Arc<StdMutex<Store>>) -> bool {
++        self.owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, store))
++    }
++}
++
++fn history_error() -> CoreError {
++    CoreError::Invalid("Session history changed or confirmation evidence is incomplete; nothing was deleted. Review the latest history and confirm again.".into())
++}
++
++// Reject nonfinite data strictly, rather than letting serde_json normalize
++// different NaN/Infinity values into identical nulls. Exhaustive destructuring
++// intentionally catches future record/score/metric field additions at compile time.
++fn history_record_is_finite(record: &SessionRecord) -> bool {
++    use crate::scoring::{DrawEstimate, ScoreBreakdown, SessionMetrics};
++    let SessionRecord {
++        id, started_at: _, ended_at: _, device_name: _, device_serial: _, family: _,
++        kind: _, profile_slot: _, profile_name: _, curve_id: _, curve_name: _,
++        planned_duration_s, target_temp_f, trace, heater_power, score,
++    } = record;
++    if id.trim().is_empty() || id.chars().any(char::is_control)
++        || !planned_duration_s.is_finite() || !target_temp_f.is_finite()
++        || trace.iter().any(|TracePoint { t, target_f, actual_f }| !t.is_finite() || !target_f.is_finite() || !actual_f.is_finite())
++        || heater_power.iter().flatten().any(|v| !v.is_finite())
++    { return false; }
++    let Some(score) = score else { return true; };
++    let ScoreBreakdown { draw_estimate, total, grade: _, xp: _, stability, precision,
++        extraction, completion, smoothness, tags: _, summary: _, metrics } = score;
++    if ![total, stability, precision, extraction, completion, smoothness]
++        .into_iter().all(|v| v.is_finite())
++        || draw_estimate.as_ref().is_some_and(|DrawEstimate { events: _, consistency_pct }| !consistency_pct.is_finite())
++    { return false; }
++    let SessionMetrics { duration_s, planned_duration_s, avg_temp_f, min_temp_f, max_temp_f,
++        avg_target_f, start_temp_f, end_temp_f, mean_abs_error_f, stability_f, overshoot_f,
++        stable_pct, extraction_pct, completion_pct, samples: _ } = metrics;
++    [duration_s, planned_duration_s, avg_temp_f, min_temp_f, max_temp_f, avg_target_f,
++        start_temp_f, end_temp_f, mean_abs_error_f, stability_f, overshoot_f, stable_pct,
++        extraction_pct, completion_pct].into_iter().all(|v| v.is_finite())
++}
++
++fn history_fingerprint(record: &SessionRecord) -> Result<HistoryFingerprint, CoreError> {
++    use sha2::{Digest, Sha256};
++    if !history_record_is_finite(record) { return Err(history_error()); }
++    // Existing record is an ordered, fully serialized struct (no unordered maps).
++    // Hash every field, including score, trace and heater-power values.
++    let bytes = serde_json::to_vec(record).map_err(|_| history_error())?;
++    Ok(HistoryFingerprint { id: record.id.clone(), sha256: Sha256::digest(bytes).into() })
++}
++
++fn history_complete_fingerprints(records: &[SessionRecord]) -> Result<Vec<HistoryFingerprint>, CoreError> {
++    // The store's hard limit bounds one explicit full confirmation. Deny malformed
++    // oversized/duplicate data, never silently truncate it to a partial scope.
++    if records.is_empty() || records.len() > crate::store::MAX_STORED_SESSIONS { return Err(history_error()); }
++    let mut ids = std::collections::HashSet::with_capacity(records.len());
++    let mut evidence = Vec::with_capacity(records.len());
++    for record in records {
++        if !ids.insert(record.id.as_str()) { return Err(history_error()); }
++        evidence.push(history_fingerprint(record)?);
++    }
++    Ok(evidence)
++}
++
++fn history_find_unique<'a>(records: &'a [SessionRecord], id: &str) -> Result<(usize, &'a SessionRecord), CoreError> {
++    let mut found = records.iter().enumerate().filter(|(_, r)| r.id == id);
++    let one = found.next().ok_or_else(history_error)?;
++    if found.next().is_some() { return Err(history_error()); }
++    Ok(one)
++}
++
+ enum ScopedAdmission {
+     Device(PhysicalDeviceScope),
+     Control(PhysicalControlScope),
++    History(HistoryScope),
+ }
+ 
+ struct ControlObservation<'a> {
+@@ -468,6 +575,48 @@
+             .map_err(|_| CoreError::Other("engine is not running".into()))?;
+         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
+     }
++
++    /// Capture before the user confirms. The full record supplied by the UI
++    /// must still match the unique authoritative Store record, not just its id
++    /// or truncated summary. Re-use this captured scope for the queued call.
++    pub fn history_delete_scope(&self, displayed: &SessionRecord) -> Result<HistoryScope, CoreError> {
++        let expected = history_fingerprint(displayed)?;
++        let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
++        let (_, current) = history_find_unique(&guard.data.sessions, &expected.id)?;
++        if history_fingerprint(current)? != expected { return Err(history_error()); }
++        Ok(HistoryScope {
++            owner: Arc::downgrade(&self.store),
++            expectation: HistoryExpectation::Delete(expected),
++        })
++    }
++
++    /// Fetch complete authoritative evidence and corresponding single-use scope
++    /// together. Cannot be constructed from a possibly capped Snapshot list.
++    pub fn history_clear_evidence(&self) -> Result<HistoryClearEvidence, CoreError> {
++        let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
++        let expected = history_complete_fingerprints(&guard.data.sessions)?;
++        Ok(HistoryClearEvidence {
++            sessions: guard.data.sessions.iter().map(SessionSummary::from).collect(),
++            scope: HistoryScope {
++                owner: Arc::downgrade(&self.store),
++                expectation: HistoryExpectation::Clear(expected),
++            },
++        })
++    }
++
++    /// Explicit, opt-in local history mutation; existing unscoped API is unchanged.
++    /// Scope must have been captured prior to confirmation. Do not recapture it
++    /// after a user confirms; the Host validates the same evidence atomically.
++    pub async fn call_history_scoped(&self, scope: HistoryScope, op: Op) -> Result<(), CoreError> {
++        if !scope.matches_operation(&op) || !scope.belongs_to(&self.store) {
++            return Err(history_error());
++        }
++        let (tx, rx) = oneshot::channel();
++        self.tx.send(Cmd { scope: Some(ScopedAdmission::History(scope)), op, reply: Some(tx) })
++            .map_err(|_| CoreError::Other("engine is not running".into()))?;
++        rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
++    }
++
+ 
+     pub fn snapshot(&self) -> Arc<Snapshot> {
+         self.snap_rx.borrow().clone()
+@@ -1018,6 +1167,7 @@
+                                     Ok(()) => self.handle_op(cmd.op).await,
+                                     Err(e) => Err(e),
+                                 },
++                                Some(ScopedAdmission::History(scope)) => self.handle_history_scoped(scope, cmd.op),
+                                 None => self.handle_op(cmd.op).await,
+                             };
+                             if let Some(reply) = cmd.reply {
+@@ -1279,6 +1429,64 @@
+         self.admit_physical_identity(&scope.device)?;
+         check_control_observation(scope,op,self.control_observation(),now_ms())
+     }
++
++    /// Serialized Host-only action. The confirmation evidence and mutation share
++    /// a single Store lock, with no await and no fallback to the legacy handler.
++    fn handle_history_scoped(&mut self, scope: HistoryScope, op: Op) -> Result<(), CoreError> {
++        if !scope.matches_operation(&op) || !scope.belongs_to(&self.store) { return Err(history_error()); }
++        if self.rec.is_some() || self.pending_start.is_some() || self.curve_run.is_some()
++            || self.live.heating || self.live.state.is_heating()
++        {
++            return Err(CoreError::Invalid("A recording, pending start, or curve is active; scoped history mutation was not applied.".into()));
++        }
++
++        // Track removed ownership so in-memory state can be restored if the
++        // existing Store writer reports an error. This does not upgrade its
++        // on-disk atomicity contract.
++        enum Removed {
++            One(usize, SessionRecord),
++            All(Vec<SessionRecord>),
++        }
++        {
++            let mut guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
++            let removed = match (&scope.expectation, &op) {
++                (HistoryExpectation::Delete(expected), Op::DeleteSession { id }) => {
++                    let (index, current) = history_find_unique(&guard.data.sessions, id)?;
++                    if history_fingerprint(current)? != *expected { return Err(history_error()); }
++                    Removed::One(index, guard.data.sessions.remove(index))
++                }
++                (HistoryExpectation::Clear(expected), Op::ClearSessions) => {
++                    if history_complete_fingerprints(&guard.data.sessions)? != *expected { return Err(history_error()); }
++                    Removed::All(std::mem::take(&mut guard.data.sessions))
++                }
++                _ => return Err(history_error()),
++            };
++            guard.mark_dirty();
++            if let Err(e) = guard.save_if_dirty() {
++                match removed {
++                    Removed::One(idx, record) => guard.data.sessions.insert(idx, record),
++                    Removed::All(records) => guard.data.sessions = records,
++                }
++                guard.mark_dirty();
++                return Err(e);
++            }
++        }
++        // Same observable legacy side effects, only after the intended mutation.
++        match op {
++            Op::DeleteSession { id } => {
++                if self.last_result.as_ref().is_some_and(|r| r.id == id) {
++                    self.last_result = None;
++                }
++            }
++            Op::ClearSessions => {
++                self.last_result = None;
++                self.activity("history", "Session history cleared");
++            }
++            _ => unreachable!("scope checked before mutation"),
++        }
++        Ok(())
++    }
++
+ 
+     async fn handle_op(&mut self, op: Op) -> Result<(), CoreError> {
+         if matches!(&op, Op::Connect { .. } | Op::ConnectSimulator { .. } | Op::Disconnect) {
+@@ -5194,3 +5402,155 @@
+ 
+ 
+ 
++
++#[cfg(test)]
++mod history_scope_tests {
++    use super::*;
++
++    fn fixture(id: &str) -> SessionRecord {
++        let mut r = SessionRecord::new(id, "2026-12-26T10:00:00Z", "2026-12-26T10:00:45Z");
++        r.profile_name = "Scoped fixture".into();
++        r.planned_duration_s = 45.0;
++        r.target_temp_f = 490.0;
++        r.trace = vec![TracePoint { t: 0.0, actual_f: 485.0, target_f: 490.0 },
++            TracePoint { t: 45.0, actual_f: 490.0, target_f: 490.0 }];
++        r.finalize();
++        r
++    }
++
++    fn engine(records: Vec<SessionRecord>) -> Engine {
++        let mut store = Store::load_in_memory();
++        store.data.sessions = records;
++        Engine::spawn(store)
++    }
++
++    #[tokio::test]
++    async fn queued_delete_rechecks_exact_record_and_keeps_unrelated_records() {
++        let r = fixture("one");
++        let e = engine(vec![r.clone(), fixture("two")]);
++        let scope = e.history_delete_scope(&r).unwrap();
++        // Synthetic same-id content update after confirmation, before queue dispatch.
++        e.store.lock().unwrap().data.sessions[0].trace[0].actual_f += 1.0;
++        assert!(e.call_history_scoped(scope, Op::DeleteSession { id: "one".into() }).await.is_err());
++        assert_eq!(e.store_data().sessions.len(), 2);
++        assert!(e.history_delete_scope(&r).is_err(), "stale displayed record cannot be reauthorized");
++        let current = e.session_detail("one").unwrap();
++        let fresh = e.history_delete_scope(&current).unwrap();
++        e.call_history_scoped(fresh, Op::DeleteSession { id: "one".into() }).await.unwrap();
++        assert_eq!(e.store_data().sessions.len(), 1);
++        assert_eq!(e.snapshot().sessions[0].id, "two");
++    }
++
++    #[tokio::test]
++    async fn complete_clear_evidence_includes_hidden_records_and_denies_changes() {
++        let records = (0..301).map(|i| fixture(&format!("record-{i}"))).collect();
++        let e = engine(records);
++        assert_eq!(e.snapshot().sessions.len(), 300);
++        let full = e.history_clear_evidence().unwrap();
++        assert_eq!(full.sessions.len(), 301);
++        assert_eq!(full.sessions[300].id, "record-300");
++        // A hidden record can change without the 300-summary UI observing it.
++        e.store.lock().unwrap().data.sessions[300].profile_name.push_str(" changed");
++        assert!(e.call_history_scoped(full.into_scope(), Op::ClearSessions).await.is_err());
++        assert_eq!(e.store_data().sessions.len(), 301);
++        let full = e.history_clear_evidence().unwrap();
++        e.call_history_scoped(full.into_scope(), Op::ClearSessions).await.unwrap();
++        assert!(e.snapshot().sessions.is_empty());
++        assert!(e.store_data().sessions.is_empty());
++    }
++
++    #[tokio::test]
++    async fn clear_rejects_added_deleted_reordered_or_duplicate_records() {
++        for mode in 0..4 {
++            let e = engine(vec![fixture("one"), fixture("two")]);
++            let scope = e.history_clear_evidence().unwrap().into_scope();
++            {
++                let mut store = e.store.lock().unwrap();
++                match mode {
++                    0 => store.data.sessions.push(fixture("extra")),
++                    1 => {store.data.sessions.remove(1);},
++                    2 => store.data.sessions.swap(0,1),
++                    _ => store.data.sessions.push(fixture("one")),
++                }
++            }
++            let before = e.store_data().sessions;
++            assert!(e.call_history_scoped(scope, Op::ClearSessions).await.is_err());
++            assert_eq!(e.store_data().sessions, before);
++        }
++        let e=engine(vec![fixture("one"), fixture("one")]);
++        assert!(e.history_clear_evidence().is_err());
++        assert!(e.history_delete_scope(&fixture("one")).is_err());
++    }
++
++    #[tokio::test]
++    async fn wrong_engine_or_operation_or_nonfinite_records_fail_closed() {
++        let r = fixture("one");
++        let a = engine(vec![r.clone(), fixture("two")]);
++        let b = engine(vec![r.clone()]);
++        let scope = a.history_delete_scope(&r).unwrap();
++        assert!(b.call_history_scoped(scope, Op::DeleteSession { id: "one".into() }).await.is_err());
++        let scope = a.history_delete_scope(&r).unwrap();
++        assert!(a.call_history_scoped(scope, Op::DeleteSession { id: "two".into() }).await.is_err());
++        let scope = a.history_clear_evidence().unwrap().into_scope();
++        assert!(a.call_history_scoped(scope, Op::DismissResult).await.is_err());
++        let mut corrupt = r.clone();
++        corrupt.heater_power = vec![Some(f64::INFINITY)];
++        assert!(history_fingerprint(&corrupt).is_err());
++        corrupt.heater_power.clear();
++        corrupt.score.as_mut().unwrap().metrics.avg_temp_f = f64::NAN;
++        assert!(history_fingerprint(&corrupt).is_err());
++        assert_eq!(a.store_data().sessions.len(), 2);
++        assert_eq!(b.store_data().sessions.len(), 1);
++    }
++
++    #[test]
++    fn host_denies_pending_start_recording_and_curve_before_mutation() {
++        let r = fixture("one");
++        let mut store = Store::load_in_memory();
++        store.data.sessions.push(r.clone());
++        let store = Arc::new(StdMutex::new(store));
++        let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
++        let mut host = Host::new(store.clone(), snap_tx, mpsc::unbounded_channel().0);
++        let scope = || HistoryScope { owner: Arc::downgrade(&store), expectation: HistoryExpectation::Delete(history_fingerprint(&r).unwrap()) };
++        let op = || Op::DeleteSession { id: "one".into() };
++        host.pending_start = Some(StartHint { slot: 0, profile_name: "fixture".into(), planned_s: 45., curve: None, at_ms: 0 });
++        assert!(host.handle_history_scoped(scope(), op()).is_err());
++        host.pending_start = None;
++        host.rec = Some(Recording { power: vec![], started_at: "fixture".into(), started_ms: 0, kind: SessionKind::Profile,
++            profile_slot: Some(0), profile_name: "fixture".into(), curve_id: None, curve_name: None, planned_s: 45.,
++            target_temp_f: 490., trace: vec![], active_s: None, last_sample_ms: 0, label: "fixture".into() });
++        assert!(host.handle_history_scoped(scope(), op()).is_err());
++        host.rec = None;
++        let curve = Curve::builtin_presets().into_iter().next().unwrap();
++        host.curve_run = Some(CurveRun {
++            info: CurveRunInfo {curve_id: curve.id.clone(), curve_name: curve.name.clone(), phase: CurvePhase::Preheat,
++                elapsed_s: 0., duration_s: 45., remaining_s: 45., setpoint_f: 490., actual_f: 0., peak_f: 0.,
++                driver: "fixture".into(), message: "fixture".into(), slot: 3 },
++            backup: VaultBackup { curve_id: curve.id.clone(), slot: 3, original_slot: 0, leaves: vec![], created_at: "fixture".into() },
++            curve, started_ms: 0, curve_start_ms: None, original_slot: 0, stop_requested: false, stop_issued: false,
++            stop_started_ms: 0, idle_reads: 0, live_fail_streak: 0, verify_misses: 0, extended_s: 0., initial_temp_f: 0.,
++            peak_f: 0., natural_end: false, aborted: false });
++        assert!(host.handle_history_scoped(scope(), op()).is_err());
++        host.curve_run = None;
++        host.live.heating = true;
++        assert!(host.handle_history_scoped(scope(), op()).is_err());
++        host.live.heating = false;
++        host.live.state = OpState::Preheat;
++        assert!(host.handle_history_scoped(scope(), op()).is_err());
++        assert_eq!(store.lock().unwrap().data.sessions, vec![r.clone()]);
++        host.live.state = OpState::Idle;
++        host.handle_history_scoped(scope(), op()).unwrap();
++        assert!(store.lock().unwrap().data.sessions.is_empty());
++    }
++
++    #[tokio::test]
++    async fn unscoped_legacy_delete_and_clear_keep_their_existing_contract() {
++        let e = engine(vec![fixture("one"),fixture("two")]);
++        e.call(Op::DeleteSession{id:"not-found".into()}).await.unwrap();
++        assert_eq!(e.store_data().sessions.len(),2);
++        e.call(Op::DeleteSession{id:"one".into()}).await.unwrap();
++        assert_eq!(e.store_data().sessions.len(),1);
++        e.call(Op::ClearSessions).await.unwrap();
++        assert!(e.store_data().sessions.is_empty());
++    }
++}

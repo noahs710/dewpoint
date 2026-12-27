@@ -1,0 +1,124 @@
+//! Voice control engine for Dewpoint.
+//!
+//! Hands-free control of the app through the built-in Windows speech recognizer, running on the
+//! worker thread spawned by [`VoiceEngine::start`]. The in-process SAPI recognizer binds a chosen
+//! capture endpoint (or the Windows default) in shared mode, so apps such as Discord or games keep
+//! using the microphone while Dewpoint listens; the engine never opens the microphone in exclusive mode.
+//! Selecting a microphone and enabling online dictation uses SAPI's dictation grammar; the WinRT
+//! recognizer is used for online dictation on the Windows default microphone.
+//!
+//! # Polling from a UI (eframe)
+//!
+//! ```no_run
+//! use dewpoint_voice::{VoiceEngine, VoiceEvent, VoiceState};
+//! use tokio::sync::broadcast::error::TryRecvError;
+//!
+//! let engine = VoiceEngine::start();
+//! let mut commands = engine.subscribe_commands();
+//!
+//! loop {
+//!     // 1. Drain recognized commands (non-blocking).
+//!     loop {
+//!         match commands.try_recv() {
+//!             Ok(VoiceEvent { command, phrase }) => {
+//!                 println!("voice: {phrase:?} -> {command:?}");
+//!                 // dispatch `command` to the app
+//!             }
+//!             Err(TryRecvError::Empty) | Err(TryRecvError::Closed) => break,
+//!             Err(TryRecvError::Lagged(skipped)) => {
+//!                 eprintln!("voice: skipped {skipped} commands");
+//!             }
+//!         }
+//!     }
+//!
+//!     // 2. Read the status snapshot for the mic meter, captions and state chips.
+//!     let status = engine.status();
+//!     let _ = (status.state == VoiceState::Listening, status.input_level, status.partial_phrase, status.last_command);
+//!
+//!     // 3. Mute button: releases the microphone; unmute restarts listening.
+//!     // engine.set_muted(true);
+//!     break;
+//! }
+//! ```
+//!
+//! Saying "mute" emits [`VoiceCommand::Mute`] and also mutes the engine itself (releasing the
+//! microphone); the UI un-mutes through [`VoiceEngine::set_muted`]`(false)`.
+
+pub mod engine;
+pub mod parser;
+pub mod types;
+#[cfg(windows)]
+mod winrt;
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
+pub mod sapi;
+
+pub use engine::{VoiceEngine,VoiceStopReceipt};
+pub use parser::{parse_command, parse_number_words, DEFAULT_TIME_STEP};
+pub use types::{command_label, HudPosition, VoiceCommand, VoiceEvent, VoiceState, VoiceStatus};
+#[cfg(windows)]
+pub use sapi::input_devices;
+
+/// One Windows audio capture endpoint SAPI can bind to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDevice {
+    /// SAPI audio input token id, persisted to remember the choice.
+    pub id: String,
+    /// Friendly endpoint name such as "Headset Microphone (OBS Virtual Audio)".
+    pub name: String,
+    /// Whether Windows currently uses this endpoint as the default capture device.
+    pub is_default: bool,
+}
+
+#[cfg(not(windows))]
+pub fn input_devices() -> Vec<InputDevice> {
+    Vec::new()
+}
+
+/// Generic engine identifier shown before a concrete recognition mode is active.
+pub const ENGINE_NAME: &str = "Windows Speech (shared mic)";
+
+#[cfg(windows)]
+fn open_ms_settings(page: &str) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("cmd")
+        .args(["/C", "start", "", page])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Opens the Windows microphone privacy settings page (`ms-settings:privacy-microphone`).
+#[cfg(windows)]
+pub fn open_mic_privacy_settings() -> std::io::Result<()> {
+    open_ms_settings("ms-settings:privacy-microphone")
+}
+
+/// Opens the Windows speech privacy settings page (`ms-settings:privacy-speech`), where
+/// "Online speech recognition" is toggled for free-form dictation.
+#[cfg(windows)]
+pub fn open_speech_privacy_settings() -> std::io::Result<()> {
+    open_ms_settings("ms-settings:privacy-speech")
+}
+
+/// Opens the Windows microphone privacy settings page. Windows only.
+#[cfg(not(windows))]
+pub fn open_mic_privacy_settings() -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows only"))
+}
+
+/// Opens the Windows speech privacy settings page. Windows only.
+#[cfg(not(windows))]
+pub fn open_speech_privacy_settings() -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows only"))
+}
+pub fn open_sound_settings() -> std::io::Result<()> {
+    #[cfg(windows)]
+    { open_ms_settings("ms-settings:sound") }
+    #[cfg(not(windows))]
+    { Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows only")) }
+}
