@@ -5,11 +5,13 @@ use std::{
     time::Instant,
 };
 
+// These diagnostic payloads are intentionally consumed by derived Debug below;
+// Rust's dead-code lint deliberately ignores reads from derived implementations.
 #[derive(Debug)]
 pub(crate) enum Event {
     ScanRequested,
     AdapterUnavailable,
-    ScanFailed(String),
+    ScanFailed(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
     NoAdvertisements,
     NoCartaFound,
     UnrecognizedVendorData,
@@ -18,17 +20,17 @@ pub(crate) enum Event {
     LinkBusy,
     LinkAttempt,
     LinkRetry,
-    LinkFailed(String),
+    LinkFailed(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
     Connected,
-    DiscoveryFailed(String),
-    ChannelRejected(String),
-    StreamFailed(String),
-    SubscribeFailed(String),
+    DiscoveryFailed(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
+    ChannelRejected(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
+    StreamFailed(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
+    SubscribeFailed(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
     Subscribed,
     HandshakeSent,
-    HandshakeFailed(String),
+    HandshakeFailed(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
     ReadFallback,
-    ReadFailed(String),
+    ReadFailed(#[expect(dead_code, reason = "printed by diagnostic Debug formatter")] String),
     ReadNoStatus,
     ReadStatus,
     OtherNotification,

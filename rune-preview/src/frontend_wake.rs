@@ -59,6 +59,7 @@ impl WakeObserver {
             task: Some(task),
         }
     }
+    #[cfg(test)]
     pub async fn shutdown(mut self) {
         self.signal_stop();
         if let Some(t) = self.task.take() {
@@ -74,6 +75,9 @@ impl WakeObserver {
 impl Drop for WakeObserver {
     fn drop(&mut self) {
         self.signal_stop();
+        // Detach the already-signalled observer, as dropping its JoinHandle did
+        // previously. Only the test harness awaits shutdown explicitly.
+        drop(self.task.take());
     }
 }
 #[cfg(test)]

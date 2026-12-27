@@ -107,11 +107,9 @@ pub fn resize_grips(width: f32, height: f32) -> Vec<ResizeGrip> {
 /// window-region algorithm. All arguments/results are physical desktop pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudAnchor {
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-    Center,
+    TopLeft, TopCenter, TopRight,
+    MiddleLeft, Center, MiddleRight,
+    BottomLeft, BottomCenter, BottomRight,
 }
 
 /// Pure work-area placement with the rounded *card* inset, not outer frame,
@@ -131,10 +129,14 @@ pub fn placement_for(
     let dy = ((wb - wt) - (cb - ct)).max(0);
     let (px, py) = match anchor {
         HudAnchor::TopLeft => (0, 0),
+        HudAnchor::TopCenter => (dx/2,0),
         HudAnchor::TopRight => (dx, 0),
-        HudAnchor::BottomLeft => (0, dy),
-        HudAnchor::BottomRight => (dx, dy),
+        HudAnchor::MiddleLeft => (0,dy/2),
         HudAnchor::Center => (dx / 2, dy / 2),
+        HudAnchor::MiddleRight => (dx,dy/2),
+        HudAnchor::BottomLeft => (0, dy),
+        HudAnchor::BottomCenter => (dx/2,dy),
+        HudAnchor::BottomRight => (dx, dy),
     };
     Some((
         i32::try_from(wl + px - cl).ok()?,
@@ -145,25 +147,26 @@ pub fn placement_for(
 /// Anchor preset of the HUD inside the monitor work area. Persisted by id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HudPlacementAnchor {
-    TopLeft,
+    TopLeft, TopCenter,
     #[default]
     TopRight,
-    BottomLeft,
-    BottomRight,
-    Center,
+    MiddleLeft, Center, MiddleRight,
+    BottomLeft, BottomCenter, BottomRight,
 }
 
 impl HudPlacementAnchor {
-    pub const ALL: [HudPlacementAnchor; 5] = [
-        HudPlacementAnchor::TopLeft,
-        HudPlacementAnchor::TopRight,
-        HudPlacementAnchor::BottomLeft,
-        HudPlacementAnchor::BottomRight,
-        HudPlacementAnchor::Center,
+    pub const ALL:[Self;9]=[
+        Self::TopLeft,Self::TopCenter,Self::TopRight,
+        Self::MiddleLeft,Self::Center,Self::MiddleRight,
+        Self::BottomLeft,Self::BottomCenter,Self::BottomRight,
     ];
     pub fn id(self) -> &'static str {
         match self {
             Self::TopLeft => "top_left",
+            Self::TopCenter => "top_center",
+            Self::MiddleLeft => "middle_left",
+            Self::MiddleRight => "middle_right",
+            Self::BottomCenter => "bottom_center",
             Self::TopRight => "top_right",
             Self::BottomLeft => "bottom_left",
             Self::BottomRight => "bottom_right",
@@ -176,6 +179,10 @@ impl HudPlacementAnchor {
     pub fn label(self) -> &'static str {
         match self {
             Self::TopLeft => "Top left",
+            Self::TopCenter => "Top center",
+            Self::MiddleLeft => "Middle left",
+            Self::MiddleRight => "Middle right",
+            Self::BottomCenter => "Bottom center",
             Self::TopRight => "Top right",
             Self::BottomLeft => "Bottom left",
             Self::BottomRight => "Bottom right",
@@ -185,6 +192,10 @@ impl HudPlacementAnchor {
     pub fn anchor(self) -> HudAnchor {
         match self {
             Self::TopLeft => HudAnchor::TopLeft,
+            Self::TopCenter => HudAnchor::TopCenter,
+            Self::MiddleLeft => HudAnchor::MiddleLeft,
+            Self::MiddleRight => HudAnchor::MiddleRight,
+            Self::BottomCenter => HudAnchor::BottomCenter,
             Self::TopRight => HudAnchor::TopRight,
             Self::BottomLeft => HudAnchor::BottomLeft,
             Self::BottomRight => HudAnchor::BottomRight,
@@ -195,6 +206,10 @@ impl HudPlacementAnchor {
         use dewpoint_voice::HudPosition as P;
         match pos {
             P::TopLeft => Self::TopLeft,
+            P::TopCenter => Self::TopCenter,
+            P::MiddleLeft => Self::MiddleLeft,
+            P::MiddleRight => Self::MiddleRight,
+            P::BottomCenter => Self::BottomCenter,
             P::TopRight => Self::TopRight,
             P::BottomLeft => Self::BottomLeft,
             P::BottomRight => Self::BottomRight,
@@ -276,7 +291,7 @@ pub fn nudge_hud_position(
 ) -> ((i32, i32), (i32, i32)) {
     let wanted = (current.0.saturating_add(dx), current.1.saturating_add(dy));
     let clamped = clamp_hud_position(work, window, wanted);
-    (clamped, (clamped.0 - current.0, clamped.1 - current.1))
+    (clamped, (clamped.0.saturating_sub(current.0), clamped.1.saturating_sub(current.1)))
 }
 
 fn work_area_of(p: &rune::WindowPlacement) -> Option<[i32; 4]> {
@@ -292,9 +307,6 @@ fn window_extent(p: &rune::WindowPlacement) -> [i32; 2] {
     ]
 }
 
-pub fn hud_window_options() -> WindowOptions {
-    hud_window_options_with_alpha(true)
-}
 pub fn hud_window_options_with_alpha(transparent: bool) -> WindowOptions {
     WindowOptions::default()
         .transparent(transparent)
@@ -340,14 +352,6 @@ impl HudGeometry {
             && (MIN_SIZE.1 as i32..=MAX_RESIZE_SIZE.1 as i32).contains(&h))
             .then_some(Self { pos, logical_size:(w as u32,h as u32) })
     }
-    fn from_placement(p: &rune::WindowPlacement) -> Option<Self> {
-        if !p.scale.is_finite() || p.scale <= 0. || p.minimized || p.maximized { return None; }
-        let work=work_area_of(p)?;
-        if work[2]<=work[0] || work[3]<=work[1] { return None; }
-        let w=(f64::from(p.content_size.0)/p.scale).round() as i32;
-        let h=(f64::from(p.content_size.1)/p.scale).round() as i32;
-        Self::validated(clamp_hud_position(work,window_extent(p),p.position),w,h)
-    }
     fn size(self) -> (f32,f32) { (self.logical_size.0 as f32,self.logical_size.1 as f32) }
     fn save(self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir)=path.parent() { std::fs::create_dir_all(dir)?; }
@@ -367,10 +371,159 @@ pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
     24. + lines as f32 * 17.
 }
 
+/// Native coordinates are converted only from a valid current monitor and DPI.
+#[derive(Debug, Clone, Copy)]
+struct HudFrame {
+    work: [i32; 4],
+    pos: (i32, i32),
+    extent: [i32; 2],
+    scale: f64,
+}
+impl HudFrame {
+    fn from_placement(p: &rune::WindowPlacement) -> Option<Self> {
+        if !p.scale.is_finite() || p.scale <= 0. || p.minimized || p.maximized { return None; }
+        let work=work_area_of(p)?;
+        let extent=window_extent(p);
+        if work[2]<=work[0] || work[3]<=work[1] || extent[0]<=0 || extent[1]<=0 { return None; }
+        Some(Self { work, pos:p.position, extent, scale:p.scale })
+    }
+    fn logical_size(self) -> (f32,f32) {
+        ((f64::from(self.extent[0])/self.scale) as f32,
+            (f64::from(self.extent[1])/self.scale) as f32)
+    }
+    fn without_caption(self, reserved:f32, anchor:GrowthAnchor) -> Option<HudGeometry> {
+        if !reserved.is_finite() || reserved<0. { return None; }
+        let caption_px=(f64::from(reserved)*self.scale).round() as i32;
+        let base_extent=[self.extent[0],self.extent[1].checked_sub(caption_px)?];
+        let pos=match anchor {
+            GrowthAnchor::Top => self.pos,
+            GrowthAnchor::Bottom => (self.pos.0,self.pos.1.saturating_add(caption_px)),
+        };
+        let w=(f64::from(base_extent[0])/self.scale).round() as i32;
+        let h=(f64::from(base_extent[1])/self.scale).round() as i32;
+        HudGeometry::validated(clamp_hud_position(self.work,base_extent,pos),w,h)
+    }
+    fn with_position(self,pos:(i32,i32))->Self { Self { pos,..self } }
+    fn available(self, base:HudGeometry, anchor:GrowthAnchor) -> f32 {
+        let base_px=(f64::from(base.logical_size.1)*self.scale).round() as i64;
+        let free=match anchor {
+            GrowthAnchor::Top => i64::from(self.work[3])-i64::from(base.pos.1)-base_px,
+            GrowthAnchor::Bottom => i64::from(base.pos.1)-i64::from(self.work[1]),
+        };
+        (free.max(0) as f64/self.scale).floor() as f32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrowthAnchor { Top, Bottom }
+impl GrowthAnchor {
+    fn rune_anchor(self)->rune::ResizeAnchor {
+        match self { Self::Top=>rune::ResizeAnchor::TopLeft,Self::Bottom=>rune::ResizeAnchor::BottomLeft }
+    }
+    fn choose(frame:HudFrame,base:HudGeometry,wanted:f32)->Self {
+        let below=frame.available(base,Self::Top);
+        let above=frame.available(base,Self::Bottom);
+        if below<wanted && above>below { Self::Bottom } else { Self::Top }
+    }
+    fn explicit(placement:HudPlacement)->Option<Self> {
+        match placement.anchor {
+            HudPlacementAnchor::TopLeft|HudPlacementAnchor::TopCenter|HudPlacementAnchor::TopRight=>Some(Self::Top),
+            HudPlacementAnchor::BottomLeft|HudPlacementAnchor::BottomCenter|HudPlacementAnchor::BottomRight=>Some(Self::Bottom),
+            HudPlacementAnchor::MiddleLeft|HudPlacementAnchor::Center|HudPlacementAnchor::MiddleRight=>None,
+        }
+    }
+}
 #[derive(Debug, Clone, Copy)]
 struct HudExpansion {
     base: HudGeometry,
     reserved: f32,
+    anchor: GrowthAnchor,
+    requested_at: Instant,
+    acknowledged: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpansionObservation {
+    Waiting,
+    Base(HudGeometry),
+    UserCollapsed(HudGeometry),
+}
+impl HudExpansion {
+    fn target(self)->(f32,f32) { let (w,h)=self.base.size(); (w,h+self.reserved) }
+    /// Don't infer user resize from a stale native result before the queued
+    /// native expansion has been observed. Once acknowledged, further physical
+    /// moves and manual resizes are the user's new base geometry.
+    fn observe(&mut self,frame:HudFrame)->ExpansionObservation {
+        let (w,h)=frame.logical_size();
+        let (target_w,target_h)=self.target();
+        if (w-target_w).abs()<=1. && (h-target_h).abs()<=1. { self.acknowledged=true; }
+        if !self.acknowledged { return ExpansionObservation::Waiting; }
+        if let Some(base)=frame.without_caption(self.reserved,self.anchor) {
+            self.base=base;
+            ExpansionObservation::Base(base)
+        } else if let Some(base)=frame.without_caption(0.,GrowthAnchor::Top) {
+            // Explicit shrink below telemetry + caption space: don't fight the user.
+            ExpansionObservation::UserCollapsed(base)
+        } else { ExpansionObservation::Waiting }
+    }
+}
+#[derive(Debug,Clone,Copy)]
+enum RestorePlacement { Saved(HudGeometry), Anchor(HudPlacement) }
+impl RestorePlacement {
+    fn target(self,frame:HudFrame)->(i32,i32) {
+        match self {
+            Self::Saved(saved)=>clamp_hud_position(frame.work,frame.extent,saved.pos),
+            Self::Anchor(placement)=>anchored_hud_position(frame.work,frame.extent,frame.scale,placement),
+        }
+    }
+}
+const HUD_PLACEMENT_SETTLE: Duration=Duration::from_millis(350);
+const HUD_EXPANSION_TIMEOUT: Duration=Duration::from_secs(1);
+
+/// Physical desktop pixels. When a caption is expanded, observed/saved
+/// coordinates refer to the normal HUD base rather than the temporary island.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct HudPositionReadback {
+    pub observed:Option<(i32,i32)>,
+    pub saved:Option<(i32,i32)>,
+    pub work_area:Option<[i32;4]>,
+    pub pending:bool,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct HudAbsoluteMove {
+    pub requested:(i32,i32),
+    pub applied:(i32,i32),
+}
+#[derive(Debug,Clone,Copy)]
+struct QueuedPosition {
+    target:(i32,i32),
+    work:[i32;4],
+    extent:[i32;2],
+    scale:f64,
+}
+impl QueuedPosition {
+    fn new(frame:HudFrame,target:(i32,i32))->Self {
+        Self {target,work:frame.work,extent:frame.extent,scale:frame.scale}
+    }
+    fn compatible(self,frame:HudFrame)->bool {
+        self.work==frame.work && self.extent==frame.extent && self.scale==frame.scale
+    }
+    /// Repeated one-pixel presses before native placement echoes must accumulate
+    /// from the queued target, not repeatedly request the same physical pixel.
+    fn origin(self,frame:HudFrame,settling:bool)->(i32,i32) {
+        if settling && self.compatible(frame) {self.target} else {frame.pos}
+    }
+}
+fn base_extent(frame:HudFrame,reserve:f32)->[i32;2] {
+    [frame.extent[0],frame.extent[1].saturating_sub((f64::from(reserve)*frame.scale).round()as i32).max(1)]
+}
+fn absolute_frame_target(frame:HudFrame,reserve:f32,anchor:GrowthAnchor,wanted:(i32,i32))->(i32,i32) {
+    let caption_px=(f64::from(reserve)*frame.scale).round()as i32;
+    let frame_pos=(wanted.0,if anchor==GrowthAnchor::Bottom {wanted.1.saturating_sub(caption_px)} else {wanted.1});
+    clamp_hud_position(frame.work,frame.extent,frame_pos)
+}
+fn exact_offset(frame:HudFrame,base:HudGeometry,reserve:f32,anchor:HudPlacementAnchor)->HudPlacement {
+    let origin=anchored_hud_position(frame.work,base_extent(frame,reserve),frame.scale,HudPlacement::at_anchor(anchor));
+    HudPlacement{anchor,offset:[base.pos.0.saturating_sub(origin.0),base.pos.1.saturating_sub(origin.1)]}
 }
 
 /// Shared-window owner state, separate from the core Engine. Dynamic instances
@@ -385,6 +538,10 @@ pub struct HudLifecycle {
     geometry: Option<HudGeometry>,
     geometry_settle_until: Option<Instant>,
     geometry_save_at: Option<Instant>,
+    geometry_dirty: bool,
+    queued_position: Option<QueuedPosition>,
+    restore_pending: Option<RestorePlacement>,
+    caption_suppressed: bool,
     expansion: Option<HudExpansion>,
     shown_subtitle: Option<HudSubtitle>,
 }
@@ -401,6 +558,10 @@ impl Default for HudLifecycle {
             geometry: None,
             geometry_settle_until: None,
             geometry_save_at: None,
+            geometry_dirty:false,
+            queued_position:None,
+            restore_pending: None,
+            caption_suppressed: false,
             expansion: None,
             shown_subtitle: None,
         }
@@ -429,45 +590,35 @@ impl HudLifecycle {
     pub fn wants_open(&self) -> bool {
         matches!(self.phase, HudPhase::Opening | HudPhase::Ready)
     }
-    pub fn handle(&self) -> Option<&WindowHandle> {
-        self.handle.as_ref()
-    }
 
     /// UI-thread poll only. Is-ready is an SDK first-frame-ready signal, not a
     /// promise that pixels are visible or that native composition passed QA.
     pub fn reconcile(&mut self) {
-        let Some(handle) = self.handle.as_ref() else {
-            return;
-        };
+        let Some(handle) = self.handle.as_ref() else { return; };
         if handle.is_closed() {
-            // Failure/close hooks are authoritative; polling observes a dropped
-            // handle too if a native creation fails before the callback arrives.
-            if let Some(reason) = handle.failure() {
-                self.failure = Some(reason);
-                self.phase = HudPhase::Failed;
-            } else if self.phase != HudPhase::Failed {
-                self.phase = HudPhase::Closed;
-            }
-            self.handle = None;
-            self.expansion = None;
-        } else if self.phase == HudPhase::Opening && handle.is_ready() {
-            self.phase = HudPhase::Ready;
-            self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(500));
-            // Use the last observed native position, or the explicit anchor on first launch.
-            if let Some(saved) = self.geometry {
-                if let Some(p) = handle.placement() {
-                    if let Some(work) = work_area_of(&p) {
-                        handle.set_position(clamp_hud_position(work, window_extent(&p), saved.pos));
-                    }
-                }
-            } else {
-                let _ = self.apply_placement(self.placement);
-            }
+            if let Some(reason)=handle.failure() {
+                self.failure=Some(reason);
+                self.phase=HudPhase::Failed;
+            } else if self.phase != HudPhase::Failed { self.phase=HudPhase::Closed; }
+            self.handle=None;
+            self.expansion=None;
+            self.queued_position=None;
+            self.restore_pending=None;
+            return;
+        }
+        if self.phase==HudPhase::Opening && handle.is_ready() {
+            self.phase=HudPhase::Ready;
+        }
+        if self.phase==HudPhase::Ready {
+            let _=self.try_restore(Instant::now());
         }
     }
     /// Stores the anchor and offset used the next time the HUD becomes ready.
     pub fn set_placement(&mut self, placement: HudPlacement) {
-        self.placement = placement;
+        self.placement=placement;
+        if matches!(self.restore_pending,Some(RestorePlacement::Anchor(_))) {
+            self.restore_pending=Some(RestorePlacement::Anchor(placement));
+        }
     }
 
     pub fn configure_geometry_file(&mut self, path: PathBuf) {
@@ -478,67 +629,156 @@ impl HudLifecycle {
     /// An explicit anchor is newer than any observed drag or old saved coordinates.
     pub fn forget_geometry(&mut self) {
         self.geometry = None;
-        self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(500));
+        self.geometry_dirty=false;
+        self.queued_position=None;
+        self.geometry_settle_until = Some(Instant::now() + HUD_PLACEMENT_SETTLE);
         if let Some(path) = self.geometry_file.as_ref() {
             let _ = std::fs::remove_file(path);
         }
     }
 
-    fn remember_geometry(&mut self, now: Instant, force: bool) {
-        if self.phase != HudPhase::Ready || self.expansion.is_some() ||
-            self.geometry_settle_until.is_some_and(|deadline| now < deadline) { return; }
-        if !force && self.geometry_save_at.is_some_and(|t| now < t) { return; }
-        let Some(geometry) = self.handle.as_ref().and_then(WindowHandle::placement)
-            .as_ref().and_then(HudGeometry::from_placement) else { return; };
-        if Some(geometry) != self.geometry {
-            self.geometry = Some(geometry);
-            if let Some(path)=self.geometry_file.as_ref() { let _=geometry.save(path); }
+    fn persist_geometry(&mut self,geometry:HudGeometry,now:Instant,force:bool) {
+        self.geometry_dirty|=Some(geometry)!=self.geometry;
+        self.geometry=Some(geometry);
+        if self.geometry_dirty && (force || self.geometry_save_at.is_none_or(|t|now>=t)) {
+            self.geometry_dirty=self.geometry_file.as_ref().is_some_and(|path|geometry.save(path).is_err());
+            self.geometry_save_at=Some(now+Duration::from_secs(2));
         }
-        self.geometry_save_at=Some(now+Duration::from_secs(2));
+    }
+
+    /// Restore once valid geometry becomes observable. Do not overwrite a saved
+    /// monitor position with default startup coordinates while the frame is unsettled.
+    fn try_restore(&mut self,now:Instant)->bool {
+        let Some(pending)=self.restore_pending else { return true; };
+        if self.phase!=HudPhase::Ready { return false; }
+        let Some(handle)=self.handle.as_ref() else { return false; };
+        let Some(frame)=handle.placement().as_ref().and_then(HudFrame::from_placement) else { return false; };
+        let pos=pending.target(frame);
+        if let (Some(expansion),RestorePlacement::Anchor(placement))=(&mut self.expansion,pending) {
+            if let Some(anchor)=GrowthAnchor::explicit(placement) {
+                expansion.anchor=anchor;
+                handle.set_resize_anchor(anchor.rune_anchor());
+            }
+        }
+        handle.set_position(pos);
+        self.queued_position=Some(QueuedPosition::new(frame,pos));
+        self.restore_pending=None;
+        self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
+        // For an explicit anchor, the validated target is user-authorized and
+        // should survive immediate close even if the native move is still queued.
+        if matches!(pending,RestorePlacement::Anchor(_)) {
+            let target=frame.with_position(pos);
+            let geometry=if let Some(expansion)=self.expansion.as_mut() {
+                if expansion.acknowledged {
+                    match expansion.observe(target) {
+                        ExpansionObservation::Base(base)=>Some(base),
+                        _=>None,
+                    }
+                } else { None }
+            } else { target.without_caption(0.,GrowthAnchor::Top) };
+            if let Some(geometry)=geometry { self.persist_geometry(geometry,now,true); }
+        }
+        true
+    }
+
+    fn remember_geometry(&mut self, now: Instant, force: bool)->bool {
+        if self.phase != HudPhase::Ready || self.restore_pending.is_some() ||
+            self.geometry_settle_until.is_some_and(|deadline| now < deadline) { return false; }
+        let Some(frame)=self.handle.as_ref().and_then(WindowHandle::placement)
+            .as_ref().and_then(HudFrame::from_placement) else { return false; };
+        let queued=self.queued_position.take().is_some();
+        let settled=self.geometry_settle_until.take().is_some();
+        let previous=self.geometry;
+        let geometry=if let Some(expansion)=self.expansion.as_mut() {
+            match expansion.observe(frame) {
+                ExpansionObservation::Waiting=>None,
+                ExpansionObservation::Base(base)=>Some(base),
+                ExpansionObservation::UserCollapsed(base)=>{
+                    self.expansion=None;
+                    self.caption_suppressed=true;
+                    Some(base)
+                }
+            }
+        } else { frame.without_caption(0.,GrowthAnchor::Top) };
+        if let Some(geometry)=geometry { self.persist_geometry(geometry,now,force); }
+        queued || settled || previous!=self.geometry
+    }
+
+    /// Native placement is a read-only cached observation, never a screen capture.
+    pub fn position_readback(&self,now:Instant)->HudPositionReadback {
+        let frame=self.handle.as_ref().and_then(WindowHandle::placement).as_ref().and_then(HudFrame::from_placement);
+        let observed=if self.phase==HudPhase::Ready {
+            frame.and_then(|f|match self.expansion {
+                Some(e) if e.acknowledged=>f.without_caption(e.reserved,e.anchor),
+                Some(_)=>None,
+                None=>f.without_caption(0.,GrowthAnchor::Top),
+            }).map(|g|g.pos)
+        } else {None};
+        HudPositionReadback {observed,saved:self.geometry.map(|g|g.pos),work_area:frame.map(|f|f.work),
+            pending:self.restore_pending.is_some() || self.geometry_settle_until.is_some_and(|t|now<t)
+                || self.expansion.is_some_and(|e|!e.acknowledged)}
     }
 
     pub fn subtitle_reserve(&self) -> Option<(f32,f32)> {
-        self.expansion.map(|e| (e.base.size().1,e.reserved))
+        self.expansion.filter(|e|e.acknowledged).map(|e| (e.base.size().1,e.reserved))
     }
 
-    /// Run only on the UI thread. Expanding preserves the original layout and
-    /// chooses a vertical resize anchor from actual free monitor space.
+    /// Run only on the UI thread. Native growth is temporary; every subsequent
+    /// observed manual move/resize updates the original logical base geometry.
     pub fn poll_subtitle(&mut self, now: Instant, subtitle: Option<HudSubtitle>) -> bool {
-        let changed = self.shown_subtitle != subtitle;
-        self.shown_subtitle = subtitle;
-        self.remember_geometry(now, false);
-        if self.phase != HudPhase::Ready { return changed; }
-        let Some(handle) = self.handle.as_ref() else { return changed; };
-        if let Some(subtitle) = self.shown_subtitle.as_ref() {
-            let Some(p) = handle.placement() else { return changed; };
-            if self.expansion.is_none() && self.geometry_settle_until.is_some_and(|until| now < until) {
+        let changed=self.shown_subtitle!=subtitle;
+        let old_reserve=self.subtitle_reserve();
+        self.shown_subtitle=subtitle;
+        let geometry_changed=self.remember_geometry(now,false);
+        let changed=changed || geometry_changed || old_reserve!=self.subtitle_reserve();
+        if self.shown_subtitle.is_none() { self.caption_suppressed=false; }
+        if self.phase!=HudPhase::Ready || self.restore_pending.is_some() { return changed; }
+        let Some(handle)=self.handle.as_ref() else { return changed; };
+        if let Some(subtitle)=self.shown_subtitle.as_ref() {
+            if self.caption_suppressed || self.geometry_settle_until.is_some_and(|until| now<until) {
                 return changed;
             }
-            let Some(base) = self.expansion.map(|e| e.base).or_else(||HudGeometry::from_placement(&p)) else {
-                return changed;
-            };
-            let (w,h)=base.size();
-            let reserve = subtitle_space(w,subtitle).min(MAX_RESIZE_SIZE.1-h);
-            if reserve < 40. { return changed; }
-            if self.expansion.is_none() {
-                if let Some(work)=work_area_of(&p) {
-                    let below=i64::from(work[3])-i64::from(p.position.1)-i64::from(p.content_size.1);
-                    let above=i64::from(p.position.1)-i64::from(work[1]);
-                    handle.set_resize_anchor(if below < (f64::from(reserve)*p.scale).round() as i64 && above > below {
-                        rune::ResizeAnchor::BottomLeft
-                    } else { rune::ResizeAnchor::TopLeft });
+            let Some(frame)=handle.placement().as_ref().and_then(HudFrame::from_placement) else { return changed; };
+            if let Some(expansion)=self.expansion {
+                if !expansion.acknowledged {
+                    if now.saturating_duration_since(expansion.requested_at)>=HUD_EXPANSION_TIMEOUT {
+                        // Acknowledge no native growth rather than displaying
+                        // clipped text or inferring a fictitious user resize.
+                        self.expansion=None;
+                        self.caption_suppressed=true;
+                        handle.resize_instant(expansion.base.size());
+                        self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
+                        return true;
+                    }
+                    return changed;
                 }
-                self.geometry=Some(base);
-                if let Some(path)=self.geometry_file.as_ref() { let _=base.save(path); }
             }
-            if self.expansion.is_none_or(|e| e.reserved != reserve) {
-                self.expansion=Some(HudExpansion { base, reserved:reserve });
+            let Some(base)=self.expansion.map(|e|e.base).or_else(||frame.without_caption(0.,GrowthAnchor::Top)) else { return changed; };
+            let (w,h)=base.size();
+            let wanted=subtitle_space(w,subtitle);
+            let anchor=self.expansion.map_or_else(||GrowthAnchor::choose(frame,base,wanted),|e|e.anchor);
+            let reserve=wanted.min(MAX_RESIZE_SIZE.1-h).min(frame.available(base,anchor));
+            // If the monitor cannot fit even one caption line, don't risk
+            // hiding telemetry. Partial capacity uses a scrollable caption.
+            if reserve<40. {
+                if let Some(expansion)=self.expansion.take() {
+                    handle.resize_instant(expansion.base.size());
+                    self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
+                    self.caption_suppressed=true;
+                    return true;
+                }
+                return changed;
+            }
+            if self.expansion.is_none_or(|e|e.reserved!=reserve) {
+                handle.set_resize_anchor(anchor.rune_anchor());
                 handle.resize_instant((w,h+reserve));
+                self.expansion=Some(HudExpansion { base,reserved:reserve,anchor,requested_at:now,acknowledged:false });
+                self.persist_geometry(base,now,true);
                 return true;
             }
         } else if let Some(expansion)=self.expansion.take() {
             handle.resize_instant(expansion.base.size());
-            self.geometry_settle_until=Some(now+Duration::from_millis(500));
+            self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
             return true;
         }
         changed
@@ -550,33 +790,57 @@ impl HudLifecycle {
 
     /// Moves the live HUD to its anchor plus offset. UI thread only; no-op when closed or
     /// before the native placement is available.
-    pub fn apply_placement(&self, placement: HudPlacement) -> bool {
-        let Some(handle) = self.handle.as_ref() else {
-            return false;
-        };
-        let Some(p) = handle.placement() else {
-            return false;
-        };
-        let Some(work) = work_area_of(&p) else {
-            return false;
-        };
-        handle.set_position(anchored_hud_position(work, window_extent(&p), p.scale, placement));
-        true
+    pub fn apply_placement(&mut self, placement: HudPlacement) -> bool {
+        if !self.wants_open() { return false; }
+        self.restore_pending=Some(RestorePlacement::Anchor(placement));
+        self.try_restore(Instant::now())
     }
 
-    /// Relative pixel move of the open HUD, clamped to the monitor work area.
-    /// Returns the delta actually applied, or None when the HUD is not open.
-    pub fn nudge_visible(&self, dx: i32, dy: i32) -> Option<(i32, i32)> {
-        let handle = self.handle.as_ref()?;
-        let p = handle.placement()?;
-        let Some(work) = work_area_of(&p) else {
-            return Some((0, 0));
-        };
-        let (pos, actual) = nudge_hud_position(work, window_extent(&p), p.position, dx, dy);
-        if actual != (0, 0) {
-            handle.set_position(pos);
+    pub fn position_editable(&self)->bool { self.editable_frame().is_some() }
+    fn editable_frame(&self)->Option<HudFrame> {
+        if self.phase!=HudPhase::Ready || self.restore_pending.is_some()
+            || self.expansion.is_some_and(|e|!e.acknowledged) {return None;}
+        self.handle.as_ref()?.placement().as_ref().and_then(HudFrame::from_placement)
+    }
+    fn placement_parts(&self)->(f32,GrowthAnchor) {
+        self.expansion.map_or((0.,GrowthAnchor::Top),|e|(e.reserved,e.anchor))
+    }
+    fn move_frame(&mut self,frame:HudFrame,pos:(i32,i32),now:Instant)->Option<HudGeometry> {
+        let (reserve,anchor)=self.placement_parts();
+        let target=frame.with_position(pos);
+        let geometry=target.without_caption(reserve,anchor)?;
+        self.handle.as_ref()?.set_position(pos);
+        self.queued_position=Some(QueuedPosition::new(frame,pos));
+        self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
+        if let Some(expansion)=self.expansion.as_mut() {
+            let _=expansion.observe(target);
         }
+        self.placement=exact_offset(frame,geometry,reserve,self.placement.anchor);
+        self.persist_geometry(geometry,now,true);
+        Some(geometry)
+    }
+
+    /// Relative pixel move of the open HUD, clamped to its current monitor work area.
+    /// Repeated presses accumulate during native event latency.
+    pub fn nudge_visible(&mut self,dx:i32,dy:i32)->Option<(i32,i32)> {
+        let frame=self.editable_frame()?;
+        let now=Instant::now();
+        let settling=self.geometry_settle_until.is_some_and(|until|now<until);
+        let origin=self.queued_position.map_or(frame.pos,|queued|queued.origin(frame,settling));
+        let (pos,actual)=nudge_hud_position(frame.work,frame.extent,origin,dx,dy);
+        if actual!=(0,0) {self.move_frame(frame,pos,now)?;}
         Some(actual)
+    }
+
+    /// Explicit absolute base coordinates in physical desktop pixels, constrained
+    /// to the monitor currently hosting the HUD. Drag to another monitor first.
+    pub fn set_absolute_visible(&mut self,x:i32,y:i32)->Option<HudAbsoluteMove> {
+        let frame=self.editable_frame()?;
+        let (reserve,anchor)=self.placement_parts();
+        let requested=(x,y);
+        let target=absolute_frame_target(frame,reserve,anchor,requested);
+        let geometry=self.move_frame(frame,target,Instant::now())?;
+        Some(HudAbsoluteMove{requested,applied:geometry.pos})
     }
 
     /// Open exactly one secondary window after an explicit click/keyboard/tray
@@ -599,6 +863,9 @@ impl HudLifecycle {
         }
         self.failure = None;
         self.phase = HudPhase::Opening;
+        self.caption_suppressed=false;
+        self.queued_position=None;
+        self.restore_pending=Some(self.geometry.map_or(RestorePlacement::Anchor(self.placement),RestorePlacement::Saved));
         self.handle =
             Some(tx.open_shared_window(shared_hud_spec_with_geometry(view, self.native_alpha, self.geometry)));
         true
@@ -635,12 +902,16 @@ impl HudLifecycle {
 
     fn note_open_failed(&mut self, reason: &str) {
         self.phase = HudPhase::Failed;
+        self.restore_pending=None;
         self.failure = Some(reason.into());
     }
 
     fn note_close(&mut self) {
         self.handle = None;
         self.expansion = None;
+        self.queued_position=None;
+        self.restore_pending=None;
+        self.caption_suppressed=false;
         if self.failure.is_none() {
             self.phase = HudPhase::Closed;
         } else {
@@ -660,6 +931,8 @@ pub enum HudSubtitleKind {
     Heard,
     /// Short response from the optional local-AI module.
     AiReply,
+    /// Explicit local speech transcription, unverified and never a command.
+    AiTranscript,
 }
 
 /// One subtitle line shown inside the HUD card.
@@ -678,7 +951,8 @@ struct TimedLine {
 }
 
 fn bounded_line(text: &str) -> String {
-    let collapsed: String = text
+    let sanitized:String=text.chars().map(|ch|if ch.is_control() && !ch.is_whitespace() {' '} else {ch}).collect();
+    let collapsed: String = sanitized
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -697,7 +971,7 @@ pub struct HudSubtitleState {
     seen_phrase_seq: u64,
     heard: Option<TimedLine>,
     partial: Option<TimedLine>,
-    ai: Option<TimedLine>,
+    ai: Option<(HudSubtitleKind,TimedLine)>,
 }
 
 impl HudSubtitleState {
@@ -732,23 +1006,29 @@ impl HudSubtitleState {
         }
     }
 
-    /// Hook for the optional local-AI module: show a short reply in the HUD instead of the heard
-    /// subtitle. An empty reply clears it; replies always contain user-safe plain text only.
-    pub fn set_ai_reply(&mut self, text: impl AsRef<str>, now: Instant) {
-        let text = bounded_line(text.as_ref());
-        self.ai = if text.is_empty() { None } else { Some(TimedLine { text, at: now }) };
+    /// Hook for explicit local AI responses: display-only text, not a proposal action.
+    pub fn set_ai_reply(&mut self,text:impl AsRef<str>,now:Instant) {
+        self.set_ai_caption(HudSubtitleKind::AiReply,text.as_ref(),now);
+    }
+    /// User-selected WAV or deliberate recording transcription, explicitly
+    /// distinguished from voice-control heard phrases and assistant responses.
+    pub fn set_ai_transcript(&mut self,text:impl AsRef<str>,now:Instant) {
+        self.set_ai_caption(HudSubtitleKind::AiTranscript,text.as_ref(),now);
+    }
+    fn set_ai_caption(&mut self,kind:HudSubtitleKind,text:&str,now:Instant) {
+        let text=bounded_line(text);
+        self.ai=(!text.is_empty()).then_some((kind,TimedLine{text,at:now}));
     }
 
-    /// Removes any AI reply immediately (the heard subtitle shows again if still fresh).
-    pub fn clear_ai_reply(&mut self) {
-        self.ai = None;
-    }
+    /// Clears either kind of local-AI caption immediately (normal voice subtitle
+    /// can remain visible if it is still fresh).
+    pub fn clear_ai_reply(&mut self) { self.ai=None; }
 
     /// Current subtitle line, or None when nothing is fresh.
     pub fn current(&self, now: Instant) -> Option<HudSubtitle> {
-        let fresh = |line: &TimedLine| now.saturating_duration_since(line.at) < HUD_SUBTITLE_HOLD;
-        if let Some(ai) = self.ai.as_ref().filter(|l| fresh(l)) {
-            return Some(HudSubtitle { kind: HudSubtitleKind::AiReply, text: ai.text.clone(), partial: false });
+        let fresh=|line:&TimedLine|now.checked_duration_since(line.at).is_some_and(|age|age<HUD_SUBTITLE_HOLD);
+        if let Some((kind,line))=self.ai.as_ref().filter(|(_,line)|fresh(line)) {
+            return Some(HudSubtitle {kind:*kind,text:line.text.clone(),partial:false});
         }
         if let Some(partial) = self.partial.as_ref().filter(|l| fresh(l)) {
             return Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: partial.text.clone(), partial: true });
@@ -821,10 +1101,12 @@ fn hud_local_key<S: HudOwner>(_shell: &mut S, event: &KeyEvent, tx: &mut Tx) -> 
 /// The app may use App::keep_running plus an explicit primary-window CloseResponse
 /// policy. Never hide the only accessible window when native tray startup failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum PrimaryClosePolicy {
     RetainAndHide,
     GracefulQuit,
 }
+#[cfg(test)]
 pub fn primary_close_policy(
     minimize_to_tray: bool,
     tray_host_shown: Option<bool>,
@@ -849,8 +1131,8 @@ pub enum TrayIntent {
 /// Tray. For this preview, use a distinct id so it cannot collide with Dewpoint.
 #[cfg(feature = "native-tray")]
 pub fn tray_spec(icon: TrayIcon) -> TraySpec {
-    TraySpec::new("dewpoint-rune-preview", "Dewpoint Rune Preview", icon)
-        .tooltip("Dewpoint Rune Preview")
+    TraySpec::new("dewpoint-rune-preview", "Dewpoint", icon)
+        .tooltip("Dewpoint")
         .menu(vec![
             TrayItem::action("open", "Open Dewpoint"),
             TrayItem::action("hud", "Toggle HUD"),
@@ -878,6 +1160,7 @@ pub fn tray_event_intent(event: TrayEvent) -> Option<TrayIntent> {
 /// Focused app shortcuts only. No global shortcut registration or system-wide
 /// event hooks. A modal/editor can choose not to call this app-level reducer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum ShellIntent {
     ToggleHud,
     TogglePalette,
@@ -889,6 +1172,7 @@ pub enum ShellIntent {
     PaletteSelect,
 }
 
+#[cfg(test)]
 pub fn focused_shell_intent(
     event: &KeyEvent,
     repeat: bool,
@@ -949,9 +1233,11 @@ pub fn focused_shell_intent(
 /// if a future integration explicitly chooses to launch it. No controls or
 /// placeholder data pretend to represent real hardware.
 #[derive(Default, Debug)]
+#[cfg(test)]
 pub struct PreviewHudOwner {
     pub hud: HudLifecycle,
 }
+#[cfg(test)]
 impl HudOwner for PreviewHudOwner {
     fn hud_lifecycle(&self) -> &HudLifecycle {
         &self.hud
@@ -960,11 +1246,13 @@ impl HudOwner for PreviewHudOwner {
         &mut self.hud
     }
 }
+#[cfg(test)]
 pub fn preview_hud_view(_: &PreviewHudOwner, cx: &mut Cx<PreviewHudOwner>) -> El {
     let (w, h) = cx.window_size();
     let layout = HudLayout::from_size(w, h);
     rune::text(format!("HUD preview · {:?} · offline", layout.tier))
 }
+#[cfg(test)]
 pub fn preview_hud_spec() -> SharedWindowSpec<PreviewHudOwner> {
     shared_hud_spec(preview_hud_view)
 }
@@ -1013,7 +1301,7 @@ mod tests {
     #[test]
     fn options_and_default_lifecycle_do_not_require_window_creation() {
         let spec = preview_hud_spec();
-        let opts = hud_window_options();
+        let opts = hud_window_options_with_alpha(true);
         assert_eq!(spec.key(), HUD_KEY);
         assert_eq!(opts.min_size, Some(MIN_SIZE));
         assert_eq!(opts.max_size, Some(MAX_RESIZE_SIZE));
@@ -1267,4 +1555,143 @@ mod hud_caption_expiry_tests {
         assert!(life.poll_subtitle(now+HUD_SUBTITLE_HOLD,None));
         assert!(!life.poll_subtitle(now+HUD_SUBTITLE_HOLD,None));
     }
+}
+
+#[cfg(test)]
+mod hud_geometry_observation_tests {
+    use super::*;
+    fn frame(pos:(i32,i32),extent:[i32;2],scale:f64)->HudFrame {
+        HudFrame { work:[-1920,0,0,1080],pos,extent,scale }
+    }
+    fn expansion(base:HudGeometry,reserved:f32,anchor:GrowthAnchor)->HudExpansion {
+        HudExpansion {base,reserved,anchor,requested_at:Instant::now(),acknowledged:false}
+    }
+    #[test]
+    fn queued_growth_does_not_reinterpret_stale_size_then_tracks_drag_and_manual_resize() {
+        let initial=frame((-1700,100),[470,88],1.);
+        let base=initial.without_caption(0.,GrowthAnchor::Top).unwrap();
+        let mut grown=expansion(base,75.,GrowthAnchor::Top);
+        assert_eq!(grown.observe(initial),ExpansionObservation::Waiting);
+        assert_eq!(grown.base,base);
+        let grown_frame=frame((-1700,100),[470,163],1.);
+        assert_eq!(grown.observe(grown_frame),ExpansionObservation::Base(base));
+        assert!(grown.acknowledged);
+        let manual=frame((-1600,165),[520,180],1.);
+        let updated=HudGeometry {pos:(-1600,165),logical_size:(520,105)};
+        assert_eq!(grown.observe(manual),ExpansionObservation::Base(updated));
+        assert_eq!(grown.base.size(),(520.,105.));
+        let user_shrunk=frame((-1500,220),[520,95],1.);
+        assert_eq!(grown.observe(user_shrunk),ExpansionObservation::UserCollapsed(
+            HudGeometry {pos:(-1500,220),logical_size:(520,95)}));
+    }
+    #[test]
+    fn bottom_growth_uses_actual_dpi_to_keep_base_position_after_drag() {
+        let initial=frame((-1800,850),[588,110],1.25);
+        let base=initial.without_caption(0.,GrowthAnchor::Top).unwrap();
+        assert_eq!(base.logical_size,(470,88));
+        assert_eq!(GrowthAnchor::choose(initial,base,125.),GrowthAnchor::Bottom);
+        let mut grown=expansion(base,75.,GrowthAnchor::Bottom);
+        assert_eq!(grown.observe(frame((-1800,756),[588,204],1.25)),ExpansionObservation::Base(base));
+        let moved=HudGeometry {pos:(-1700,794),logical_size:(470,88)};
+        assert_eq!(grown.observe(frame((-1700,700),[588,204],1.25)),ExpansionObservation::Base(moved));
+        assert_eq!(grown.base,moved);
+    }
+    #[test]
+    fn missing_monitor_uses_actual_work_area_and_limits_caption_without_guessing() {
+        let saved=HudGeometry {pos:(-1700,850),logical_size:(470,88)};
+        let current=HudFrame {work:[0,0,800,600],pos:(0,500),extent:[470,88],scale:1.};
+        assert_eq!(RestorePlacement::Saved(saved).target(current),(0,512));
+        let base=current.without_caption(0.,GrowthAnchor::Top).unwrap();
+        assert_eq!(current.available(base,GrowthAnchor::Top),12.);
+        assert_eq!(current.available(base,GrowthAnchor::Bottom),500.);
+        assert_eq!(GrowthAnchor::choose(current,base,126.),GrowthAnchor::Bottom);
+        let moved=RestorePlacement::Anchor(HudPlacement::at_anchor(HudPlacementAnchor::BottomRight));
+        assert_eq!(moved.target(current),(330,512));
+    }
+    #[test]
+    fn forced_close_flushes_throttled_observed_geometry_without_real_store() {
+        let now=Instant::now();
+        let mut life=HudLifecycle::default();
+        let root=std::env::temp_dir().join(format!("dewpoint-hud-geometry-fixture-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file=root.join("isolated-hud-geometry.json");
+        life.configure_geometry_file(file.clone());
+        let first=HudGeometry {pos:(10,20),logical_size:(470,88)};
+        let moved=HudGeometry {pos:(30,40),logical_size:(470,88)};
+        life.persist_geometry(first,now,false);
+        life.persist_geometry(moved,now+Duration::from_millis(10),false);
+        assert!(life.geometry_dirty);
+        assert_eq!(HudGeometry::decode(&std::fs::read_to_string(&file).unwrap()),Some(first));
+        life.persist_geometry(moved,now+Duration::from_millis(20),true);
+        assert!(!life.geometry_dirty);
+        assert_eq!(HudGeometry::decode(&std::fs::read_to_string(&file).unwrap()),Some(moved));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn explicit_local_transcript_replaces_reply_and_clears_or_expires_without_replay() {
+        let t=Instant::now();
+        let mut state=HudSubtitleState::default();
+        state.set_ai_reply("Old response",t);
+        state.set_ai_transcript("  Dewpoint, start   session. ",t+Duration::from_millis(1));
+        let now=t+Duration::from_millis(1);
+        assert_eq!(state.current(now),Some(HudSubtitle{
+            kind:HudSubtitleKind::AiTranscript,text:"Dewpoint, start session.".into(),partial:false,
+        }));
+        assert!(state.current(t).is_none(),"future local transcript must not be shown");
+        assert!(state.current(now+HUD_SUBTITLE_HOLD).is_none());
+        state.clear_ai_reply();
+        assert!(state.current(now).is_none(),"old response must not reappear");
+        state.set_ai_transcript("selected WAV",now);
+        state.set_ai_reply("New reply",now);
+        assert_eq!(state.current(now).unwrap().kind,HudSubtitleKind::AiReply);
+        state.clear_ai_reply();
+        assert!(state.current(now).is_none());
+    }
+
+    #[test]
+    fn all_nine_monitor_anchors_are_exact_and_preferences_roundtrip() {
+        let work=[-1600,20,0,920];
+        let window=[400,100];
+        let expected=[(-1600,20),(-1000,20),(-400,20),(-1600,420),(-1000,420),
+            (-400,420),(-1600,820),(-1000,820),(-400,820)];
+        for (anchor,pos) in HudPlacementAnchor::ALL.into_iter().zip(expected) {
+            let placement=HudPlacement::at_anchor(anchor);
+            assert_eq!(anchored_hud_position(work,window,1.,placement),pos);
+            assert_eq!(HudPlacementAnchor::from_id(anchor.id()),Some(anchor));
+            let mut prefs=dewpoint_voice::VoicePrefs::default();
+            placement.write_prefs(&mut prefs);
+            assert_eq!(HudPlacement::from_prefs(&prefs),placement);
+        }
+    }
+    #[test]
+    fn rapid_pixel_nudges_accumulate_without_native_echo_then_reset_on_monitor_change() {
+        let old=frame((-1400,120),[470,88],1.);
+        let first=QueuedPosition::new(old,(-1399,120));
+        let origin=first.origin(old,true);
+        assert_eq!(origin,(-1399,120));
+        let (next,delta)=nudge_hud_position(old.work,old.extent,origin,1,-5);
+        assert_eq!(next,(-1398,115));
+        assert_eq!(delta,(1,-5));
+        assert_eq!(first.origin(old,false),old.pos);
+        let other=HudFrame{work:[0,0,1920,1080],pos:(100,100),..old};
+        assert_eq!(first.origin(other,true),other.pos);
+    }
+    #[test]
+    fn absolute_base_move_converts_bottom_caption_at_fractional_dpi_and_clamps() {
+        let native=frame((-1800,700),[588,204],1.25);
+        let wanted=(-1700,794);
+        let target=absolute_frame_target(native,75.,GrowthAnchor::Bottom,wanted);
+        assert_eq!(target,(-1700,700));
+        let base=native.with_position(target).without_caption(75.,GrowthAnchor::Bottom).unwrap();
+        assert_eq!(base.pos,wanted);
+        let clamped=absolute_frame_target(native,75.,GrowthAnchor::Bottom,(-2000,0));
+        assert_eq!(clamped,(-1920,0));
+        let base=native.with_position(clamped).without_caption(75.,GrowthAnchor::Bottom).unwrap();
+        assert_eq!(base.pos,(-1920,94));
+        let placement=exact_offset(native,base,75.,HudPlacementAnchor::TopLeft);
+        assert_eq!(placement.offset,[0,94]);
+    }
+
 }

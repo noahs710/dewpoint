@@ -21,12 +21,12 @@ mod engine_session;
 mod frontend_wake;
 mod glass_surface_candidate;
 mod updater;
+#[cfg(test)]
 mod history_actions;
 mod history_backend_adapter;
 mod history_export;
 mod history_scoped_actions;
 mod hud_native;
-#[path = "hud_control_candidate.rs"]
 mod hud_view;
 mod lantern_view_model;
 mod live_control_state_candidate;
@@ -39,7 +39,6 @@ mod navigation_model;
 mod opacity_model;
 mod overlays;
 mod physical_control_render;
-#[path = "live_binding_candidates/profile_text_input.rs"]
 mod profile_text_input_candidate;
 mod profile_view_model;
 mod read_views;
@@ -125,15 +124,18 @@ struct State {
     hud_glass_file: Option<std::path::PathBuf>,
     hud_glass_save_failed: bool,
     hud_glass_drag_start: Option<glass_surface_candidate::HudGlass>,
+    hud_position_panel: appearance_controls::HudPositionPanel,
     glass_save_failed: bool,
     updater: Option<updater::Updater>,
+    windows_startup: Option<Result<dewpoint_rune_preview::windows_startup::Status, String>>,
     ai: Option<ai_controls::AiService>,
     ai_install_progress: Option<dewpoint_ai::InstallProgress>,
     ai_status: Option<dewpoint_ai::Status>,
     update_handoff: bool,
     bridge: ui_backend::UiBackend,
     live_launch: bool,
-    remember_device_prompt: Option<String>,
+    remember_device_prompt: Option<dewpoint_core::engine::PhysicalDeviceScope>,
+    remember_flow: device_picker_model::RememberFlow,
     native_alpha_preview: bool,
     setpoint_draft: Option<control_intents::SetpointDraft>,
     physical_pending: std::collections::BTreeSet<core_bridge::ActionId>,
@@ -210,8 +212,10 @@ impl State {
             hud_glass_file: None,
             hud_glass_save_failed: false,
             hud_glass_drag_start: None,
+            hud_position_panel:Default::default(),
             glass_save_failed: false,
             updater: None,
+            windows_startup: None,
             ai: None,
             ai_install_progress: None,
             ai_status: None,
@@ -223,6 +227,7 @@ impl State {
             bridge,
             live_launch: false,
             remember_device_prompt: None,
+            remember_flow: Default::default(),
             native_alpha_preview: false,
             setpoint_draft: None,
             physical_pending: Default::default(),
@@ -367,6 +372,10 @@ impl State {
             return;
         }
         let snapshot = self.bridge.snapshot();
+        let connect_id = match &choice {
+            DeviceChoice::Connect { scanned_id } => Some(scanned_id.clone()),
+            _ => None,
+        };
         match device_picker_model::intent(
             self.bridge.owned_mode(),
             &snapshot,
@@ -374,11 +383,25 @@ impl State {
             choice,
         ) {
             Ok(op) => {
-                if let Err(e) = self.submit_preview_or_attached(op) {
-                    self.action_note = Some(format!("Device action not admitted: {e}"));
+                match self.bridge.dispatch(op) {
+                    Ok(action) => {
+                        if let Some(id) = connect_id.as_deref() {
+                            self.remember_flow.begin_connect(id, action);
+                        } else {
+                            self.remember_flow.clear_prechoice();
+                        }
+                        self.action_note = None;
+                        self.last_tracked = None;
+                        self.refresh();
+                    }
+                    Err(e) => {
+                        self.remember_flow.clear_prechoice();
+                        self.action_note = Some(format!("Device action not admitted: {e}"));
+                    }
                 }
             }
             Err(e) => {
+                self.remember_flow.clear_prechoice();
                 self.action_note = Some(format!("Device action unavailable: {e:?}"));
             }
         }
@@ -449,7 +472,7 @@ impl State {
                 }
                 Err(e) => self.action_note = Some(e.to_string()),
             },
-            Err(e) => self.action_note = Some(format!("Control not applied: {e:?}")),
+            Err(e) => self.action_note = Some(e.reason()),
         }
     }
     pub(crate) fn edit_physical_target(
@@ -474,7 +497,7 @@ impl State {
             }
             Err(e) => {
                 self.setpoint_draft = None;
-                self.action_note = Some(format!("Draft not changed: {e:?}"));
+                self.action_note = Some(e.reason());
             }
         }
     }
@@ -526,9 +549,6 @@ impl State {
             self.ai = ai_controls::start(waker);
         }
     }
-    pub(crate) fn request_ai_install(&mut self) {
-        if let Some(ai) = &mut self.ai { ai.request_install(); }
-    }
     pub(crate) fn request_ai_cancel(&mut self) {
         if let Some(ai) = &mut self.ai { ai.cancel_install(); }
     }
@@ -557,16 +577,20 @@ impl State {
             self.update_handoff |= updater.service.take_handoff_quit();
             changed
         });
-        let ai_changed = if let Some(ai) = &mut self.ai {
-            let changed = ai.poll();
-            if changed || self.ai_status.is_none() {
-                self.ai_install_progress = ai.install_progress();
-                self.ai_status = Some(ai.status());
+        let (ai_changed,ai_caption)=if let Some(ai)=&mut self.ai {
+            if self.page!=6 || !self.live_launch || self.bridge.is_closed() {
+                ai.cancel_recording();
+                ai.discard_hud_caption();
             }
-            changed
-        } else {
-            false
-        };
+            let changed=ai.poll();
+            if changed || self.ai_status.is_none() {
+                self.ai_install_progress=ai.install_progress();
+                self.ai_status=Some(ai.status());
+            }
+            (changed,ai.take_hud_caption())
+        } else { (false,None) };
+        let ai_caption_changed=ai_caption.is_some();
+        if let Some(event)=ai_caption { self.apply_ai_hud_caption(event); }
         let service_changed = self.poll_service_receipt();
         let evidence = self.bridge.poll_evidence();
         let next = self.bridge.snapshot();
@@ -584,7 +608,7 @@ impl State {
             ));
         }
         self.navigation.hud_open = self.hud_lifecycle.wants_open();
-        let mut changed = update_changed | ai_changed | service_changed
+        let mut changed = update_changed | ai_changed | ai_caption_changed | service_changed
             | self.display_observer.update(
                 &next,
                 &self.bridge.temperature_display(),
@@ -593,6 +617,7 @@ impl State {
             || old_hud != self.hud_lifecycle.phase()
             || report_hud_failure;
         for item in evidence {
+            self.remember_flow.finish(&item, &next);
             let result = self.action_tracker.finish(
                 &item.result,
                 item.snapshot_after_ack.as_deref(),
@@ -686,15 +711,16 @@ impl State {
             self.last_action = Some(item.result);
             changed = true;
         }
-        if self.remember_device_prompt.is_none()
-            && crate::device_picker_model::remember_prompt_condition(&next)
-        {
-            self.remember_device_prompt = next.connection.device_id.clone();
-        } else if self.remember_device_prompt.is_some()
-            && !crate::device_picker_model::remember_prompt_condition(&next)
-        {
-            self.remember_device_prompt = None;
+        if let Some((scope, enabled)) = self.remember_flow.ready(self.bridge.owned_mode(), &next, self.bridge.pending_count()) {
+            self.submit_remember(scope, enabled);
+            changed = true;
         }
+        let prompt = if self.live_launch
+            && !self.remember_flow.holds_prompt(&next)
+            && crate::device_picker_model::remember_prompt_condition(&next)
+        { dewpoint_core::engine::PhysicalDeviceScope::from_snapshot(&next) } else { None };
+        changed |= prompt != self.remember_device_prompt;
+        self.remember_device_prompt = prompt;
         if !std::sync::Arc::ptr_eq(&self.last_snapshot, &next) {
             self.profile_model.sync(&next);
             self.profile_text.sync(&self.profile_model, &next);
@@ -719,13 +745,6 @@ impl State {
             {
                 self.navigation.open(navigation_model::Overlay::None);
             }
-            if self.remember_device_prompt.is_none() {
-                if crate::device_picker_model::remember_prompt_condition(&next) {
-                    self.remember_device_prompt = next.connection.device_id.clone();
-                }
-            } else if !crate::device_picker_model::remember_prompt_condition(&next) {
-                self.remember_device_prompt = None;
-            }
             self.last_snapshot = next;
             changed = true;
         }
@@ -736,28 +755,70 @@ impl State {
         let tracked = self.last_action.as_ref()
             .filter(|r| self.last_tracked_id == Some(r.id))
             .and(self.last_tracked.as_ref());
-        let next = action_feedback::candidate(
+        let mut next = action_feedback::candidate(
             self.bridge.pending_count(), self.service_ui.control_pending(),
             self.last_action.as_ref(), tracked, self.action_note.as_deref(),
         );
+        if let Some((id, action)) = self.bridge.pending_device() {
+            if let Some(notice) = next.as_mut().filter(|n| n.kind == action_feedback::Kind::Pending) {
+                notice.message = format!("{} — awaiting device response. Current state remains observed.", action.caption());
+                notice.receipt = Some(id);
+            }
+        }
         let (changed, wake) = self.action_feedback.observe(next, now);
         if let Some(delay) = wake { tx.wake_after(delay); }
         changed
     }
     fn page(&mut self, i: usize) {
+        if i!=6 {
+            if let Some(ai)=&mut self.ai { ai.cancel_recording(); ai.discard_hud_caption(); }
+            self.clear_ai_reply();
+        }
         self.curve_run_confirmation.dismiss();
         self.curve_review_last_seconds = None;
         self.history_actions.cancel();
         self.page = i;
         self.navigation.page = i;
         self.navigation.open(navigation_model::Overlay::None);
+        if i == 6 && self.live_launch && cfg!(windows) { self.refresh_windows_startup(); }
     }
-    fn remember_device_choice(&mut self, enabled: bool) {
-        if let Some(id) = self.remember_device_prompt.take() {
-            self.request_live_device(crate::device_picker_model::DeviceChoice::Remember {
+    fn refresh_windows_startup(&mut self) {
+        if !self.live_launch || !cfg!(windows) { return; }
+        self.windows_startup = Some(std::env::current_exe().and_then(|path| dewpoint_rune_preview::windows_startup::status(&path)).map_err(|e| format!("Could not check Windows startup: {e}")));
+    }
+    fn set_windows_startup(&mut self, enabled: bool) {
+        if !self.live_launch || !cfg!(windows) { return; }
+        self.windows_startup = Some(std::env::current_exe().and_then(|path| dewpoint_rune_preview::windows_startup::set(&path, enabled)).map_err(|e| format!("Could not change Windows startup: {e}")));
+    }
+    fn remember_device_choice(&mut self, expected: &dewpoint_core::engine::PhysicalDeviceScope, enabled: bool) {
+        if self.remember_device_prompt.as_ref() == Some(expected) {
+            let snap = self.bridge.snapshot();
+            let Some(id) = snap.connection.device_id.clone() else { return };
+            let choice = crate::device_picker_model::DeviceChoice::Remember {
                 current_id: id,
                 enabled,
-            });
+            };
+            match crate::device_picker_model::recheck_current_device(
+                expected, self.bridge.owned_mode(), &snap, self.bridge.pending_count(), choice)
+            {
+                Ok(_) => self.submit_remember(expected.clone(), enabled),
+                Err(e) => self.action_note = Some(format!("Remember decision not applied: {e:?}")),
+            }
+        }
+    }
+    fn submit_remember(&mut self, scope: dewpoint_core::engine::PhysicalDeviceScope, enabled: bool) {
+        if !self.live_launch || self.bridge.is_closed() { return; }
+        match self.bridge.dispatch_scoped(scope.clone(), dewpoint_core::engine::Op::RememberDevice(enabled)) {
+            Ok(action) => {
+                self.remember_flow.begin_write(action, scope);
+                self.remember_device_prompt = None;
+                self.action_note = None;
+                self.last_tracked = None;
+            }
+            Err(e) => {
+                self.remember_flow.clear_pending();
+                self.action_note = Some(format!("Remember decision not applied: {e}"));
+            }
         }
     }
     fn overlay(&mut self, overlay: navigation_model::Overlay) {
@@ -854,7 +915,13 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.navigation.overlay != Overlay::HistoryConfirm {
         s.history_actions.cancel();
     }
+    let prior = s.page;
     s.page = s.navigation.page;
+    if s.page!=6 {
+        if let Some(ai)=&mut s.ai { ai.cancel_recording(); ai.discard_hud_caption(); }
+        s.clear_ai_reply();
+    }
+    if prior != 6 && s.page == 6 && s.live_launch && cfg!(windows) { s.refresh_windows_startup(); }
     outcome != Outcome::Pass
 }
 
@@ -1139,7 +1206,7 @@ fn side(s: &State, p: Palette, height: f32) -> El {
                                 .fill(c(p.primary)),
                         ),
                 )
-                .child(label(if simulator { "Dewpoint v0.3.0 - simulator" } else if live { "Dewpoint v0.3.0 - live" } else { "Dewpoint v0.3.0 - local preview" }, 10.5, 400.0, DIM)),
+                .child(label(format!("Dewpoint v{} - {}", BUILD_VERSION, if simulator { "simulator" } else if live { "live" } else { "local preview" }), 10.5, 400.0, DIM)),
         )
 }
 fn shortcut(title: &str, key: &str, p: Palette) -> El {
@@ -1528,6 +1595,16 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
                 .child(pill("16 THEMES", p.primary))
                 .child(pill(format!("ACTIVE  •  {}", p.name), p.secondary))
                 .child(
+                    interactive_feedback(el().key("browse-theme-catalogue")
+                        .role("button").label("Browse themes").focusable(true)
+                        .px(10.).h(30.).radius(10.).center()
+                        .fill(ca(p.tint,0.07)),p.secondary,true)
+                        .on_press(|_:&mut State,tx:&mut rune::Tx| {
+                            tx.scroll_center_in_instant("appearance-page","theme-catalogue-heading");
+                        })
+                        .child(label("Browse themes",12.,600.,p.secondary)),
+                )
+                .child(
                     interactive_feedback(el().key("reset-theme")
                         .role("button")
                         .label("Reset to Aurora")
@@ -1556,7 +1633,18 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
             .child(appearance_controls::material(s, p).w(half))
             .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half)))
         .child(appearance_controls::hud_material(s, p, width))
-        .child(label("THEME CATALOGUE", 12., 600., MUTED))
+        .child(appearance_controls::hud_position(s,p))
+        .child(row().key("theme-catalogue-heading").w_full().center_y().gap(8.)
+            .child(label("THEME CATALOGUE",12.,600.,MUTED))
+            .child(el().grow(1.))
+            .child(interactive_feedback(el().key("appearance-back-to-top")
+                .role("button").label("Back to top").focusable(true)
+                .px(10.).h(30.).radius(10.).center().fill(ca(p.tint,0.07)),
+                p.secondary,true)
+                .on_press(|_:&mut State,tx:&mut rune::Tx| {
+                    tx.scroll_to_instant("appearance-page",0.,0.);
+                })
+                .child(label("Back to top",12.,600.,p.secondary))))
         .child(grid)
 }
 fn unported(s: &State, p: Palette) -> El {
@@ -1612,10 +1700,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(if s.page == 7 {
                             appearance(s, p, width)
                         } else if s.page == 0 {
-                            let deck = dashboard_view_model::DeckView::from_snapshot(
+                            let deck = dashboard_view_model::DeckView::from_snapshot_with_display(
                                 &snapshot,
                                 &s.bridge.temperature_display(),
                                 std::time::Instant::now(),
+                                Some(&s.display_observer),
                             );
                             let controls = bound_pages::dashboard::DashboardControls::capture(
                                 s.bridge.owned_mode(),
@@ -1624,7 +1713,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 &snapshot,
                                 s.bridge.pending_count() != 0,
                                 s.setpoint_draft.as_ref(),
-                            );
+                            ).map(|controls| controls.with_pending_device(s.bridge.pending_device().map(|(_, action)| action)));
                             bound_pages::dashboard::view(p, &snapshot, &deck, controls.as_ref(), page_size)
                                 .key("dashboard-page")
                         } else if s.page == 1 {
@@ -1654,6 +1743,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 &s.profile_text,
                                 s.live_device_control_key(&snapshot).as_ref(),
                                 width,
+                                s.bridge.pending_device().map(|(_, action)| action),
                             )
                         } else if s.page == 3 {
                             bound_pages::lantern::view(
@@ -1663,6 +1753,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.can_simulator_device_control(),
                                 s.live_device_control_key(&snapshot).as_ref(),
                                 &s.lantern_editor,
+                                s.bridge.pending_device().map(|(_, action)| action),
                             )
                         } else if s.page == 4 {
                             let history = read_views::history(
@@ -1735,6 +1826,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     None
                 },
                 s.bridge.pending_count(),
+                &s.remember_flow,
             ) {
                 Some(live.max_h(limit))
             } else {
@@ -1796,7 +1888,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             );
         }
     }
-    if s.remember_device_prompt.is_some() {
+    if let Some(scope) = &s.remember_device_prompt {
+        let dismiss_scope = scope.clone();
+        let yes_scope = scope.clone();
+        let no_scope = scope.clone();
         root = root.child(
             el().key("remember-device-modal")
                 .absolute(0.0, 0.0)
@@ -1807,8 +1902,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     col()
                         .gap(8.0)
-                        .modal(true, |s: &mut State| {
-                            s.remember_device_prompt = None;
+                        .modal(true, move |s: &mut State| {
+                            s.remember_device_choice(&dismiss_scope, false);
                         })
                         .child(
                             panel(p)
@@ -1836,7 +1931,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                                 .center()
                                                 .radius(10.0)
                                                 .fill(ca(p.primary, 0.2))
-                                                .on_press(|s: &mut State| s.remember_device_choice(true))
+                                                .on_press(move |s: &mut State| s.remember_device_choice(&yes_scope, true))
                                                 .child(label("Remember", 12.0, 600.0, TEXT)),
                                             p.primary,
                                             true,
@@ -1852,7 +1947,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                                 .center()
                                                 .radius(10.0)
                                                 .fill(ca(p.tint, 0.12))
-                                                .on_press(|s: &mut State| s.remember_device_choice(false))
+                                                .on_press(move |s: &mut State| s.remember_device_choice(&no_scope, false))
                                                 .child(label("Not now", 12.0, 600.0, TEXT)),
                                             p.secondary,
                                             true,
@@ -1907,12 +2002,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 )),
             );
         }
-        native_opacity_candidate::OpacityIntent::new(
-            native_opacity_candidate::CompositionIntent::NativePerPixelRequested,
-            s.opacity_model.value(true),
-            s.opacity_model.value(false),
-        )
-        .apply_main_paint(root)
+        native_opacity_candidate::apply_main_paint(root, s.opacity_model.value(true))
     } else {
         root
     }
@@ -1996,6 +2086,7 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
         subtitle.as_ref(),
         s.hud_glass,
         s.hud_lifecycle.subtitle_reserve(),
+        Some(&s.display_observer),
     )
 }
 impl main_window_spec::MainWindowOwner for State {
@@ -2039,7 +2130,12 @@ fn main() {
     // Rune's Windows updater spawns this exe as an out-of-process --apply-update helper that
     // waits for us to exit, swaps the install folder, and relaunches. Must run before any
     // argument handling, child-process policy, or window creation so the helper never boots the UI.
-    rune_update::windows::run_if_asked(|| Some(dewpoint_core::store::data_dir()));
+    rune_update::windows::run_if_asked_with(|| rune_update::windows::supervisor::SupervisorConfig {
+        on_post_publish_refresh: Some(std::sync::Arc::new(
+            dewpoint_rune_preview::update_shell_icons::refresh_published_icons,
+        )),
+        ..Default::default()
+    });
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("Dewpoint {BUILD_VERSION} (stable)");
         return;
@@ -2047,6 +2143,8 @@ fn main() {
     if let Some(code) = rune_gpu_policy::start_child_if_needed() {
         std::process::exit(code);
     }
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
     let mut spec = AppSpec::<State> {
         fonts: &[
             include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
@@ -2065,6 +2163,12 @@ fn main() {
         poll: Some(|s, now, tx| {
             let changed = s.refresh();
             if std::mem::take(&mut s.update_handoff) { tx.quit(); }
+            // Only a short UI-only easing interval asks for more redraws. The
+            // watch still wakes immediately on each real sample, no BLE polls added.
+            if (s.page==0 || s.hud_lifecycle.wants_open()) &&
+                s.display_observer.is_animating(std::time::Instant::now()) {
+                tx.wake_after(display_observer::EASE_WAKE);
+            }
             s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
         }),
         scenes: &[
@@ -2158,7 +2262,7 @@ fn main() {
         ],
         ..AppSpec::new(
             main_window_spec::TITLE,
-            (1280.0, 800.0),
+            main_window_spec::DEFAULT_SIZE,
             State::default,
             view,
         )
@@ -2254,13 +2358,20 @@ fn main() {
                 }
                 LaunchMode::Preview | LaunchMode::NativeAlphaPreview => unreachable!(),
             };
-            let session = match init {
+            let mut session = match init {
                 Ok(s) => s,
                 Err(e) => {
                     dewpoint_rune_preview::show_startup_error(&format!("Requested Dewpoint mode could not initialize: {e}"));
                     return;
                 }
             };
+            // Only this normal explicit-live launch path may attempt the
+            // persistent remembered target. Constructors/fixtures stay inert.
+            if mode == LaunchMode::CallerOwnedLive {
+                if let Err(e) = session.initialize_remembered_startup() {
+                    eprintln!("Remembered device startup was not admitted: {e}");
+                }
+            }
             let (mut state, owner) = State::from_owned_session(session);
             state.live_launch = mode == LaunchMode::CallerOwnedLive;
             if state.live_launch {
@@ -2287,8 +2398,8 @@ fn main() {
             tray_lifecycle_candidate::run_owned(app.args(Vec::<String>::new()));
             if let Some(report) = owner.shutdown(std::time::Duration::from_secs(2)) {
                 eprintln!(
-                    "Dewpoint owned engine shutdown: services={:?}, disconnect={:?}",
-                    report.services, report.disconnect
+                    "Dewpoint owned engine shutdown: services={:?}, disconnect={:?}, API status publication errors={}",
+                    report.services, report.disconnect, report.api_publication_error_count
                 );
             }
         }
@@ -2557,23 +2668,36 @@ mod tests {
     }
     #[test]
     fn palette_switch_and_reset_are_local() {
-        let mut rt = Runtime::new(
-            State::default(),
-            view,
-            (1440.0, 900.0),
-            rune::Env::new(true, 1.0),
-        );
-        rt.frame(0.0);
-        let (x, y) = rt.find("theme-nord").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(rt.state.theme, 1);
-        let (x, y) = rt.find("reset-theme").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_eq!(rt.state.theme, 0);
+        for size in [(1180.,760.),(1440.,900.)] {
+            let mut rt=Runtime::new(State::default(),view,size,rune::Env::new(true,1.));
+            rt.frame(0.);
+            let fully_visible=|rt:&Runtime<State>,key:&str| {
+                let elements=rt.elements();
+                let page=elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some("appearance-page")).unwrap();
+                let node=elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key);
+                assert!(node.rect[1]>=page.rect[1]-1. &&
+                    node.rect[1]+node.rect[3]<=page.rect[1]+page.rect[3]+1. &&
+                    node.visible[2]+1.>=node.rect[2] && node.visible[3]+1.>=node.rect[3],
+                    "{key} not fully reachable at {size:?}: rect={:?}, visible={:?}, appearance={:?}",
+                    node.rect,node.visible,page.rect);
+            };
+            let click=|rt:&mut Runtime<State>,key:&str,t:f64| {
+                fully_visible(rt,key);
+                let (x,y)=rt.find(key).expect(key);
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+                rt.frame(t);
+            };
+            // Extra HUD controls legitimately make this page scroll. Use actual
+            // UI jump buttons (not direct state changes or an offscreen click).
+            click(&mut rt,"browse-theme-catalogue",0.25);
+            click(&mut rt,"theme-nord",0.5);
+            assert_eq!(rt.state.theme,1,"visible theme control failed at {size:?}");
+            click(&mut rt,"appearance-back-to-top",0.75);
+            click(&mut rt,"reset-theme",1.0);
+            assert_eq!(rt.state.theme,0,"visible reset failed at {size:?}");
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
     }
     #[test]
     fn owned_theme_pointer_selection_and_reset_confirm_snapshot() {
@@ -2639,11 +2763,22 @@ mod tests {
     #[test]
     fn default_and_minimum_viewports_keep_all_pages_inside_window() {
         let pages = ["dashboard", "curves", "profiles", "lantern", "history", "achievements", "settings", "appearance"];
-        for (size, scale) in [((1180., 760.), 1.0), ((1440., 900.), 1.25), ((1720., 900.), 1.0)] {
-            for fixture in [false, true] {
+        for (size, scale) in [((1180., 760.), 1.0), ((1280., 800.), 1.0), ((1440., 900.), 1.25), ((1720., 900.), 1.0), ((3440., 1440.), 1.0)] {
+            for fixture in ["disconnected", "carta", "peak"] {
                 for (page, name) in pages.iter().enumerate() {
                     // Actual laid-out Rune tree, not merely mount/key existence.
-                    let mut state = if fixture { State::from_preview_snapshot(synthetic_fixture()) } else { State::default() };
+                    let mut state = match fixture {
+                        "disconnected" => State::default(),
+                        "carta" => State::from_preview_snapshot(synthetic_fixture()),
+                        _ => {
+                            let mut snap = synthetic_fixture();
+                            snap.carta = None;
+                            snap.device = Some(dewpoint_core::snapshot::DeviceInfo {
+                                name: "Synthetic Peak Pro".into(), ..Default::default()
+                            });
+                            State::from_preview_snapshot(snap)
+                        },
+                    };
                     state.page(page);
                     let mut rt = Runtime::new(state, view, size, rune::Env::new(true, scale));
                     rt.frame(0.0);
@@ -2663,7 +2798,7 @@ mod tests {
                             assert!(e.visible[2] + 1. >= e.rect[2] && e.visible[3] + 1. >= e.rect[3] && e.rect[1]+e.rect[3] <= size.1+1., "clipped control: {contextual} {:?} {:?}", e.key, e.rect);
                         }
                     }
-                    let footer = elements.iter().find(|e| e.text.as_deref().is_some_and(|v| v.starts_with("Dewpoint v0.3.0"))).expect("sidebar footer");
+                    let footer = elements.iter().find(|e| e.text.as_deref().is_some_and(|v| v.starts_with(&format!("Dewpoint v{}", BUILD_VERSION)))).expect("sidebar footer");
                     assert!(footer.rect[1] + footer.rect[3] <= size.1 + 1., "sidebar footer cropped: {contextual} {:?}", footer.rect);
                 }
             }
@@ -2844,7 +2979,34 @@ mod tests {
         rt.frame(0.0);
         let before = rt.state.bridge.snapshot();
         assert!(!before.settings.auto_record);
-        let (x, y) = rt.find("settings-toggle-AutoRecord").unwrap();
+        // The fixture is CARTA: recording and scoring controls must not be exposed
+        // as device-compatible, even though the stored app preference still exists.
+        assert!(rt.find("settings-toggle-AutoRecord").is_none());
+        assert!(rt.find("settings-toggle-LiveScoring").is_none());
+        let (x, y) = rt.find("settings-toggle-NotifyUnlocks").expect("CARTA keeps global app preferences");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.bridge.snapshot(), before);
+        assert!(matches!(
+            rt.state.last_action.as_ref().unwrap().outcome,
+            Ok(core_bridge::ActionOutcome::PreviewRecorded)
+        ));
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+
+        // Keep the original actual-pointer preview AutoRecord check on a supported
+        // recording family without creating a simulator, Store, or device.
+        let mut puffco = synthetic_fixture();
+        puffco.carta = None;
+        puffco.connection.status = dewpoint_core::snapshot::ConnStatus::Disconnected;
+        puffco.settings.last_device_family = dewpoint_core::fields::DeviceFamily::Peak;
+        let state = State::from_preview_snapshot(puffco);
+        let mut rt = Runtime::new(state, view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.update(|s, _| s.page(6));
+        rt.frame(0.0);
+        let before = rt.state.bridge.snapshot();
+        assert!(!before.settings.auto_record);
+        let (x, y) = rt.find("settings-toggle-AutoRecord").expect("Peak Pro supports recording");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);

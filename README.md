@@ -27,7 +27,7 @@ Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   
 
 Dewpoint is an independent, local desktop control deck for Puffco devices. It talks to a Lorax-protocol **Peak Pro** or **Proxy** over Bluetooth LE, shows live chamber telemetry, and drives sessions, heat curves, flash profiles and the device's Mood Lights LED — plus a session history with automatic scoring, achievements and a local REST/WebSocket API.
 
-Version **1.0.0** is the Rune rewrite: the entire desktop UI is built from Rune-native elements and view models instead of egui. The original Rust core, API and voice crates are reused unchanged. The previous egui frontend (`crates/dewpoint-desktop`) stays in the repository for reference and rollback, but is not part of the 1.0.0 release package.
+Dewpoint uses the Rune-native desktop UI introduced in 1.0.0, with shared Rust core, API and voice crates. The superseded egui frontend and one-time migration source snapshots have been retired from the active checkout; they remain recoverable from Git history.
 
 ## Features
 
@@ -40,9 +40,9 @@ Version **1.0.0** is the Rune rewrite: the entire desktop UI is built from Rune-
 - **Device-aware settings** — Settings and profile rows adapt to the connected family: Peak Pro vs Proxy fields, and CARTA read-only telemetry rows with no write controls. The connected family and last-used preferences are remembered in the local store.
 - **Command palette & shortcuts** — `Ctrl+K` palette, `Ctrl+1`…`Ctrl+8` page jumps, `Ctrl+Alt+H` HUD toggle, `?` shortcut sheet, `Esc` to close.
 - **HUD overlay** — a frameless, always-on-top glass card with Full / Compact / Tiny / Micro layouts that reflow as you resize it.
-- **Voice control (optional)** — offline Windows speech recognition with a selectable wake word (Dewpoint, Dewp, Dab AI) and a configurable phrase window (1.5-10 s, default 4 s) that arms the engine for a follow-up command. Commands cover sessions, temperature and time changes, profiles, curves, lantern, scan, disconnect, tabs, HUD placement and mute. Off until started; `DEWPOINT_NO_VOICE=1` disables it.
+- **Voice control (optional)** — offline Windows speech recognition with a selectable wake word (Dewpoint, Dewp, Dab AI) and a configurable phrase window (1.5-10 s, default 4 s) that arms the engine for a follow-up command. Commands cover sessions, temperature and time changes, profiles, curves, lantern, scan, disconnect, tabs, HUD placement and mute. Timed starts such as "start a dab for 2 minutes" keep the active profile temperature and apply a temporary 15-120 s session length without changing the saved profile. Off until started; `DEWPOINT_NO_VOICE=1` disables it.
 - **Optional local services** — a loopback-only REST + WebSocket API on `127.0.0.1:8137` (OpenAPI 3.0 at `/api/openapi.json`) and Windows speech control. Both are explicit choices, off until you start them.
-- **Optional local AI (ears + sight)** — on-demand local Whisper speech (ears) and SmolVLM vision (sight) runtimes and models (~360 MB total) installed and SHA-256 verified into `%LOCALAPPDATA%\Dewpoint\ai` (override with `DEWPOINT_AI_DIR`). Off by default; status, install, uninstall and enable/disable via `dewpoint-ai-cli`. Not required for normal device control.
+- **Optional local AI** — off, speech only, or speech + vision. Whisper speech models can be installed and selected independently (Tiny Fast, Base Balanced, Small Accuracy); vision uses the separately installed SmolVLM runtime and explicit image input. Voice-only mode never requires the vision model. The Windows voice-command path remains independent. Downloads use pinned upstream checksums; no automatic capture or download occurs. Components live under `%LOCALAPPDATA%\Dewpoint\ai` (override `DEWPOINT_AI_DIR`). `dewpoint-ai-cli` offers explicit feature and model operations.
 - **CARTA 2 / CARTA Sport monitor (experimental)** — read-only telemetry compatibility path. The only write is a UTC clock-sync handshake after subscribe; no CARTA heat, profile, preset or LED settings are changed. First-try improvements: a UTC clock-sync handshake sent right after subscribe, tolerant advertisement and status parsing, up to 3 read retries, a 6 s scan settle window, and per-run `CARTA-report.txt` log events (`HandshakeSent`, `HandshakeFailed`, `ReadFallback`, `ReadFailed`, `ReadNoStatus`, `FirstStatus`, `Streaming`, `StatusExpired`, `LinkLost`).
 
 ### Screenshots
@@ -57,7 +57,7 @@ More captures and the parity notes live in [docs/](docs/) and [rune-parity/](run
 
 ## Signed automatic updates
 
-Dewpoint 1.0.0 includes a built-in updater. On Windows it checks GitHub Releases shortly after launch and then every 12 hours. **Settings** shows the update state, a **Check now** button and, once a package has been downloaded and verified, **Install and restart**.
+Dewpoint includes a built-in updater. On Windows it checks GitHub Releases shortly after launch and then every 12 hours. **Settings** shows the update state, a **Check now** button and, once a package has been downloaded and verified, **Install and restart**.
 
 Updates are signed. The app pins an Ed25519 public key and downloads `latest.json` plus the release package from:
 
@@ -83,24 +83,22 @@ Dewpoint controls a heating device. Read this before using it with real hardware
 Prerequisites: Windows x64, Rust 1.98 or newer (edition 2024), Git. The vendored Rune SDK pins Rust 1.99.1 in its own `rust-toolchain.toml`; local patches in `rune-preview/` make it build with Rust 1.98 as well.
 
 ```powershell
-# Rune-native Dewpoint (the 1.0.0 app)
-cd rune-preview
-cargo build --release          # binary: dewpoint-rune-preview.exe
-cargo test                     # Rune UI, model, updater and parity tests
+# Production Rune-native Dewpoint (from repository root)
+cargo dewpoint-build --release  # binary: dewpoint-rune-preview.exe
+cargo dewpoint-test             # Rune UI, model and updater tests
+cargo dewpoint-run              # local production frontend (explicit live ownership)
 
-# Legacy egui app and shared workspace (reference / rollback)
-cd ..
-cargo build -p dewpoint-desktop --release   # binary: dewpoint (egui)
-cargo test --workspace
+# Shared engine, voice and API regression workspace
+cargo test --workspace --locked
 ```
 
-The release package renames `dewpoint-rune-preview.exe` to `dewpoint.exe` and wraps it in the launchers described above. See [rune-parity/package_rune_preview.py](rune-parity/package_rune_preview.py) and [installer/](installer/) for the packaging and installer sources.
+The release package renames `dewpoint-rune-preview.exe` to `dewpoint.exe` and wraps it in the launchers described above. See [rune-parity/package_rune_release.py](rune-parity/package_rune_release.py) and [installer/](installer/) for the packaging and installer sources.
 
 ### Launch modes
 
 | Command | Behaviour |
 |---|---|
-| `dewpoint.exe` (release build) | Normal app: opens your Dewpoint Store, explicit Scan/Connect only, no automatic device actions. |
+| `dewpoint.exe` (release build) | Normal app: opens your Dewpoint Store; automatically reconnects only to an explicitly remembered compatible device when enabled. No automatic heating or session actions. |
 | `dewpoint.exe --live` | Same live app, stated explicitly (used by the launchers). |
 | `dewpoint.exe --preview` | Device-free preview: no Store, no Bluetooth, no services, no hardware commands. |
 | `dewpoint.exe --simulator-memory` | Temporary in-memory virtual device; changes vanish when the window closes. |
@@ -118,13 +116,12 @@ Useful environment variables: `DEWPOINT_BUILD_VERSION` (overrides the version re
 ### Repository layout
 
 ```
-rune-preview/          Rune-native app (v1.0.0): src/, assets/, Cargo.toml/lock
+rune-preview/          Production Rune-native app: src/, assets/, Cargo.toml/lock
 rune-preview/sdk/      Vendored Anomaly Rune SDK (upstream rev fe9b5cfd, local patches applied)
 rune-preview/*.patch   Local SDK patches (Cargo 1.98 compat, HUD window border)
 crates/dewpoint-core/  Lorax BLE protocol, codecs, engine, curves, lantern, scoring, store, simulator
 crates/dewpoint-voice/ Windows speech recognition and command parser
 crates/dewpoint-api/   axum REST + WebSocket server
-crates/dewpoint-desktop/ Legacy egui frontend (reference only)
 installer/             Small Dewpoint-Setup.exe bootstrapper
 rune-parity/           Packaging, parity tests, protocol and migration notes
 .github/workflows/     Automated release: build, sign, publish on version bump
@@ -146,7 +143,7 @@ Releases are automatic. **To ship a new version:**
 
 1. Bump `version` in the same commit in [`rune-preview/Cargo.toml`](rune-preview/Cargo.toml) and [`installer/Cargo.toml`](installer/Cargo.toml) — for example `1.0.0` → `1.0.1`. The release script refuses to run if the two versions differ.
 2. Commit and push to `main`.
-3. GitHub Actions compares the source version with the latest published release. When the source is newer it builds the Rune app and installer, runs the tests, signs `latest.json` with the repository secret `DEWPOINT_UPDATE_SIGNING_KEY`, creates tag `vX.Y.Z` and publishes a GitHub Release with `Dewpoint-Setup.exe`, `Dewpoint-<version>-windows-x64.zip`, `latest.json` and `SHA256SUMS`. If the tag already exists, the run is skipped.
+3. GitHub Actions compares the source version with the latest published release. When the source is newer it builds the Rune app and installer, runs the tests, signs `latest.json` with the repository secret `DEWPOINT_UPDATE_SIGNING_KEY`, creates tag `vX.Y.Z` and publishes a GitHub Release with `Dewpoint-Setup.exe`, `Dewpoint-<version>-windows-x64.zip`, `latest.json` and `SHA256SUMS`. A complete existing release is skipped; an incomplete or orphaned release/tag fails visibly. Wait for each version to publish before pushing the next bump.
 
 Installed copies pick the release up through `releases/latest/download/latest.json` on their next check; the running app's **Check now** button does the same immediately. The signing secret never leaves GitHub Actions; only the matching public key is compiled into the app.
 

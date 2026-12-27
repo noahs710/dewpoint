@@ -83,6 +83,28 @@ impl Capture {
         }
     }
 
+    /// One raw PCM packet, no SAPI feed, AGC, or command recognition. Caller owns
+    /// the microphone lease and supplies the remaining sample bound.
+    pub(crate) fn pump_raw(&self, samples: &mut Vec<i16>, remaining: usize) -> Result<bool> {
+        if remaining == 0 { return Ok(false); }
+        // SAFETY: capture client is exclusively owned on this COM worker. Returned
+        // packet is borrowed only before ReleaseBuffer and the copy is sample-bounded.
+        unsafe {
+            if self.reader.GetNextPacketSize()? == 0 { return Ok(false); }
+            let (mut data, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
+            self.reader.GetBuffer(&mut data, &mut count, &mut flags, None, None)?;
+            if count == 0 { return Ok(false); }
+            let n = (count as usize).min(remaining);
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+                samples.resize(samples.len() + n, 0);
+            } else {
+                samples.extend_from_slice(std::slice::from_raw_parts(data.cast::<i16>(), n));
+            }
+            self.reader.ReleaseBuffer(count)?;
+            Ok(n != 0)
+        }
+    }
+
     pub fn pump(&self, output: &mut Feed) -> Result<bool> {
         let mut received = false;
         unsafe {

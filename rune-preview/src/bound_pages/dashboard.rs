@@ -1,0 +1,1574 @@
+use crate::bound_pages::PageFeedback;
+use crate::State;
+use crate::dashboard_view_model::{DeckView, DeviceView};
+use crate::palette::Palette;
+use crate::{DIM, MUTED, TEXT, c, ca, label, mono, panel, pill, tile};
+use dewpoint_core::snapshot::{ConnStatus, Snapshot};
+use rune::{Drag, El, Phase, ScrollSpec, Shape, Tx, col, el, row};
+
+use crate::control_intents::{ControlAction, Denied, SetpointDraft, Step, TARGET_MAX_F, TARGET_MIN_F};
+use crate::core_bridge::PendingDevice;
+use crate::engine_session::SessionMode;
+use crate::physical_control_render::{RenderControl, TargetEdit, now_ms};
+
+/// Calculated only from the same render snapshot used by the cards and gauge.
+/// The on_press closure carries this captured key; the shell rechecks current
+/// mode/snapshot and sends only the exact PhysicalControlScope.
+pub struct DashboardControls {
+    expected: RenderControl,
+    mode: Option<SessionMode>,
+    live_launch: bool,
+    closed: bool,
+    now: u64,
+    pending: bool,
+    pending_device: Option<PendingDevice>,
+    /// Local draft is never applied on render or editing. A stale draft is
+    /// displayed as unavailable with explicit Reset available.
+    draft: Option<SetpointDraft>,
+    existing_draft: Option<SetpointDraft>,
+}
+impl DashboardControls {
+    pub fn capture(
+        mode: Option<SessionMode>,
+        live_launch: bool,
+        closed: bool,
+        s: &Snapshot,
+        pending: bool,
+        draft: Option<&SetpointDraft>,
+    ) -> Option<Self> {
+        let expected = RenderControl::capture(mode, live_launch, closed, s)?;
+        let now = now_ms();
+        let validated = expected
+            .edit_target(
+                mode,
+                live_launch,
+                closed,
+                s,
+                now,
+                pending,
+                draft,
+                draft
+                    .map(|d| TargetEdit::Preset(d.value_f()))
+                    .unwrap_or(TargetEdit::Reset),
+            )
+            .ok();
+        Some(Self {
+            expected,
+            mode,
+            live_launch,
+            closed,
+            now,
+            pending,
+            pending_device: None,
+            draft: validated,
+            existing_draft: draft.cloned(),
+        })
+    }
+    pub(crate) fn with_pending_device(mut self, pending: Option<PendingDevice>) -> Self {
+        self.pending_device = pending;
+        self
+    }
+    fn allows(&self, s: &Snapshot, action: ControlAction) -> bool {
+        self.denial(s, action).is_none()
+    }
+    fn denial(&self, s: &Snapshot, action: ControlAction) -> Option<Denied> {
+        self.expected.plan(
+            self.mode,
+            self.live_launch,
+            self.closed,
+            s,
+            self.now,
+            self.pending,
+            action,
+        ).err()
+    }
+    fn allows_edit(&self, s: &Snapshot, edit: TargetEdit) -> bool {
+        self.expected
+            .edit_target(
+                self.mode,
+                self.live_launch,
+                self.closed,
+                s,
+                self.now,
+                self.pending,
+                self.existing_draft.as_ref(),
+                edit,
+            )
+            .is_ok()
+    }
+}
+fn control_button(
+    p: Palette,
+    s: &Snapshot,
+    controls: Option<&DashboardControls>,
+    key: &str,
+    title: &str,
+    accent: bool,
+    action: ControlAction,
+) -> El {
+    let intent = match &action {
+        ControlAction::Start => PendingDevice::Start,
+        ControlAction::StartTimed(_) => PendingDevice::StartTimed,
+        ControlAction::Stop => PendingDevice::Stop,
+        ControlAction::Boost => PendingDevice::Boost,
+        ControlAction::SelectSlot(slot) => PendingDevice::SelectSlot(*slot),
+        ControlAction::AdjustTemp(step) => PendingDevice::Temp(*step == Step::Plus),
+        ControlAction::AdjustTime(step) => PendingDevice::Time(*step == Step::Plus),
+        ControlAction::ApplyTarget(_) => PendingDevice::ApplyTarget,
+    };
+    if controls.is_some_and(|g| g.pending_device == Some(intent)) {
+        return pending_button(p, title).key(key);
+    }
+    let Some(g) = controls.filter(|g| g.allows(s, action.clone())) else {
+        return disabled_button(p, title, accent).key(key);
+    };
+    let expected = g.expected.clone();
+    el().key(key)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .grow(1.0)
+        .h(40.0)
+        .radius(20.0)
+        .center()
+        .fill(if accent {
+            c(p.primary)
+        } else {
+            ca(p.tint, 0.10)
+        })
+        .border(1.0, ca(if accent { p.primary } else { p.tint }, 0.30))
+        .with_feedback(if accent { 0xffffff } else { p.primary }, true)
+        .on_press(move |s: &mut State| s.request_physical_control(expected.clone(), action.clone()))
+        .child(label(
+            title,
+            13.0,
+            600.0,
+            if accent { 0x0c1105 } else { TEXT },
+        ))
+}
+fn draft_chip(
+    p: Palette,
+    s: &Snapshot,
+    controls: Option<&DashboardControls>,
+    title: &str,
+    edit: TargetEdit,
+) -> El {
+    let key = match edit {
+        TargetEdit::Minus => "physical-target-minus".into(),
+        TargetEdit::Plus => "physical-target-plus".into(),
+        TargetEdit::Preset(value) => format!("physical-target-preset-{value:.0}"),
+        TargetEdit::Reset => "physical-target-reset".into(),
+    };
+    let Some(g) = controls.filter(|g| g.allows_edit(s, edit)) else {
+        return pill(title, DIM).key(key).role("button").label(title).aria_disabled(true).disabled(true);
+    };
+    let expected = g.expected.clone();
+    pill(title, p.primary)
+        .key(key)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .with_feedback(p.primary, true)
+        .on_press(move |s: &mut State| s.edit_physical_target(expected.clone(), edit))
+}
+
+fn target_slider_value(x: f32, width: f32) -> Option<f64> {
+    if !x.is_finite() || !width.is_finite() || width <= 0.0 {
+        return None;
+    }
+    let fraction = (f64::from(x) / f64::from(width)).clamp(0.0, 1.0);
+    Some((TARGET_MIN_F + fraction * (TARGET_MAX_F - TARGET_MIN_F)).round())
+}
+
+fn target_slider_surface<S: 'static>(
+    p: Palette,
+    setting: Option<f64>,
+    enabled: bool,
+    on_edit: impl Fn(&mut S, f64) + 'static,
+) -> El {
+    let f = setting.filter(|v| v.is_finite())
+        .map(|v| ((v - TARGET_MIN_F) / (TARGET_MAX_F - TARGET_MIN_F)).clamp(0.0, 1.0) as f32)
+        .unwrap_or(0.0);
+    let color = if enabled { p.primary } else { DIM };
+    let mut track = row().w_full().center_y();
+    if f > 0.0 {
+        track = track.child(el().h(5.0).radius(3.0).grow(f).fill(c(color)));
+    }
+    track = track.child(el().size(14.0, 14.0).radius(7.0).fill(c(color))
+        .border(1.0, ca(0xffffff, 0.40)));
+    if f < 1.0 {
+        track = track.child(el().h(5.0).radius(3.0).grow(1.0 - f).fill(ca(p.tint, 0.20)));
+    }
+    let slider = el().key("physical-target-slider")
+        .role("slider")
+        .label("Draft target temperature")
+        .w_full()
+        .h(26.0)
+        .center_y()
+        .aria_disabled(!enabled)
+        .child(track);
+    if !enabled {
+        return slider.disabled(true);
+    }
+    slider.cursor(rune::Cursor::Pointer).with_feedback(color, true)
+        .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
+            if matches!(drag.phase, Phase::Down | Phase::Move | Phase::Up)
+                && !drag.cancelled()
+            {
+                if let Some(v) = target_slider_value(drag.x, drag.w) {
+                    on_edit(state, v);
+                    tx.instant();
+                }
+            }
+        })
+}
+
+fn target_slider(p: Palette, s: &Snapshot, controls: Option<&DashboardControls>, setting: Option<f64>) -> El {
+    let expected = controls.filter(|g|
+        g.draft.as_ref().is_some_and(|d| g.allows_edit(s, TargetEdit::Preset(d.value_f()))))
+        .map(|g| g.expected.clone());
+    target_slider_surface::<State>(p, setting, expected.is_some(), move |state, value| {
+        if let Some(expected) = &expected {
+            state.edit_physical_target(expected.clone(), TargetEdit::Preset(value));
+        }
+    })
+}
+fn apply_target(p: Palette, s: &Snapshot, controls: Option<&DashboardControls>) -> El {
+    if controls.is_some_and(|g| g.pending_device == Some(PendingDevice::ApplyTarget)) {
+        return pending_button(p, "Applying target").key("physical-target-apply");
+    }
+    if let Some(d) = controls.and_then(|g| g.draft.as_ref()) {
+        return control_button(
+            p,
+            s,
+            controls,
+            "physical-target-apply",
+            "Apply to active profile",
+            true,
+            ControlAction::ApplyTarget(d.clone()),
+        );
+    }
+    disabled_button(p, "Apply to active profile", true).key("physical-target-apply")
+}
+
+fn inset(p: Palette) -> El {
+    col()
+        .radius(14.0)
+        .fill(ca(p.base, 0.68))
+        .border(1.0, ca(p.tint, 0.08))
+}
+fn disabled_button(p: Palette, text: &str, accent: bool) -> El {
+    el().role("button")
+        .label(text)
+        .aria_disabled(true)
+        .disabled(true)
+        .grow(1.0)
+        .h(40.0)
+        .radius(20.0)
+        .center()
+        .fill(if accent {
+            ca(p.primary, 0.045)
+        } else {
+            ca(p.tint, 0.06)
+        })
+        .border(1.0, ca(p.tint, 0.13))
+        .child(label(text, 13.0, 600.0, DIM))
+}
+fn pending_button(p: Palette, text: &str) -> El {
+    el().role("button")
+        .label(format!("{text} requested; awaiting response"))
+        .aria_disabled(true).disabled(true)
+        .grow(1.0).h(40.0).radius(20.0).center()
+        .fill(ca(p.secondary, 0.16))
+        .border(1.0, ca(p.secondary, 0.8))
+        .child(label(format!("{text}…"), 13.0, 650.0, p.secondary))
+}
+fn heading(_p: Palette, title: &str, trailing: &str) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(label(title, 11.0, 700.0, MUTED))
+        .child(label(trailing, 11.0, 500.0, DIM))
+}
+/// Dial marks are 400–640 F for Puffco, so below/above-range values
+/// saturate at the corresponding end without inventing a different scale.
+fn dial_fraction(value:Option<f64>)->Option<f32> {
+    value.filter(|v|v.is_finite()).map(|v|((v.clamp(400.,640.)-400.)/240.)as f32)
+}
+fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str, carta: bool) -> El {
+    let arc = |start: f32, end: f32, radius: f32| -> Vec<[f32; 2]> {
+        (0..=48)
+            .map(|i| {
+                let a = std::f32::consts::PI * (start + (end - start) * i as f32 / 48.0);
+                [124.0 + radius * a.cos(), 124.0 + radius * a.sin()]
+            })
+            .collect()
+    };
+    let mut shape = Shape::new().stroke(arc(0.77, 2.23, 108.0), 8.0, ca(p.tint, 0.20));
+    if !carta {
+        if let Some(fraction)=dial_fraction(temperature).filter(|f|*f>0.) {
+            shape=shape.stroke(arc(0.77,0.77+1.46*fraction,108.),8.,ca(p.primary,0.85));
+        }
+    }
+    for i in 0..=24 {
+        let a = std::f32::consts::PI * (0.77 + 1.46 * (i as f32 / 24.0));
+        let a1 = if i % 4 == 0 { 90.0 } else { 94.0 };
+        let a2 = 100.0;
+        shape = shape.stroke(
+            vec![
+                [124.0 + a1 * a.cos(), 124.0 + a1 * a.sin()],
+                [124.0 + a2 * a.cos(), 124.0 + a2 * a.sin()],
+            ],
+            if i % 4 == 0 { 1.5 } else { 0.75 },
+            ca(p.tint, if i % 4 == 0 { 0.65 } else { 0.28 }),
+        );
+    }
+    el().w_full().h(260.0).center()
+        .help(raw.map_or_else(||"No fresh accepted temperature".into(),
+            |v|if carta {format!("Latest accepted CARTA reading: {v} F.")}
+                else {format!("Latest accepted sensor reading: {v} F. Display easing only; no predicted temperature.")}))
+        .child(
+        el().size(248.0, 240.0)
+            .center()
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(248.0, 248.0)
+                    .shape(shape.view_box(248.0, 248.0)),
+            )
+            .child(
+                el().size(178.0, 178.0)
+                    .radius(89.0).center()
+                    .fill(ca(p.base, 0.23))
+                    .linear_gradient(2.4, [(0., ca(0xffffff, 0.20)), (0.35, ca(p.tint, 0.035)), (1., ca(p.secondary, 0.12))])
+                    .border_linear_gradient(1., 2.3, [(0., ca(0xffffff, 0.56)), (0.45, ca(p.tint, 0.035)), (1., ca(p.secondary, 0.44))])
+                    .shadow(6., 16., ca(0x040710, 0.18))
+                    .child(
+                        col()
+                            .gap(5.0)
+                            .center()
+                            .child(label(if carta { "ATOMIZER" } else { "CHAMBER" }, 11.0, 700.0, MUTED))
+                            .child(
+                                row().key("chamber-temperature-display")
+                                    .gap(7.0)
+                                    .center_y()
+                                    .child(mono(
+                                        temperature
+                                            .map(|v| format!("{v:.0}"))
+                                            .unwrap_or_else(|| "--".into()),
+                                        48.0,
+                                        TEXT,
+                                    ))
+                                    .child(label("°F", 18.0, 600.0, MUTED)),
+                            )
+                            .child(label(subtitle, 12.0, 500.0, p.primary)),
+                    ),
+            )
+            .child(
+                el().absolute(0.0, 228.0).w(248.0).child(
+                    row()
+                        .w_full()
+                        .child(mono(if carta { "" } else { "400°F" }, 10.0, DIM))
+                        .child(el().grow(1.0))
+                        .child(mono(if carta { "" } else { "640°F" }, 10.0, DIM)),
+                ),
+            ),
+    )
+}
+fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlight: bool) -> El {
+    panel(p)
+        .grow(1.0)
+        .h(87.0)
+        .padding(12.0)
+        .gap(6.0)
+        .radius(13.0)
+        .fill(if highlight {
+            ca(p.primary, 0.10)
+        } else {
+            ca(p.tint, 0.04)
+        })
+        .border(
+            1.0,
+            ca(
+                if highlight { p.primary } else { p.tint },
+                if highlight { 0.64 } else { 0.10 },
+            ),
+        )
+        .child(
+            row()
+                .center_y()
+                .justify_between()
+                .child(label(format!("SLOT {slot}"), 10.0, 700.0, DIM))
+                .child(el().size(10.0, 10.0).radius(5.0).fill(c(accent))),
+        )
+        .child(label(title, 14.0, 600.0, TEXT))
+        .child(mono(range, 15.0, if highlight { p.primary } else { TEXT }))
+}
+fn stat(p: Palette, icon: &str, key: &str, val: &str) -> El {
+    col().grow(1.0).radius(15.).fill(ca(p.base, 0.24)).padding(11.).child(
+        row()
+            .gap(9.0)
+            .center_y()
+            .child(tile(icon, p.secondary, 27.0))
+            .child(
+                col()
+                    .gap(4.0)
+                    .child(label(key, 10.0, 500.0, MUTED))
+                    .child(label(val, 13.0, 600.0, TEXT)),
+            ),
+    )
+}
+fn fresh_puffco(s: &Snapshot, m: &DeckView) -> bool {
+    matches!(&m.device, DeviceView::Puffco { .. })
+        && s.connection.status == ConnStatus::Connected
+        && s.carta.is_none()
+        && s.device.is_some()
+        && !s.live.stale
+        && s.live.updated_ms > 0
+}
+fn active_profile<'a>(
+    s: &'a Snapshot,
+    m: &DeckView,
+) -> Option<&'a dewpoint_core::profile::Profile> {
+    if !fresh_puffco(s, m) {
+        return None;
+    }
+    let slot = s.active_slot?;
+    let mut it = s.profiles.iter().filter(|p| p.slot == slot);
+    let p = it.next()?;
+    it.next().is_none().then_some(p)
+}
+fn number(value: Option<f64>, unit: &str) -> String {
+    value
+        .filter(|v| v.is_finite())
+        .map(|v| format!("{v:.0}{unit}"))
+        .unwrap_or_else(|| "--".into())
+}
+fn device_status(s: &Snapshot, m: &DeckView) -> (String, String, Option<f64>, Option<f64>) {
+    match &m.device {
+        DeviceView::Disconnected { last_family } => (
+            "DISCONNECTED".into(),
+            format!("No {} connected", last_family.label()),
+            None,
+            None,
+        ),
+        DeviceView::Connecting => (
+            "CONNECTING".into(),
+            "Waiting for verified telemetry".into(),
+            None,
+            None,
+        ),
+        DeviceView::Error(message) => (
+            "CONNECTION ERROR".into(),
+            if message.is_empty() {
+                "Device unavailable".into()
+            } else {
+                message.clone()
+            },
+            None,
+            None,
+        ),
+        DeviceView::Puffco {
+            name,
+            temperature_f,
+            battery_pct,
+            demo,
+            ..
+        } => {
+            let fresh = fresh_puffco(s, m);
+            let status = if s.live.stale {
+                "PUFFCO / STALE DATA".into()
+            } else if !fresh {
+                "PUFFCO / AWAITING DATA".into()
+            } else if *demo {
+                "SIMULATOR".into()
+            } else {
+                s.live.state.label().to_ascii_uppercase()
+            };
+            (
+                status,
+                if name.is_empty() {
+                    "Puffco".into()
+                } else {
+                    name.clone()
+                },
+                if fresh { *temperature_f } else { None },
+                if fresh { *battery_pct } else { None },
+            )
+        }
+        DeviceView::CartaReadOnly {
+            name,
+            connected,
+            sample,
+        } => {
+            let status = if !connected {
+                "CARTA DISCONNECTED"
+            } else if s.carta.as_ref().is_some_and(|c| c.stale) {
+                "CARTA / STALE DATA"
+            } else if sample.is_some() {
+                "CARTA / READ ONLY"
+            } else {
+                "CARTA / AWAITING DATA"
+            };
+            (
+                status.into(),
+                name.clone(),
+                if *connected && s.carta.as_ref().is_some_and(|c| !c.stale) {
+                    sample
+                        .as_ref()
+                        .and_then(|v| v.current_temp_f)
+                        .map(f64::from)
+                } else {
+                    None
+                },
+                if *connected && s.carta.as_ref().is_some_and(|c| !c.stale) {
+                    sample.as_ref().map(|v| f64::from(v.battery_percent))
+                } else {
+                    None
+                },
+            )
+        }
+    }
+}
+fn progress(p: Palette, fraction: f64, color: u32) -> El {
+    let f = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let mut r = row().w_full().h(5.0).radius(3.0).fill(ca(p.tint, 0.12));
+    if f > 0.0 {
+        r = r.child(el().grow(f).h_full().radius(3.0).fill(c(color)));
+    }
+    if f < 1.0 {
+        r = r.child(el().grow(1.0 - f).h_full());
+    }
+    r
+}
+fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
+    // Draw in the plot's logical point dimensions. A fixed view box stretched
+    // into a wide full-screen card compresses the meaningful vertical variation.
+    let (w, h) = size;
+    let left = 35.0;
+    let right = (w - 10.0).max(left + 1.0);
+    let top = 14.0;
+    let bottom = (h - 12.0).max(top + 1.0);
+    let mut grid = Shape::new();
+    for i in 0..=4 {
+        let y = top + (bottom - top) * i as f32 / 4.0;
+        grid = grid.stroke(vec![[left, y], [right, y]], 0.6, ca(p.tint, 0.14));
+    }
+    for i in 0..=5 {
+        let x = left + (right - left) * i as f32 / 5.0;
+        grid = grid.stroke(vec![[x, top], [x, bottom]], 0.6, ca(p.tint, 0.14));
+    }
+    let valid = fresh_puffco(s, m)
+        && s.trace.len() >= 2
+        && s.trace.iter().all(|v| {
+            v.t.is_finite() && v.t >= 0.0 && v.target_f.is_finite() && v.actual_f.is_finite()
+        })
+        && s.trace.windows(2).all(|v| v[0].t <= v[1].t)
+        && s.trace.last().is_some_and(|v| v.t > 0.0);
+    if valid {
+        let end = s.trace.last().map(|v| v.t).unwrap_or(1.0);
+        let lo = s
+            .trace
+            .iter()
+            .fold(0.0_f64, |v, p| v.min(p.actual_f.min(p.target_f)));
+        let hi = s
+            .trace
+            .iter()
+            .fold(650.0_f64, |v, p| v.max(p.actual_f.max(p.target_f)));
+        let sample = |target: bool| -> Vec<[f32; 2]> {
+            let step = (s.trace.len() / 1024).max(1);
+            let draw = |v: &dewpoint_core::scoring::TracePoint| {
+                [
+                    left + (right - left) * (v.t / end) as f32,
+                    bottom
+                        - (bottom - top) * ((if target { v.target_f } else { v.actual_f }) - lo) as f32
+                            / (hi - lo) as f32,
+                ]
+            };
+            let mut pts = s.trace.iter().step_by(step).map(draw).collect::<Vec<_>>();
+            if let Some(last) = s.trace.last() {
+                let last = draw(last);
+                if pts.last() != Some(&last) {
+                    pts.push(last);
+                }
+            }
+            pts
+        };
+        grid =
+            grid.stroke(sample(true), 1.4, c(p.primary))
+                .stroke(sample(false), 1.8, c(p.secondary));
+    }
+    // Keep the plot in normal layout flow. An absolute child of the centered
+    // chart can resolve relative to a scrolled ancestor and shift left of the
+    // panel. Its shape and no-data overlay share one measured plot rectangle.
+    let mut plot = el().key("dashboard-trace-plot")
+        .size(w, h).center().shape(grid.view_box(w, h));
+    if !valid {
+        plot = plot.child(pill("No verified trace available", DIM));
+    }
+    inset(p).key("dashboard-trace-chart").w_full().h(h).min_h(h).center().child(plot)
+}
+fn daily_card(p: Palette, m: &DeckView) -> El {
+    use crate::dashboard_view_model::DailyAction;
+    let d = &m.daily;
+    let present = !d.id.is_empty();
+    let title = if present {
+        d.title.as_str()
+    } else {
+        "No challenge loaded"
+    };
+    let desc = if !present {
+        "No saved daily state available"
+    } else if d.dismissed {
+        "Completed challenge dismissed"
+    } else {
+        d.description.as_str()
+    };
+    let status = if !present {
+        "UNAVAILABLE"
+    } else if d.dismissed {
+        "DISMISSED"
+    } else if d.completed {
+        "COMPLETED"
+    } else {
+        "IN PROGRESS"
+    };
+    let pct = if d.goal > 0.0 {
+        d.progress / d.goal
+    } else {
+        0.0
+    };
+    let progress_value = if present {
+        format!("{:.0} / {:.0} {}", d.progress, d.goal, d.unit)
+    } else {
+        "-- / --".into()
+    };
+    let mut card = panel(p)
+        .padding(14.0)
+        .gap(9.0)
+        .border(1.0, ca(p.secondary, 0.30))
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(tile("+", p.secondary, 38.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(5.0)
+                        .child(label("DAILY CHALLENGE", 11.0, 700.0, p.secondary))
+                        .child(label(title, 16.0, 600.0, TEXT))
+                        .child(label(desc, 11.0, 400.0, MUTED)),
+                )
+                .child(pill(
+                    if present {
+                        format!("{} day streak", d.streak)
+                    } else {
+                        "No data".into()
+                    },
+                    p.secondary,
+                )),
+        )
+        .child(progress(p, pct, p.secondary))
+        .child(
+            row()
+                .justify_between()
+                .child(mono(progress_value, 11.0, DIM))
+                .child(pill(status, p.secondary)),
+        );
+    if present && d.completed {
+        let mut actions = row().gap(6.0);
+        for (action, title) in [
+            (DailyAction::Reroll, "Reroll"),
+            (DailyAction::Dismiss, "Dismiss"),
+            (DailyAction::Show, "Show"),
+        ] {
+            if m.daily_action(action).is_some() {
+                let date = d.date.clone();
+                let id = d.id.clone();
+                let round = d.round;
+                let dismissed = d.dismissed;
+                actions = actions.child(
+                    pill(title, p.primary)
+                        .key(format!("daily-{title}"))
+                        .role("button")
+                        .label(title)
+                        .focusable(true)
+                        .with_feedback(p.primary, true)
+                        .on_press(move |state: &mut State| {
+                            if state.bridge.pending_count() != 0 {
+                                return;
+                            }
+                            let snap = state.bridge.snapshot();
+                            let latest = DeckView::from_snapshot(
+                                &snap,
+                                &state.bridge.temperature_display(),
+                                std::time::Instant::now(),
+                            );
+                            // A click on an older challenge card must not claim or dismiss a replacement round.
+                            if latest.daily.date != date
+                                || latest.daily.id != id
+                                || latest.daily.round != round
+                                || latest.daily.dismissed != dismissed
+                            {
+                                return;
+                            }
+                            if let Some(op) = latest.daily_action(action) {
+                                let _ = state.submit_preview_or_attached(op);
+                            }
+                        }),
+                );
+            }
+        }
+        card = card.child(
+            row()
+                .justify_between()
+                .child(label(
+                    format!("{} XP earned today", d.earned_xp_today),
+                    11.0,
+                    500.0,
+                    MUTED,
+                ))
+                .child(actions),
+        );
+    }
+    card
+}
+fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32)) -> El {
+    let (status, name, temperature, _) = device_status(s, m);
+    let blocked = controls
+        .filter(|_| !s.session.active && !s.live.heating)
+        .and_then(|g| g.denial(s, ControlAction::Start));
+    let subtitle = if temperature.is_some() {
+        "Live sample / eased display"
+    } else {
+        "No fresh temperature"
+    };
+    // Chamber/status and daily cards are intrinsically sized. Give the trace
+    // both a height budget and a width-dependent minimum so a fullscreen/21:9
+    // window cannot turn it into a thin strip. In compact windows the existing
+    // outer scroll keeps controls accessible.
+    let plot_w = (viewport.0 - 32.0).max(50.0);
+    let chart_h = (viewport.1 - if s.session.active { 660.0 } else { 610.0 })
+        .max(plot_w / 3.5)
+        .max(170.0);
+    col().key("dashboard-left")
+        .gap(12.0)
+        .child(
+            panel(p)
+                .padding(16.0)
+                .gap(10.0)
+                .child(
+                    row()
+                        .center_y()
+                        .justify_between()
+                        .child(pill(status, p.secondary))
+                        .child(label(name, 10.0, 600.0, DIM)),
+                )
+                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,false))
+                .child(
+                    row()
+                        .gap(4.0)
+                        .child(control_button(
+                            p,
+                            s,
+                            controls,
+                            "physical-start",
+                            "Start Session",
+                            true,
+                            ControlAction::Start,
+                        ))
+                        .child(control_button(
+                            p,
+                            s,
+                            controls,
+                            "physical-boost",
+                            "Boost",
+                            false,
+                            ControlAction::Boost,
+                        ))
+                        .child(control_button(
+                            p,
+                            s,
+                            controls,
+                            "physical-stop",
+                            "Stop",
+                            false,
+                            ControlAction::Stop,
+                        )),
+                )
+                .child(if let Some(reason) = blocked {
+                    let message = reason.reason();
+                    label(&message, 12.0, 600.0, p.secondary)
+                        .key("physical-start-reason").role("status").label(message)
+                } else if s.session.active && controls.is_some() {
+                    row()
+                        .gap(6.0)
+                        .child(control_button(
+                            p,
+                            s,
+                            controls,
+                            "physical-temp-down",
+                            "−10°F",
+                            false,
+                            ControlAction::AdjustTemp(Step::Minus),
+                        ))
+                        .child(control_button(
+                            p,
+                            s,
+                            controls,
+                            "physical-temp-up",
+                            "+10°F",
+                            false,
+                            ControlAction::AdjustTemp(Step::Plus),
+                        ))
+                        .child(control_button(
+                            p,
+                            s,
+                            controls,
+                            "physical-time-down",
+                            "−10s",
+                            false,
+                            ControlAction::AdjustTime(Step::Minus),
+                        ))
+                        .child(control_button(
+                            p,
+                            s,
+                            controls,
+                            "physical-time-up",
+                            "+10s",
+                            false,
+                            ControlAction::AdjustTime(Step::Plus),
+                        ))
+                } else {
+                    el().h(0.0)
+                })
+                .child(
+                    el().w_full()
+                        .h(30.0)
+                        .radius(10.0)
+                        .fill(ca(p.tint, 0.05))
+                        .px(10.0)
+                        .center_y()
+                        .child(label(
+                            if let Some(a) = active_profile(s, m) {
+                                format!(
+                                    "Active slot {}: {} / {:.0}F / {:.0}s",
+                                    a.slot + 1,
+                                    a.name,
+                                    a.temp_f,
+                                    a.duration_s
+                                )
+                            } else {
+                                "No reported active flash slot. Device actions disabled in preview."
+                                    .into()
+                            },
+                            11.0,
+                            500.0,
+                            MUTED,
+                        )),
+                ),
+        )
+        .child(daily_card(p, m))
+        .child(
+            panel(p)
+                .padding(15.0)
+                .gap(10.0)
+                .child(heading(
+                    p,
+                    "SESSION HEAT CURVE",
+                    if s.session.active && fresh_puffco(s, m) {
+                        "Live trace"
+                    } else {
+                        "Session trace"
+                    },
+                ))
+                .child(trace_chart(p, s, m, (plot_w, chart_h))),
+        )
+}
+fn flash_card(
+    p: Palette,
+    s: &Snapshot,
+    m: &DeckView,
+    slot: u8,
+    controls: Option<&DashboardControls>,
+) -> El {
+    let data = if fresh_puffco(s, m) {
+        let mut it = s.profiles.iter().filter(|p| p.slot == slot);
+        let found = it.next();
+        if it.next().is_none() { found } else { None }
+    } else {
+        None
+    };
+    let card = match data {
+        Some(v) => profile(
+            p,
+            slot as u32 + 1,
+            &v.name,
+            &format!("{:.0}F / {:.0}s", v.temp_f, v.duration_s),
+            (u32::from(v.color.r) << 16) | (u32::from(v.color.g) << 8) | u32::from(v.color.b),
+            s.active_slot == Some(slot),
+        ),
+        None => profile(p, slot as u32 + 1, "Unavailable", "--", DIM, false),
+    };
+    if controls.is_some_and(|g| g.pending_device == Some(PendingDevice::SelectSlot(slot))) {
+        return card
+            .key(format!("physical-slot-{slot}"))
+            .role("button")
+            .label(format!("Selecting flash slot {}; awaiting response", slot + 1))
+            .aria_disabled(true).disabled(true)
+            .border(2.0, ca(p.secondary, 0.85))
+            .child(label("SELECTING…", 10.0, 650.0, p.secondary));
+    }
+    if let Some(g) = controls {
+        if let Some(reason) = g.denial(s, ControlAction::SelectSlot(slot)) {
+            if reason == Denied::Unchanged {
+                return card;
+            }
+            let message = reason.reason();
+            return card.key(format!("blocked-slot-{slot}"))
+                .role("button").aria_disabled(true).disabled(true)
+                .label(format!("Slot {} unavailable. {message}", slot + 1))
+                .help(message);
+        }
+        let expected = g.expected.clone();
+        return card
+            .key(format!("physical-slot-{slot}"))
+            .role("button")
+            .label(format!("Select flash slot {}", slot + 1))
+            .focusable(true)
+            .checked(s.active_slot == Some(slot))
+            .with_feedback(p.primary, true)
+            .on_press(move |s: &mut State| {
+                s.request_physical_control(expected.clone(), ControlAction::SelectSlot(slot))
+            });
+    }
+    card
+}
+fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>) -> El {
+    let ready = fresh_puffco(s, m);
+    let active = active_profile(s, m);
+    let (_, _, _, battery) = device_status(s, m);
+    let dev = if ready { s.device.as_ref() } else { None };
+    let chamber = dev.map(|d| d.chamber.label()).unwrap_or("--");
+    let dabs = dev
+        .map(|d| d.dabs_total.to_string())
+        .unwrap_or_else(|| "--".into());
+    let odom = dev
+        .map(|d| format!("{} cycles", d.odom_cycles))
+        .unwrap_or_else(|| "--".into());
+    let fw = dev
+        .and_then(|d| (!d.fw.is_empty()).then_some(d.fw.as_str()))
+        .unwrap_or("--");
+    let setting = controls
+        .and_then(|g| g.draft.as_ref().map(SetpointDraft::value_f))
+        .or_else(|| active.map(|v| v.temp_f));
+    let title = "TARGET SETPOINT";
+    let active_name = active
+        .map(|v| v.name.as_str())
+        .unwrap_or("No active flash profile");
+    let light = if ready {
+        if s.lantern.active {
+            format!(
+                "{} active",
+                s.lantern.kind.map(|k| k.name()).unwrap_or("Lighting")
+            )
+        } else {
+            "No active device lighting".into()
+        }
+    } else {
+        "Device lighting unavailable".into()
+    };
+    col()
+        .gap(12.0)
+        .child(
+            panel(p)
+                .padding(15.0)
+                .gap(9.0)
+                .child(heading(
+                    p,
+                    "FLASH PROFILES",
+                    if ready {
+                        "Reported slots"
+                    } else {
+                        "Unavailable"
+                    },
+                ))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(flash_card(p, s, m, 0, controls))
+                        .child(flash_card(p, s, m, 1, controls)),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(flash_card(p, s, m, 2, controls))
+                        .child(flash_card(p, s, m, 3, controls)),
+                ),
+        )
+        .child(
+            panel(p)
+                .padding(15.0)
+                .gap(12.0)
+                .child(heading(p, title, active_name))
+                .child(
+                    row()
+                        .center_y()
+                        .justify_between()
+                        .child(mono(number(setting, " F"), 32.0, TEXT))
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .child(draft_chip(p, s, controls, "-5", TargetEdit::Minus))
+                                .child(draft_chip(p, s, controls, "+5", TargetEdit::Plus)),
+                        ),
+                )
+                .child(target_slider(p, s, controls, setting))
+                .child(
+                    row()
+                        .gap(5.0)
+                        .child(draft_chip(p, s, controls, "450", TargetEdit::Preset(450.)))
+                        .child(draft_chip(p, s, controls, "485", TargetEdit::Preset(485.)))
+                        .child(draft_chip(p, s, controls, "520", TargetEdit::Preset(520.)))
+                        .child(draft_chip(p, s, controls, "Reset", TargetEdit::Reset)),
+                )
+                .child(apply_target(p, s, controls))
+                .child(label(
+                    if controls.is_some() {
+                        "Scoped physical controls; edits stay local until Apply."
+                    } else {
+                        "Physical controls require an explicit owned live session."
+                    },
+                    11.0,
+                    400.0,
+                    MUTED,
+                )),
+        )
+        .child(
+            panel(p)
+                .padding(15.0)
+                .gap(10.0)
+                .child(heading(
+                    p,
+                    "HARDWARE & BATTERY",
+                    if ready {
+                        "Device telemetry"
+                    } else {
+                        "Read-only / offline"
+                    },
+                ))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(stat(p, "T", "Chamber", chamber))
+                        .child(stat(p, "#", "Lifetime sessions", &dabs)),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(stat(p, "#", "Odometer", &odom))
+                        .child(stat(p, "F", "Firmware", fw)),
+                )
+                .child(
+                    row()
+                        .justify_between()
+                        .child(label("Battery level", 11.0, 500.0, MUTED))
+                        .child(mono(number(battery, "%"), 11.0, DIM)),
+                )
+                .child(progress(p, battery.unwrap_or(0.0) / 100.0, p.secondary)),
+        )
+        .child(
+            panel(p)
+                .padding(15.0)
+                .gap(10.0)
+                .child(heading(p, "MOOD LIGHTS", "Device actions disabled"))
+                .child(label(light, 14.0, 600.0, MUTED)),
+        )
+}
+fn landing_step(p: Palette, n: usize, body: &str) -> El {
+    let strong = n == 1;
+    let accent = match n { 1 => p.primary, 2 => p.secondary, _ => p.iris };
+    row().w_full().h(if strong { 62.0 } else { 52.0 })
+        .radius(16.0).px(12.0).gap(12.0).center_y()
+        .fill(if strong { ca(accent, 0.13) } else { ca(0xffffff, 8.0 / 255.0) })
+        .border(if strong { 1.3 } else { 1.0 }, if strong { ca(accent, 0.55) } else { ca(0xffffff, 16.0 / 255.0) })
+        .child(el().size(if strong { 30.0 } else { 26.0 }, if strong { 30.0 } else { 26.0 })
+            .radius(15.0).center().fill(if strong { c(accent) } else { ca(accent, 0.16) })
+            .border(1.0, ca(accent, 0.45))
+            .child(label(n.to_string(), if strong { 14.0 } else { 12.5 }, 600.0, if strong { 0x0c1105 } else { accent })))
+        .child(label(body, if strong { 14.0 } else { 12.5 }, if strong { 600.0 } else { 400.0 }, if strong { TEXT } else { MUTED }).grow(1.0).wrap())
+}
+fn landing_feature(page: usize, glyph: &'static str, title: &'static str, description: &'static str, accent: u32, link: &'static str) -> El {
+    col().key(format!("landing-feature-{page}")).role("button").label(title)
+        .focusable(true).grow(1.0).h(196.0).radius(20.0).padding(16.0).gap(10.0)
+        .fill(ca(0xffffff, 10.0 / 255.0)).border(1.0, ca(0xffffff, 20.0 / 255.0))
+        .with_feedback(accent, true).on_press(move |s: &mut State| s.page(page))
+        .child(el().size(42.0, 42.0).radius(14.0).center().fill(ca(accent, 0.16))
+            .border(1.0, ca(accent, 0.32)).child(crate::icon(glyph, 20.0, accent, true)))
+        .child(label(title, 15.5, 600.0, TEXT).wrap())
+        .child(label(description, 12.0, 400.0, MUTED).wrap())
+        .child(el().grow(1.0))
+        .child(label(format!("{link}  >"), 10.0, 500.0, crate::mix(accent, TEXT, 0.25)))
+}
+/// This landing view never starts discovery or connects. The existing picker owns explicit
+/// live/simulator admission, discovery state and user intent. Preview stays inert.
+fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView) -> El {
+    use dewpoint_core::fields::DeviceFamily;
+    let busy = matches!(model.device, DeviceView::Connecting) || snap.scan.scanning;
+    let family = snap.device_family();
+    let (title, lead, step1, step3) = match family {
+        DeviceFamily::Carta => (
+            "Connect your CARTA",
+            "Monitor CARTA 2 or Sport temperature, battery and session status over Bluetooth LE. Read only.",
+            "Wake your CARTA.".to_string(),
+            "Choose Monitor to open the read-only CARTA status page.",
+        ),
+        DeviceFamily::Peak => (
+            "Connect your Peak Pro",
+            "Control your Puffco Peak Pro over Bluetooth LE: live temperature, sessions, flash profiles, boost and mood lights.",
+            "Put your Puffco Peak Pro in pairing mode.".to_string(),
+            "Choose Connect to control your Puffco Peak Pro.",
+        ),
+        DeviceFamily::Proxy => (
+            "Connect your Proxy",
+            "Control your Puffco Proxy over Bluetooth LE: live temperature, sessions, flash profiles, vapor control and compact LED colour.",
+            "Put your Puffco Proxy in pairing mode.".to_string(),
+            "Choose Connect to control your Puffco Proxy.",
+        ),
+    };
+    let mut details = col().grow(1.35).gap(10.0)
+        .child(el().size(84.0, 84.0).center()
+            .child(el().size(76.0, 76.0).radius(25.0).center().fill(c(p.primary))
+                .border(1.0, ca(0xffffff, 0.35))
+                .child(el().absolute(1.0, 1.0).size(74.0, 36.0).radius(24.0).fill(ca(0xffffff, 0.22)))
+                .child(crate::icon("\u{E624}", 38.0, 0x0c1105, true))))
+        .child(label(title, 30.0, 600.0, TEXT).wrap())
+        .child(label(lead, 13.5, 400.0, MUTED).wrap());
+    if busy {
+        let status = if snap.scan.scanning { "Looking for nearby Bluetooth LE devices..." }
+            else if snap.connection.detail.trim().is_empty() { "Connecting over Bluetooth LE..." }
+            else { snap.connection.detail.as_str() };
+        details = details.child(label(status, 12.5, 500.0, p.primary).wrap());
+    }
+    if let DeviceView::Error(message) = &model.device {
+        details = details.child(label("Connection failed", 12.5, 600.0, 0xff727a))
+            .child(label(if message.trim().is_empty() { "The device could not be reached." } else { message.as_str() }, 12.0, 400.0, MUTED).wrap());
+    }
+    if let Some(error) = snap.scan.error.as_ref() {
+        details = details.child(label("Scan issue", 12.5, 600.0, 0xff727a))
+            .child(label(error, 12.0, 400.0, MUTED).wrap());
+    }
+    let button_text = if busy { "View device picker" } else { "Open device picker" };
+    details = details.child(row().gap(10.0).center_y()
+        .child(row().key("dashboard-open-device-picker").role("button").label(button_text)
+            .focusable(true).w(200.0).h(44.0).radius(22.0).center().gap(8.0)
+            .fill(c(p.primary)).border(1.0, ca(0xffffff, 0.30)).with_feedback(0xffffff, true)
+            .on_press(|s: &mut State| s.overlay(crate::navigation_model::Overlay::DevicePicker))
+            .child(label(button_text, 13.0, 600.0, 0x0c1105)))
+        .child(label("Bluetooth LE · no cable needed", 11.5, 400.0, DIM).grow(1.0).wrap()));
+    let steps = col().grow(1.0).gap(8.0)
+        .child(label("PAIR IN 3 STEPS", 10.5, 500.0, DIM))
+        .child(landing_step(p, 1, &step1))
+        .child(landing_step(p, 2, "Close other device apps. Open the picker and choose Scan."))
+        .child(landing_step(p, 3, step3));
+    let mut features = row().w_full().gap(14.0)
+        .child(landing_feature(0, crate::NAV[0].3, "Live telemetry", if family == DeviceFamily::Carta { "Check CARTA temperature, battery and session time remaining at a glance." } else { "Check temperature, battery and time remaining at a glance." }, p.primary, "CONTROL"))
+        .child(landing_feature(1, crate::NAV[1].3, "Heat Curve Studio", "Build and save custom curves with smooth ramps and holds.", p.iris, "CURVES"))
+        .child(landing_feature(4, crate::NAV[5].3, "Dab scoring & XP", "Review temperature traces and estimated draw consistency from recorded history.", 0xffd36e, "SESSIONS"));
+    if family != DeviceFamily::Carta {
+        features = features.child(landing_feature(3, crate::NAV[3].3, "Lantern & mood lights", if family == DeviceFamily::Proxy { "Fifteen ambient effects from candle flicker to aurora on the Proxy's compact RGB LED, plus palettes, scenes and shows." } else { "Fifteen ambient effects from candle flicker to aurora, plus palettes, scenes and shows." }, 0xff92cb, "LANTERN"));
+    }
+    let mut content = col().key("dashboard-disconnected").w_full().grow(1.0)
+        .scroll(ScrollSpec::default()).gap(12.0)
+        .child(panel(p).w_full().radius(24.0).padding(24.0).child(row().w_full().gap(26.0).child(details).child(steps)))
+        .child(label("WHAT YOU GET", 11.0, 600.0, MUTED))
+        .child(features);
+    if model.daily.completed || model.daily.dismissed {
+        content = content.child(daily_card(p, model));
+    }
+    content
+}
+
+
+fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView) -> El {
+    let (status, _, temperature, _) = device_status(snap, model);
+    let DeviceView::CartaReadOnly { connected, sample, .. } = &model.device else { return el() };
+    let (title, hint) = if !connected {
+        ("Disconnected", "Wake your CARTA, open Device and scan again.")
+    } else if snap.carta.as_ref().is_some_and(|c| c.stale) {
+        ("Status paused", "Keep your CARTA awake and close other device apps. If readings do not resume, disconnect and scan again.")
+    } else if sample.is_none() {
+        ("Waiting for status", "Bluetooth is connected. Readings appear after the first valid status packet.")
+    } else {
+        ("Live status", "Read only · Use your CARTA to change settings.")
+    };
+    let mut info = panel(p).w_full().padding(18.).gap(12.)
+        .child(heading(p, "CARTA", "BLUETOOTH LE"))
+        .child(label(title, 23., 650., TEXT))
+        .child(label(hint, 13., 450., MUTED).wrap());
+    if let Some(v) = sample {
+        let preset = v.preset.map(|n| format!("Preset {n}")).unwrap_or_else(|| "Manual".into());
+        let setting = if v.reported_setting_f.is_finite() && v.reported_setting_f > 0.0 {
+            format!("{:.0}°F", v.reported_setting_f)
+        } else {
+            "Unavailable".into()
+        };
+        let battery = format!("{}%", v.battery_percent);
+        let time = format!("{}:{:02}", v.remaining_s / 60, v.remaining_s % 60);
+        info = info.child(row().center_y().justify_between()
+                .child(label(if v.charging { "Charging" } else { "Battery" }, 14., 500., MUTED))
+                .child(mono(battery, 22., p.primary)))
+            .child(progress(p, f64::from(v.battery_percent) / 100., p.primary))
+            .child(row().gap(8.)
+                .child(stat(p, "°", "Reported setting", &setting))
+                .child(stat(p, "#", "Selection", &preset)))
+            .child(row().gap(8.)
+                .child(stat(p, "◷", "Remaining", &time))
+                .child(stat(p, "◎", "Atomizer", if v.atomizer_present { "Attached" } else { "Absent" })))
+            .child(label("UTC clock sync handshake on connect is the only write; CARTA keeps its own presets and heat settings.", 11., 400., DIM).wrap());
+    }
+    let subtitle = match sample {
+        Some(v) if !v.atomizer_present => "No atomizer",
+        Some(_) if temperature.is_some() => "Live temperature",
+        _ => "No reading",
+    };
+    let dial = panel(p).grow(1.).gap(12.).padding(16.)
+        .child(row().center_y().child(pill(status, p.secondary)))
+        .child(gauge(p,temperature,temperature,subtitle,true));
+    col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default())
+        .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)))
+        .child(daily_card(p, model))
+}
+
+pub fn view(
+    p: Palette,
+    snap: &Snapshot,
+    model: &DeckView,
+    controls: Option<&DashboardControls>,
+    viewport: (f32, f32),
+) -> El {
+    if matches!(model.device, DeviceView::CartaReadOnly { .. }) {
+        return carta_monitor(p, snap, model);
+    }
+    if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_)) {
+        return disconnected_landing(p, snap, model);
+    }
+    let available = (viewport.0 - 12.0).max(2.0);
+    let left_w = available * (1.28 / 2.28);
+    let right_w = available - left_w;
+    col()
+        .w_full()
+        .grow(1.0)
+        .scroll(ScrollSpec::default())
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                // Rune grow() sets a zero flex basis; grow(0) is not an
+                // inverse and collapses the explicit column widths. Do not
+                // use grow() after resolving this row's exact width budget.
+                .child(left(p, snap, model, controls, (left_w, viewport.1)).w(left_w).min_w(0.0))
+                .child(right(p, snap, model, controls).key("dashboard-right").w(right_w).min_w(0.0)),
+        )
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use crate::{State, core_bridge::ActionOutcome, view};
+    use rune::Runtime;
+    #[tokio::test]
+    async fn proxy_dashboard_minimum_slot_round_trip_and_start_reason() {
+        use dewpoint_core::{
+            device::PuffcoDevice,
+            fields::{ChamberType, Family, OpState},
+            snapshot::DeviceInfo,
+            virtual_dev::virtual_link,
+        };
+        let dev = PuffcoDevice::open(virtual_link(Family::Proxy, "Fixture")).await.unwrap();
+        dev.write_leaf_f(0, "temp", 400.0).await.unwrap();
+        dev.write_leaf_f(0, "time", 40.0).await.unwrap();
+        dev.select_slot(1).await.unwrap();
+        let mut s = Snapshot::default();
+        s.connection.status = ConnStatus::Connected;
+        s.connection.device_id = Some("fixture".into());
+        s.device = Some(DeviceInfo {
+            serial: "fixture".into(),
+            family: Family::Proxy,
+            chamber: ChamberType::Toad,
+            ..Default::default()
+        });
+        s.active_slot = Some(1);
+        s.profiles = dev.read_profiles().await;
+        s.live.state = OpState::Idle;
+        s.live.temp_display_epoch = Some(1);
+        s.live.updated_ms = now_ms();
+        s.live.temp_f = 78.0;
+        s.live.heater_raw_f = 78.0;
+        let mode = Some(SessionMode::CallerOwnedStore);
+        for battery in [10.0, 11.0, 12.0] {
+            s.live.battery_pct = battery;
+            let gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+            assert!(gate.allows(&s, ControlAction::Stop));
+            assert_eq!(gate.allows(&s, ControlAction::Start), battery >= 12.0);
+            assert!(gate.allows(&s, ControlAction::SelectSlot(2)));
+            assert!(gate.allows(&s, ControlAction::SelectSlot(0)), "first slot read as {:?}", s.profiles[0]);
+            fn render(state: &State, _: &mut rune::Cx<State>) -> El {
+                let snap = state.bridge.snapshot();
+                let model = DeckView::from_snapshot(&snap, &Default::default(), std::time::Instant::now());
+                let gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
+                super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.))
+            }
+            let mut rt = Runtime::new(State::from_preview_snapshot(s.clone()), render,
+                (980., 800.), rune::Env::new(true, 1.));
+            rt.frame(0.0);
+            assert!(rt.find("physical-slot-0").is_some());
+            let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" ");
+            assert_eq!(text.contains("Start requires at least 12% battery"), battery < 12.0);
+        }
+        dev.select_slot(0).await.unwrap();
+        s.active_slot = Some(0);
+        s.profiles[0] = dev.read_profile_verified(0).await.unwrap();
+        let gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+        assert!(gate.allows(&s, ControlAction::Start));
+        s.live.stale = true;
+        assert!(!gate.allows(&s, ControlAction::Start));
+        assert!(gate.allows(&s, ControlAction::Stop));
+    }
+
+    #[test]
+    fn target_slider_pointer_updates_local_value_only_and_clamps_to_safe_range() {
+        #[derive(Clone)]
+        struct LocalDraft {
+            value: f64,
+            enabled: bool,
+        }
+        fn slider_view(s: &LocalDraft, _: &mut rune::Cx<LocalDraft>) -> El {
+            col().size(240.0, 80.0).padding(20.0)
+                .child(target_slider_surface(crate::palette::THEMES[0], Some(s.value), s.enabled,
+                    |state: &mut LocalDraft, value| state.value = value))
+        }
+        let mut rt = Runtime::new(LocalDraft { value: 480.0, enabled: true },
+            slider_view, (240., 80.), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("physical-target-slider").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, 495.0);
+        rt.pointer_move(x + 110.0, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, TARGET_MAX_F);
+        rt.pointer_move(x - 110.0, y);
+        rt.pointer_up(x - 110.0, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, TARGET_MIN_F);
+        rt.update(|s, _| s.enabled = false);
+        rt.frame(0.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, TARGET_MIN_F);
+        assert_eq!(target_slider_value(f32::NAN, 100.0), None);
+        assert_eq!(target_slider_value(20.0, 0.0), None);
+    }
+
+    #[test]
+    fn connected_fullscreen_trace_expands_without_horizontal_crop() {
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.device = Some(dewpoint_core::snapshot::DeviceInfo {
+            name: "Synthetic unit".into(),
+            ..Default::default()
+        });
+        let mut plots = Vec::new();
+        for (size, scale) in [((1180., 760.), 1.0), ((1440., 900.), 1.25), ((3440., 1440.), 1.0), ((1180., 1440.), 1.0)] {
+            let mut state = State::from_preview_snapshot(snap.clone());
+            state.page(0);
+            let mut rt = Runtime::new(state, view, size, rune::Env::new(true, scale));
+            rt.frame(0.0);
+            // On short windows the trace is below the fold; exercise actual
+            // scroll routing rather than demand all tall content fit at once.
+            rt.update(|_, tx| tx.scroll_to_bottom_instant("dashboard-page"));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).expect(key).rect;
+            let plot = rect("dashboard-trace-plot");
+            let chart = rect("dashboard-trace-chart");
+            let page = rect("dashboard-page");
+            let left = rect("dashboard-left");
+            let right = rect("dashboard-right");
+            assert!(plot.into_iter().all(f32::is_finite));
+            assert!(plot[2] > 400.0 && plot[3] >= 169.0, "undersized plot {size:?}: {plot:?}");
+            assert!(plot[0] >= left[0] && plot[0] + plot[2] <= left[0] + left[2] + 1.0, "trace outside card at {size:?}: plot={plot:?}, chart={chart:?}, left={left:?}, page={page:?}");
+            assert!(plot[0] >= chart[0] - 1.0 && plot[0] + plot[2] <= chart[0] + chart[2] + 1.0, "trace outside chart at {size:?}: plot={plot:?}, chart={chart:?}");
+            assert!(right[0] + right[2] <= page[0] + page[2] + 1.0, "right column clipped at {size:?}: right={right:?}, page={page:?}");
+            assert!(plot[2] / plot[3] <= 3.6, "flattened trace at {size:?}: {plot:?}");
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+            assert!(rt.state.last_action.is_none());
+            plots.push(plot);
+        }
+        assert!(plots[2][2] > plots[1][2] * 2.0 && plots[2][3] > plots[1][3] * 2.0, "ultrawide should use available width and height: {plots:?}");
+        assert!(plots[3][3] > plots[0][3] * 2.0, "tall window should use available height: {plots:?}");
+    }
+
+    #[test]
+    fn connected_pages_follow_the_device_family() {
+        for carta in [true, false] {
+            let mut snap = if carta { crate::synthetic_fixture() } else { Snapshot::default() };
+            snap.connection.status = ConnStatus::Connected;
+            if !carta {
+                snap.device = Some(dewpoint_core::snapshot::DeviceInfo {
+                    name: "Test unit".into(),
+                    ..Default::default()
+                });
+            }
+            let mut rt = Runtime::new(State::from_preview_snapshot(snap), view, (1180., 760.), rune::Env::new(true, 1.));
+            for page in 0..8 {
+                rt.update(|s, _| s.page(page));
+                rt.frame(0.0);
+                let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                assert!(!text.contains(if carta { "puffco" } else { "carta" }), "page {page}: {text}");
+                if carta && page == 0 {
+                    assert!(text.contains("73%") && text.contains("480°f") && text.contains("preset 1"));
+                    assert!(rt.find("physical-start").is_none());
+                    assert!(!text.contains("apply to active profile"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn carta_silence_and_disconnect_hide_all_measurements() {
+        for (connected, stale, expected) in [(true,false,"AWAITING DATA"),(true,true,"STALE DATA"),(false,true,"DISCONNECTED")] {
+            let mut snap = crate::synthetic_fixture();
+            let c = snap.carta.as_mut().unwrap();
+            c.connected = connected;
+            c.stale = stale;
+            if !stale { c.sample = None; }
+            let mut state = State::from_preview_snapshot(snap);
+            state.page(0);
+            let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
+            rt.frame(0.0);
+            let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" ");
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("73%") && !text.contains("480°F") && !text.contains("Preset 1"));
+            assert!(text.contains("ATOMIZER") && !text.contains("CHAMBER"));
+        }
+    }
+
+    #[test]
+    fn carta_unknown_unit_hides_temperature_and_setting() {
+        let mut snap = crate::synthetic_fixture();
+        let sample = snap.carta.as_mut().unwrap().sample.as_mut().unwrap();
+        sample.current_temp_f = None;
+        sample.reported_setting_f = f32::NAN;
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(0);
+        let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("Unavailable"), "{text}");
+        assert!(text.contains("ATOMIZER") && text.contains("73%") && text.contains("Live status"), "{text}");
+        assert!(!text.contains("480°F") && !text.contains("NaN"));
+    }
+
+    #[test]
+    fn disconnected_landing_routes_only_to_picker_and_local_feature_page() {
+        let snap = Snapshot::default();
+        let mut state = State::from_preview_snapshot(snap.clone());
+        state.page(0);
+        let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("dashboard-open-device-picker").is_some());
+        assert!(rt.find("physical-start").is_none());
+        let (x,y) = rt.find("dashboard-open-device-picker").expect("device picker CTA");
+        rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.0);
+        assert_eq!(rt.state.navigation.overlay, crate::navigation_model::Overlay::DevicePicker);
+        assert_eq!(rt.state.bridge.pending_count(),0);
+        assert!(rt.state.last_action.is_none());
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(0);
+        let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x,y) = rt.find("landing-feature-1").expect("curves feature card");
+        rt.pointer_down(x,y); rt.pointer_up(x,y); rt.frame(0.0);
+        assert_eq!(rt.state.page,1);
+        assert_eq!(rt.state.bridge.pending_count(),0);
+        assert!(rt.state.last_action.is_none());
+    }
+    #[test]
+    fn daily_action_click_is_preview_receipt_only() {
+        let mut snap = Snapshot::default();
+        snap.daily.id = "fixture-daily".into();
+        snap.daily.date = "2026-12-26".into();
+        snap.daily.title = "Fixture date challenge".into();
+        snap.daily.completed = true;
+        snap.daily.can_reroll = true;
+        snap.daily.round = 1;
+        snap.daily.goal = 1.0;
+        snap.daily.progress = 1.0;
+        let mut state = State::from_preview_snapshot(snap.clone());
+        state.page(0);
+        let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("daily-Reroll").expect("reroll action visible");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .last_action
+                .as_ref()
+                .is_some_and(|r| r.outcome == Ok(ActionOutcome::PreviewRecorded))
+        );
+        assert_eq!(rt.state.bridge.snapshot().daily, snap.daily);
+    }
+}
+
+#[cfg(test)]
+mod family_language_tests {
+    use super::*;
+    use dewpoint_core::fields::DeviceFamily;
+    use rune::Runtime;
+    use crate::State;
+
+    #[test]
+    fn disconnected_landing_language_follows_remembered_family() {
+        for (family, title, forbidden) in [
+            (DeviceFamily::Peak, "Connect your Peak Pro", "carta"),
+            (DeviceFamily::Proxy, "Connect your Proxy", "carta"),
+            (DeviceFamily::Carta, "Connect your CARTA", "puffco"),
+        ] {
+            let mut snap = Snapshot::default();
+            snap.settings.last_device_family = family;
+            let mut state = State::from_preview_snapshot(snap);
+            state.page(0);
+            let mut rt = Runtime::new(state, crate::view, (1440., 900.), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" | ");
+            assert!(text.contains(title), "{family:?}: {text}");
+            assert!(!text.to_ascii_lowercase().contains(forbidden), "{family:?}: {text}");
+            assert!(rt.find("dashboard-open-device-picker").is_some());
+            assert!(rt.find("physical-start").is_none());
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+        }
+    }
+    #[test]
+    fn dial_uses_the_labelled_puffco_scale_and_never_fabricates_invalid_reading() {
+        assert_eq!(dial_fraction(None),None);
+        assert_eq!(dial_fraction(Some(f64::NAN)),None);
+        assert_eq!(dial_fraction(Some(75.)),Some(0.));
+        assert_eq!(dial_fraction(Some(400.)),Some(0.));
+        assert_eq!(dial_fraction(Some(520.)),Some(0.5));
+        assert_eq!(dial_fraction(Some(640.)),Some(1.));
+        assert_eq!(dial_fraction(Some(900.)),Some(1.));
+    }
+
+}

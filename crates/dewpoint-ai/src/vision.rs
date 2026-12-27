@@ -2,17 +2,103 @@
 //! output and tolerant JSON extraction. Any failure falls back to a reply-only result.
 
 use crate::commands;
+use crate::catalog::{VisionBackend, VisionModel};
 use crate::store;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 pub const MAX_ACTIONS: usize = 3;
 pub const MAX_REPLY_CHARS: usize = 160;
 const VLM_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_REPLY_TOKENS: u32 = 128;
 const IMAGE_MAX_TOKENS: u32 = 64;
+const DETAILED_IMAGE_MAX_TOKENS: u32 = 256;
+const VULKAN_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq, Eq)]
+struct VulkanAdapter { id: String, name: String }
+
+/// Accept only one identifiable discrete AMD Radeon RX device with conservative
+/// current free-memory headroom. Multiple eligible (even insufficient-memory)
+/// Radeon devices are ambiguous and must not be silently substituted.
+fn select_vulkan_adapter(raw: &str, model: VisionModel) -> Result<VulkanAdapter, String> {
+    let mut candidates = Vec::new();
+    for line in raw.lines() {
+        let Some((id, details)) = line.trim().split_once(": ") else { continue };
+        let Some(index) = id.strip_prefix("Vulkan") else { continue };
+        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let Some((name, memory)) = details.rsplit_once(" (") else { continue };
+        if !name.starts_with("AMD Radeon RX ") { continue; }
+        let Some((total, free)) = memory.strip_suffix(" MiB free)").and_then(|m| m.split_once(" MiB, ")) else { continue };
+        let (Ok(total), Ok(free)) = (total.parse::<u64>(), free.parse::<u64>()) else { continue };
+        if free > total { continue; }
+        candidates.push((VulkanAdapter { id: id.to_owned(), name: name.to_owned() }, free));
+    }
+    if candidates.len() != 1 { return Err("Vulkan requires exactly one discoverable AMD Radeon RX GPU. Select CPU explicitly if unavailable or ambiguous.".into()); }
+    let (adapter, free) = candidates.pop().ok_or("Vulkan adapter unavailable.")?;
+    let minimum = match model { VisionModel::CompactExperimental => 2048, VisionModel::DetailedExperimental => 4096 };
+    if free < minimum { return Err(format!("Vulkan GPU has insufficient free VRAM ({free} MiB; requires {minimum} MiB headroom). Close other GPU jobs or select CPU explicitly.")); }
+    Ok(adapter)
+}
+
+fn verify_vulkan_offload(log: &str, adapter: &VulkanAdapter) -> Result<(), String> {
+    let device = format!("llama_prepare_model_devices: using device {} ({})", adapter.id, adapter.name);
+    let projector = format!("mtmd_backends: using {} backend", adapter.id);
+    let mut model_ok = false;
+    let mut device_ok = false;
+    let mut projector_ok = false;
+    for line in log.lines() {
+        if line.contains(&device) { device_ok = true; }
+        if line.ends_with(&projector) { projector_ok = true; }
+        if let Some(counts) = line.split_once("load_tensors: offloaded ").and_then(|(_, s)| s.strip_suffix(" layers to GPU")) {
+            if let Some((done, total)) = counts.split_once('/') {
+                if let (Ok(done), Ok(total)) = (done.parse::<u32>(), total.parse::<u32>()) { model_ok = done == total && total > 0; }
+            }
+        }
+    }
+    if device_ok && projector_ok && model_ok { Ok(()) } else { Err("Vulkan model/projector GPU placement was not confirmed. No CPU fallback was used; check the runtime or select CPU explicitly.".into()) }
+}
+
+fn owned_runtime_command(cli: &Path) -> Result<Command, String> {
+    let mut command = Command::new(cli);
+    let root = cli.parent().ok_or("Local AI runtime directory unavailable.")?;
+    command.current_dir(root).env_remove("GGML_BACKEND_PATH").env_remove("GGML_VK_VISIBLE_DEVICES");
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; command.creation_flags(0x0800_0000); }
+    Ok(command)
+}
+const IMAGE_REPLY_CHARS: usize = 96;
+
+/// Image analysis is observational only. An empty action array preserves the
+/// wire shape without giving the model an action vocabulary to hallucinate.
+pub const IMAGE_REPLY_SCHEMA: &str = r#"{"type":"object","properties":{"reply":{"type":"string","minLength":1,"maxLength":96},"actions":{"type":"array","maxItems":0,"items":{"type":"object"}}},"required":["reply","actions"],"additionalProperties":false}"#;
+
+fn image_prompt(question: &str) -> String {
+    format!("Answer only the question about this image in one short sentence. If unclear, say unsure. Do not guess device readings or execute actions. Question: {}", sanitize_inline(question, 240))
+}
+
+fn parse_image_output(raw: &str) -> Result<AiResult, String> {
+    let malformed = || "Vision model returned incomplete or invalid output. Try a clearer image or another installed tier.".to_owned();
+    let value: Value = serde_json::from_str(raw.trim()).map_err(|_| malformed())?;
+    let object = value.as_object().ok_or_else(malformed)?;
+    if object.len() != 2 || !object.get("actions").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        return Err(malformed());
+    }
+    let reply = object.get("reply").and_then(Value::as_str).ok_or_else(malformed)?.trim();
+    if reply.is_empty() || reply.chars().count() > IMAGE_REPLY_CHARS {
+        return Err(malformed());
+    }
+    // Reject obvious degenerate repetitive output, not ordinary two-word answers.
+    let words: Vec<_> = reply.split_whitespace().map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).collect();
+    for width in 1..=4 {
+        if words.windows(width * 3).any(|w| w[..width] == w[width..width*2] && w[..width] == w[width*2..]) {
+            return Err("Vision model repeated itself; no reliable observation was returned.".to_owned());
+        }
+    }
+    Ok(AiResult { reply: reply.to_owned(), actions: Vec::new() })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudAnchor {
@@ -45,7 +131,9 @@ impl HudAnchor {
             "top_left" | "topleft" | "upper_left" | "left_top" => Some(Self::TopLeft),
             "top_right" | "topright" | "upper_right" | "right_top" => Some(Self::TopRight),
             "bottom_left" | "bottomleft" | "lower_left" | "left_bottom" => Some(Self::BottomLeft),
-            "bottom_right" | "bottomright" | "lower_right" | "right_bottom" => Some(Self::BottomRight),
+            "bottom_right" | "bottomright" | "lower_right" | "right_bottom" => {
+                Some(Self::BottomRight)
+            }
             "center" | "centre" | "middle" => Some(Self::Center),
             _ => None,
         }
@@ -75,15 +163,22 @@ impl AiAction {
     }
 
     pub fn is_hud(&self) -> bool {
-        matches!(self, Self::HudMove { .. } | Self::HudAnchor { .. } | Self::HudReset)
+        matches!(
+            self,
+            Self::HudMove { .. } | Self::HudAnchor { .. } | Self::HudReset
+        )
     }
 
     pub fn to_json(&self) -> Value {
         match self {
             Self::HudMove { dx, dy } => json!({ "type": "hud_move", "dx": dx, "dy": dy }),
-            Self::HudAnchor { anchor } => json!({ "type": "hud_anchor", "anchor": anchor.as_str() }),
+            Self::HudAnchor { anchor } => {
+                json!({ "type": "hud_anchor", "anchor": anchor.as_str() })
+            }
             Self::HudReset => json!({ "type": "hud_reset" }),
-            Self::StartDab { duration_s } => json!({ "type": "start_dab", "duration_s": duration_s }),
+            Self::StartDab { duration_s } => {
+                json!({ "type": "start_dab", "duration_s": duration_s })
+            }
             Self::StopDab => json!({ "type": "stop_dab" }),
             Self::Boost => json!({ "type": "boost" }),
         }
@@ -145,7 +240,10 @@ pub fn build_prompt(transcript: &str, ctx: &AiContext) -> String {
         Some(r) => format!("x={} y={} w={} h={}", r.x, r.y, r.width, r.height),
         None => "unknown".to_owned(),
     };
-    let window = match (ctx.active_process.as_deref(), ctx.active_window_title.as_deref()) {
+    let window = match (
+        ctx.active_process.as_deref(),
+        ctx.active_window_title.as_deref(),
+    ) {
         (Some(p), Some(t)) if !t.is_empty() => format!("{p} \"{}\"", sanitize_inline(t, 80)),
         (Some(p), _) => p.to_owned(),
         (None, Some(t)) if !t.is_empty() => format!("\"{}\"", sanitize_inline(t, 80)),
@@ -153,28 +251,41 @@ pub fn build_prompt(transcript: &str, ctx: &AiContext) -> String {
     };
     let mut prompt = String::new();
     prompt.push_str(
-        "You are Dewpoint's local voice assistant for a Puffco dab dashboard with a floating HUD overlay.\n\
-         Look at the screenshot and the spoken command. Reply with one short sentence and at most two actions.\n\
+        "You are Dewpoint's friendly local assistant for Puffco and Carta device dashboards and the floating HUD.\n\
+         Use a natural, concise, lightly playful chill tone. Do not encourage consumption or provide dosing or medical advice.\n\
+         Use the supplied image only if present, and the user's request. Reply with one short sentence and at most two proposed actions. Never claim a proposal was executed. Device actions require manual confirmation; never invent device readings or screen details.\n\
          Actions: hud_move(dx,dy) pixels, negative dx moves left, negative dy moves up; hud_anchor(anchor) top_left, top_right, bottom_left, bottom_right, center; hud_reset; start_dab(duration_s) seconds; stop_dab; boost. Use actions [] for questions.\n\
          Examples:\n\
          Command: \"move the hud away from the map\"\n\
-         {\"reply\":\"Moving the HUD to the top right, clear of the map.\",\"actions\":[{\"type\":\"hud_anchor\",\"anchor\":\"top_right\"}]}\n\
+         {\"reply\":\"I can tuck the HUD into the top right.\",\"actions\":[{\"type\":\"hud_anchor\",\"anchor\":\"top_right\"}]}\n\
          Command: \"start a dab for two minutes\"\n\
-         {\"reply\":\"Starting a two minute dab.\",\"actions\":[{\"type\":\"start_dab\",\"duration_s\":120}]}\n\
+         {\"reply\":\"That needs your manual confirmation in Dewpoint.\",\"actions\":[{\"type\":\"start_dab\",\"duration_s\":120}]}\n\
          Command: \"what is the temperature\"\n\
          {\"reply\":\"The dashboard shows the current temperature.\",\"actions\":[]}\n",
     );
-    prompt.push_str(&format!("Screen: {screen}. HUD: {hud}. Active window: {window}.\n"));
+    prompt.push_str(&format!(
+        "Screen: {screen}. HUD: {hud}. Active window: {window}.\n"
+    ));
     if let Some(hint) = ctx.hint.as_deref().filter(|h| !h.trim().is_empty()) {
-        prompt.push_str(&format!("Recognized command: {}.\n", sanitize_inline(hint, 100)));
+        prompt.push_str(&format!(
+            "Recognized command: {}.\n",
+            sanitize_inline(hint, 100)
+        ));
     }
-    prompt.push_str(&format!("Command: \"{}\"", sanitize_inline(transcript, 240)));
+    prompt.push_str(&format!(
+        "Command: \"{}\"",
+        sanitize_inline(transcript, 240)
+    ));
     prompt
 }
 
 fn sanitize_inline(text: &str, max_chars: usize) -> String {
     let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.replace(['"', '\\'], "'").chars().take(max_chars).collect()
+    collapsed
+        .replace(['"', '\\'], "'")
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -188,7 +299,9 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 pub fn clean_reply(raw: &str) -> String {
     let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim_matches(|c| matches!(c, '"' | '\'' | '`' | ' ')).to_owned();
+    let trimmed = collapsed
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | ' '))
+        .to_owned();
     truncate_chars(&trimmed, MAX_REPLY_CHARS)
 }
 
@@ -203,15 +316,26 @@ fn int_value(value: Option<&Value>) -> Option<i64> {
 
 fn parse_action(value: &Value) -> Option<AiAction> {
     let object = value.as_object()?;
-    let kind = object.get("type").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
     match kind.as_str() {
         "hud_move" | "hud_nudge" | "move_hud" | "nudge_hud" => {
-            let dx = int_value(object.get("dx").or_else(|| object.get("x"))).unwrap_or(0).clamp(-2000, 2000) as i32;
-            let dy = int_value(object.get("dy").or_else(|| object.get("y"))).unwrap_or(0).clamp(-2000, 2000) as i32;
+            let dx = int_value(object.get("dx").or_else(|| object.get("x")))
+                .unwrap_or(0)
+                .clamp(-2000, 2000) as i32;
+            let dy = int_value(object.get("dy").or_else(|| object.get("y")))
+                .unwrap_or(0)
+                .clamp(-2000, 2000) as i32;
             ((dx != 0) || (dy != 0)).then_some(AiAction::HudMove { dx, dy })
         }
         "hud_anchor" | "anchor_hud" | "hud_position" => {
-            let anchor = object.get("anchor").and_then(Value::as_str).and_then(HudAnchor::parse)?;
+            let anchor = object
+                .get("anchor")
+                .and_then(Value::as_str)
+                .and_then(HudAnchor::parse)?;
             Some(AiAction::HudAnchor { anchor })
         }
         "hud_reset" | "reset_hud" => Some(AiAction::HudReset),
@@ -254,11 +378,19 @@ pub fn parse_model_output(raw: &str) -> AiResult {
     let Some(Value::Object(object)) = parsed else {
         let reply = clean_reply(unfenced);
         return AiResult {
-            reply: if reply.is_empty() { "No reply from the local model.".to_owned() } else { reply },
+            reply: if reply.is_empty() {
+                "No reply from the local model.".to_owned()
+            } else {
+                reply
+            },
             actions: Vec::new(),
         };
     };
-    let raw_reply = object.get("reply").and_then(Value::as_str).map(clean_reply).unwrap_or_default();
+    let raw_reply = object
+        .get("reply")
+        .and_then(Value::as_str)
+        .map(clean_reply)
+        .unwrap_or_default();
     let mut actions = Vec::new();
     if let Some(items) = object.get("actions").and_then(Value::as_array) {
         for item in items {
@@ -273,7 +405,11 @@ pub fn parse_model_output(raw: &str) -> AiResult {
         }
     }
     let reply = if raw_reply.is_empty() {
-        if actions.is_empty() { "Done.".to_owned() } else { "Applying the command.".to_owned() }
+        if actions.is_empty() {
+            "Done.".to_owned()
+        } else {
+            "Applying the command.".to_owned()
+        }
     } else {
         raw_reply
     };
@@ -318,28 +454,17 @@ pub fn effective_actions(transcript: &str, ai_actions: &[AiAction]) -> Vec<AiAct
 }
 
 fn thread_count() -> u32 {
-    std::thread::available_parallelism().map(|n| n.get().min(8) as u32).unwrap_or(4).max(2)
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(8) as u32)
+        .unwrap_or(4)
+        .max(2)
 }
 
-fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Result<std::process::ExitStatus, String> {
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("local AI timed out after {}s", timeout.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => return Err(format!("waiting for local AI: {e}")),
-        }
-    }
-}
-
-pub fn interpret(transcript: &str, screenshot: Option<&Path>, ctx: &AiContext) -> Result<AiResult, String> {
+pub fn interpret(
+    transcript: &str,
+    screenshot: Option<&Path>,
+    ctx: &AiContext,
+) -> Result<AiResult, String> {
     interpret_in(&store::ai_dir(), transcript, screenshot, ctx)
 }
 
@@ -349,78 +474,207 @@ pub fn interpret_in(
     screenshot: Option<&Path>,
     ctx: &AiContext,
 ) -> Result<AiResult, String> {
+    interpret_cancellable_in(dir, transcript, screenshot, ctx, &|| false)
+}
+
+pub fn interpret_cancellable_in(
+    dir: &Path,
+    transcript: &str,
+    screenshot: Option<&Path>,
+    ctx: &AiContext,
+    cancel: &dyn Fn() -> bool,
+) -> Result<AiResult, String> {
+    interpret_with_budget(dir, transcript, screenshot, ctx, IMAGE_MAX_TOKENS, screenshot.is_some(), cancel)
+}
+
+/// Owner-selected image only; never captures the screen. Prepare a bounded owned
+/// temporary copy, preserving small images and downsampling large 24-bit BMPs.
+pub fn interpret_selected_image_cancellable_in(dir: &Path, transcript: &str, selected: &Path, cancel: &dyn Fn() -> bool) -> Result<AiResult, String> {
+    if cancel() { return Err("Local AI request cancelled.".into()); }
+    let image = crate::image_input::OwnedImage::new(dir, selected)?;
+    let ctx = AiContext { screen_width: image.width, screen_height: image.height, hint: Some("Owner-selected image only; not a live screen and no device or sensor data is available.".into()), ..Default::default() };
+    interpret_with_budget(dir, transcript, Some(&image.path), &ctx, DETAILED_IMAGE_MAX_TOKENS, true, cancel)
+}
+
+fn interpret_with_budget(dir: &Path, transcript: &str, screenshot: Option<&Path>, ctx: &AiContext, image_tokens: u32, image_only: bool, cancel: &dyn Fn() -> bool) -> Result<AiResult, String> {
+    if cancel() {
+        return Err("Local AI request cancelled.".into());
+    }
     let transcript = transcript.trim();
     if transcript.is_empty() {
         return Err("empty transcript".to_owned());
     }
-    let cli = crate::catalog::vision_cli(dir);
-    let model = crate::catalog::vision_model(dir);
-    let mmproj = crate::catalog::vision_mmproj(dir);
+    let status = store::status_in(dir);
+    if !status.feature_available(store::Feature::Vision) {
+        return Err("Enable installed speech and the complete selected vision tier first.".to_owned());
+    }
+    let tier = status.vision_model;
+    let backend = status.vision_backend;
+    let dir = std::path::absolute(dir).map_err(|_| "Local AI directory unavailable.")?;
+    let cli = crate::catalog::vision_cli_for(&dir, backend);
+    let model = dir.join(crate::catalog::component(tier.model_id()).ok_or("Selected vision model missing from catalog.")?.dest);
+    let mmproj = dir.join(crate::catalog::component(tier.projector_id()).ok_or("Selected vision projector missing from catalog.")?.dest);
     for path in [&cli, &model, &mmproj] {
         if !path.is_file() {
             return Err(format!("local AI is not installed ({})", path.display()));
         }
     }
-    let blank_path: Option<PathBuf> = match screenshot {
+    let adapter = if backend == VisionBackend::Vulkan {
+        store::verify_vulkan_runtime(&dir, cancel)?;
+        let mut discovery = owned_runtime_command(&cli)?;
+        discovery.arg("--list-devices");
+        let raw = crate::process::run(&mut discovery, VULKAN_DISCOVERY_TIMEOUT, cancel)?;
+        Some(select_vulkan_adapter(&raw, tier)?)
+    } else { None };
+    let blank_path: Option<BlankImage> = match screenshot {
         Some(path) if path.is_file() => None,
         Some(path) => return Err(format!("screenshot not found: {}", path.display())),
-        None => Some(scratch_blank_image(dir)?),
+        None => Some(BlankImage::new(&dir)?),
     };
     let image: &Path = match screenshot {
         Some(path) => path,
-        None => blank_path.as_deref().expect("blank placeholder image"),
+        None => {
+            &blank_path
+                .as_ref()
+                .ok_or_else(|| "Blank placeholder unavailable.".to_owned())?
+                .path
+        }
     };
-    let prompt = build_prompt(transcript, ctx);
-    let mut command = Command::new(&cli);
+    let prompt = if image_only { image_prompt(transcript) } else { build_prompt(transcript, ctx) };
+    let image = std::path::absolute(image).map_err(|_| "Selected image path unavailable.")?;
+    let mut command = owned_runtime_command(&cli)?;
     command
-        .arg("-m").arg(&model)
-        .arg("--mmproj").arg(&mmproj)
-        .arg("--image").arg(image)
-        .arg("-p").arg(&prompt)
-        .arg("-n").arg(MAX_REPLY_TOKENS.to_string())
-        .arg("-t").arg(thread_count().to_string())
-        .arg("--temp").arg("0")
-        .arg("-s").arg("1")
+        .arg("-m")
+        .arg(&model)
+        .arg("--mmproj")
+        .arg(&mmproj)
+        .arg("--image")
+        .arg(image)
+        .arg("-p")
+        .arg(&prompt)
+        .arg("-n")
+        .arg(MAX_REPLY_TOKENS.to_string())
+        .arg("-t")
+        .arg(thread_count().to_string())
+        .arg("--temp")
+        .arg("0")
+        .arg("-s")
+        .arg("1")
         .arg("--no-warmup")
-        .arg("--image-max-tokens").arg(IMAGE_MAX_TOKENS.to_string())
-        .arg("-j").arg(ACTION_SCHEMA);
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command.spawn().map_err(|e| format!("starting local AI: {e}"))?;
-    let stdout = child.stdout.take();
-    let status = wait_with_timeout(child, VLM_TIMEOUT);
-    if let Some(path) = &blank_path {
-        let _ = std::fs::remove_file(path);
-    }
-    let status = status?;
-    let mut text = String::new();
-    if let Some(mut pipe) = stdout {
-        use std::io::Read;
-        let _ = pipe.read_to_string(&mut text);
-    }
-    if !status.success() {
-        return Err(format!("local AI exited with {status}"));
-    }
-    Ok(parse_model_output(&text))
+        .arg("--image-max-tokens")
+        .arg(image_tokens.to_string())
+        .arg("-j")
+        .arg(if image_only { IMAGE_REPLY_SCHEMA } else { ACTION_SCHEMA });
+    let text = if let Some(adapter) = adapter {
+        command.arg("--device").arg(&adapter.id).arg("-ngl").arg("99")
+            .arg("--mmproj-device").arg(&adapter.id).arg("--log-verbosity").arg("4");
+        let (text, diagnostics) = crate::process::run_with_diagnostics(&mut command, VLM_TIMEOUT, cancel)?;
+        verify_vulkan_offload(&diagnostics, &adapter)?;
+        text
+    } else {
+        crate::process::run(&mut command, VLM_TIMEOUT, cancel)?
+    };
+    if image_only { parse_image_output(&text) } else { Ok(parse_model_output(&text)) }
 }
 
-pub fn scratch_blank_image(dir: &Path) -> Result<PathBuf, String> {
-    let tmp_dir = dir.join("tmp");
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("creating {}: {e}", tmp_dir.display()))?;
-    let path = tmp_dir.join(format!("blank-{}.bmp", std::process::id()));
-    crate::screen::write_blank_bmp(&path, 64, 64).map_err(|e| format!("writing placeholder image: {e}"))?;
-    Ok(path)
+struct BlankImage {
+    path: PathBuf,
+    directory: PathBuf,
+}
+impl BlankImage {
+    fn new(dir: &Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let root = dir.join("tmp");
+        std::fs::create_dir_all(&root).map_err(|e| format!("creating local AI scratch: {e}"))?;
+        for _ in 0..64 {
+            let directory = root.join(format!(
+                "blank-{}-{}",
+                std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&directory) {
+                Ok(()) => {
+                    let scratch = Self {
+                        path: directory.join("blank.bmp"),
+                        directory,
+                    };
+                    crate::screen::write_blank_bmp(&scratch.path, 64, 64)
+                        .map_err(|e| format!("writing placeholder image: {e}"))?;
+                    return Ok(scratch);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("creating local AI scratch: {err}")),
+            }
+        }
+        Err("Could not allocate unique local AI scratch.".into())
+    }
+}
+impl Drop for BlankImage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.directory);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_images_are_unique_and_removed_on_drop() {
+        let root = std::env::temp_dir().join(format!(
+            "dewpoint-blank-fixture-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let one = BlankImage::new(&root).unwrap();
+        let two = BlankImage::new(&root).unwrap();
+        let first = one.path.clone();
+        let second = two.path.clone();
+        assert_ne!(first, second);
+        assert!(first.is_file() && second.is_file());
+        drop(one);
+        assert!(!first.exists() && second.is_file());
+        drop(two);
+        assert!(!second.exists());
+        std::fs::remove_dir(root.join("tmp")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn vulkan_selection_requires_unambiguous_radeon_and_full_offload() {
+        let raw = "Available devices:\r\n  Vulkan0: AMD Radeon RX 9060 XT (16304 MiB, 15419 MiB free)\r\n";
+        let adapter = select_vulkan_adapter(raw, VisionModel::DetailedExperimental).unwrap();
+        assert_eq!(adapter.id, "Vulkan0");
+        assert_eq!(adapter.name, "AMD Radeon RX 9060 XT");
+        assert!(select_vulkan_adapter(&raw.replace("15419", "1200"), VisionModel::DetailedExperimental).is_err());
+        assert!(select_vulkan_adapter(&format!("{raw} Vulkan1: AMD Radeon RX 7600 (8192 MiB, 1024 MiB free)"), VisionModel::DetailedExperimental).is_err());
+        assert!(select_vulkan_adapter("", VisionModel::CompactExperimental).is_err());
+        let log = "I llama_prepare_model_devices: using device Vulkan0 (AMD Radeon RX 9060 XT) (unknown id) - 15414 MiB free\nI load_tensors: offloaded 25/25 layers to GPU\nI mtmd_backends: using Vulkan0 backend";
+        assert!(verify_vulkan_offload(log, &adapter).is_ok());
+        for bad in [log.replace("25/25", "0/25"), log.replace("25/25", "24/25"), log.replace("using Vulkan0 backend", "using CPU backend"), log.replace("AMD Radeon RX 9060 XT", "Other GPU")] {
+            assert!(verify_vulkan_offload(&bad, &adapter).is_err());
+        }
+    }
+
+    #[test]
+    fn selected_image_outputs_fail_closed() {
+        assert!(serde_json::from_str::<Value>(IMAGE_REPLY_SCHEMA).is_ok());
+        assert_eq!(parse_image_output(r#"{"reply":"Red square and blue circle.","actions":[]}"#).unwrap().reply, "Red square and blue circle.");
+        for invalid in [
+            r#"{"reply":"The gradient is not uniform."#,
+            r#"{"reply":"repeat repeat repeat","actions":[]}"#,
+            r#"{"reply":"red","actions":[{"type":"start_dab"}]}"#,
+            r#"{"reply":"red","actions":[],"extra":true}"#,
+            r#"{"reply":"","actions":[]}"#,
+            r#"{"reply":"red","actions":[]} trailing"#,
+            "Plain text without a completion receipt",
+        ] { assert!(parse_image_output(invalid).is_err(), "{invalid}"); }
+        assert!(parse_image_output(&format!(r#"{{"reply":"{}","actions":[]}}"#, "a".repeat(97))).is_err());
+        assert!(!image_prompt("What colors appear?").contains("start_dab"));
+    }
 
     #[test]
     fn schema_is_valid_json_and_lists_every_action() {
@@ -430,12 +684,24 @@ mod tests {
         assert_eq!(schema["properties"]["reply"]["type"], "string");
         assert_eq!(schema["properties"]["actions"]["type"], "array");
         assert_eq!(schema["properties"]["actions"]["maxItems"], MAX_ACTIONS);
-        let variants = schema["properties"]["actions"]["items"]["oneOf"].as_array().unwrap();
+        let variants = schema["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
         let types: Vec<&str> = variants
             .iter()
             .map(|v| v["properties"]["type"]["enum"][0].as_str().unwrap())
             .collect();
-        assert_eq!(types, vec!["hud_move", "hud_anchor", "hud_reset", "start_dab", "stop_dab", "boost"]);
+        assert_eq!(
+            types,
+            vec![
+                "hud_move",
+                "hud_anchor",
+                "hud_reset",
+                "start_dab",
+                "stop_dab",
+                "boost"
+            ]
+        );
         assert_eq!(variants[0]["required"], json!(["type", "dx", "dy"]));
         assert_eq!(variants[1]["required"], json!(["type", "anchor"]));
         assert_eq!(variants[3]["required"], json!(["type", "duration_s"]));
@@ -472,8 +738,12 @@ mod tests {
             result.actions,
             vec![
                 AiAction::HudMove { dx: 2000, dy: -4 },
-                AiAction::HudAnchor { anchor: HudAnchor::BottomLeft },
-                AiAction::StartDab { duration_s: Some(3600) },
+                AiAction::HudAnchor {
+                    anchor: HudAnchor::BottomLeft
+                },
+                AiAction::StartDab {
+                    duration_s: Some(3600)
+                },
             ]
         );
     }
@@ -482,10 +752,19 @@ mod tests {
     fn start_dab_duration_variants() {
         let none = parse_model_output(r#"{"reply":"Starting.","actions":[{"type":"start_dab"}]}"#);
         assert_eq!(none.actions, vec![AiAction::StartDab { duration_s: None }]);
-        let zero = parse_model_output(r#"{"reply":"Starting.","actions":[{"type":"start_dab","duration_s":0}]}"#);
+        let zero = parse_model_output(
+            r#"{"reply":"Starting.","actions":[{"type":"start_dab","duration_s":0}]}"#,
+        );
         assert_eq!(zero.actions, vec![AiAction::StartDab { duration_s: None }]);
-        let small = parse_model_output(r#"{"reply":"Starting.","actions":[{"type":"start_dab","duration_s":2}]}"#);
-        assert_eq!(small.actions, vec![AiAction::StartDab { duration_s: Some(5) }]);
+        let small = parse_model_output(
+            r#"{"reply":"Starting.","actions":[{"type":"start_dab","duration_s":2}]}"#,
+        );
+        assert_eq!(
+            small.actions,
+            vec![AiAction::StartDab {
+                duration_s: Some(5)
+            }]
+        );
     }
 
     #[test]
@@ -493,7 +772,9 @@ mod tests {
         let prose = parse_model_output("Moving the HUD to the top right.");
         assert_eq!(prose.reply, "Moving the HUD to the top right.");
         assert!(prose.actions.is_empty());
-        let truncated = parse_model_output(r#"{"reply":"Temperature: 0, Heat: 0, Darkness: 0, Darkness: 0, Darkness..."#);
+        let truncated = parse_model_output(
+            r#"{"reply":"Temperature: 0, Heat: 0, Darkness: 0, Darkness: 0, Darkness..."#,
+        );
         assert!(!truncated.reply.is_empty());
         assert!(truncated.actions.is_empty());
         let empty = parse_model_output("   ");
@@ -517,12 +798,19 @@ mod tests {
         let ctx = AiContext {
             screen_width: 1920,
             screen_height: 1080,
-            hud: Some(HudRect { x: 40, y: 40, width: 470, height: 88 }),
+            hud: Some(HudRect {
+                x: 40,
+                y: 40,
+                width: 470,
+                height: 88,
+            }),
             active_window_title: Some("map \"final\"".into()),
             active_process: Some("notepad.exe".into()),
             hint: Some("hud_anchor top_right".into()),
         };
         let prompt = build_prompt("move the hud away from the map", &ctx);
+        assert!(prompt.contains("Never claim a proposal was executed"));
+        assert!(prompt.contains("Do not encourage consumption"));
         assert!(prompt.contains("Screen: 1920x1080. HUD: x=40 y=40 w=470 h=88. Active window: notepad.exe \"map 'final'\".\n"));
         assert!(prompt.contains("Recognized command: hud_anchor top_right."));
         assert!(prompt.ends_with("Command: \"move the hud away from the map\""));
@@ -530,40 +818,66 @@ mod tests {
 
     #[test]
     fn effective_actions_prefer_deterministic_commands() {
-        let start = parse_model_output(r#"{"reply":"x","actions":[{"type":"hud_move","dx":1,"dy":1}]}"#);
+        let start =
+            parse_model_output(r#"{"reply":"x","actions":[{"type":"hud_move","dx":1,"dy":1}]}"#);
         assert_eq!(
             effective_actions("start a dab for two minutes", &start.actions),
-            vec![AiAction::StartDab { duration_s: Some(120) }]
+            vec![AiAction::StartDab {
+                duration_s: Some(120)
+            }]
         );
         assert!(effective_actions("what is the temperature", &start.actions).is_empty());
     }
 
     #[test]
     fn sight_placement_lets_the_model_choose_the_anchor() {
-        let ai = parse_model_output(r#"{"reply":"Moved.","actions":[{"type":"hud_anchor","anchor":"bottom_left"}]}"#);
+        let ai = parse_model_output(
+            r#"{"reply":"Moved.","actions":[{"type":"hud_anchor","anchor":"bottom_left"}]}"#,
+        );
         assert_eq!(
             effective_actions("move the hud away from the map", &ai.actions),
-            vec![AiAction::HudAnchor { anchor: HudAnchor::BottomLeft }]
+            vec![AiAction::HudAnchor {
+                anchor: HudAnchor::BottomLeft
+            }]
         );
         assert_eq!(
             effective_actions("move the hud away from the map", &[]),
-            vec![AiAction::HudAnchor { anchor: HudAnchor::TopRight }]
+            vec![AiAction::HudAnchor {
+                anchor: HudAnchor::TopRight
+            }]
         );
-        let bad = parse_model_output(r#"{"reply":"x","actions":[{"type":"start_dab","duration_s":120}]}"#);
+        let bad = parse_model_output(
+            r#"{"reply":"x","actions":[{"type":"start_dab","duration_s":120}]}"#,
+        );
         assert_eq!(
             effective_actions("move the hud away from the map", &bad.actions),
-            vec![AiAction::HudAnchor { anchor: HudAnchor::TopRight }]
+            vec![AiAction::HudAnchor {
+                anchor: HudAnchor::TopRight
+            }]
         );
     }
 
     #[test]
     fn action_json_roundtrip_shapes() {
-        let result = parse_model_output(r#"{"reply":"ok","actions":[{"type":"start_dab","duration_s":"120"},{"type":"hud_move","dx":0,"dy":0}]}"#);
-        assert_eq!(result.actions, vec![AiAction::StartDab { duration_s: Some(120) }]);
+        let result = parse_model_output(
+            r#"{"reply":"ok","actions":[{"type":"start_dab","duration_s":"120"},{"type":"hud_move","dx":0,"dy":0}]}"#,
+        );
         assert_eq!(
-            AiAction::HudAnchor { anchor: HudAnchor::TopLeft }.to_json(),
+            result.actions,
+            vec![AiAction::StartDab {
+                duration_s: Some(120)
+            }]
+        );
+        assert_eq!(
+            AiAction::HudAnchor {
+                anchor: HudAnchor::TopLeft
+            }
+            .to_json(),
             json!({"type":"hud_anchor","anchor":"top_left"})
         );
-        assert_eq!(actions_to_json(&result.actions).as_array().unwrap().len(), 1);
+        assert_eq!(
+            actions_to_json(&result.actions).as_array().unwrap().len(),
+            1
+        );
     }
 }

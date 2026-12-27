@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 
 use crate::engine::{Backend, Inner, SessionOutcome, CONTROL_POLL};
 use crate::types::VoiceState;
-use crate::winrt::grammar_phrases;
+use crate::winrt::grammar_phrases_for;
 
 const CLSID_SPINPROCRECOGNIZER: GUID = GUID::from_u128(0x41b89b6b_9399_11d2_9623_00c04f8ee628);
 const CLSID_SPOBJECTTOKENCATEGORY: GUID = GUID::from_u128(0xa910187f_0c7a_45ac_92cc_59edafb77b53);
@@ -185,11 +185,11 @@ fn com_error(error: &windows::core::Error) -> SessionOutcome {
     }
 }
 
-fn grammar_xml() -> String {
+fn grammar_xml(phrases: Vec<String>) -> String {
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<grammar version=\"1.0\" xml:lang=\"en-US\" root=\"commands\" xmlns=\"http://www.w3.org/2001/06/grammar\" mode=\"voice\">\n<rule id=\"commands\" scope=\"public\">\n<one-of>\n",
     );
-    for phrase in grammar_phrases() {
+    for phrase in phrases {
         xml.push_str("<item>");
         xml.push_str(
             &phrase
@@ -203,7 +203,7 @@ fn grammar_xml() -> String {
     xml
 }
 
-fn write_grammar() -> Result<std::path::PathBuf, std::io::Error> {
+fn write_grammar(wake: &str) -> Result<std::path::PathBuf, std::io::Error> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -212,7 +212,7 @@ fn write_grammar() -> Result<std::path::PathBuf, std::io::Error> {
         "dewpoint-voice-{}-{stamp}.grxml",
         std::process::id()
     ));
-    std::fs::write(&path, grammar_xml())?;
+    std::fs::write(&path, grammar_xml(grammar_phrases_for(wake)))?;
     Ok(path)
 }
 
@@ -251,6 +251,8 @@ fn handle_event(inner: &Inner, event: &SPEVENT) {
             };
             if accepted {
                 inner.on_result(&text);
+            } else {
+                inner.on_untrusted_result(&text, "Low or unknown speech confidence; no command executed. Try again.");
             }
         } else {
             inner.on_partial(&text);
@@ -438,8 +440,9 @@ impl SapiBackend {
         unsafe { context.SetInterest(interest, interest) }.map_err(|error| com_error(&error))?;
         unsafe { context.SetContextState(SPCS_ENABLED) }.map_err(|error| com_error(&error))?;
         let grammar = unsafe { context.CreateGrammar(0) }.map_err(|error| com_error(&error))?;
+        let compiled_wake = inner.prefs().wake_word;
         let file = GrammarFile {
-            path: write_grammar().map_err(|error| SessionOutcome::Failed {
+            path: write_grammar(&compiled_wake).map_err(|error| SessionOutcome::Failed {
                 state: VoiceState::Error,
                 detail: format!("Could not prepare the speech grammar: {error}"),
             })?,
@@ -496,6 +499,9 @@ impl SapiBackend {
             }
             if inner.is_muted() {
                 break SessionOutcome::Muted;
+            }
+            if !inner.wake_word_matches(&compiled_wake) {
+                break SessionOutcome::Ended;
             }
             if inner.control().seq != session_seq {
                 // Mute was toggled during this session (possibly already undone): release and recycle it.
@@ -662,7 +668,7 @@ mod tests {
 
     #[test]
     fn grammar_xml_has_all_phrases() {
-        let xml = grammar_xml();
+        let xml = grammar_xml(crate::winrt::grammar_phrases());
         for phrase in crate::winrt::grammar_phrases() {
             assert!(
                 xml.contains(&format!("<item>{phrase}</item>")),
@@ -672,9 +678,12 @@ mod tests {
         for wake in crate::winrt::GRAMMAR_WAKES {
             assert!(xml.contains(&format!("<item>{wake}</item>")), "missing wake {wake}");
         }
-        assert!(xml.contains("<item>Dewpoint, boost</item>"));
-        assert!(xml.contains("<item>Dab AI, stop the session</item>"));
+        assert!(xml.contains("<item>Puffco, boost</item>"));
+        assert!(xml.contains("<item>Carta, stop the session</item>"));
         assert!(xml.contains("<item>boost</item>"));
+        let custom = grammar_xml(grammar_phrases_for("opal assistant"));
+        assert!(custom.contains("<item>opal assistant, open hud</item>"));
+        assert!(!custom.contains("<item>Puffco, boost</item>"));
     }
 
     #[test]

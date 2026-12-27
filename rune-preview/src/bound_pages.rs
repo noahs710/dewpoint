@@ -1,16 +1,9 @@
-#[path = "binding_drafts/achievements.rs"]
 pub mod achievements;
-#[path = "binding_drafts/curves.rs"]
 pub mod curves;
-#[path = "binding_drafts/dashboard.rs"]
 pub mod dashboard;
-#[path = "binding_drafts/history.rs"]
 pub mod history;
-#[path = "live_binding_candidates/lantern.rs"]
 pub mod lantern;
-#[path = "live_binding_candidates/profiles.rs"]
 pub mod profiles;
-#[path = "binding_drafts/settings.rs"]
 pub mod settings;
 
 /// Keep page-level hit targets on the same interaction palette as the native shell.

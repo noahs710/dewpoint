@@ -15,7 +15,8 @@ pub enum DeviceView {
     Error(String),
     Puffco {
         name: String,
-        temperature_f: Option<f64>,
+        temperature_f: Option<f64>, // exact latest accepted sensor sample
+        display_temperature_f: Option<f64>, // UI only
         battery_pct: Option<f64>,
         demo: bool,
     },
@@ -38,6 +39,12 @@ pub enum DailyAction {
 }
 impl DeckView {
     pub fn from_snapshot(s: &Snapshot, temp: &DisplayTemperatureState, now: Instant) -> Self {
+        Self::from_snapshot_with_display(s,temp,now,None)
+    }
+    pub fn from_snapshot_with_display(
+        s:&Snapshot,temp:&DisplayTemperatureState,now:Instant,
+        observer:Option<&crate::display_observer::DisplayObserver>,
+    )->Self {
         let device = if let Some(c) = &s.carta {
             DeviceView::CartaReadOnly {
                 name: c.name.clone(),
@@ -56,14 +63,12 @@ impl DeckView {
                 ConnStatus::Error => DeviceView::Error(s.connection.detail.clone()),
                 ConnStatus::Connected => match &s.device {
                     Some(d) => {
-                        let temperature_f = temp
-                            .visible(
-                                true,
-                                s.live.temp_display_epoch,
-                                s.live.temp_display_sequence,
-                                now,
-                            )
-                            .map(|v| v.temp_f);
+                        let accepted = temp.visible(
+                            !s.live.stale,s.live.temp_display_epoch,s.live.temp_display_sequence,now,
+                        ).filter(|v|v.temp_f.is_finite());
+                        let temperature_f=accepted.map(|v|v.temp_f);
+                        let display_temperature_f=accepted.map(|v|observer
+                            .map_or(v.temp_f,|o|o.presentation_for(v,now)));
                         let battery_pct = if s.live.battery_pct.is_finite()
                             && (0.0..=100.0).contains(&s.live.battery_pct)
                         {
@@ -74,6 +79,7 @@ impl DeckView {
                         DeviceView::Puffco {
                             name: d.name.clone(),
                             temperature_f,
+                            display_temperature_f,
                             battery_pct,
                             demo: d.is_demo,
                         }
@@ -85,6 +91,14 @@ impl DeckView {
         Self {
             device,
             daily: s.daily.clone(),
+        }
+    }
+    /// Only the dial/readout may consume this presentation field. Raw device
+    /// view, controls, histories and graph data remain exact accepted readings.
+    pub fn displayed_temperature(&self)->Option<f64> {
+        match &self.device {
+            DeviceView::Puffco{temperature_f:Some(_),display_temperature_f,..}=>*display_temperature_f,
+            _=>None,
         }
     }
     pub fn daily_action(&self, a: DailyAction) -> Option<Op> {

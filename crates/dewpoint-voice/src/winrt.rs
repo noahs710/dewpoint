@@ -212,8 +212,71 @@ pub(crate) const OFFLINE_PHRASES: &[&str] = &[
     "move hud to the top right",
     "move hud to the bottom left",
     "move hud to the bottom right",
+    "open hud top center",
+    "open hud in the top center",
+    "put the hud in the top center",
+    "move hud to the top center",
+    "open hud middle left",
+    "open hud in the middle left",
+    "put the hud in the middle left",
+    "move hud to the middle left",
+    "open hud middle right",
+    "open hud in the middle right",
+    "put the hud in the middle right",
+    "move hud to the middle right",
+    "open hud bottom center",
+    "open hud in the bottom center",
+    "put the hud in the bottom center",
+    "move hud to the bottom center",
+    "move the hud one pixel left",
+    "move the hud one pixel right",
+    "move the hud one pixel up",
+    "move the hud one pixel down",
+    "move the hud two pixels left",
+    "move the hud two pixels right",
+    "move the hud two pixels up",
+    "move the hud two pixels down",
+    "move the hud three pixels left",
+    "move the hud three pixels right",
+    "move the hud three pixels up",
+    "move the hud three pixels down",
+    "move the hud four pixels left",
+    "move the hud four pixels right",
+    "move the hud four pixels up",
+    "move the hud four pixels down",
+    "move the hud fifty pixels left",
+    "move the hud fifty pixels right",
+    "move the hud fifty pixels up",
+    "move the hud fifty pixels down",
+    "move the hud one hundred pixels left",
+    "move the hud one hundred pixels right",
+    "move the hud one hundred pixels up",
+    "move the hud one hundred pixels down",
     "move hud to center",
     "center hud",
+    "move the hud five pixels left",
+    "move the hud five pixels right",
+    "move the hud five pixels up",
+    "move the hud five pixels down",
+    "move the hud ten pixels left",
+    "move the hud ten pixels right",
+    "move the hud ten pixels up",
+    "move the hud ten pixels down",
+    "move the hud twenty pixels left",
+    "move the hud twenty pixels right",
+    "move the hud twenty pixels up",
+    "move the hud twenty pixels down",
+    "move the hud twenty five pixels left",
+    "move the hud twenty five pixels right",
+    "move the hud twenty five pixels up",
+    "move the hud twenty five pixels down",
+    "reset hud",
+    "reset hud position",
+    "go to settings",
+    "open preferences",
+    "open session history",
+    "show me the dashboard",
+    "show the scores",
     "show overlay",
     "hide overlay",
     "show scores",
@@ -227,20 +290,30 @@ pub(crate) const OFFLINE_PHRASES: &[&str] = &[
     "unmute microphone",
 ];
 
-/// Spoken wake prefixes added to the on-device command grammars, one per selectable wake word.
-/// The engine wake gate decides which of them is active, so changing the wake word or turning the
-/// gate off never needs a recognizer restart.
-pub(crate) const GRAMMAR_WAKES: &[&str] = &["Dewpoint", "Dewp", "Dab AI"];
+/// Default wake-word catalogue used by the WinRT/SAPI grammar compatibility tests.
+/// Production recognition builds a grammar for the configured wake through grammar_phrases_for.
+#[cfg(test)]
+pub(crate) const GRAMMAR_WAKES: &[&str] = &["Puffco", "Carta"];
 
-/// Every phrase the on-device command grammars accept: plain commands (wake gate off), each
-/// selectable wake word alone (arms the phrase window), and wake word followed by a command.
+/// Test fixture: plain commands, default wake words, and wake-prefixed commands.
+#[cfg(test)]
 pub(crate) fn grammar_phrases() -> Vec<String> {
+    grammar_phrases_with_wakes(GRAMMAR_WAKES)
+}
+
+pub(crate) fn grammar_phrases_for(wake: &str) -> Vec<String> {
+    grammar_phrases_with_wakes(&[wake])
+}
+
+fn grammar_phrases_with_wakes(wakes: &[&str]) -> Vec<String> {
     let mut phrases =
-        Vec::with_capacity(GRAMMAR_WAKES.len() + OFFLINE_PHRASES.len() * (GRAMMAR_WAKES.len() + 1));
-    for wake in GRAMMAR_WAKES {
+        Vec::with_capacity(2 * wakes.len() + OFFLINE_PHRASES.len() * (2 * wakes.len() + 1));
+    for wake in wakes {
         phrases.push((*wake).to_string());
+        phrases.push(format!("hey {wake}"));
         for phrase in OFFLINE_PHRASES {
             phrases.push(format!("{wake}, {phrase}"));
+            phrases.push(format!("hey {wake}, {phrase}"));
         }
     }
     phrases.extend(OFFLINE_PHRASES.iter().map(|phrase| (*phrase).to_string()));
@@ -457,8 +530,8 @@ fn create_recognizer() -> Result<SpeechRecognizer, StartError> {
     Err(StartError::from_error("create recognizer", &first_error, Mode::Dictation))
 }
 
-fn install_grammar(recognizer: &SpeechRecognizer) -> windows::core::Result<()> {
-    let phrases: Vec<HSTRING> = grammar_phrases().iter().map(|phrase| HSTRING::from(phrase.as_str())).collect();
+fn install_grammar(recognizer: &SpeechRecognizer, wake: &str) -> windows::core::Result<()> {
+    let phrases: Vec<HSTRING> = grammar_phrases_for(wake).iter().map(|phrase| HSTRING::from(phrase.as_str())).collect();
     let iterable = IIterable::<HSTRING>::from(phrases);
     let constraint = SpeechRecognitionListConstraint::Create(&iterable)?;
     let constraints = recognizer.Constraints()?;
@@ -515,12 +588,14 @@ fn outcome_for_status(code: i32, inner: &Inner) -> SessionOutcome {
 
 /// Runs one continuous session and returns its outcome. `Err` means the session never started.
 fn run_session(inner: &Arc<Inner>, mode: Mode) -> Result<SessionOutcome, StartError> {
+    let session_seq = inner.control().seq;
+    let wake = inner.prefs().wake_word;
     let recognizer = create_recognizer().map_err(|mut error| {
         error.detail = format!("{} [{}]", error.detail, mode.label());
         error
     })?;
     if mode == Mode::Grammar {
-        install_grammar(&recognizer).map_err(|error| StartError::from_error("install command grammar", &error, mode))?;
+        install_grammar(&recognizer, &wake).map_err(|error| StartError::from_error("install command grammar", &error, mode))?;
     }
     let compiled = recognizer
         .CompileConstraintsAsync()
@@ -546,11 +621,34 @@ fn run_session(inner: &Arc<Inner>, mode: Mode) -> Result<SessionOutcome, StartEr
             move |_sender: Ref<SpeechContinuousRecognitionSession>, args: Ref<SpeechContinuousRecognitionResultGeneratedEventArgs>| {
                 if let Some(args) = args.as_ref() {
                     if let Ok(result) = args.Result() {
-                        if result.Status().ok() == Some(SpeechRecognitionResultStatus::Success)
-                            && matches!(result.Confidence(), Ok(SpeechRecognitionConfidence::High | SpeechRecognitionConfidence::Medium)) {
-                            if let Ok(text) = result.Text() {
-                                inner.on_result(&text.to_string_lossy());
+                        if result.Status().ok() != Some(SpeechRecognitionResultStatus::Success) {
+                            inner.on_untrusted_result("", "Speech result unavailable; no command executed.");
+                        } else if let Ok(text) = result.Text() {
+                            let text = text.to_string_lossy();
+                            match result.Confidence() {
+                                Ok(SpeechRecognitionConfidence::High) => inner.on_result(&text),
+                                Ok(SpeechRecognitionConfidence::Medium) => {
+                                    // Windows exposes alternatives, but not every grammar
+                                    // provides them. Do not guess from a competing intent.
+                                    let conflict = result.GetAlternates(3).ok().is_some_and(|alternates| {
+                                        (0..alternates.Size().unwrap_or(0).min(3)).any(|index| {
+                                            alternates.GetAt(index).ok().is_some_and(|a| {
+                                                a.Status().ok() == Some(SpeechRecognitionResultStatus::Success)
+                                                    && matches!(a.Confidence(), Ok(SpeechRecognitionConfidence::High | SpeechRecognitionConfidence::Medium))
+                                                    && a.Text().ok().is_some_and(|alternate| inner.alternative_conflicts(&text, &alternate.to_string_lossy()))
+                                            })
+                                        })
+                                    });
+                                    if conflict {
+                                        inner.on_untrusted_result(&text, "Ambiguous words; no command executed. Try again.");
+                                    } else {
+                                        inner.on_result(&text);
+                                    }
+                                }
+                                _ => inner.on_untrusted_result(&text, "Low or unknown speech confidence; no command executed. Try again."),
                             }
+                        } else {
+                            inner.on_untrusted_result("", "Speech text unavailable; no command executed.");
                         }
                     }
                 }
@@ -643,13 +741,15 @@ fn run_session(inner: &Arc<Inner>, mode: Mode) -> Result<SessionOutcome, StartEr
         };
         inner.set_listening(engine, detail);
 
-        let session_seq = inner.control().seq;
         loop {
             if inner.is_stopped() {
                 break SessionOutcome::Stopped;
             }
             if inner.is_muted() {
                 break SessionOutcome::Muted;
+            }
+            if mode == Mode::Grammar && !inner.wake_word_matches(&wake) {
+                break SessionOutcome::Ended;
             }
             if inner.control().seq != session_seq {
                 // Mute was toggled during this session (possibly already undone): release and recycle it.
@@ -744,6 +844,29 @@ mod tests {
     }
 
     #[test]
+    fn common_nonphysical_hud_and_navigation_phrases_compile_to_exact_intent() {
+        use crate::{parse_command, parse_wake_phrase, VoiceCommand, WakePhrase};
+        for (phrase, expected) in [
+            ("move hud to the top center", VoiceCommand::MoveHud(crate::HudPosition::TopCenter)),
+            ("move hud to the middle left", VoiceCommand::MoveHud(crate::HudPosition::MiddleLeft)),
+            ("move hud to the middle right", VoiceCommand::MoveHud(crate::HudPosition::MiddleRight)),
+            ("move hud to the bottom center", VoiceCommand::MoveHud(crate::HudPosition::BottomCenter)),
+            ("move the hud two pixels left", VoiceCommand::NudgeHud {dx:-2,dy:0}),
+            ("move the hud five pixels left", VoiceCommand::NudgeHud {dx:-5,dy:0}),
+            ("move the hud ten pixels right", VoiceCommand::NudgeHud {dx:10,dy:0}),
+            ("move the hud twenty pixels up", VoiceCommand::NudgeHud {dx:0,dy:-20}),
+            ("move the hud twenty five pixels down", VoiceCommand::NudgeHud {dx:0,dy:25}),
+            ("reset hud position", VoiceCommand::ResetHudPosition),
+            ("go to settings", VoiceCommand::OpenTab("settings".into())),
+            ("open session history", VoiceCommand::OpenTab("sessions".into())),
+        ] {
+            assert!(OFFLINE_PHRASES.contains(&phrase));
+            assert_eq!(parse_command(phrase), Some(expected.clone()));
+            assert_eq!(parse_wake_phrase(&format!("Puffco, {phrase}"), "puffco"), WakePhrase::Command(expected));
+            assert_eq!(parse_wake_phrase(phrase, "puffco"), WakePhrase::NoWake);
+        }
+    }
+    #[test]
     fn offline_phrases_all_parse_to_commands() {
         for phrase in OFFLINE_PHRASES {
             assert!(crate::parse_command(phrase).is_some(), "offline grammar phrase does not parse: {phrase}");
@@ -760,9 +883,11 @@ mod tests {
             assert!(seen.insert(phrase.as_str()), "duplicate grammar phrase: {phrase}");
         }
         for wake in &[("Puffco", "puffco"), ("Carta", "carta")] {
+            assert!(phrases.contains(&wake.0.to_string()));
             assert_eq!(parse_wake_phrase(wake.0, wake.1), WakePhrase::WakeOnly, "wake only {}", wake.0);
             for command in OFFLINE_PHRASES {
                 let spoken = format!("{}, {command}", wake.0);
+                assert!(phrases.contains(&spoken));
                 let expected = parse_command(command).expect("command phrase");
                 assert_eq!(parse_wake_phrase(&spoken, wake.1), WakePhrase::Command(expected), "phrase: {spoken} for {}", wake.1);
             }
@@ -770,6 +895,18 @@ mod tests {
             let other = if wake.1 == "puffco" { "carta" } else { "puffco" };
             assert_eq!(parse_wake_phrase(&format!("{}, boost", wake.0), other), WakePhrase::NoWake);
         }
+    }
+
+    #[test]
+    fn custom_phrase_is_compiled_and_gated() {
+        use crate::{parse_wake_phrase, WakePhrase, VoiceCommand};
+        let phrases = grammar_phrases_for("opal assistant");
+        assert!(phrases.contains(&"opal assistant".to_string()));
+        assert!(phrases.contains(&"opal assistant, open hud".to_string()));
+        assert!(phrases.contains(&"hey opal assistant, open hud".to_string()));
+        assert!(!phrases.contains(&"Puffco".to_string()));
+        assert_eq!(parse_wake_phrase("Opal assistant, open hud", "opal assistant"), WakePhrase::Command(VoiceCommand::OpenHud));
+        assert_eq!(parse_wake_phrase("opal, open hud", "opal assistant"), WakePhrase::NoWake);
     }
     #[test]
     fn offline_phrases_are_unique_and_cover_led_commands() {

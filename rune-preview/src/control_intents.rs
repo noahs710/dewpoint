@@ -58,6 +58,31 @@ pub enum Denied {
     DurationOutsideBounds,
     Unchanged,
 }
+impl Denied {
+    pub fn reason(&self) -> String {
+        match self {
+            Self::BatteryLow => return format!("Start requires at least {}% battery. Charge the device.", dewpoint_core::fields::START_MIN_BATTERY_PCT),
+            Self::BatteryUnknown => "Waiting for a valid battery reading.",
+            Self::ChamberUnavailable => "Check the chamber connection.",
+            Self::ChamberTooHot => "Wait for a safe chamber and heater reading.",
+            Self::InvalidThermalLimit => "Check the emergency temperature limit.",
+            Self::TemperatureOutsideBounds => "Temperature is outside the allowed range.",
+            Self::DurationOutsideBounds => "Duration is outside the allowed range.",
+            Self::NotIdle => "Wait for the device to return to idle.",
+            Self::NotHeating => "No active heating session.",
+            Self::CurveActive => "A curve is running.",
+            Self::Busy => "Waiting for the current device operation.",
+            Self::StaleTelemetry => "Waiting for fresh device readings.",
+            Self::MissingSlot => "Waiting for a unique profile slot.",
+            Self::InvalidProfile => "Check profile values in Flash Profiles.",
+            Self::ChangedSlot | Self::ChangedProfile => "The profile changed. Check the active slot.",
+            Self::UnverifiedSession | Self::ChangedSession | Self::ChangedSessionControls => "Check the current session before retrying.",
+            Self::Unchanged => "Already selected.",
+            Self::Preview | Self::CartaReadOnly | Self::ModeDeviceMismatch => "Device controls are unavailable in this mode.",
+            Self::ChangedDevice | Self::NotConnected | Self::UnverifiedDevice => "Check the device connection.",
+        }.into()
+    }
+}
 /// The exact observed identity for a future actor-owned check. The current
 /// physical scope candidate uses the same four key fields (id/serial/family/epoch).
 /// `connection_epoch` binds a rendered click/draft to the same connection;
@@ -129,6 +154,8 @@ impl Step {
 pub enum ControlAction {
     SelectSlot(u8),
     Start,
+    /// Start the active profile with a temporary session length (15-120 s).
+    StartTimed(u32),
     Stop,
     Boost,
     AdjustTemp(Step),
@@ -159,13 +186,13 @@ pub enum HandlerGuard {
 }
 #[derive(Debug, Clone)]
 pub struct ScopedControlIntent {
-    pub mode: ControlMode,
+    // Test evidence for the inner admission result. Production RenderControl
+    // owns a separate PhysicalDeviceScope and rechecks it before actor dispatch.
+    #[cfg(test)]
     pub device: ObservedDeviceScope,
+    // Non-stop intents carry authoritative actor-side state/slot guards.
     pub guard: HandlerGuard,
     pub op: Op,
-    /// Non-stop intents must recheck authoritative thermal/state/slot context;
-    /// no unscoped physical dispatch is acceptable for any operation here.
-    pub observed_live_updated_ms: u64,
 }
 /// The old dashboard changed a local draft with +/- and preset chips, then used
 /// QuickTemp only on Apply. Use the actual core-safe intersection (400..590 F)
@@ -180,9 +207,6 @@ pub struct SetpointDraft {
 impl SetpointDraft {
     pub fn value_f(&self) -> f64 {
         self.value_f
-    }
-    pub fn slot(&self) -> u8 {
-        self.slot
     }
     pub fn is_dirty(&self) -> bool {
         self.value_f != self.base.temp_f
@@ -227,7 +251,7 @@ pub struct ControlIntents {
     rendered_target_f: f64,
     rendered_total_s: f64,
 }
-fn profile_for(profiles: &[Profile], slot: u8) -> Result<&Profile, Denied> {
+fn unique_profile_for(profiles: &[Profile], slot: u8) -> Result<&Profile, Denied> {
     if slot as usize >= SLOT_COUNT {
         return Err(Denied::MissingSlot);
     }
@@ -236,6 +260,10 @@ fn profile_for(profiles: &[Profile], slot: u8) -> Result<&Profile, Denied> {
     if matches.next().is_some() {
         return Err(Denied::MissingSlot);
     }
+    Ok(p)
+}
+fn profile_for(profiles: &[Profile], slot: u8) -> Result<&Profile, Denied> {
+    let p = unique_profile_for(profiles, slot)?;
     p.validate().map_err(|_| Denied::InvalidProfile)?;
     Ok(p)
 }
@@ -287,7 +315,7 @@ fn start_guard(s: &Snapshot, p: &Profile) -> Result<(), Denied> {
     if !batt.is_finite() || batt <= 0.0 || batt > 100.0 {
         return Err(Denied::BatteryUnknown);
     }
-    if batt < 12.0 {
+    if batt < dewpoint_core::fields::START_MIN_BATTERY_PCT {
         return Err(Denied::BatteryLow);
     }
     let chamber = s.device.as_ref().ok_or(Denied::UnverifiedDevice)?.chamber;
@@ -343,9 +371,6 @@ impl ControlIntents {
             rendered_total_s: s.live.total_s,
         })
     }
-    pub fn scope(&self) -> &ObservedDeviceScope {
-        &self.device
-    }
     fn context(&self, mode: ControlMode, s: &Snapshot) -> Result<(), Denied> {
         if mode != self.mode {
             return Err(Denied::ModeDeviceMismatch);
@@ -371,6 +396,14 @@ impl ControlIntents {
         if profile_for(&self.rendered_profiles, slot)? != p {
             return Err(Denied::ChangedProfile);
         }
+        Ok(p)
+    }
+    fn same_selectable_profile<'a>(&self, s: &'a Snapshot, slot: u8) -> Result<&'a Profile, Denied> {
+        let p = unique_profile_for(&s.profiles, slot)?;
+        let rendered = unique_profile_for(&self.rendered_profiles, slot)?;
+        p.validate_selection(self.device.family).map_err(|_| Denied::InvalidProfile)?;
+        rendered.validate_selection(self.device.family).map_err(|_| Denied::InvalidProfile)?;
+        if rendered != p { return Err(Denied::ChangedProfile); }
         Ok(p)
     }
     pub fn setpoint_draft(
@@ -407,11 +440,10 @@ impl ControlIntents {
     ) -> Result<ScopedControlIntent, Denied> {
         self.context(mode, s)?;
         let make = |guard, op| ScopedControlIntent {
-            mode,
+            #[cfg(test)]
             device: self.device.clone(),
             guard,
             op,
-            observed_live_updated_ms: s.live.updated_ms,
         };
         if action == ControlAction::Stop {
             return Ok(make(HandlerGuard::EmergencyStop, Op::Stop));
@@ -431,7 +463,7 @@ impl ControlIntents {
                 if s.active_slot.is_some_and(|v| v as usize >= SLOT_COUNT) {
                     return Err(Denied::MissingSlot);
                 }
-                let p = self.same_profile(s, slot)?.clone();
+                let p = self.same_selectable_profile(s, slot)?.clone();
                 if Some(slot) == s.active_slot {
                     return Err(Denied::Unchanged);
                 }
@@ -454,6 +486,27 @@ impl ControlIntents {
                         expected_profile: p,
                     },
                     Op::Start { slot: Some(active) },
+                ))
+            }
+            ControlAction::StartTimed(duration_s) => {
+                idle(s)?;
+                let active = self.slot(s)?;
+                let p = self.same_profile(s, active)?.clone();
+                let target = f64::from(duration_s);
+                if !target.is_finite() || !(UI_DURATION_MIN_S..=UI_DURATION_MAX_S).contains(&target) {
+                    return Err(Denied::DurationOutsideBounds);
+                }
+                let delta = target - p.duration_s;
+                if !delta.is_finite() || delta.abs() > 120.0 {
+                    return Err(Denied::DurationOutsideBounds);
+                }
+                start_guard(s, &p)?;
+                Ok(make(
+                    HandlerGuard::Idle {
+                        expected_active_slot: Some(active),
+                        expected_profile: p,
+                    },
+                    Op::StartTimed { slot: Some(active), duration_s: target },
                 ))
             }
             ControlAction::ApplyTarget(d) => {
@@ -664,9 +717,19 @@ mod tests {
             ask(&m, &s, ControlAction::Start).unwrap().op,
             Op::Start { slot: Some(0) }
         ));
+        assert!(matches!(
+            ask(&m, &s, ControlAction::StartTimed(120)).unwrap().op,
+            Op::StartTimed { slot: Some(0), duration_s } if duration_s == 120.0
+        ));
+        assert!(matches!(ask(&m, &s, ControlAction::StartTimed(14)), Err(Denied::DurationOutsideBounds)));
+        assert!(matches!(ask(&m, &s, ControlAction::StartTimed(121)), Err(Denied::DurationOutsideBounds)));
         s.live.battery_pct = 11.0;
         assert!(matches!(
             ask(&m, &s, ControlAction::Start),
+            Err(Denied::BatteryLow)
+        ));
+        assert!(matches!(
+            ask(&m, &s, ControlAction::StartTimed(120)),
             Err(Denied::BatteryLow)
         ));
         s.live.battery_pct = 0.0;
@@ -686,6 +749,26 @@ mod tests {
             ask(&m, &s, ControlAction::Start),
             Err(Denied::ChamberUnavailable)
         ));
+    }
+
+    #[test]
+    fn proxy_zero_hidden_boost_does_not_disable_first_slot_selection_or_admit_start() {
+        let mut s = fixture(true);
+        s.device.as_mut().unwrap().family = Family::Proxy;
+        s.active_slot = Some(1);
+        s.profiles[0].boost_temp_f = 0.0;
+        s.profiles[0].boost_time_s = 0.0;
+        let m = ControlIntents::capture(ControlMode::SimulatorOnly, &s).unwrap();
+        assert!(matches!(ask(&m, &s, ControlAction::SelectSlot(0)).unwrap().op, Op::SelectSlot { slot: 0 }));
+        s.profiles[0].duration_s += 5.0;
+        assert!(matches!(ask(&m, &s, ControlAction::SelectSlot(0)), Err(Denied::ChangedProfile)));
+        s.active_slot = Some(0);
+        let m = ControlIntents::capture(ControlMode::SimulatorOnly, &s).unwrap();
+        assert!(matches!(ask(&m, &s, ControlAction::Start), Err(Denied::InvalidProfile)));
+        s.active_slot = Some(1);
+        s.device.as_mut().unwrap().family = Family::Peak;
+        let m = ControlIntents::capture(ControlMode::SimulatorOnly, &s).unwrap();
+        assert!(matches!(ask(&m, &s, ControlAction::SelectSlot(0)), Err(Denied::InvalidProfile)));
     }
     #[test]
     fn scope_retained_physical_click_not_unscoped() {

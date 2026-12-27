@@ -1,36 +1,46 @@
-//! Command-line harness for the local-AI subsystem: status/install/transcribe/ask/parse/
-//! screenshot/listen-test. Used by scripts and for field diagnostics.
+//! Explicit local-AI configuration and file-based diagnostic CLI.
+//! No automatic microphone, screen capture, or device command dispatch.
 
-use dewpoint_ai::store::{self, InstallError, InstallPhase, InstallProgress};
-use dewpoint_ai::vision::{self, AiContext, HudRect};
-use dewpoint_ai::{audio, catalog, commands, screen, speech};
+use dewpoint_ai::catalog::{self, SpeechModel, VisionModel, VisionBackend};
+use dewpoint_ai::store::{self, Feature, InstallError, InstallProgress};
+use dewpoint_ai::vision::{self, AiContext};
+use dewpoint_ai::{commands, speech};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const HELP: &str = "\
 Usage: dewpoint-ai-cli <command> [options]
 
-  status [--json]                 Show install state and sizes
-  install [--cancel-test]         Download and verify all local-AI components
-  uninstall                       Remove downloaded models and runtimes
-  enable | disable                Persist the AI voice toggle in config.json
-  validate-catalog                Check pinned catalog metadata
-  parse <text...>                 Deterministic command parse (no model)
-  transcribe <wav>                Transcribe a 16 kHz mono WAV with whisper
-  ask <text...> [--image <path>] [--screen] [--no-image] [--json] [--hud x,y,w,h]
-                                  Screen-aware reply and actions from the local VLM
-  screenshot <out.bmp> [--max-width N]
-                                  Capture the primary screen with GDI
-  listen-test [--wav <path>] [--seconds N] [--no-transcribe]
-                                  Record one spoken utterance and transcribe it
+  status [--json]                Show selected model, feature preferences, readiness and sizes
+  install speech|vision          Install only selected speech or vision components
+  install-model <tier>           Install speech runtime + named tier; does not select it
+  select-model <tier>            Select an already-installed speech model
+      tiers: tiny-fast | base-balanced | small-accuracy
+  install-vision-model <tier>    Install matched model/projector only; no selection
+  select-vision-model <tier>     Select an already-installed vision model
+      tiers: compact-experimental | detailed-experimental
+  install-vision-runtime <backend> Install or verify one runtime only
+  select-vision-runtime <backend> Select an installed runtime
+      backends: cpu | vulkan-radeon
+  enable speech|vision           Enable a ready feature for explicit local requests
+  disable speech|vision          Disable a feature (speech off also disables vision)
+  clear-legacy-preference        Clear the historical automatic-AI flag only
+  uninstall --all                Remove all downloaded local AI models and runtimes
+  validate-catalog               Check pinned metadata (no downloads)
+  parse <text...>                Show proposed deterministic actions, never execute them
+  transcribe <wav>               Return original local WAV transcript only
+  ask <text...> [--image <PNG-or-BMP>] [--json]
+                                 Explicit local vision reply, optional selected image
   --version | --help
+
+Vision requires enabled, ready speech. Model install and selection never start capture or inference.
+The CLI does not capture microphone or screen; supply an explicitly selected local file.
 ";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let tail = args.get(1..).unwrap_or_default();
     let code = match args.first().map(String::as_str) {
         None | Some("--help" | "-h" | "help") => {
             print!("{HELP}");
@@ -40,31 +50,106 @@ fn main() {
             println!("dewpoint-ai {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        Some("validate-catalog") => cmd_validate(),
-        Some("status") => cmd_status(&args[1..]),
-        Some("install") => cmd_install(&args[1..]),
-        Some("uninstall") => cmd_uninstall(),
-        Some("enable") => cmd_enable(true),
-        Some("disable") => cmd_enable(false),
-        Some("parse") => cmd_parse(&args[1..]),
-        Some("transcribe") => cmd_transcribe(&args[1..]),
-        Some("ask") => cmd_ask(&args[1..]),
-        Some("screenshot") => cmd_screenshot(&args[1..]),
-        Some("listen-test") => cmd_listen(&args[1..]),
-        Some(other) => {
-            eprintln!("error: unknown command '{other}'\n\n{HELP}");
-            1
-        }
+        Some("validate-catalog") if tail.is_empty() => cmd_validate(),
+        Some("status") => cmd_status(tail),
+        Some("install") => match parse_feature(tail) {
+            Ok(feature) => cmd_install(InstallTarget::Feature(feature)),
+            Err(err) => usage_error(err),
+        },
+        Some("install-model") => match parse_model(tail) {
+            Ok(model) => cmd_install(InstallTarget::Model(model)),
+            Err(err) => usage_error(err),
+        },
+        Some("select-model") => match parse_model(tail) {
+            Ok(model) => cmd_select_model(model),
+            Err(err) => usage_error(err),
+        },
+        Some("install-vision-model") => match parse_vision_model(tail) {
+            Ok(model) => cmd_install(InstallTarget::VisionModel(model)),
+            Err(err) => usage_error(err),
+        },
+        Some("select-vision-model") => match parse_vision_model(tail) {
+            Ok(model) => match store::set_vision_model_in(&store::ai_dir(), model) {
+                Ok(config) => { println!("vision_model: {} (selected for future explicit requests)", config.vision_model.id()); 0 },
+                Err(err) => { eprintln!("model selection failed: {err}"); 1 },
+            },
+            Err(err) => usage_error(err),
+        },
+        Some("install-vision-runtime") => match parse_vision_backend(tail) {
+            Ok(backend) => cmd_install(InstallTarget::VisionBackend(backend)),
+            Err(err) => usage_error(err),
+        },
+        Some("select-vision-runtime") => match parse_vision_backend(tail) {
+            Ok(backend) => match store::set_vision_backend_in(&store::ai_dir(), backend) {
+                Ok(config) => { println!("vision_backend: {} (selected, device placement checked on request)", config.vision_backend.id()); 0 },
+                Err(err) => { eprintln!("runtime selection failed: {err}"); 1 },
+            },
+            Err(err) => usage_error(err),
+        },
+        Some("uninstall") if tail == ["--all"] => cmd_uninstall(),
+        Some("uninstall") => usage_error("uninstall requires explicit --all."),
+        Some("enable" | "disable") => match parse_feature(tail) {
+            Ok(feature) => cmd_enable(feature, args[0] == "enable"),
+            Err(err) => usage_error(err),
+        },
+        Some("clear-legacy-preference") if tail.is_empty() => cmd_clear_legacy(),
+        Some("parse") if !tail.is_empty() => cmd_parse(tail),
+        Some("transcribe") => cmd_transcribe(tail),
+        Some("ask") => match parse_ask(tail) {
+            Ok(request) => cmd_ask(request),
+            Err(err) => usage_error(err),
+        },
+        Some("screenshot" | "listen-test") => usage_error(
+            "Live capture is not a CLI command. Select an image or WAV explicitly, or use the owner-controlled application capture.",
+        ),
+        Some(other) => usage_error(format!("Unknown command or unexpected arguments: {other}.")),
     };
     std::process::exit(code);
+}
+
+fn usage_error(message: impl AsRef<str>) -> i32 {
+    eprintln!("error: {}\n\n{HELP}", message.as_ref());
+    1
+}
+
+fn parse_feature(args: &[String]) -> Result<Feature, &'static str> {
+    match args {
+        [target] if target == "speech" => Ok(Feature::Speech),
+        [target] if target == "vision" => Ok(Feature::Vision),
+        _ => Err(
+            "Specify exactly one feature: speech or vision. No legacy toggle or all-feature install was requested.",
+        ),
+    }
+}
+fn parse_model(args: &[String]) -> Result<SpeechModel, &'static str> {
+    match args {
+        [tier] => SpeechModel::from_id(tier)
+            .ok_or("Unknown speech tier: choose tiny-fast, base-balanced, or small-accuracy."),
+        _ => Err("Specify exactly one speech quality tier."),
+    }
+}
+
+fn parse_vision_model(args: &[String]) -> Result<VisionModel, &'static str> {
+    match args {
+        [tier] => VisionModel::from_id(tier).ok_or("Unknown vision tier: choose compact-experimental or detailed-experimental."),
+        _ => Err("Specify exactly one vision model tier."),
+    }
+}
+
+fn parse_vision_backend(args: &[String]) -> Result<VisionBackend, &'static str> {
+    match args {
+        [backend] => VisionBackend::from_id(backend).ok_or("Choose cpu or vulkan-radeon."),
+        _ => Err("Specify exactly one vision runtime backend."),
+    }
 }
 
 fn cmd_validate() -> i32 {
     match catalog::validate_catalog() {
         Ok(()) => {
             println!(
-                "catalog ok: {} components, download {} bytes, disk {} bytes",
+                "catalog ok: {} default components, {} optional models; default download {} bytes, disk {} bytes",
                 catalog::COMPONENTS.len(),
+                catalog::OPTIONAL_SPEECH_MODELS.len() + catalog::OPTIONAL_VISION_MODELS.len() + catalog::OPTIONAL_VISION_RUNTIMES.len(),
                 catalog::total_download_bytes(),
                 catalog::total_disk_bytes()
             );
@@ -77,55 +162,146 @@ fn cmd_validate() -> i32 {
     }
 }
 
+fn mode(status: &store::Status) -> &'static str {
+    if status.feature_enabled(Feature::Vision) {
+        "speech-and-vision"
+    } else if status.feature_enabled(Feature::Speech) {
+        "speech-only"
+    } else {
+        "off"
+    }
+}
+
 fn cmd_status(args: &[String]) -> i32 {
+    if !args.is_empty() && args != ["--json"] {
+        return usage_error("status accepts only --json.");
+    }
     let status = store::status();
-    if args.iter().any(|a| a == "--json") {
-        let components: Vec<Value> = status
-            .components
-            .iter()
+    if args == ["--json"] {
+        let components: Vec<Value> = status.components.iter()
             .map(|c| json!({ "id": c.id, "label": c.label, "ok": c.ok, "detail": c.detail, "download_bytes": c.download_bytes }))
             .collect();
+        let tiers: Vec<Value> = SpeechModel::ALL
+            .into_iter()
+            .map(|tier| {
+                json!({
+                    "id": tier.id(), "label": tier.label(),
+                    "selected": tier == status.speech_model,
+                    "ready": status.speech_model_ready(tier),
+                    "missing_bytes": status.speech_model_missing_bytes(tier),
+                })
+            })
+            .collect();
+        let vision_tiers: Vec<Value> = VisionModel::ALL.into_iter().map(|tier| json!({
+            "id": tier.id(), "label": tier.label(), "selected": tier == status.vision_model,
+            "ready": status.vision_model_ready(tier), "missing_bytes": status.vision_model_missing_bytes(tier),
+            "experimental": true,
+        })).collect();
+        let vision_backends: Vec<Value> = VisionBackend::ALL.into_iter().map(|backend| json!({
+            "id": backend.id(), "label": backend.label(), "selected": backend == status.vision_backend,
+            "files_present": status.vision_backend_ready(backend), "missing_bytes": status.vision_backend_missing_bytes(backend),
+            "adapter_checked": false,
+        })).collect();
+        let feature = |f| {
+            json!({
+                "enabled": status.feature_enabled(f),
+                "ready": status.feature_ready(f),
+                "available": status.feature_available(f),
+                "download_bytes": status.feature_download_bytes(f),
+                "disk_bytes": status.feature_disk_bytes(f),
+                "missing_bytes": status.feature_missing_bytes(f),
+            })
+        };
         let value = json!({
             "dir": status.dir,
             "state": status.state.as_str(),
-            "enabled": status.enabled,
+            "mode": mode(&status),
+            "legacy_preference": status.enabled,
+            "speech": feature(Feature::Speech),
+            "vision": feature(Feature::Vision),
+            "speech_model": status.speech_model.id(),
+            "speech_tiers": tiers,
+            "vision_model": status.vision_model.id(),
+            "vision_tiers": vision_tiers,
+            "vision_backend": status.vision_backend.id(),
+            "vision_backends": vision_backends,
             "ok_count": status.ok_count,
-            "component_count": catalog::COMPONENTS.len(),
+            "component_count": status.components.len(),
             "download_bytes_total": status.download_bytes_total,
             "missing_bytes": status.missing_bytes,
             "installed_bytes": status.installed_bytes,
             "components": components,
+            "cli_capture_running": false,
         });
         println!("{value}");
         return 0;
     }
     println!("ai_dir: {}", status.dir.display());
     println!("state: {}", status.state.as_str());
-    println!("enabled: {}", status.enabled);
-    println!("ok: {}/{}", status.ok_count, catalog::COMPONENTS.len());
-    println!("download_total_bytes: {}", status.download_bytes_total);
-    println!("missing_bytes: {}", status.missing_bytes);
-    println!("installed_bytes: {}", status.installed_bytes);
+    println!("mode (saved preference): {}", mode(&status));
+    println!("legacy_preference: {}", status.enabled);
+    println!("selected_speech_model: {}", status.speech_model.label());
+    println!("selected_vision_model: {}", status.vision_model.label());
+    println!("selected_vision_backend: {} (adapter not checked)", status.vision_backend.label());
+    for feature in [Feature::Speech, Feature::Vision] {
+        println!(
+            "{}: enabled={} ready={} available={} download_bytes={} disk_bytes={} missing_bytes={}",
+            feature.label(),
+            status.feature_enabled(feature),
+            status.feature_ready(feature),
+            status.feature_available(feature),
+            status.feature_download_bytes(feature),
+            status.feature_disk_bytes(feature),
+            status.feature_missing_bytes(feature)
+        );
+    }
+    for tier in SpeechModel::ALL {
+        println!(
+            "speech tier: {} selected={} ready={} missing_bytes={}",
+            tier.id(),
+            status.speech_model == tier,
+            status.speech_model_ready(tier),
+            status.speech_model_missing_bytes(tier)
+        );
+    }
+    for tier in VisionModel::ALL {
+        println!("vision tier: {} selected={} ready={} missing_bytes={} experimental=true", tier.id(), status.vision_model == tier, status.vision_model_ready(tier), status.vision_model_missing_bytes(tier));
+    }
+    for backend in VisionBackend::ALL {
+        println!("vision runtime: {} selected={} files_present={} missing_bytes={} adapter_checked=false", backend.id(), status.vision_backend == backend, status.vision_backend_ready(backend), status.vision_backend_missing_bytes(backend));
+    }
+    println!("cached_components: {}", status.ok_count);
+    println!("installed_bytes_total: {}", status.installed_bytes);
     for c in &status.components {
-        println!("component: {} ok={} detail=\"{}\" download_bytes={}", c.id, c.ok, c.detail, c.download_bytes);
+        println!(
+            "component: {} ok={} detail=\"{}\" download_bytes={}",
+            c.id, c.ok, c.detail, c.download_bytes
+        );
     }
     0
 }
 
-fn cmd_install(args: &[String]) -> i32 {
-    let cancel_test = args.iter().any(|a| a == "--cancel-test");
+#[derive(Debug, PartialEq, Eq)]
+enum InstallTarget {
+    Feature(Feature),
+    Model(SpeechModel),
+    VisionModel(VisionModel),
+    VisionBackend(VisionBackend),
+}
+fn cmd_install(target: InstallTarget) -> i32 {
     let dir = store::ai_dir();
-    let seen = Arc::new(AtomicU64::new(0));
-    let seen_cb = seen.clone();
     let started = Instant::now();
     let mut last_line = String::new();
     let mut progress = |p: &InstallProgress| {
-        seen_cb.store(p.overall_done, Ordering::Relaxed);
         let line = format!(
-            "install: [{} / {}] {} {} {}% ({:.1} / {:.1} MB)",
+            "install: [{} / {}] {} {} {}% ({:.1} / {:.1} MiB)",
             p.component_index,
             p.component_count,
-            if p.component_id.is_empty() { "done" } else { p.component_id },
+            if p.component_id.is_empty() {
+                "done"
+            } else {
+                p.component_id
+            },
             p.phase.as_str(),
             p.percent(),
             p.overall_done as f64 / 1_048_576.0,
@@ -136,17 +312,27 @@ fn cmd_install(args: &[String]) -> i32 {
             last_line = line;
         }
     };
-    let cancel = move || cancel_test && seen.load(Ordering::Relaxed) >= 1_048_576;
-    match store::install_in(&dir, &mut progress, &cancel) {
+    let result = match target {
+        InstallTarget::Feature(feature) => {
+            store::install_feature_in(&dir, feature, &mut progress, &|| false)
+        }
+        InstallTarget::VisionBackend(backend) => store::install_vision_backend_in(&dir, backend, &mut progress, &|| false),
+        InstallTarget::VisionModel(model) => store::install_vision_model_in(&dir, model, &mut progress, &|| false),
+        InstallTarget::Model(model) => {
+            store::install_speech_model_in(&dir, model, &mut progress, &|| false)
+        }
+    };
+    match result {
         Ok(report) => {
             println!(
-                "install: ok components={:?} skipped={:?} downloaded_bytes={} installed_bytes={} elapsed_ms={}",
+                "install: ok components={:?} skipped={:?} downloaded_bytes={} cached_bytes={} elapsed_ms={}",
                 report.installed,
                 report.skipped,
                 report.downloaded_bytes,
                 report.installed_bytes,
                 started.elapsed().as_millis()
             );
+            println!("No feature or model selection was changed.");
             0
         }
         Err(InstallError::Cancelled) => {
@@ -159,7 +345,21 @@ fn cmd_install(args: &[String]) -> i32 {
         }
     }
 }
-
+fn cmd_select_model(model: SpeechModel) -> i32 {
+    match store::set_speech_model_in(&store::ai_dir(), model) {
+        Ok(config) => {
+            println!(
+                "speech_model: {} (selected for future explicit requests)",
+                config.speech_model.id()
+            );
+            0
+        }
+        Err(err) => {
+            eprintln!("model selection failed: {err}");
+            1
+        }
+    }
+}
 fn cmd_uninstall() -> i32 {
     match store::uninstall() {
         Ok(()) => {
@@ -172,11 +372,14 @@ fn cmd_uninstall() -> i32 {
         }
     }
 }
-
-fn cmd_enable(enabled: bool) -> i32 {
-    match store::set_enabled_in(&store::ai_dir(), enabled) {
+fn cmd_enable(feature: Feature, enabled: bool) -> i32 {
+    match store::set_feature_enabled_in(&store::ai_dir(), feature, enabled) {
         Ok(config) => {
-            println!("enabled: {}", config.enabled);
+            println!(
+                "speech_enabled={} vision_enabled={}",
+                config.speech_enabled, config.vision_enabled
+            );
+            println!("Saved preference only; capture and inference were not started.");
             0
         }
         Err(e) => {
@@ -185,27 +388,43 @@ fn cmd_enable(enabled: bool) -> i32 {
         }
     }
 }
-
+fn cmd_clear_legacy() -> i32 {
+    match store::set_enabled_in(&store::ai_dir(), false) {
+        Ok(config) => {
+            println!(
+                "legacy_preference={} speech_enabled={} vision_enabled={}",
+                config.enabled, config.speech_enabled, config.vision_enabled
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("config: failed: {e}");
+            1
+        }
+    }
+}
 fn cmd_parse(args: &[String]) -> i32 {
     let text = args.join(" ");
     let parsed = commands::parse(&text);
     let value = json!({
-        "actions": vision::actions_to_json(&parsed.actions),
+        "proposed_actions": vision::actions_to_json(&parsed.actions),
         "sight_placement": parsed.sight_placement,
-        "effective_without_ai": vision::actions_to_json(&vision::effective_actions(&text, &[])),
+        "actions_applied": false,
     });
     println!("{value}");
     0
 }
-
 fn cmd_transcribe(args: &[String]) -> i32 {
-    let Some(wav) = args.iter().find(|a| !a.starts_with("--")) else {
-        eprintln!("error: transcribe requires a WAV path");
-        return 1;
+    let [wav] = args else {
+        return usage_error("transcribe requires exactly one WAV path.");
     };
+    if wav.starts_with("--") {
+        return usage_error("transcribe requires a WAV path.");
+    }
     let started = Instant::now();
     match speech::transcribe_wav(&PathBuf::from(wav)) {
         Ok(text) => {
+            // Raw model transcription, never parsed or forwarded as a command.
             println!("{text}");
             eprintln!("transcribe: elapsed_ms={}", started.elapsed().as_millis());
             0
@@ -217,118 +436,105 @@ fn cmd_transcribe(args: &[String]) -> i32 {
     }
 }
 
-fn parse_hud(value: &str) -> Option<HudRect> {
-    let parts: Vec<i32> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-    match parts.as_slice() {
-        [x, y, width, height] => Some(HudRect { x: *x, y: *y, width: *width, height: *height }),
-        _ => None,
-    }
+#[derive(Debug, PartialEq, Eq)]
+struct AskRequest {
+    text: String,
+    image: Option<PathBuf>,
+    as_json: bool,
 }
-
-fn cmd_ask(args: &[String]) -> i32 {
-    let mut text_parts: Vec<String> = Vec::new();
-    let mut image: Option<PathBuf> = None;
-    let mut use_screen = false;
+fn parse_ask(args: &[String]) -> Result<AskRequest, &'static str> {
+    let mut text = Vec::new();
+    let mut image = None;
     let mut no_image = false;
     let mut as_json = false;
-    let mut hud: Option<HudRect> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
             "--image" => {
-                i += 1;
-                let Some(path) = args.get(i) else {
-                    eprintln!("error: --image requires a path");
-                    return 1;
-                };
+                if image.is_some() {
+                    return Err("Choose at most one image.");
+                }
+                let path = it
+                    .next()
+                    .filter(|path| !path.starts_with("--"))
+                    .ok_or("--image requires a path.")?;
                 image = Some(PathBuf::from(path));
             }
-            "--screen" => use_screen = true,
             "--no-image" => no_image = true,
             "--json" => as_json = true,
-            "--hud" => {
-                i += 1;
-                hud = args.get(i).and_then(|v| parse_hud(v));
-                if hud.is_none() {
-                    eprintln!("error: --hud expects x,y,w,h");
-                    return 1;
-                }
+            "--screen" | "--hud" => {
+                return Err(
+                    "Live screen capture and automatic HUD context are not supported. Choose an image file explicitly.",
+                );
             }
-            other => text_parts.push(other.to_owned()),
+            flag if flag.starts_with("--") => return Err("Unknown ask option."),
+            other => text.push(other),
         }
-        i += 1;
     }
-    let transcript = text_parts.join(" ");
-    if transcript.trim().is_empty() {
-        eprintln!("error: ask requires a transcript");
-        return 1;
+    if no_image && image.is_some() {
+        return Err("--image and --no-image cannot be combined.");
     }
+    let text = text.join(" ");
+    if text.trim().is_empty() || text.chars().count() > 500 {
+        return Err("ask requires 1–500 characters of text.");
+    }
+    Ok(AskRequest {
+        text,
+        image,
+        as_json,
+    })
+}
+fn cmd_ask(request: AskRequest) -> i32 {
     let dir = store::ai_dir();
-    let mut ctx = AiContext { hud, ..AiContext::default() };
-    if let Ok((w, h)) = screen::primary_screen_size() {
-        ctx.screen_width = w;
-        ctx.screen_height = h;
-    }
-    if let Some(active) = screen::active_window() {
-        ctx.active_process = Some(active.process);
-        ctx.active_window_title = Some(active.title);
-    }
-    let mut temp_capture: Option<PathBuf> = None;
-    if use_screen && image.is_none() && !no_image {
-        match screen::capture_context(&dir, 1024) {
-            Ok((path, info)) => {
-                ctx.screen_width = info.screen_width;
-                ctx.screen_height = info.screen_height;
-                if let Some(active) = info.active {
-                    ctx.active_process = Some(active.process);
-                    ctx.active_window_title = Some(active.title);
-                }
-                temp_capture = Some(path.clone());
-                image = Some(path);
-            }
-            Err(e) => {
-                eprintln!("ask: screen capture failed: {e}");
-                return 1;
-            }
-        }
-    }
-    if no_image {
-        image = None;
-    }
-    let deterministic = commands::parse(&transcript);
-    if ctx.hint.is_none() && !deterministic.actions.is_empty() {
-        ctx.hint = Some(
-            deterministic
-                .actions
-                .iter()
-                .map(|a| a.to_json().to_string())
-                .collect::<Vec<_>>()
-                .join(" "),
+    if !store::status_in(&dir).feature_available(Feature::Vision) {
+        return usage_error(
+            "Enable installed speech and vision before asking the local vision assistant.",
         );
     }
     let started = Instant::now();
-    let result = vision::interpret_in(&dir, &transcript, image.as_deref(), &ctx);
+    let result = match request.image.as_deref() {
+        Some(image) => {
+            vision::interpret_selected_image_cancellable_in(&dir, &request.text, image, &|| false)
+        }
+        None => {
+            let ctx = AiContext {
+                hint: Some(
+                    "Text-only request. Image is blank; no live scene or device data is available."
+                        .into(),
+                ),
+                ..Default::default()
+            };
+            vision::interpret_cancellable_in(&dir, &request.text, None, &ctx, &|| false)
+        }
+    };
     let elapsed = started.elapsed().as_millis();
-    if let Some(path) = temp_capture {
-        let _ = std::fs::remove_file(path);
-    }
     match result {
         Ok(answer) => {
-            let effective = vision::effective_actions(&transcript, &answer.actions);
-            if as_json {
+            // No physical action is exposed as an executable recommendation;
+            // HUD proposals are only text, and the CLI never dispatches them.
+            let parsed = commands::parse(&request.text);
+            let hud = if request.image.is_some() || parsed.sight_placement {
+                Vec::new()
+            } else {
+                vision::effective_actions(&request.text, &answer.actions)
+                    .into_iter()
+                    .filter(|a| a.is_hud())
+                    .collect()
+            };
+            if request.as_json {
                 println!(
                     "{}",
                     json!({
                         "reply": answer.reply,
-                        "actions": vision::actions_to_json(&answer.actions),
-                        "effective_actions": vision::actions_to_json(&effective),
+                        "proposed_hud_actions": vision::actions_to_json(&hud),
+                        "actions_applied": false,
                         "elapsed_ms": elapsed,
                     })
                 );
             } else {
-                println!("reply: {}", answer.reply);
-                println!("actions: {}", vision::actions_to_json(&answer.actions));
-                println!("effective: {}", vision::actions_to_json(&effective));
+                println!("reply (suggestion only): {}", answer.reply);
+                println!("proposed HUD actions: {}", vision::actions_to_json(&hud));
+                println!("No actions were applied.");
             }
             eprintln!("ask: elapsed_ms={elapsed}");
             0
@@ -340,100 +546,61 @@ fn cmd_ask(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_screenshot(args: &[String]) -> i32 {
-    let mut out: Option<PathBuf> = None;
-    let mut max_width = 1024u32;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--max-width" => {
-                i += 1;
-                max_width = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1024);
-            }
-            other => out = Some(PathBuf::from(other)),
-        }
-        i += 1;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| (*s).to_owned()).collect()
     }
-    let Some(out) = out else {
-        eprintln!("error: screenshot requires an output path");
-        return 1;
-    };
-    let started = Instant::now();
-    match screen::capture_screen_bmp(&out, max_width) {
-        Ok(info) => {
-            let active = info
-                .active
-                .as_ref()
-                .map(|a| format!("{} \"{}\"", a.process, a.title))
-                .unwrap_or_else(|| "unknown".to_owned());
-            println!(
-                "screenshot: {} {}x{} screen={}x{} active={} elapsed_ms={}",
-                out.display(),
-                info.width,
-                info.height,
-                info.screen_width,
-                info.screen_height,
-                active,
-                started.elapsed().as_millis()
-            );
-            0
-        }
-        Err(e) => {
-            eprintln!("screenshot: failed: {e}");
-            1
-        }
-    }
-}
 
-fn cmd_listen(args: &[String]) -> i32 {
-    let mut wav: Option<PathBuf> = None;
-    let mut seconds = 15u64;
-    let mut transcribe = true;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--wav" => {
-                i += 1;
-                wav = args.get(i).map(PathBuf::from);
-            }
-            "--seconds" => {
-                i += 1;
-                seconds = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(15);
-            }
-            "--no-transcribe" => transcribe = false,
-            _ => {}
-        }
-        i += 1;
+    #[test]
+    fn vision_backend_args_are_explicit() {
+        assert_eq!(parse_vision_backend(&["vulkan-radeon".into()]), Ok(VisionBackend::Vulkan));
+        assert_eq!(parse_vision_backend(&["cpu".into()]), Ok(VisionBackend::Cpu));
+        assert!(parse_vision_backend(&[]).is_err());
+        assert!(parse_vision_backend(&["auto".into()]).is_err());
     }
-    let started = Instant::now();
-    match audio::listen_utterance(&audio::VadConfig::default(), Duration::from_secs(seconds)) {
-        Ok(utterance) => {
-            let path = wav.unwrap_or_else(|| store::ai_dir().join("tmp").join("listen-test.wav"));
-            if let Err(e) = speech::write_wav_i16(&path, &utterance.samples, utterance.sample_rate) {
-                eprintln!("listen-test: writing {}: {e}", path.display());
-                return 1;
-            }
-            println!(
-                "listen-test: captured {} ms ({} samples) to {} in {} ms",
-                utterance.duration_ms(),
-                utterance.samples.len(),
-                path.display(),
-                started.elapsed().as_millis()
-            );
-            if transcribe {
-                match speech::transcribe_wav(&path) {
-                    Ok(text) => println!("transcript: {text}"),
-                    Err(e) => {
-                        eprintln!("listen-test: transcription failed: {e}");
-                        return 1;
-                    }
-                }
-            }
-            0
-        }
-        Err(e) => {
-            eprintln!("listen-test: {e}");
-            1
-        }
+
+    #[test]
+    fn vision_tier_args_are_explicit() {
+        assert_eq!(parse_vision_model(&["detailed-experimental".into()]), Ok(VisionModel::DetailedExperimental));
+        assert!(parse_vision_model(&[]).is_err());
+        assert!(parse_vision_model(&["tiny-fast".into()]).is_err());
+        assert!(parse_vision_model(&["detailed-experimental".into(), "extra".into()]).is_err());
+    }
+
+    #[test]
+    fn feature_and_tier_admission_is_explicit() {
+        assert_eq!(parse_feature(&args(&["speech"])), Ok(Feature::Speech));
+        assert_eq!(parse_feature(&args(&["vision"])), Ok(Feature::Vision));
+        assert!(parse_feature(&[]).is_err());
+        assert!(parse_feature(&args(&["all"])).is_err());
+        assert_eq!(
+            parse_model(&args(&["small-accuracy"])),
+            Ok(SpeechModel::SmallAccuracy)
+        );
+        assert!(parse_model(&args(&["small"])).is_err());
+        assert!(parse_model(&[]).is_err());
+    }
+
+    #[test]
+    fn ask_requires_explicit_file_and_rejects_automatic_capture() {
+        let request = parse_ask(&args(&[
+            "describe",
+            "this",
+            "--image",
+            "fixture.png",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(request.text, "describe this");
+        assert_eq!(request.image, Some(PathBuf::from("fixture.png")));
+        assert!(request.as_json);
+        assert!(parse_ask(&args(&["hello", "--screen"])).is_err());
+        assert!(parse_ask(&args(&["hello", "--hud", "1,2,3,4"])).is_err());
+        assert!(parse_ask(&args(&["hello", "--image"])).is_err());
+        assert!(parse_ask(&args(&["hello", "--image", "x.png", "--no-image"])).is_err());
+        assert!(parse_ask(&args(&["hello", "--image", "x.png", "--image", "y.png"])).is_err());
+        assert!(parse_ask(&args(&["--json"])).is_err());
     }
 }

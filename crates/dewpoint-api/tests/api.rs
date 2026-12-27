@@ -20,6 +20,50 @@ fn test_app(engine: Engine) -> axum::Router {
     dewpoint_api::router(engine)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_profile_reads_report_family_capabilities_and_no_disconnected_defaults() {
+    for family in ["peak", "proxy"] {
+        let engine = test_engine();
+        let app = test_app(engine);
+        let (status, empty) = call(&app, Method::GET, "/api/profiles", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["available"], false);
+        assert_eq!(empty["profiles"], json!([]));
+        assert!(empty["active_slot"].is_null());
+        let (status, _) = call(&app, Method::GET, "/api/profiles/0", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, Method::GET, "/api/profiles/4", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, info) = call(&app, Method::GET, "/api/device/info", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(info["device"].is_null() && info["profile_capabilities"].is_null());
+
+        let (status, body) = call(&app, Method::POST, "/api/device/connect-demo", Some(json!({"family":family}))).await;
+        assert_eq!(status, StatusCode::OK, "simulated connection: {body}");
+        let snap = wait_snapshot(&app, 8, |s| s["connection"]["status"] == "connected").await;
+        let (status, list) = call(&app, Method::GET, "/api/profiles", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["available"], true);
+        assert_eq!(list["readback_verified"], false);
+        assert_eq!(list["profiles"], snap["profiles"]);
+        assert_eq!(list["capabilities"]["boost_edit"], family == "peak");
+        let (status, slot) = call(&app, Method::GET, "/api/profiles/2", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(slot["profile"], snap["profiles"][2]);
+        assert_eq!(slot["readback_verified"], false);
+        let (status, info) = call(&app, Method::GET, "/api/device/info", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(info["device"]["is_demo"], true);
+        assert_eq!(info["device"]["family"], if family == "peak" { "Peak" } else { "Proxy" });
+        assert_eq!(info["profile_capabilities"]["boost_edit"], family == "peak");
+        let (status, _) = call(&app, Method::POST, "/api/device/disconnect", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, empty) = call(&app, Method::GET, "/api/profiles", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["profiles"], json!([]));
+    }
+}
+
 async fn call(app: &axum::Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     let body = if let Some(b) = body {

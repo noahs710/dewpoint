@@ -50,7 +50,9 @@ settings are changed.
 VOICE, HUD AND DEVICE FAMILY
 - Voice control is optional and off until started. Wake word is selectable (Dewpoint,
   Dewp, Dab AI); the phrase window arms the engine for a follow-up command for 1.5 to
-  10 seconds (default 4 seconds). Disable with DEWPOINT_NO_VOICE=1.
+  10 seconds (default 4 seconds). A timed start such as "start a dab for 2 minutes"
+  keeps the active profile temperature and applies a temporary 15-120 s session length.
+  Disable with DEWPOINT_NO_VOICE=1.
 - The HUD is a frameless, always-on-top glass card with Full / Compact / Tiny / Micro
   layouts that reflow as it resizes. Toggle with Ctrl+Alt+H, the top bar, palette or tray.
 - Settings and profiles are device-family aware: Peak Pro vs Proxy fields, and CARTA

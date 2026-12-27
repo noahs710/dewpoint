@@ -23,6 +23,14 @@ use tokio::{
 
 const NORMAL_PENDING_LIMIT: usize = 32;
 
+fn remembered_startup_admitted(mode: BridgeMode, pending: usize, snapshot: &Snapshot, expected_id: &str) -> bool {
+    mode == BridgeMode::Attached && pending == 0
+        && !expected_id.trim().is_empty()
+        && snapshot.settings.startup_device.as_ref().map(|d| d.id.as_str()) == Some(expected_id)
+        && snapshot.connection.status == dewpoint_core::snapshot::ConnStatus::Disconnected
+        && snapshot.device.is_none() && snapshot.carta.is_none() && !snapshot.scan.scanning
+}
+
 /// Unique within one bridge instance. Exhaustion fails instead of wrapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ActionId(pub u64);
@@ -103,8 +111,59 @@ impl std::error::Error for DispatchError {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingKind {
     Normal,
+    Device(PendingDevice),
     Stop,
     Disconnect,
+}
+
+/// Display-only description retained from an admitted operation, never
+/// permission to run it or evidence that any device state changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingDevice {
+    SelectSlot(u8), SaveSlot(u8), Start, StartTimed, Stop, Boost,
+    Temp(bool), Time(bool), ApplyTarget, MoodStart, MoodStop,
+    MoodColor, MoodParams, Brightness, Stealth, ShowStart, ShowStop,
+}
+impl PendingDevice {
+    fn from_op(op: &Op) -> Option<Self> {
+        Some(match op {
+            Op::SelectSlot { slot } => Self::SelectSlot(*slot),
+            Op::SaveProfile { profile } => Self::SaveSlot(profile.slot),
+            Op::Start { .. } => Self::Start,
+            Op::StartTimed { .. } => Self::StartTimed,
+            Op::Stop => Self::Stop,
+            Op::Boost => Self::Boost,
+            Op::AddTemp { delta_f } => Self::Temp(*delta_f > 0.0),
+            Op::AddTime { delta_s } => Self::Time(*delta_s > 0.0),
+            Op::QuickTemp { .. } => Self::ApplyTarget,
+            Op::LanternStart { .. } | Op::LanternStartWith { .. } => Self::MoodStart,
+            Op::LanternStop => Self::MoodStop,
+            Op::LanternSelect { .. } => Self::MoodColor,
+            Op::SetLedParams { .. } => Self::MoodParams,
+            Op::SetBrightness { .. } => Self::Brightness,
+            Op::SetStealth { .. } => Self::Stealth,
+            Op::RunLedShow { .. } => Self::ShowStart,
+            Op::StopLedShow => Self::ShowStop,
+            _ => return None,
+        })
+    }
+    pub(crate) fn caption(self) -> String {
+        match self {
+            Self::SelectSlot(slot) => return format!("Selecting flash slot {}", slot + 1),
+            Self::SaveSlot(slot) => return format!("Saving flash slot {}", slot + 1),
+            Self::Start => "Starting session", Self::StartTimed => "Starting session with custom length", Self::Stop => "Stopping session",
+            Self::Boost => "Applying boost",
+            Self::Temp(true) => "Increasing session temperature",
+            Self::Temp(false) => "Decreasing session temperature",
+            Self::Time(true) => "Increasing session time",
+            Self::Time(false) => "Decreasing session time",
+            Self::ApplyTarget => "Applying target setpoint",
+            Self::MoodStart => "Starting mood light", Self::MoodStop => "Stopping mood light",
+            Self::MoodColor => "Applying mood color", Self::MoodParams => "Applying mood tuning",
+            Self::Brightness => "Applying brightness", Self::Stealth => "Applying stealth",
+            Self::ShowStart => "Starting light show", Self::ShowStop => "Stopping light show",
+        }.into()
+    }
 }
 
 impl PendingKind {
@@ -112,7 +171,7 @@ impl PendingKind {
         match op {
             Op::Stop => Self::Stop,
             Op::Disconnect | Op::DisconnectCarta { .. } => Self::Disconnect,
-            _ => Self::Normal,
+            _ => PendingDevice::from_op(op).map(Self::Device).unwrap_or(Self::Normal),
         }
     }
 }
@@ -341,6 +400,18 @@ impl CoreBridge {
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
+    pub(crate) fn pending_device(&self) -> Option<(ActionId, PendingDevice)> {
+        // Stop remains visible if requested behind a normal action; this does
+        // not change the submission order or claim it has reached hardware.
+        if let Some((&id, _)) = self.pending.iter().find(|(_, k)| **k == PendingKind::Stop) {
+            return Some((id, PendingDevice::Stop));
+        }
+        self.pending.iter().find_map(|(&id, kind)| match kind {
+            PendingKind::Device(action) => Some((id, *action)),
+            _ => None,
+        })
+    }
+    #[cfg(test)]
     pub fn is_pending(&self, id: ActionId) -> bool {
         self.pending.contains_key(&id)
     }
@@ -436,11 +507,28 @@ impl CoreBridge {
         if matches!(&op, Op::StartupScan) {
             return Err(DispatchError::AutomaticStartupForbidden);
         }
+        self.dispatch_admitted(op, scope)
+    }
+
+    /// Called solely by a one-shot explicit, persistent EngineSession owner.
+    /// Generic dispatch stays forbidden, including Preview and fixture paths.
+    pub(crate) fn dispatch_initial_remembered_scan(&mut self, expected_id: &str) -> Result<ActionId, DispatchError> {
+        let snapshot = self.snapshot();
+        if !remembered_startup_admitted(self.mode(), self.pending_count(), &snapshot, expected_id) {
+            return Err(DispatchError::AutomaticStartupForbidden);
+        }
+        self.dispatch_admitted(Op::StartupScan, None)
+    }
+
+    fn dispatch_admitted(&mut self, op: Op, scope: Option<Scope>) -> Result<ActionId, DispatchError> {
+        if self.closed {
+            return Err(DispatchError::Closed);
+        }
         let kind = PendingKind::for_op(&op);
         // Keep normal backpressure bounded but never reject a distinct Stop or
         // Disconnect solely because normal queue slots are full. These remain
         // serialized in submission order, not a claimed emergency control path.
-        if kind == PendingKind::Normal {
+        if matches!(kind, PendingKind::Normal | PendingKind::Device(_)) {
             if self.pending.len() >= NORMAL_PENDING_LIMIT {
                 return Err(DispatchError::Busy);
             }
@@ -528,9 +616,44 @@ impl Drop for CoreBridge {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remembered_startup_admission_requires_exact_saved_id_and_idle_attached_owner() {
+        let mut s = dewpoint_core::snapshot::Snapshot::default();
+        s.settings.startup_device = Some(dewpoint_core::store::StartupDevice {
+            id: "fixture-exact-id".into(), name: "Fixture".into(),
+        });
+        let permit = |mode, pending, snap: &dewpoint_core::snapshot::Snapshot, id|
+            super::remembered_startup_admitted(mode, pending, snap, id);
+        assert!(permit(super::BridgeMode::Attached, 0, &s, "fixture-exact-id"));
+        assert!(!permit(super::BridgeMode::Attached, 0, &s, "fixture-other"));
+        assert!(!permit(super::BridgeMode::Preview, 0, &s, "fixture-exact-id"));
+        assert!(!permit(super::BridgeMode::Attached, 1, &s, "fixture-exact-id"));
+        s.scan.scanning = true;
+        assert!(!permit(super::BridgeMode::Attached, 0, &s, "fixture-exact-id"));
+        s.scan.scanning = false;
+        s.connection.status = dewpoint_core::snapshot::ConnStatus::Connecting;
+        assert!(!permit(super::BridgeMode::Attached, 0, &s, "fixture-exact-id"));
+    }
     use super::*;
     use dewpoint_core::{engine::SettingsPatch, store::Store};
     use std::time::Duration;
+
+    #[test]
+    fn device_pending_feedback_tracks_exact_admitted_action_and_receipt() {
+        let mut bridge = CoreBridge::preview();
+        let select = bridge.dispatch(Op::SelectSlot { slot: 2 }).unwrap();
+        assert_eq!(bridge.pending_device(), Some((select, PendingDevice::SelectSlot(2))));
+        assert_eq!(PendingDevice::SelectSlot(2).caption(), "Selecting flash slot 3");
+        let stop = bridge.dispatch(Op::Stop).unwrap();
+        assert_eq!(bridge.pending_device(), Some((stop, PendingDevice::Stop)));
+        assert_eq!(bridge.pending_count(), 2);
+        assert_eq!(bridge.dispatch(Op::Stop), Err(DispatchError::DuplicateControl));
+        let receipts = bridge.poll_evidence();
+        assert_eq!(receipts.iter().map(|v|v.result.id).collect::<Vec<_>>(), vec![select, stop]);
+        assert!(receipts.iter().all(|v| v.result.outcome == Ok(ActionOutcome::PreviewRecorded)));
+        assert!(bridge.pending_device().is_none());
+        assert_eq!(bridge.snapshot().active_slot, None);
+    }
 
     #[test]
     fn preview_receipts_do_not_mutate_or_claim_hardware() {

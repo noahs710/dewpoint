@@ -1,6 +1,7 @@
 //! Future physical device picker admission: pure intent mapping, no hardware calls or Store access.
 //! Production UI must explicitly own caller Store and use existing validated engine transports.
 use crate::engine_session::SessionMode;
+use crate::core_bridge::{ActionEvidence, ActionId, ActionOutcome};
 use dewpoint_core::{
     engine::{Op, PhysicalDeviceScope},
     snapshot::{ConnStatus, Snapshot},
@@ -58,7 +59,7 @@ pub fn intent(
             if s.scan.scanning {
                 return Err(DeviceGate::Scanning);
             }
-            if s.scan.last_scan.is_none() {
+            if s.scan.last_scan.is_none() || s.scan.error.is_some() {
                 return Err(DeviceGate::NoScan);
             }
             if scanned_id.is_empty()
@@ -115,55 +116,28 @@ pub fn should_auto_scan(
     mode == Some(SessionMode::CallerOwnedStore)
         && pending == 0
         && !s.scan.scanning
+        && !active(s)
         && s.connection.status != ConnStatus::Connecting
 }
 
-/// Alias kept for callers/tests that use a different spelling.
-pub fn auto_scan_trigger(
-    mode: Option<SessionMode>,
-    s: &Snapshot,
-    pending: usize,
-) -> bool {
-    should_auto_scan(mode, s, pending)
-}
-
-pub fn auto_scan_on_open(
-    mode: Option<SessionMode>,
-    s: &Snapshot,
-    pending: usize,
-) -> bool {
-    should_auto_scan(mode, s, pending)
-}
-
-pub fn needs_scan(
-    mode: Option<SessionMode>,
-    s: &Snapshot,
-    pending: usize,
-) -> bool {
-    should_auto_scan(mode, s, pending)
-}
-
 /// Whether the picker should close after a connection completes.
+#[cfg(test)]
 pub fn should_auto_close_picker(previous_connected: bool, s: &Snapshot) -> bool {
     !previous_connected && s.connection.status == ConnStatus::Connected
 }
 
+#[cfg(test)]
 pub fn picker_should_auto_close(previous: &Snapshot, current: &Snapshot) -> bool {
     previous.connection.status != ConnStatus::Connected
         && current.connection.status == ConnStatus::Connected
 }
 
-pub fn auto_close_on_connect(previous_connected: bool, s: &Snapshot) -> bool {
-    should_auto_close_picker(previous_connected, s)
-}
-
-pub fn should_close_picker(previous_connected: bool, s: &Snapshot) -> bool {
-    should_auto_close_picker(previous_connected, s)
-}
-
 /// Whether to show the remember-device prompt for the currently connected device.
 pub fn remember_prompt_condition(s: &Snapshot) -> bool {
-    if s.connection.status != ConnStatus::Connected {
+    if s.connection.status != ConnStatus::Connected || s.live.updated_ms == 0
+        || s.live.stale || active(s)
+        || !matches!(s.live.state, dewpoint_core::fields::OpState::Idle | dewpoint_core::fields::OpState::TempSelect)
+    {
         return false;
     }
     let Some(current_id) = &s.connection.device_id else {
@@ -183,20 +157,92 @@ pub fn remember_prompt_condition(s: &Snapshot) -> bool {
     if preselected {
         return false;
     }
-    let serial = s.device.as_ref().map(|d| d.serial.clone()).unwrap_or_default();
-    s.settings.last_device_serial.as_ref() != Some(&serial)
+    if PhysicalDeviceScope::from_snapshot(s).is_none() { return false; }
+    let serial = &s.device.as_ref().expect("scope verified device").serial;
+    s.settings.last_device_serial.as_deref() != Some(serial.as_str())
+        && !s.settings.remember_decided_serials.contains(serial)
 }
 
-pub fn should_show_remember_popup(s: &Snapshot) -> bool {
-    remember_prompt_condition(s)
+/// One pre-connect preference, attached to the exact scanned ID. CARTA remains
+/// monitoring-only and does not enter the Puffco remember-write route.
+#[derive(Debug, Default)]
+pub struct RememberFlow {
+    prechoice: Option<(String, bool)>,
+    pending: Option<RememberPending>,
 }
 
-pub fn should_prompt_remember(s: &Snapshot) -> bool {
-    remember_prompt_condition(s)
+#[derive(Debug)]
+enum RememberPending {
+    Connect { action: ActionId, id: String, enabled: bool },
+    Observed { scope: PhysicalDeviceScope, enabled: bool },
+    Write { action: ActionId, scope: PhysicalDeviceScope },
 }
 
-pub fn remember_popup_condition(s: &Snapshot) -> bool {
-    remember_prompt_condition(s)
+impl RememberFlow {
+    pub fn can_preselect(mode: Option<SessionMode>, s: &Snapshot, pending: usize, id: &str) -> bool {
+        intent(mode, s, pending, DeviceChoice::Connect { scanned_id: id.into() }).is_ok()
+            && s.scan.devices.iter().any(|d| d.id == id && d.is_puffco && d.hint != "carta")
+    }
+    pub fn checked(&self, id: &str) -> bool {
+        self.prechoice.as_ref().is_some_and(|(selected, enabled)| selected == id && *enabled)
+    }
+    pub fn toggle(&mut self, mode: Option<SessionMode>, s: &Snapshot, pending: usize, id: String) {
+        if Self::can_preselect(mode, s, pending, &id) {
+            let enabled = !self.checked(&id);
+            self.prechoice = Some((id, enabled));
+        }
+    }
+    pub fn clear_prechoice(&mut self) {
+        self.prechoice = None;
+    }
+    pub fn begin_connect(&mut self, id: &str, action: ActionId) {
+        self.pending = self.prechoice.take().filter(|(selected, _)| selected == id)
+            .map(|(id, enabled)| RememberPending::Connect { action, id, enabled });
+    }
+    pub fn finish(&mut self, evidence: &ActionEvidence, current: &Snapshot) {
+        let Some(pending) = self.pending.take() else { return };
+        self.pending = match pending {
+            RememberPending::Connect { action, id, enabled } if action == evidence.result.id => {
+                if evidence.result.outcome != Ok(ActionOutcome::EngineAccepted) { return; }
+                evidence.snapshot_after_ack.as_deref()
+                    .filter(|s| s.connection.device_id.as_deref() == Some(id.as_str()))
+                    .and_then(PhysicalDeviceScope::from_snapshot)
+                    .filter(|scope| scope.matches_snapshot(current))
+                    .map(|scope| RememberPending::Observed { scope, enabled })
+            }
+            RememberPending::Write { action, .. } if action == evidence.result.id => None,
+            other => Some(other),
+        };
+    }
+    pub fn holds_prompt(&self, current: &Snapshot) -> bool {
+        match &self.pending {
+            Some(RememberPending::Connect { id, .. }) =>
+                current.connection.device_id.as_deref() == Some(id.as_str()),
+            Some(RememberPending::Observed { scope, .. } | RememberPending::Write { scope, .. }) =>
+                scope.matches_snapshot(current),
+            None => false,
+        }
+    }
+    pub fn ready(&mut self, mode: Option<SessionMode>, s: &Snapshot, pending: usize)
+        -> Option<(PhysicalDeviceScope, bool)>
+    {
+        let Some(RememberPending::Observed { scope, enabled }) = &self.pending else { return None };
+        if !scope.matches_snapshot(s) {
+            self.pending = None;
+            return None;
+        }
+        if s.live.updated_ms == 0 { return None; }
+        let id = s.connection.device_id.clone()?;
+        let choice = DeviceChoice::Remember { current_id: id, enabled: *enabled };
+        recheck_current_device(scope, mode, s, pending, choice).ok()?;
+        Some((scope.clone(), *enabled))
+    }
+    pub fn begin_write(&mut self, action: ActionId, scope: PhysicalDeviceScope) {
+        self.pending = Some(RememberPending::Write { action, scope });
+    }
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
 }
 
 /// Render-time current-device capture and click-time re-check. Scope additionally
@@ -248,6 +294,7 @@ mod tests {
             rssi: None,
             is_puffco: puffco,
             hint: hint.into(),
+            model_label: None,
             services: vec![],
         }
     }
@@ -448,11 +495,70 @@ mod tests {
         // remember popup condition
         cur.connection.device_id = Some("dev".into());
         cur.device = Some(DeviceInfo { is_demo: false, serial: "serial-1".into(), ..Default::default() });
+        cur.live.temp_display_epoch = Some(1);
+        cur.live.updated_ms = 1;
+        cur.live.state = dewpoint_core::fields::OpState::Idle;
         assert!(remember_prompt_condition(&cur));
         cur.settings.startup_device = Some(dewpoint_core::store::StartupDevice { id: "dev".into(), name: "dev".into() });
         assert!(!remember_prompt_condition(&cur));
         cur.settings.startup_device = None;
         cur.settings.last_device_serial = Some("serial-1".into());
         assert!(!remember_prompt_condition(&cur));
+    }
+
+    #[test]
+    fn preconnect_remember_waits_for_exact_success_and_fresh_same_epoch() {
+        use std::sync::Arc;
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let mut scan = Snapshot::default();
+        scan.scan.last_scan = Some("fixture".into());
+        scan.scan.devices = vec![dev("A", "peak", true), dev("B", "proxy", true), dev("C", "carta", false)];
+        let mut flow = RememberFlow::default();
+        assert!(!RememberFlow::can_preselect(mode, &scan, 0, "C"));
+        flow.toggle(mode, &scan, 0, "A".into());
+        assert!(flow.checked("A"));
+        flow.begin_connect("B", ActionId(1));
+        let mut s = scan.clone();
+        s.connection.status = ConnStatus::Connected;
+        s.connection.device_id = Some("B".into());
+        s.device = Some(DeviceInfo { serial: "B-serial".into(), ..Default::default() });
+        s.live.temp_display_epoch = Some(7);
+        s.live.updated_ms = 1;
+        s.live.state = dewpoint_core::fields::OpState::Idle;
+        s.live.stale = false;
+        let accepted = |id, snapshot: &Snapshot| ActionEvidence {
+            result: crate::core_bridge::ActionResult { id: ActionId(id), outcome: Ok(ActionOutcome::EngineAccepted) },
+            snapshot_after_ack: Some(Arc::new(snapshot.clone())),
+        };
+        flow.finish(&accepted(1, &s), &s);
+        assert!(flow.ready(mode, &s, 0).is_none(), "A's choice cannot follow B");
+        assert!(!flow.holds_prompt(&s));
+        flow.toggle(mode, &scan, 0, "B".into());
+        flow.begin_connect("B", ActionId(2));
+        assert!(flow.holds_prompt(&s));
+        let mut not_fresh = s.clone();
+        not_fresh.live.stale = true;
+        flow.finish(&accepted(2, &not_fresh), &not_fresh);
+        assert!(flow.ready(mode, &not_fresh, 0).is_none());
+        assert!(flow.ready(mode, &s, 1).is_none(), "another action is pending");
+        let (scope, enabled) = flow.ready(mode, &s, 0).expect("verified post-connect device");
+        assert!(enabled);
+        flow.begin_write(ActionId(3), scope);
+        assert!(flow.holds_prompt(&s));
+        let failure = ActionEvidence {
+            result: crate::core_bridge::ActionResult { id: ActionId(3), outcome: Err("fixture failure".into()) },
+            snapshot_after_ack: None,
+        };
+        flow.finish(&failure, &s);
+        assert!(!flow.holds_prompt(&s));
+        assert!(remember_prompt_condition(&s));
+        s.settings.remember_decided_serials.insert("B-serial".into());
+        assert!(!remember_prompt_condition(&s), "a prior decision survives switching devices");
+        flow.toggle(mode, &scan, 0, "B".into());
+        flow.begin_connect("B", ActionId(4));
+        let mut reconnected = s.clone();
+        reconnected.live.temp_display_epoch = Some(8);
+        flow.finish(&accepted(4, &s), &reconnected);
+        assert!(flow.ready(mode, &reconnected, 0).is_none(), "different epoch must not inherit");
     }
 }

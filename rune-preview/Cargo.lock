@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "dewpoint-rune-preview"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "dewpoint-ai",
  "dewpoint-api",
@@ -1603,6 +1603,7 @@ dependencies = [
  "libc",
  "rune-base64",
  "rune-core",
+ "rune-deflate",
  "rune-http",
  "rune-json",
  "rune-objc",

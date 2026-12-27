@@ -32,7 +32,11 @@ const VOICE_DRAIN_CAP: usize = 64;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerOrigin {
+    // Neither owns a production live service host. Negative admission fixtures
+    // preserve the fail-closed origin checks without constructing these routes.
+    #[cfg(test)]
     Preview,
+    #[cfg(test)]
     SimulatorOnly,
     CallerOwnedStore,
 }
@@ -216,7 +220,8 @@ impl ServiceDriver for LiveDriver {
                 ));
             }
             let engine = VoiceEngine::start_with_device(config.online_dictation, config.input_id);
-            engine.set_prefs(self.voice_prefs.clone());
+            let carta = self.engine.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
+            engine.set_prefs(self.voice_prefs.for_family(carta));
             let commands = engine.subscribe_commands();
             let status = engine.status();
             self.voice = Some(VoiceOwned {
@@ -292,8 +297,14 @@ impl ServiceDriver for LiveDriver {
                 .map_err(|e| format!("Could not save voice options: {e}"))?;
             self.voice_prefs = prefs.clone();
         }
-        if let Some(owned) = self.voice.as_ref() {
-            owned.engine.set_prefs(prefs.clone());
+        let carta = self.engine.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
+        if let Some(owned) = self.voice.as_mut() {
+            let resolved = prefs.for_family(carta);
+            if owned.engine.prefs() != resolved {
+                owned.commands = None;
+                owned.engine.set_prefs(resolved);
+                if !owned.engine.is_muted() { owned.commands = Some(owned.engine.subscribe_commands()); }
+            }
         }
         Ok(prefs)
     }
@@ -311,7 +322,14 @@ impl ServiceDriver for LiveDriver {
         self.engine.snapshot()
     }
     fn poll_voice(&mut self) -> Option<VoiceBatch> {
+        let carta = self.engine.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
+        let resolved = self.voice_prefs.for_family(carta);
         let owned = self.voice.as_mut()?;
+        if owned.engine.prefs() != resolved {
+            owned.commands = None;
+            owned.engine.set_prefs(resolved);
+            if !owned.engine.is_muted() { owned.commands = Some(owned.engine.subscribe_commands()); }
+        }
         let status = owned.engine.status();
         let mut events = Vec::new();
         if owned.engine.is_muted() {
@@ -652,6 +670,7 @@ impl LiveServiceHost {
             owner_alive: self.owner_alive.clone(),
         }
     }
+    #[cfg(test)]
     pub async fn request(&self, action: HostRequest) -> Result<HostReply, HostError> {
         self.client().request(action).await
     }
@@ -723,6 +742,7 @@ mod tests {
         voice_generation: Option<Ticket>,
         voice_fail_once: bool,
         api_fail_stop: bool,
+        api_fail_publish: bool,
         published: Vec<ApiPublication>,
         voice_events: Vec<VoiceEvent>,
         voice_prefs: VoicePrefs,
@@ -827,8 +847,9 @@ mod tests {
         }
         fn publish(&self, p: ApiPublication) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
-                self.inner.lock().unwrap().published.push(p);
-                Ok(())
+                let mut s = self.inner.lock().unwrap();
+                s.published.push(p);
+                if s.api_fail_publish { Err("fixture publication failure".into()) } else { Ok(()) }
             })
         }
         fn snapshot(&self) -> Arc<Snapshot> {
@@ -870,6 +891,10 @@ mod tests {
     #[test]
     fn explicit_owner_gate() {
         assert!(matches!(
+            ExplicitLiveAdmission::from_owner(OwnerOrigin::Preview, true, permissions()),
+            Err(HostError::NotLiveOwner)
+        ));
+        assert!(matches!(
             ExplicitLiveAdmission::from_owner(OwnerOrigin::SimulatorOnly, true, permissions()),
             Err(HostError::NotLiveOwner)
         ));
@@ -882,6 +907,18 @@ mod tests {
                 .is_ok()
         );
     }
+    #[tokio::test]
+    async fn shutdown_reports_publication_failure_without_faking_resource_failure() {
+        let fake = Fake::default();
+        let mut host = LiveServiceHost::spawn(fake.clone(), permissions(), &Handle::current());
+        host.request(HostRequest::Api(Some(8137))).await.unwrap().result.unwrap();
+        fake.inner.lock().unwrap().api_fail_publish = true;
+        let report = host.shutdown_checked().await.unwrap();
+        assert!(report.safe_to_drain_engine());
+        assert_eq!(report.api_publication_errors.len(), 1);
+        assert!(!fake.inner.lock().unwrap().api);
+    }
+
     #[tokio::test]
     async fn inert_attach_and_ordered_rebind_shutdown() {
         let fake = Fake::default();
@@ -938,6 +975,7 @@ mod tests {
             phrase_window_ms: 6_500,
             hud_anchor: "bottom_left".into(),
             hud_offset: [-12, 34],
+            ..VoicePrefs::default()
         };
         let reply = host.request(HostRequest::VoicePrefs(wanted.clone())).await.unwrap();
         assert!(reply.result.is_ok());

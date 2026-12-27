@@ -1,6 +1,10 @@
 //! OS-boundary helpers for the native Dewpoint executable.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod windows_startup;
+#[cfg(windows)]
+pub mod update_shell_icons;
+
 /// Legacy and Rune use the same mutex. Keep the handle alive until the engine
 /// and its services have shut down; never open the Store on a duplicate launch.
 pub struct LiveInstance {

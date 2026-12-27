@@ -50,9 +50,6 @@ pub struct ControlKey {
     identity: DeviceIdentity,
 }
 impl ControlKey {
-    pub fn identity(&self) -> &DeviceIdentity {
-        &self.identity
-    }
     pub fn physical(&self) -> bool {
         matches!(self.identity, DeviceIdentity::Physical { .. })
     }

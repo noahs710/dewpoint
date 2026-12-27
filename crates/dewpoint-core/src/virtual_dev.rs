@@ -47,16 +47,47 @@ impl Link for VirtualLink {
 /// Spawn a full in-process Lorax device with a physical thermal model, battery,
 /// profiles and lantern. The app drives it through the exact same wire protocol as real hardware.
 pub fn virtual_link(family: Family, display_name: &str) -> Arc<dyn Link> {
+    virtual_link_from(VirtualDevice::new(family, display_name))
+}
+
+fn virtual_link_from(dev: VirtualDevice) -> Arc<dyn Link> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<u8>>(32);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(128);
-    let dev = VirtualDevice::new(family, display_name);
     tokio::spawn(async move { dev.run(cmd_rx, out_tx).await });
     Arc::new(VirtualLink { cmd_tx, out_rx: tokio::sync::Mutex::new(out_rx) })
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum HeaterRegisterFixture {
+    Missing,
+    Raw(Vec<u8>),
+}
+
+/// Synthetic negative wire evidence only; the normal simulator continues
+/// generating its distinct user and heater temperatures from its own model.
+#[cfg(test)]
+pub(crate) fn proxy_link_with_heater_fixture(fixture: HeaterRegisterFixture) -> Arc<dyn Link> {
+    let mut dev = VirtualDevice::new(Family::Proxy, "Proxy thermal fixture");
+    dev.heater_register_fixture = Some(fixture);
+    dev.sync_dynamic();
+    virtual_link_from(dev)
+}
+
+#[cfg(test)]
+pub(crate) fn proxy_link_rejecting_time_override() -> Arc<dyn Link> {
+    let mut dev = VirtualDevice::new(Family::Proxy, "Proxy override rejection fixture");
+    dev.reject_time_override_write = true;
+    virtual_link_from(dev)
 }
 
 struct VirtualDevice {
     family: Family,
     files: HashMap<String, Vec<u8>>,
+    #[cfg(test)]
+    heater_register_fixture: Option<HeaterRegisterFixture>,
+    #[cfg(test)]
+    reject_time_override_write: bool,
     unlocked: bool,
     seed: [u8; 16],
     rng: u64,
@@ -82,10 +113,6 @@ struct VirtualDevice {
     color_upload: Option<(String, Vec<u8>)>,
 }
 
-fn b_mac_set(files: &mut std::collections::HashMap<String, Vec<u8>>, bytes: &[u8]) {
-    files.insert("/p/sys/bt/mac".to_string(), bytes.to_vec());
-}
-
 impl VirtualDevice {
     fn new(family: Family, display_name: &str) -> Self {
         let inst = INSTANCE.fetch_add(1, Ordering::Relaxed);
@@ -105,6 +132,10 @@ impl VirtualDevice {
         let mut dev = VirtualDevice {
             family,
             files: HashMap::new(),
+            #[cfg(test)]
+            heater_register_fixture: None,
+            #[cfg(test)]
+            reject_time_override_write: false,
             unlocked: false,
             seed,
             rng,
@@ -150,16 +181,6 @@ impl VirtualDevice {
         }
     }
 
-    fn store_field_bytes(&mut self, key: &str, bytes: &[u8]) {
-        if let Some(def) = field(self.family, key) {
-            self.files.insert(def.path.to_string(), bytes.to_vec());
-        }
-    }
-
-    fn set_temp_file(&mut self, path: &str, c: f64) {
-        self.files.insert(path.to_string(), encode_temp_c(c, self.family));
-    }
-
     fn time_div(&self) -> f32 {
         if self.is_proxy() {
             200.0
@@ -179,7 +200,7 @@ impl VirtualDevice {
     fn populate(&mut self, family: Family, display_name: &str) {
         let (serial, mac, hw, fw, model, chamber, name) = match family {
             Family::Peak => ("PPX2-0443-7A19", "C4:7D:4F:02:10:5A", 2u32, 0x010308u32, 0x504B0002u32, 2u8, "Peak Pro"),
-            Family::Proxy => ("PRX-02105-9F3C", "C4:7D:4F:02:10:5B", 1u32, 0x01020Au32, 0x50525801u32, 4u8, "Proxy"),
+            Family::Proxy => ("PRX-02105-9F3C", "C4:7D:4F:02:10:5B", 1u32, 0x01020Au32, 0x50525801u32, 1u8, "Proxy"),
         };
         self.serial = serial.to_string();
         let device_name = if display_name.trim().is_empty() { name } else { display_name.trim() };
@@ -208,7 +229,9 @@ impl VirtualDevice {
         } else {
             b.insert("/p/app/odom/1/nc".into(), 37u32.to_le_bytes().to_vec());
         }
-        b.insert("/u/app/rdym/hc".into(), (-1f32).to_le_bytes().to_vec());
+        if family == Family::Peak {
+            b.insert("/u/app/rdym/hc".into(), (-1f32).to_le_bytes().to_vec());
+        }
         b.insert("/p/app/ltrn/cmd".into(), vec![0u8]);
         b.insert("/p/app/ltrn/time".into(), lantern_time);
         b.insert("/p/app/ltrn/remt".into(), 0f32.to_le_bytes().to_vec());
@@ -223,7 +246,10 @@ impl VirtualDevice {
         b.insert("/u/app/ui/lbrt".into(), if family == Family::Peak { vec![200, 200, 200, 200] } else { vec![200, 0, 0, 0] });
         b.insert("/p/htr/pwr".into(), 0f32.to_le_bytes().to_vec());
         b.insert("/p/app/htr/tcmd".into(), 0f32.to_le_bytes().to_vec());
-        b.insert("/p/htr/temp".into(), encode_temp_c(24.0, family));
+        // Independent simulated wire registry, not derived from the client's
+        // field mapping: old wrong Proxy path must actually return ENOENT.
+        let heater_path = if family == Family::Proxy { "/p/htr/tcrt" } else { "/p/htr/temp" };
+        b.insert(heater_path.into(), encode_temp_c(24.0, family));
         b.insert("/p/app/thc/temp".into(), encode_temp_c(200.0, family));
         b.insert("/p/app/info/dtot".into(), dtot_bytes);
         if family == Family::Peak {
@@ -254,7 +280,17 @@ impl VirtualDevice {
 
     fn lantern_set_default_color(&mut self) {
         let c = Rgb::default();
-        self.files.insert("/p/app/ltrn/colr".into(), encode_rgb(&c));
+        // The Toad simulator models the official numeric-key LED3 register;
+        // the independent fixture byte sequence catches a client using Peak
+        // textual CBOR or compact V2 bytes.
+        let lantern = if self.family == Family::Proxy {
+            let mut raw = vec![0xa1, 0, 0xa2, 0, 0, 1, 0xa8, 0, 0x18, 255,
+                1, 0x19, 4, 0, 2, 1, 3, 0, 4, 1, 5, 0x8c];
+            raw.extend([0u8; 12]);
+            raw.extend([6, 0x43, c.r, c.g, c.b, 7, 0x18, 32]);
+            raw
+        } else { encode_rgb(&c) };
+        self.files.insert("/p/app/ltrn/colr".into(), lantern);
     }
 
     fn write_default_profile(&mut self, p: &Profile) {
@@ -264,7 +300,15 @@ impl VirtualDevice {
         self.files.insert(profile_path(slot, "temp"), temp);
         let time = self.encode_seconds(p.duration_s);
         self.files.insert(profile_path(slot, "time"), time);
-        self.files.insert(profile_path(slot, "colr"), encode_rgb(&p.color));
+        let raw = if self.family == Family::Proxy {
+            // Independent known Toad projector fixture, not the production encoder.
+            let mut raw = vec![0xa1, 0, 0xa2, 0, 0, 1, 0xa8, 0, 0x18, 255,
+                1, 0x19, 4, 0, 2, 1, 3, 0, 4, 1, 5, 0x8c];
+            raw.extend([0u8; 12]);
+            raw.extend([6, 0x43, p.color.r, p.color.g, p.color.b, 7, 0x18, 32]);
+            raw
+        } else { encode_rgb(&p.color) };
+        self.files.insert(profile_path(slot, "colr"), raw);
         for (leaf, kind) in [
             ("btmp", Kind::TempDelta { div: self.proxy_div(10.0) }),
             ("btim", Kind::Seconds { div: self.proxy_div(200.0) }),
@@ -410,7 +454,8 @@ impl VirtualDevice {
                 return Ok(());
             }
             "/p/app/hcs" => {
-                let slot = *data.first().ok_or(ST_FAILED)? as i8;
+                if flags != 0 || data.len() != 1 { return Err(ST_FAILED); }
+                let slot = data[0] as i8;
                 if !(0..4).contains(&slot) {
                     return Err(ST_FAILED);
                 }
@@ -426,9 +471,12 @@ impl VirtualDevice {
                 return Ok(());
             }
             "/p/app/tmpo" => {
-                let d = read_f32(data).ok_or(ST_FAILED)? as f64;
+                if data.len() != 4 { return Err(ST_FAILED); }
+                let d = if self.is_proxy() { read_i32(data).ok_or(ST_FAILED)? as f64 / 10.0 }
+                    else { read_f32(data).ok_or(ST_FAILED)? as f64 };
+                if d.abs() > 134.0 { return Err(ST_FAILED); }
                 self.files.insert(path.into(), data.to_vec());
-                self.override_temp_c += d;
+                self.override_temp_c = d;
                 if self.heating() {
                     self.target_c = self.base_target_c + self.override_temp_c;
                 }
@@ -436,11 +484,17 @@ impl VirtualDevice {
                 return Ok(());
             }
             "/p/app/timo" => {
-                let d = read_f32(data).ok_or(ST_FAILED)? as f64;
+                #[cfg(test)]
+                if self.reject_time_override_write { return Err(ST_NOT_FOUND); }
+                if data.len() != 4 { return Err(ST_FAILED); }
+                let d = if self.is_proxy() { read_i32(data).ok_or(ST_FAILED)? as f64 / 200.0 }
+                    else { read_f32(data).ok_or(ST_FAILED)? as f64 };
+                if d.abs() > 120.0 { return Err(ST_FAILED); }
                 self.files.insert(path.into(), data.to_vec());
-                self.override_time_s += d;
+                let prior = self.override_time_s;
+                self.override_time_s = d;
                 if self.heating() {
-                    self.dur += d;
+                    self.dur += d - prior;
                 }
                 self.sync_dynamic();
                 return Ok(());
@@ -481,7 +535,7 @@ impl VirtualDevice {
                 return Ok(());
             }
             "/p/app/ltrn/colr" => {
-                if data.len() < 8 {
+                if data.len() < 8 || (self.family == Family::Proxy && crate::codec::decode_toad_rgb(data).is_none()) {
                     return Err(ST_FAILED);
                 }
                 self.files.insert(path.into(), data.to_vec());
@@ -505,12 +559,19 @@ impl VirtualDevice {
                 if data.is_empty() {
                     return Err(ST_FAILED);
                 }
-                let v = data[0].max(38);
-                let stored = if self.is_proxy() { vec![v, 0, 0, 0] } else { vec![v, v, v, v] };
+                let stored = if self.is_proxy() {
+                    let raw = i32::from_le_bytes(data.try_into().map_err(|_| ST_FAILED)?);
+                    if !(38..=256).contains(&raw) { return Err(ST_FAILED); }
+                    data.to_vec()
+                } else {
+                    let v = data[0].max(38);
+                    vec![v, v, v, v]
+                };
                 self.files.insert(path.into(), stored);
                 return Ok(());
             }
             "/u/app/rdym/hc" => {
+                if self.is_proxy() { return Err(ST_NOT_FOUND); }
                 let v = read_f32(data).ok_or(ST_FAILED)?;
                 self.files.insert(path.into(), v.to_le_bytes().to_vec());
                 return Ok(());
@@ -519,6 +580,10 @@ impl VirtualDevice {
         }
 
         // Proxy quirk: rewriting profile storage while a session is live resets the session.
+        if self.is_proxy() && path.starts_with("/u/app/hc/") && path.ends_with("/colr")
+            && crate::codec::decode_toad_rgb(data).is_none() {
+            return Err(ST_FAILED);
+        }
         if self.is_proxy() && self.heating() && path.starts_with("/u/app/hc/") {
             self.cancel_session();
         }
@@ -723,7 +788,14 @@ impl VirtualDevice {
         let base = self.base_target_c;
         self.store_field("user_temp", c_to_f(user_temp_c));
         self.store_field("heater_cmd", c_to_f(tcmd));
-        self.files.insert("/p/htr/temp".into(), encode_temp_c(raw_heater_c, self.family));
+        let heater_path = if self.family == Family::Proxy { "/p/htr/tcrt" } else { "/p/htr/temp" };
+        self.files.insert(heater_path.into(), encode_temp_c(raw_heater_c, self.family));
+        #[cfg(test)]
+        match &self.heater_register_fixture {
+            Some(HeaterRegisterFixture::Missing) => { self.files.remove(heater_path); }
+            Some(HeaterRegisterFixture::Raw(bytes)) => { self.files.insert(heater_path.into(), bytes.clone()); }
+            None => {}
+        }
         self.store_field("heater_power", power);
         self.files.insert("/p/app/stat/id".into(), vec![state]);
         self.store_field("elapsed", elap);
@@ -797,6 +869,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_dashboard_minimum_decodes_only_the_exact_profile_code() {
+        let dev = open_demo(Family::Proxy).await;
+        dev.write_leaf_f(0, "temp", 400.0).await.unwrap();
+        let raw = dev.read_leaf_raw(0, "temp").await.unwrap();
+        assert_eq!(raw, 2044_i32.to_le_bytes());
+        let sensor = crate::codec::decode_temp_f(&raw, Family::Proxy).unwrap();
+        assert!((sensor - 399.92).abs() < 1e-9);
+        let p = dev.read_profile_verified(0).await.unwrap();
+        assert_eq!(p.temp_f, 400.0);
+        assert_eq!(p, dev.read_profile(0).await.unwrap());
+        p.validate().unwrap();
+        for code in [2043_i32, 2045] {
+            let bytes = code.to_le_bytes();
+            dev.write_leaf_raw(0, "temp", &bytes).await.unwrap();
+            let other = dev.read_profile_verified(0).await.unwrap();
+            assert_eq!(other.temp_f, crate::codec::decode_temp_f(&bytes, Family::Proxy).unwrap());
+            assert_eq!(other.validate_selection(Family::Proxy).is_ok(), code > 2044);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_first_slot_selection_keeps_hidden_zero_boost_leaves_and_exact_index() {
+        let dev = open_demo(Family::Proxy).await;
+        dev.write_leaf_f(0, "btmp", 0.0).await.unwrap();
+        dev.write_leaf_f(0, "btim", 0.0).await.unwrap();
+        let p = dev.read_profile_verified(0).await.unwrap();
+        assert_eq!(p.slot, 0);
+        assert_eq!(p.boost_temp_f, 0.0);
+        assert_eq!(p.boost_time_s, 0.0);
+        assert!(p.validate_selection(Family::Proxy).is_ok());
+        assert!(p.validate_selection(Family::Peak).is_err());
+        assert!(p.validate().is_err(), "do not admit invalid boost/start/save profile");
+        dev.select_slot(1).await.unwrap();
+        assert_eq!(dev.read_f("active_slot").await.unwrap(), 1.0);
+        dev.select_slot(0).await.unwrap();
+        assert_eq!(dev.read_f("active_slot").await.unwrap(), 0.0);
+        assert_eq!(dev.read_leaf_raw(0, "btmp").await.unwrap(), [0; 4]);
+        assert_eq!(dev.read_leaf_raw(0, "btim").await.unwrap(), [0; 4]);
+    }
+
+    #[tokio::test]
     async fn profile_native_mood_readback_preserve_clear_and_fail_closed() {
         use crate::profile::{ProfileLighting, ProfileLightingFormat};
         use crate::lantern::{LanternKind, LedParams};
@@ -836,6 +949,32 @@ mod tests {
         p.lighting = ProfileLighting::Color;
         assert!(dev.write_profile(&p).await.is_err());
         assert_eq!(dev.read_leaf_raw(1, "colr").await.unwrap(), opaque);
+    }
+
+    #[tokio::test]
+    async fn proxy_numeric_profile_mood_preserve_and_clear() {
+        use crate::profile::{ProfileLighting, ProfileLightingFormat};
+        use crate::lantern::{LanternKind, LedParams};
+        let dev = open_demo(Family::Proxy).await;
+        let mut p = dev.read_profile(0).await.unwrap();
+        assert_eq!(p.lighting_format, ProfileLightingFormat::ToadCborColor);
+        assert!(dev.write_leaf_raw(0, "colr", &encode_rgb(&p.color)).await.is_err());
+        p.lighting = ProfileLighting::Mood { kind: LanternKind::Rainbow, params: LedParams::default() };
+        dev.write_profile(&p).await.unwrap();
+        let saved = dev.read_leaf_raw(0, "colr").await.unwrap();
+        let mut p = dev.read_profile_verified(0).await.unwrap();
+        assert_eq!(p.lighting_format, ProfileLightingFormat::ToadCborMood);
+        p.name = "Preserve native".into();
+        dev.write_profile(&p).await.unwrap();
+        assert_eq!(dev.read_leaf_raw(0, "colr").await.unwrap(), saved);
+        p.lighting = ProfileLighting::Mood { kind: LanternKind::Breathing, params: LedParams::default() };
+        assert!(dev.write_profile(&p).await.is_err());
+        assert_eq!(dev.read_leaf_raw(0, "colr").await.unwrap(), saved);
+        p.lighting = ProfileLighting::Color;
+        p.color = Rgb::steady(17, 18, 19);
+        dev.write_profile(&p).await.unwrap();
+        assert_eq!(dev.read_profile_verified(0).await.unwrap().lighting_format, ProfileLightingFormat::ToadCborColor);
+        assert_eq!(dev.read_leaf_raw(0, "colr").await.unwrap(), crate::codec::encode_toad_steady(&p.color));
     }
 
     #[tokio::test]
@@ -907,14 +1046,26 @@ mod tests {
         assert_eq!(dev.read_raw("/p/app/ltrn/time", 4).await.unwrap(), 1_440_000i32.to_le_bytes());
         assert!((7195.0..=7200.0).contains(&dev.read_f("lantern_rem").await.unwrap()));
         let raw = dev.read_bytes("lantern_color").await.unwrap();
-        assert_eq!(decode_rgb(&raw).anim, ANIM_CIRCLING);
+        assert_eq!(decode_rgb(&raw), Rgb::steady(0, 200, 255));
+        assert_eq!(raw, vec![
+            0xa1, 0, 0xa2, 0, 0, 1, 0xa8, 0, 0x18, 255,
+            1, 0x19, 4, 0, 2, 1, 3, 0, 4, 1, 5, 0x8c,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            6, 0x43, 0, 200, 255, 7, 0x18, 32,
+        ]);
+        assert!(dev.set_lantern_frame(&encode_rgb(&color)).await.is_err());
+        // Simulated firmware itself also refuses obsolete bytes, even if the
+        // safe route were bypassed by a fixture.
+        assert!(dev.write_raw("/p/app/ltrn/colr", &encode_rgb(&color)).await.is_err());
         assert_eq!(dev.read_f("lantern_cmd").await.unwrap() as i64, 1);
         dev.set_brightness(120).await.unwrap();
         assert_eq!(dev.read_bytes("brightness").await.unwrap(), vec![120, 0, 0, 0]);
+        dev.set_brightness(255).await.unwrap();
+        assert_eq!(dev.read_bytes("brightness").await.unwrap(), 256u32.to_le_bytes());
         dev.set_stealth(true).await.unwrap();
         assert_eq!(dev.read_f("stealth").await.unwrap() as i64, 1);
-        dev.set_ready_slot(Some(2)).await.unwrap();
-        assert_eq!(dev.read_f("ready_slot").await.unwrap() as i64, 2);
+        assert!(dev.set_ready_slot(Some(2)).await.is_err());
+        assert!(dev.read_f("ready_slot").await.is_err());
         dev.set_device_name("My Proxy").await.unwrap();
         assert_eq!(dev.read_str("device_name").await.unwrap(), "My Proxy");
     }
@@ -1036,7 +1187,10 @@ mod tests {
         dev.write_leaf_raw(3, "name", b"Dewpoint Curve").await.unwrap();
         dev.write_leaf_f(3, "temp", initial_f).await.unwrap();
         dev.write_leaf_f(3, "time", duration).await.unwrap();
-        dev.write_leaf_raw(3, "colr", &encode_rgb_for(family, &color)).await.unwrap();
+        let color = if family == Family::Proxy { Rgb::steady(color.r, color.g, color.b) } else { color };
+        let raw = dev.read_leaf_raw(3, "colr").await.unwrap();
+        let raw = if family == Family::Proxy { dev.encode_profile_color_for(&raw, &color).unwrap() } else { encode_rgb_for(family, &color) };
+        dev.write_leaf_raw(3, "colr", &raw).await.unwrap();
         dev.write_leaf_f(3, "btmp", 10.0).await.unwrap();
         dev.write_leaf_f(3, "btim", 15.0).await.unwrap();
         dev.write_leaf_f(3, "intn", 0.5).await.unwrap();
@@ -1044,7 +1198,7 @@ mod tests {
         assert_eq!(scratch.name, "Dewpoint Curve");
         assert!((scratch.temp_f - initial_f).abs() < 0.3, "{family:?} temp {}", scratch.temp_f);
         assert!((scratch.duration_s - duration).abs() < 0.02, "{family:?} duration {}", scratch.duration_s);
-        assert_eq!(scratch.color.anim, ANIM_CIRCLING);
+        assert_eq!(scratch.color.anim, color.anim);
         assert!((scratch.boost_temp_f - 10.0).abs() < 0.6, "{family:?} btmp {}", scratch.boost_temp_f);
         assert!((scratch.boost_time_s - 15.0).abs() < 0.02);
         assert!((scratch.intensity - 0.5).abs() < 0.02);

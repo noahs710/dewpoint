@@ -1,5 +1,5 @@
 use crate::error::CoreError;
-use crate::fields::{Family, Kind};
+use crate::fields::{Family, Kind, SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -74,13 +74,6 @@ pub fn read_u32(b: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn need4(b: &[u8]) -> Result<[u8; 4], CoreError> {
-    if b.len() < 4 {
-        return Err(CoreError::Protocol(format!("expected 4 bytes, got {}", b.len())));
-    }
-    Ok([b[0], b[1], b[2], b[3]])
-}
-
 /// Decode a temperature in Celsius from raw device bytes, tolerant of float °C or int tenths °C.
 pub fn decode_temp_c_auto(b: &[u8]) -> Option<f64> {
     if b.len() < 4 {
@@ -103,6 +96,49 @@ pub fn encode_temp_c(c: f64, family: Family) -> Vec<u8> {
         Family::Peak => (c as f32).to_le_bytes().to_vec(),
         Family::Proxy => ((c * 10.0).round() as i32).to_le_bytes().to_vec(),
     }
+}
+
+/// Exact relative-control wire values from the two official registries.
+/// Validate both requests before either register can be written. The bounds
+/// match the existing Host's maximum individual adjustment.
+pub(crate) fn relative_override_wire(family: Family, temp_c: f64, time_s: f64)
+    -> Result<([u8; 4], [u8; 4]), CoreError>
+{
+    if !temp_c.is_finite() || !time_s.is_finite()
+        || temp_c.abs() > 60.0 * 5.0 / 9.0 || time_s.abs() > 120.0
+    {
+        return Err(CoreError::Invalid("Relative control outside supported bounds".into()));
+    }
+    absolute_override_wire(family, temp_c, time_s)
+}
+
+/// Overrides are cumulative, not incremental commands. A previously
+/// accumulated value may span the permitted temperature range; validate
+/// before serializing the exact family-specific register values.
+pub(crate) fn absolute_override_wire(family: Family, temp_c: f64, time_s: f64)
+    -> Result<([u8;4], [u8;4]), CoreError>
+{
+    if !temp_c.is_finite() || !time_s.is_finite()
+        || temp_c.abs() > (SAFE_TEMP_MAX_F - SAFE_TEMP_MIN_F) * 5.0 / 9.0
+        || time_s.abs() > 120.0
+    {
+        return Err(CoreError::Invalid("Cumulative override outside supported bounds".into()));
+    }
+    Ok(match family {
+        Family::Peak => ((temp_c as f32).to_le_bytes(), (time_s as f32).to_le_bytes()),
+        Family::Proxy => (((temp_c * 10.0).round() as i32).to_le_bytes(),
+            ((time_s * 200.0).round() as i32).to_le_bytes()),
+    })
+}
+
+pub(crate) fn quantized_relative_override(family: Family, temp_c: f64, time_s: f64)
+    -> Result<(f64, f64), CoreError>
+{
+    let (t, s) = relative_override_wire(family, temp_c, time_s)?;
+    Ok(match family {
+        Family::Peak => (f32::from_le_bytes(t) as f64, f32::from_le_bytes(s) as f64),
+        Family::Proxy => (i32::from_le_bytes(t) as f64 / 10.0, i32::from_le_bytes(s) as f64 / 200.0),
+    })
 }
 
 pub fn decode_temp_f(b: &[u8], family: Family) -> Option<f64> {
@@ -237,6 +273,88 @@ pub fn encode_rgb(c: &Rgb) -> Vec<u8> {
     vec![c.r, c.g, c.b, 0, c.anim, 0, 0, 0]
 }
 
+/// Toad LED brightness is signed int32 at 256 units per full-scale 1.0.
+/// Map the UI's full 0..255 byte scale without losing the 100% endpoint.
+pub(crate) fn encode_proxy_brightness(level: u8) -> [u8; 4] {
+    ((u32::from(level) * 256 + 127) / 255).to_le_bytes()
+}
+
+pub(crate) fn decode_proxy_brightness(raw: &[u8]) -> Option<u8> {
+    let n = i32::from_le_bytes(raw.try_into().ok()?);
+    if !(0..=256).contains(&n) { return None; }
+    Some(((n * 255 + 128) / 256) as u8)
+}
+
+/// Toad LED3 single-color no-animation projector, independently derived from
+/// the official Toad projector and numeric-key/scale serialization tables.
+/// The speed is 64 * 16, phase (0,1), twelve zero offsets, a three-byte RGB
+/// buffer and colorLen=32. Never substitute Peak's textual CBOR or V2 RGB.
+pub(crate) fn encode_toad_steady(c: &Rgb) -> Vec<u8> {
+    let mut out = vec![
+        0xa1, 0, 0xa2, 0, 0, 1, 0xa8,
+        0, 0x18, 255, 1, 0x19, 4, 0, 2, 1, 3, 0, 4, 1, 5, 0x8c,
+    ];
+    out.extend([0; 12]);
+    out.extend([6, 0x43, c.r, c.g, c.b, 7, 0x18, 32]);
+    out
+}
+
+/// Toad's documented twelve-element projector geometry. The supplied color
+/// table is Dewpoint's own generated waveform, not a Peak geometry transplant.
+fn toad_effect_offsets(kind: crate::lantern::LanternKind, mood: &crate::lantern::Mood) -> Option<[u32; 12]> {
+    use crate::lantern::LanternKind::*;
+    match kind {
+        Static => Some([0; 12]),
+        Rainbow | Aurora | Flicker | Campfire | Pulse | Tide => Some([0; 12]), // official Fade topology
+        Meteor if mood.anim == ANIM_CIRCLING => Some([0; 12]), // official Spin topology
+        Disco if mood.len != 0 && mood.len % 5 == 0 && (2..=6).contains(&(mood.len / 5)) => {
+            let n = u32::from(mood.len / 5);
+            Some([18773,17067,15360,13653,11947,10240,8533,6827,5120,3413,1707,0].map(|v| v * n))
+        }
+        Waterfall => Some([5973,10240,14507,18087,20480,18087,14507,10240,5973,2393,0,2393]),
+        _ => None, // undocumented native shapes remain desktop-only
+    }
+}
+
+pub(crate) fn encode_toad_mood(kind: crate::lantern::LanternKind, mood: &crate::lantern::Mood) -> Option<Vec<u8>> {
+    use crate::lantern::LanternKind;
+    let offsets = toad_effect_offsets(kind, mood)?;
+    if kind == LanternKind::Static {
+        return Some(encode_toad_steady(&Rgb::steady(mood.colors[0], mood.colors[1], mood.colors[2])));
+    }
+    if !(1..=32).contains(&mood.len) || !matches!(mood.anim, ANIM_STEADY | ANIM_CIRCLING) {
+        return None;
+    }
+    fn uint(out: &mut Vec<u8>, n: u32) {
+        match n {
+            0..=23 => out.push(n as u8),
+            24..=255 => out.extend([0x18, n as u8]),
+            256..=65535 => { out.push(0x19); out.extend((n as u16).to_be_bytes()); }
+            _ => { out.push(0x1a); out.extend(n.to_be_bytes()); }
+        }
+    }
+    let mut out = vec![0xa1, 0, 0xa2, 0, 0, 1, 0xa8];
+    for (key, value) in [(0, 255), (1, u32::from(mood.speed) * 16), (2, mood.anim.into()),
+        (3, mood.phase.0.into()), (4, mood.phase.1.into())]
+    {
+        out.push(key); uint(&mut out, value);
+    }
+    out.extend([5, 0x8c]);
+    for offset in offsets { uint(&mut out, offset); }
+    let len = usize::from(mood.len) * 3;
+    out.push(6);
+    if len <= 23 { out.push(0x40 | len as u8); }
+    else { out.extend([0x58, len as u8]); }
+    out.extend(&mood.colors[..len]);
+    out.push(7); uint(&mut out, mood.len.into());
+    Some(out)
+}
+
+pub(crate) fn is_compact_lantern_color(b: &[u8]) -> bool {
+    b.len() == 8 && b[3] == 0 && b[5..] == [0; 3]
+        && matches!(b[4], ANIM_PRESERVE | ANIM_STEADY | ANIM_BREATHING | ANIM_RISING | ANIM_CIRCLING | ANIM_CIRCLING_SLOW)
+}
+
 /// Encode a colour in the wire format the given device family expects.
 pub fn encode_rgb_for(family: Family, c: &Rgb) -> Vec<u8> {
     match family {
@@ -369,7 +487,7 @@ fn cbor_read_mode(b:&[u8],pos:&mut usize,depth:u8,strict:bool)->Option<Cbor>{
     };
     match major {
         0 => Some(Cbor::U(len)),
-        1 => Some(Cbor::U(0)),
+        1 => Some(if strict { Cbor::Other } else { Cbor::U(0) }),
         2 | 3 => {
             let l = usize::try_from(len).ok()?;
             if l > b.len().saturating_sub(*pos) { return None; }
@@ -403,16 +521,58 @@ fn cbor_get<'a>(m: &'a [(Cbor, Cbor)], key: &str) -> Option<&'a Cbor> {
     m.iter().find_map(|(k, v)| match k { Cbor::Text(t) if t == key => Some(v), _ => None })
 }
 
+fn cbor_get_num(m: &[(Cbor, Cbor)], key: u64) -> Option<&Cbor> {
+    let mut matches = m.iter().filter_map(|(k, v)| match k { Cbor::U(n) if *n == key => Some(v), _ => None });
+    let v = matches.next()?;
+    matches.next().is_none().then_some(v)
+}
+
+/// Recognize only complete, structurally valid Toad numeric RGB projectors.
+/// Color data is used for display/format evidence, not an inferred effect.
+pub(crate) fn decode_toad_rgb(b: &[u8]) -> Option<Rgb> {
+    let mut pos = 0;
+    let Cbor::Map(root) = cbor_read_mode(b, &mut pos, 0, true)? else { return None };
+    if pos != b.len() || !(1..=2).contains(&root.len()) { return None; }
+    if root.len() == 2 && !matches!(cbor_get_num(&root, 1), Some(Cbor::Map(_))) { return None; }
+    let Cbor::Map(lamp) = cbor_get_num(&root, 0)? else { return None };
+    if lamp.len() != 2 { return None; }
+    let Cbor::U(id) = cbor_get_num(lamp, 0)? else { return None };
+    let Cbor::Map(params) = cbor_get_num(lamp, 1)? else { return None };
+    let (color, anim) = match *id {
+        1 if params.len() == 1 => (cbor_get_num(params, 0)?, ANIM_STEADY),
+        0 => {
+            if !(8..=11).contains(&params.len()) || !params.iter().all(|(k, _)| matches!(k, Cbor::U(v) if *v <= 10)) { return None; }
+            for key in [0, 1, 2, 3, 4, 7] {
+                if !matches!(cbor_get_num(params, key), Some(Cbor::U(_))) { return None; }
+            }
+            for key in [8, 9, 10] {
+                if params.iter().any(|(k, _)| matches!(k, Cbor::U(v) if *v == key))
+                    && !matches!(cbor_get_num(params, key), Some(Cbor::U(_))) { return None; }
+            }
+            let Cbor::U(anim) = cbor_get_num(params, 2)? else { return None };
+            let Cbor::Array(offsets) = cbor_get_num(params, 5)? else { return None };
+            if offsets.len() != 12 || !offsets.iter().all(|v| matches!(v, Cbor::U(_))) { return None; }
+            (cbor_get_num(params, 6)?, u8::try_from(*anim).ok()?)
+        }
+        _ => return None,
+    };
+    let Cbor::Bytes(color) = color else { return None };
+    if color.len() < 3 || color.len() > 96 || color.len() % 3 != 0 || (*id == 1 && color.len() != 3) { return None; }
+    Some(Rgb { r: color[0], g: color[1], b: color[2], anim })
+}
+
 /// For a recognized lamp wire header, require the entire bounded CBOR map.
 /// This does not interpret an unknown mood or change its raw bytes.
 pub(crate) fn complete_profile_lamp_if_recognized(b:&[u8])->bool {
-    if !has_lamp_header(b) {return true;}
+    let numeric_header = matches!(b.first(), Some(0xa1 | 0xa2)) && b.get(1..4) == Some(&[0, 0xa2, 0]);
+    if !has_lamp_header(b) && !numeric_header {return true;}
     let mut pos=0;
     matches!(cbor_read_mode(b,&mut pos,0,true),Some(Cbor::Map(_))) && pos==b.len()
 }
 
 /// Parse a CBOR colour map. Returns None when the bytes are not a CBOR map.
 pub fn decode_color_cbor(b: &[u8]) -> Option<Rgb> {
+    if let Some(rgb) = decode_toad_rgb(b) { return Some(rgb); }
     if b.is_empty() {
         return None;
     }
@@ -452,6 +612,10 @@ pub(crate) fn profile_lighting_format(b: &[u8]) -> (crate::profile::ProfileLight
     let known_anim = |a| matches!(a, ANIM_STEADY | ANIM_BREATHING | ANIM_RISING | ANIM_CIRCLING | ANIM_CIRCLING_SLOW);
     if b.len() == 8 && b[3] == 0 && b[5..] == [0, 0, 0] && known_anim(b[4]) {
         return (Compact, Some(decode_rgb(b)));
+    }
+    if let Some(rgb) = decode_toad_rgb(b) {
+        let format = if b == encode_toad_steady(&rgb) { ToadCborColor } else { ToadCborMood };
+        return (format, Some(rgb));
     }
     let mut pos = 0;
     if let Some(Cbor::Map(top)) = cbor_read(b, &mut pos, 0) {
@@ -502,6 +666,18 @@ pub fn encode_lantern_frame(c: &Rgb) -> Vec<u8> {
     encode_rgb(c)
 }
 
+pub(crate) fn decode_profile_leaf(leaf: &str, family: Family, raw: &[u8]) -> Result<Value, CoreError> {
+    use crate::fields::{UI_TEMP_MIN_F, profile_kind};
+    let kind = profile_kind(leaf, family)
+        .ok_or_else(|| CoreError::Invalid(format!("unknown profile leaf {leaf}")))?;
+    if leaf == "temp" && family == Family::Proxy
+        && raw == encode_temp_c(f_to_c(UI_TEMP_MIN_F), family)
+    {
+        return Ok(Value::F(UI_TEMP_MIN_F));
+    }
+    decode(kind, family, raw)
+}
+
 pub fn decode(kind: Kind, family: Family, raw: &[u8]) -> Result<Value, CoreError> {
     let v = match kind {
         Kind::F32 { div } => {
@@ -528,17 +704,19 @@ pub fn decode(kind: Kind, family: Family, raw: &[u8]) -> Result<Value, CoreError
         Kind::Seconds { div } => Value::F(decode_seconds(raw, div).ok_or_else(|| CoreError::Protocol("bad seconds".into()))?),
         Kind::Percent => Value::F(decode_percent(raw, family).ok_or_else(|| CoreError::Protocol("bad percent".into()))?),
         Kind::TempDelta { div } => {
+            if raw.len() != 4 { return Err(CoreError::Protocol("bad temperature delta length".into())); }
             let c = match family {
-                Family::Peak => read_f32(raw).map(|v| v as f64).unwrap_or(0.0),
-                Family::Proxy => read_i32(raw).map(|v| v as f64 / if div > 0.0 { div as f64 } else { 10.0 }).unwrap_or(0.0),
-            };
+                Family::Peak => read_f32(raw).map(|v| v as f64),
+                Family::Proxy => read_i32(raw).map(|v| v as f64 / if div > 0.0 { div as f64 } else { 10.0 }),
+            }.filter(|v| v.is_finite()).ok_or_else(|| CoreError::Protocol("bad temperature delta".into()))?;
             Value::F(c * 9.0 / 5.0)
         }
         Kind::Intensity { div } => {
+            if raw.len() != 4 { return Err(CoreError::Protocol("bad intensity length".into())); }
             let v = match family {
-                Family::Peak => read_f32(raw).map(|v| v as f64).unwrap_or(0.0),
-                Family::Proxy => read_i32(raw).map(|v| v as f64 / if div > 0.0 { div as f64 } else { 1.0 }).unwrap_or(0.0),
-            };
+                Family::Peak => read_f32(raw).map(|v| v as f64),
+                Family::Proxy => read_i32(raw).map(|v| v as f64 / if div > 0.0 { div as f64 } else { 1.0 }),
+            }.filter(|v| v.is_finite()).ok_or_else(|| CoreError::Protocol("bad intensity".into()))?;
             Value::F(v)
         }
         Kind::Str => {
@@ -548,7 +726,10 @@ pub fn decode(kind: Kind, family: Family, raw: &[u8]) -> Result<Value, CoreError
         Kind::Mac => Value::S(decode_mac(raw)),
         Kind::Bytes => Value::B(raw.to_vec()),
         Kind::Rgb => {
-            let c = if has_lamp_header(raw) {
+            let c = if family == Family::Proxy && !is_compact_lantern_color(raw)
+                && raw.first().is_some_and(|b| b >> 5 == 5) {
+                decode_toad_rgb(raw).ok_or_else(|| CoreError::Protocol("Incomplete or unsupported Toad lamp color".into()))?
+            } else if has_lamp_header(raw) {
                 decode_color_cbor(raw).ok_or_else(|| CoreError::Protocol("Incomplete lamp color".into()))?
             } else {
                 decode_rgb(raw)
@@ -628,6 +809,83 @@ pub fn encode(kind: Kind, family: Family, value: &Value) -> Result<Vec<u8>, Core
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn toad_profile_projectors_are_numeric_and_source_mapped() {
+        use crate::lantern::{LanternKind, LedParams};
+        use crate::profile::ProfileLightingFormat;
+        let color = Rgb::steady(11, 22, 33);
+        let params = LedParams::default();
+        for kind in [LanternKind::Rainbow, LanternKind::Aurora, LanternKind::Flicker,
+            LanternKind::Campfire, LanternKind::Pulse, LanternKind::Tide, LanternKind::Meteor,
+            LanternKind::Waterfall] {
+            let mood = crate::lantern::mood(kind, color, &params).unwrap();
+            let raw = encode_toad_mood(kind, &mood).unwrap();
+            assert!(decode_toad_rgb(&raw).is_some(), "{kind:?}");
+            assert_eq!(profile_lighting_format(&raw).0, ProfileLightingFormat::ToadCborMood);
+            let mut pos = 0;
+            let Cbor::Map(root) = cbor_read_mode(&raw, &mut pos, 0, true).unwrap() else { panic!("root") };
+            let Cbor::Map(lamp) = cbor_get_num(&root, 0).unwrap() else { panic!("lamp") };
+            let Cbor::Map(fields) = cbor_get_num(lamp, 1).unwrap() else { panic!("params") };
+            assert!(matches!(cbor_get_num(fields,1), Some(Cbor::U(v)) if *v == u64::from(mood.speed) * 16));
+            assert!(matches!(cbor_get_num(fields,5), Some(Cbor::Array(v)) if v.len()==12));
+            assert!(!complete_profile_lamp_if_recognized(&raw[..raw.len()-1]));
+        }
+        let breathing = crate::lantern::mood(LanternKind::Breathing, color, &params).unwrap();
+        assert!(encode_toad_mood(LanternKind::Breathing, &breathing).is_none());
+        let party = crate::lantern::mood(LanternKind::Disco, color, &params).unwrap();
+        assert!(encode_toad_mood(LanternKind::Disco, &party).is_none());
+    }
+
+    #[test]
+    fn toad_brightness_roundtrip_uses_full_256_endpoint_and_rejects_invalid_raw() {
+        for level in 0..=u8::MAX {
+            assert_eq!(decode_proxy_brightness(&encode_proxy_brightness(level)), Some(level));
+        }
+        assert_eq!(encode_proxy_brightness(255), 256u32.to_le_bytes());
+        for raw in [i32::MIN, -1, 257, i32::MAX] {
+            assert!(decode_proxy_brightness(&raw.to_le_bytes()).is_none());
+        }
+        assert!(decode_proxy_brightness(&[255]).is_none());
+    }
+    #[test]
+    fn toad_numeric_steady_matches_official_projector_and_rejects_wrong_formats() {
+        let color = Rgb::steady(17, 33, 49);
+        let raw = encode_toad_steady(&color);
+        let expected = [
+            0xa1, 0, 0xa2, 0, 0, 1, 0xa8, 0, 0x18, 255,
+            1, 0x19, 4, 0, 2, 1, 3, 0, 4, 1, 5, 0x8c,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            6, 0x43, 17, 33, 49, 7, 0x18, 32,
+        ];
+        assert_eq!(raw, expected);
+        assert_eq!(decode_toad_rgb(&raw), Some(color));
+        assert_eq!(decode_rgb(&raw), color);
+        assert!(decode_toad_rgb(&encode_rgb(&color)).is_none());
+        assert!(decode_toad_rgb(&encode_color_cbor(&color)).is_none());
+        for end in 0..raw.len() { assert!(decode_toad_rgb(&raw[..end]).is_none()); }
+        let mut trailing = raw.clone(); trailing.push(0);
+        assert!(decode_toad_rgb(&trailing).is_none());
+        let mut wrong_offsets = raw.clone(); wrong_offsets[21] = 0x94;
+        assert!(decode_toad_rgb(&wrong_offsets).is_none());
+    }
+    #[test]
+    fn malformed_profile_numeric_leaves_are_not_synthetic_zero() {
+        use crate::fields::profile_kind;
+        for family in [Family::Peak, Family::Proxy] {
+            for leaf in ["btmp", "intn"] {
+                let kind = profile_kind(leaf, family).unwrap();
+                for raw in [&[][..], &[0][..], &[0, 0, 0][..], &[0; 5][..]] {
+                    assert!(decode(kind, family, raw).is_err(), "{family:?} {leaf} {raw:?}");
+                }
+                // An actual encoded zero is distinct from an absent value.
+                assert_eq!(decode(kind, family, &[0; 4]).unwrap().as_f64(), Some(0.0));
+            }
+        }
+        let nan = f32::NAN.to_le_bytes();
+        for leaf in ["btmp", "intn"] {
+            assert!(decode(profile_kind(leaf, Family::Peak).unwrap(), Family::Peak, &nan).is_err());
+        }
+    }
     use super::*;
 
     #[test]

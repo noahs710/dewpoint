@@ -17,7 +17,7 @@ prints, logs or copies the seed. Never commit the seed file.
 import argparse, base64, hashlib, json, os, pathlib, re, shutil, struct, subprocess, sys, tomllib
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-PACKAGER = REPO / "rune-parity" / "package_rune_preview.py"
+PACKAGER = REPO / "rune-parity" / "package_rune_release.py"
 APP = "Dewpoint"
 ARTIFACT = "dewpoint"
 CHANNEL = "stable"
@@ -344,11 +344,11 @@ def main():
     log(f"packaging {zip_path.name} ...")
     proc = subprocess.run(
         [sys.executable, str(PACKAGER), "--exe", str(exe), "--sha256", exe_digest,
-         "--notices", str(notices), "--readme", str(readme), "--out", str(zip_path), "--release"],
+         "--notices", str(notices), "--readme", str(readme), "--out", str(zip_path)],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
-        raise SystemExit(f"package_rune_preview.py failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+        raise SystemExit(f"package_rune_release.py failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
     package_receipt = json.loads(proc.stdout)
     zip_sha = sha256_file(zip_path)
     zip_bytes = zip_path.stat().st_size

@@ -11,6 +11,8 @@
 pub mod audio;
 pub mod catalog;
 pub mod commands;
+mod image_input;
+mod process;
 pub mod screen;
 pub mod speech;
 pub mod store;

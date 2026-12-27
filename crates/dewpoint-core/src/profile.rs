@@ -21,7 +21,7 @@ pub struct ProfileCaps {
     /// Peak keeps boost temperature/time in flash profiles; Proxy profiles expose fewer vapor
     /// options and their boost leaves are left untouched on save.
     pub boost: bool,
-    /// Peak CBOR profile lighting (native mood); Proxy is compact RGB only.
+    /// Native mood depends on the observed family-specific LED3 format.
     pub native_mood: bool,
     pub color: bool,
     /// Compact 8-byte lumaAnim selector is available on Proxy only.
@@ -70,7 +70,7 @@ impl Family {
                 vapor_intensity: intensity.is_some(),
                 intensity_step: step,
                 boost: false,
-                native_mood: false,
+                native_mood: true,
                 color: profile_kind("colr", self).is_some(),
                 raw_animation: true,
                 animations: PROFILE_ANIMATIONS,
@@ -107,12 +107,16 @@ pub enum ProfileLightingFormat {
     Compact,
     CborColor,
     CborMood,
+    ToadCborColor,
+    ToadCborMood,
     Opaque,
 }
 
 impl ProfileLightingFormat {
     pub fn supports_native_mood(self, family: Family) -> bool {
-        family == Family::Peak && matches!(self, Self::CborColor | Self::CborMood)
+        matches!((family, self),
+            (Family::Peak, Self::CborColor | Self::CborMood)
+            | (Family::Proxy, Self::ToadCborColor | Self::ToadCborMood))
     }
 }
 
@@ -155,8 +159,9 @@ impl Profile {
     }
 
     pub fn supports_native_mood(&self, family: Family, kind: LanternKind, params: &LedParams) -> bool {
-        self.lighting_format.supports_native_mood(family)
-            && crate::lantern::mood(kind, self.color, &params.normalized()).is_some()
+        if !self.lighting_format.supports_native_mood(family) { return false; }
+        let Some(mood) = crate::lantern::mood(kind, self.color, &params.normalized()) else { return false };
+        family == Family::Peak || crate::codec::encode_toad_mood(kind, &mood).is_some()
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -177,6 +182,19 @@ impl Profile {
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
+        self.validate_fields(true)
+    }
+
+    /// Selecting a flash slot only changes the selected idle register; it
+    /// neither starts a session nor writes profile values. A Proxy's hidden
+    /// optional boost leaves need not satisfy the Peak editor's boost bounds
+    /// merely to select an otherwise valid slot. Start/Boost/Save still use
+    /// the complete existing validation.
+    pub fn validate_selection(&self, family: Family) -> Result<(), CoreError> {
+        self.validate_fields(family.profile_caps().boost)
+    }
+
+    fn validate_fields(&self, validate_boost: bool) -> Result<(), CoreError> {
         if self.slot > 3 {
             return Err(CoreError::Invalid("slot must be 0..3".into()));
         }
@@ -189,10 +207,10 @@ impl Profile {
         if !(UI_DURATION_MIN_S..=UI_DURATION_MAX_S).contains(&self.duration_s) {
             return Err(CoreError::Invalid(format!("duration must be {UI_DURATION_MIN_S:.0}..{UI_DURATION_MAX_S:.0} s")));
         }
-        if !(UI_BOOST_TEMP_MIN_F..=UI_BOOST_TEMP_MAX_F).contains(&self.boost_temp_f) {
+        if validate_boost && !(UI_BOOST_TEMP_MIN_F..=UI_BOOST_TEMP_MAX_F).contains(&self.boost_temp_f) {
             return Err(CoreError::Invalid("boost temperature must be 1..36 F".into()));
         }
-        if !(UI_BOOST_TIME_MIN_S..=UI_BOOST_TIME_MAX_S).contains(&self.boost_time_s) {
+        if validate_boost && !(UI_BOOST_TIME_MIN_S..=UI_BOOST_TIME_MAX_S).contains(&self.boost_time_s) {
             return Err(CoreError::Invalid("boost time must be 1..60 s".into()));
         }
         if !(0.0..=1.0).contains(&self.intensity) {
@@ -231,7 +249,7 @@ mod tests {
         let proxy = Family::Proxy.profile_caps();
         assert!(proxy.temperature && proxy.duration && proxy.vapor_intensity);
         assert!(!proxy.boost, "Proxy profiles expose fewer vapor options");
-        assert!(!proxy.native_mood && proxy.color && proxy.raw_animation);
+        assert!(proxy.native_mood && proxy.color && proxy.raw_animation);
         assert_eq!(proxy.animations, &[1, 5, 6, 7, 21]);
         assert!((proxy.intensity_step - 1.0 / 256.0).abs() < 1e-9);
         assert_eq!(proxy.quantize_intensity(0.5), 0.5);

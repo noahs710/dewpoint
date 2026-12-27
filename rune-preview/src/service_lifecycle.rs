@@ -153,6 +153,7 @@ pub struct ServiceLifecycle {
 }
 impl ServiceLifecycle {
     /// Default and detached construction can neither open nor enumerate a service.
+    #[cfg(test)]
     pub fn detached() -> Self {
         Self::default()
     }
@@ -175,6 +176,7 @@ impl ServiceLifecycle {
     pub fn is_closing(&self) -> bool {
         self.closing
     }
+    #[cfg(test)]
     pub fn voice_muted_requested(&self) -> bool {
         self.voice_muted_requested
     }
@@ -568,6 +570,7 @@ impl ServiceLifecycle {
     /// retries automatically: a fresh explicit request is required to open again.
     pub fn confirm_unknown_closed(&mut self, kind: ServiceKind) -> bool {
         match kind {
+            #[cfg(test)]
             ServiceKind::Api if matches!(self.api.phase, Phase::Unconfirmed { .. }) => {
                 self.api.phase = Phase::Off;
                 true
@@ -614,6 +617,9 @@ impl ServiceLifecycle {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceKind {
+    // The real host has no API unknown-release proof path. Retain the pure
+    // independent-proof admission test without exposing an unwired route.
+    #[cfg(test)]
     Api,
     Voice,
 }

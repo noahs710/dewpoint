@@ -7,6 +7,8 @@
 //! No administrator rights are required.
 
 mod shortcut;
+#[path = "../../rune-preview/src/windows_startup.rs"]
+mod windows_startup;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -120,6 +122,7 @@ fn parse_args() -> Result<Option<Options>, String> {
             other => return Err(format!("unexpected argument '{other}'.\n\n{HELP}")),
         }
     }
+    if opts.startup && opts.no_startup { return Err("Choose only one of --startup and --no-startup.".to_owned()); }
     Ok(Some(opts))
 }
 
@@ -293,7 +296,7 @@ fn install(opts: &Options, temp: &Path) -> Result<String, String> {
     if !opts.no_shortcuts {
         create_shortcuts(&target, &exe, opts)?;
     }
-    if let Some(enabled) = resolve_startup_choice(opts) {
+    if let Some(enabled) = resolve_startup_choice(opts, &exe) {
         apply_startup(&exe, enabled)?;
         if enabled {
             say(opts, "Dewpoint will start with Windows.");
@@ -530,19 +533,15 @@ fn create_shortcuts(install_dir: &Path, exe: &Path, opts: &Options) -> Result<()
     shortcut::create(&start_menu, exe, "--live", APP_USER_MODEL_ID, APP_NAME, install_dir)
         .map_err(|e| format!("Could not create the Start Menu shortcut: {e}"))?;
     say(opts, &format!("Start Menu shortcut: {}", start_menu.display()));
-    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        let desktop_dir = PathBuf::from(profile).join("Desktop");
-        if desktop_dir.is_dir() {
-            let desktop = desktop_dir.join(format!("{APP_NAME}.lnk"));
-            shortcut::create(&desktop, exe, "--live", APP_USER_MODEL_ID, APP_NAME, install_dir)
-                .map_err(|e| format!("Could not create the Desktop shortcut: {e}"))?;
-            say(opts, &format!("Desktop shortcut: {}", desktop.display()));
-        }
-    }
+    let desktop_dir = shortcut::desktop_folder()?;
+    let desktop = desktop_dir.join(format!("{APP_NAME}.lnk"));
+    shortcut::create(&desktop, exe, "--live", APP_USER_MODEL_ID, APP_NAME, install_dir)
+        .map_err(|e| format!("Could not create the Desktop shortcut: {e}"))?;
+    say(opts, &format!("Desktop shortcut: {}", desktop.display()));
     Ok(())
 }
 
-fn resolve_startup_choice(opts: &Options) -> Option<bool> {
+fn resolve_startup_choice(opts: &Options, exe: &Path) -> Option<bool> {
     if opts.startup {
         return Some(true);
     }
@@ -552,36 +551,25 @@ fn resolve_startup_choice(opts: &Options) -> Option<bool> {
     if opts.silent {
         return None;
     }
-    Some(confirm_box(
-        "Start Dewpoint automatically when Windows starts?",
-        APP_NAME,
-    ))
+    use windows_startup::Status;
+    match windows_startup::status(exe) {
+        Ok(Status::OtherCommand) => confirm_box(
+            "Another copy of Dewpoint starts with Windows. Use this copy instead?",
+            APP_NAME,
+        ).then_some(true),
+        Ok(Status::Enabled) => Some(confirm_box("Keep starting Dewpoint with Windows?", APP_NAME)),
+        Ok(Status::Disabled) => Some(confirm_box("Start Dewpoint automatically when Windows starts?", APP_NAME)),
+        Err(error) => {
+            eprintln!("Could not check Windows startup. Leaving it unchanged. {error}");
+            None
+        }
+    }
 }
 
 fn apply_startup(exe: &Path, enabled: bool) -> Result<(), String> {
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const APP_KEY: &str = r"HKCU\Software\Dewpoint";
-    if enabled {
-        let value = format!("\"{}\" --live", exe.display());
-        let status = Command::new("reg")
-            .args(["add", RUN_KEY, "/v", "Dewpoint", "/t", "REG_SZ", "/d", &value, "/f"])
-            .status()
-            .map_err(|e| format!("Could not update the Windows startup entry: {e}"))?;
-        if !status.success() {
-            return Err("Could not create the Windows startup entry.".to_owned());
-        }
-        let _ = Command::new("reg")
-            .args(["add", APP_KEY, "/v", "StartWithWindows", "/t", "REG_DWORD", "/d", "1", "/f"])
-            .status();
-    } else {
-        let _ = Command::new("reg")
-            .args(["delete", RUN_KEY, "/v", "Dewpoint", "/f"])
-            .status();
-        let _ = Command::new("reg")
-            .args(["add", APP_KEY, "/v", "StartWithWindows", "/t", "REG_DWORD", "/d", "0", "/f"])
-            .status();
-    }
-    Ok(())
+    windows_startup::set(exe, enabled)
+        .map(|_| ())
+        .map_err(|e| format!("Could not update the Windows startup entry: {e}"))
 }
 
 fn confirm_box(text: &str, caption: &str) -> bool {

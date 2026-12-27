@@ -291,7 +291,7 @@ fn main() {
                 .options(limits(if use_main {
                     main_window_spec::main_options(main_window_spec::WindowAlpha::NativeAlpha)
                 } else {
-                    hud_native::hud_window_options()
+                    hud_native::hud_window_options_with_alpha(true)
                 }))
                 .into(),
         ]

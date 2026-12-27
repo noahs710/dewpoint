@@ -45,6 +45,7 @@
 //! microphone); the UI un-mutes through [`VoiceEngine::set_muted`]`(false)`.
 
 pub mod engine;
+pub mod capture_owner;
 pub mod parser;
 pub mod types;
 #[cfg(windows)]

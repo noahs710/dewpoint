@@ -214,3 +214,42 @@ pub fn create(
     }
     Ok(())
 }
+
+/// Resolve the real current-user Desktop, including OneDrive/enterprise redirection.
+pub fn desktop_folder() -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(id: *const GUID, flags: u32, token: isize, path: *mut PWSTR) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(ptr: *const c_void);
+    }
+    let id = GUID::from_u128(0xb4bfcc3a_db2c_424c_b029_7fe99a87c641);
+    let mut raw: PWSTR = ptr::null_mut();
+    // SAFETY: valid GUID and writable output pointer, null token means current user.
+    let hr = unsafe { SHGetKnownFolderPath(&id, 0, 0, &mut raw) };
+    struct Owned(PWSTR);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: shell-allocated buffer belongs to this guard; null is permitted.
+            unsafe { CoTaskMemFree(self.0.cast()) };
+        }
+    }
+    let owned = Owned(raw);
+    if hr < 0 || owned.0.is_null() {
+        return Err(format!("Could not locate the Windows Desktop (HRESULT {hr:#x})."));
+    }
+    // SAFETY: successful SHGetKnownFolderPath returns a NUL-terminated UTF-16 buffer.
+    let path = unsafe {
+        let mut n = 0;
+        while *owned.0.add(n) != 0 { n += 1; }
+        std::ffi::OsString::from_wide(std::slice::from_raw_parts(owned.0, n))
+    };
+    let path = std::path::PathBuf::from(path);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("Windows Desktop folder is not an accessible directory.".to_owned());
+    }
+    Ok(path)
+}

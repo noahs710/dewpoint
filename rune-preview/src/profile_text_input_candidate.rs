@@ -109,6 +109,18 @@ fn is_demo(s: &Snapshot, owned_demo: bool) -> bool {
         && s.live.temp_display_epoch.is_some_and(|e| e != 0)
         && s.carta.is_none()
 }
+fn is_live(s: &Snapshot, owned_live: bool) -> bool {
+    if !owned_live {
+        return false;
+    }
+    crate::live_device_control_candidate::capture(crate::live_device_control_candidate::Context {
+        owner: crate::live_device_control_candidate::Owner::ExplicitLive,
+        closed: false,
+        pending: 0,
+        snapshot: s,
+    })
+    .is_ok()
+}
 impl ProfileTextEditor {
     pub fn generation(&self) -> u64 {
         self.generation
@@ -194,18 +206,49 @@ impl ProfileTextEditor {
                     && Some(f.hex.text.as_str()) == model.hex_text(slot).as_deref())
             && model.save_availability(s, slot).is_ok()
     }
-    pub fn allowed(
+    #[cfg(test)]
+    pub fn edit_mut(
+        &mut self,
+        model: &ProfileViewModel,
+        s: &Snapshot,
+        preview: bool,
+        owned_demo: bool,
+        generation: u64,
+        slot: u8,
+        field: ProfileField,
+    ) -> Option<&mut TextEdit> {
+        self.edit_mut_scoped(
+            model, s, preview, owned_demo, false, generation, slot, field,
+        )
+    }
+    #[cfg(test)]
+    pub fn changed(
+        &mut self,
+        model: &mut ProfileViewModel,
+        s: &Snapshot,
+        preview: bool,
+        owned_demo: bool,
+        generation: u64,
+        slot: u8,
+        field: ProfileField,
+    ) -> Result<(), Denied> {
+        self.changed_scoped(
+            model, s, preview, owned_demo, false, generation, slot, field,
+        )
+    }
+    pub fn allowed_scoped(
         &self,
         model: &ProfileViewModel,
         s: &Snapshot,
         preview: bool,
         owned_demo: bool,
+        owned_live: bool,
         slot: u8,
         field: ProfileField,
     ) -> bool {
         if self.exhausted
             || self.identity.as_ref() != Some(&identity(s))
-            || (!is_inert(s, preview) && !is_demo(s, owned_demo))
+            || (!is_inert(s, preview) && !is_demo(s, owned_demo) && !is_live(s, owned_live))
         {
             return false;
         }
@@ -221,18 +264,19 @@ impl ProfileTextEditor {
         }
         true
     }
-    pub fn edit_mut(
+    pub fn edit_mut_scoped(
         &mut self,
         model: &ProfileViewModel,
         s: &Snapshot,
         preview: bool,
         owned_demo: bool,
+        owned_live: bool,
         generation: u64,
         slot: u8,
         field: ProfileField,
     ) -> Option<&mut TextEdit> {
         if generation != self.generation
-            || !self.allowed(model, s, preview, owned_demo, slot, field)
+            || !self.allowed_scoped(model, s, preview, owned_demo, owned_live, slot, field)
         {
             return None;
         }
@@ -242,18 +286,19 @@ impl ProfileTextEditor {
             ProfileField::Hex => &mut f.hex,
         })
     }
-    pub fn changed(
+    pub fn changed_scoped(
         &mut self,
         model: &mut ProfileViewModel,
         s: &Snapshot,
         preview: bool,
         owned_demo: bool,
+        owned_live: bool,
         generation: u64,
         slot: u8,
         field: ProfileField,
     ) -> Result<(), Denied> {
         if generation != self.generation
-            || !self.allowed(model, s, preview, owned_demo, slot, field)
+            || !self.allowed_scoped(model, s, preview, owned_demo, owned_live, slot, field)
         {
             return Err(Denied::ConnectionUnverified);
         }

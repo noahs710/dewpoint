@@ -1,9 +1,11 @@
 //! Explicit optional local-AI component management. Installing the pinned files
-//! does not start microphone/screen capture, and the native app has no AI
-//! inference bridge yet.
+//! does not start microphone/screen capture. Native inference is explicitly
+//! requested for text only; proposals do not dispatch physical actions.
 use crate::{DIM, MUTED, State, TEXT, ca, interactive_feedback, label};
 use dewpoint_ai::{InstallError, InstallProgress, InstallState, Status};
-use rune::{El, col, el, row};
+use dewpoint_ai::store::Feature;
+use dewpoint_ai::catalog::{SpeechModel, VisionModel, VisionBackend};
+use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text_input};
 use std::{
     sync::{
         Arc, Mutex, MutexGuard,
@@ -14,18 +16,39 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JobKind {
-    Install,
+    InstallFeature(Feature),
+    InstallSpeechModel(SpeechModel),
+    SelectSpeechModel(SpeechModel),
+    InstallVisionModel(VisionModel),
+    SelectVisionModel(VisionModel),
+    InstallVisionBackend(VisionBackend),
+    SelectVisionBackend(VisionBackend),
+    SetFeature(Feature, bool),
     Uninstall,
     Refresh,
     DisablePreference,
+    Ask,
+    Transcribe,
+    RecordSpeech,
 }
 impl JobKind {
     fn pending_label(self) -> &'static str {
         match self {
-            Self::Install => "Preparing local AI installation…",
             Self::Uninstall => "Removing installed local AI components…",
             Self::Refresh => "Checking local components…",
             Self::DisablePreference => "Clearing the stored AI preference…",
+            Self::Ask => "Running local assistant (no microphone or live screen capture).",
+            Self::Transcribe => "Transcribing selected WAV locally (no microphone or command execution).",
+            Self::RecordSpeech => "Recording selected microphone for up to 8 seconds, then transcribing locally. Cancel discards it.",
+            Self::InstallFeature(Feature::Speech) => "Preparing AI speech components.",
+            Self::InstallFeature(Feature::Vision) => "Preparing AI vision components.",
+            Self::InstallSpeechModel(_) => "Preparing selected speech quality tier.",
+            Self::SelectSpeechModel(_) => "Saving selected speech model.",
+            Self::InstallVisionModel(_) => "Preparing selected vision model and matching projector.",
+            Self::SelectVisionModel(_) => "Saving selected vision model.",
+            Self::InstallVisionBackend(_) => "Installing or verifying selected vision runtime.",
+            Self::SelectVisionBackend(_) => "Saving selected vision runtime.",
+            Self::SetFeature(_, _) => "Saving AI feature preference.",
         }
     }
 }
@@ -52,6 +75,121 @@ impl Notice {
 struct Completion {
     notice: Notice,
     status: Status,
+    reply: Option<AssistantReply>,
+    transcript: Option<String>,
+}
+/// One-shot UI event only. No recognized text is interpreted as a command.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum HudCaptionEvent { Clear, Reply(String), Transcript(String) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AssistantReply {
+    text: String,
+    proposal: Option<HudSuggestion>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudSuggestion {
+    Move(i32, i32),
+    Anchor(dewpoint_ai::HudAnchor),
+    Reset,
+}
+impl HudSuggestion {
+    fn from_action(action: &dewpoint_ai::AiAction) -> Option<Self> {
+        use dewpoint_ai::AiAction;
+        match action {
+            AiAction::HudMove { dx, dy } => Some(Self::Move(
+                (*dx).clamp(-2000, 2000),
+                (*dy).clamp(-2000, 2000),
+            )),
+            AiAction::HudAnchor { anchor } => Some(Self::Anchor(*anchor)),
+            AiAction::HudReset => Some(Self::Reset),
+            AiAction::StartDab { .. } | AiAction::StopDab | AiAction::Boost => None,
+        }
+    }
+    fn description(self) -> String {
+        match self {
+            Self::Move(dx, dy) => format!("Move HUD ({dx:+}, {dy:+}) pixels"),
+            Self::Anchor(anchor) => format!("Place HUD at {}", anchor.as_str().replace('_', " ")),
+            Self::Reset => "Reset HUD position".into(),
+        }
+    }
+    fn apply(self, state: &mut State, tx: &mut Tx) -> String {
+        use crate::hud_native::HudPlacementAnchor as NativeAnchor;
+        use dewpoint_ai::HudAnchor as AiAnchor;
+        match self {
+            Self::Move(dx, dy) => state.nudge_hud_pixels(dx, dy),
+            Self::Reset => state.reset_hud_position(tx),
+            Self::Anchor(anchor) => state.move_hud_to_anchor(
+                match anchor {
+                    AiAnchor::TopLeft => NativeAnchor::TopLeft,
+                    AiAnchor::TopRight => NativeAnchor::TopRight,
+                    AiAnchor::BottomLeft => NativeAnchor::BottomLeft,
+                    AiAnchor::BottomRight => NativeAnchor::BottomRight,
+                    AiAnchor::Center => NativeAnchor::Center,
+                },
+                tx,
+            ),
+        }
+    }
+}
+/// Only a recognized UI-only action may be proposed from a completed explicit
+/// microphone recording. No vision inference, physical commands, or service
+/// dispatch is involved. The caller must ask the owner to click Apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeechUiIntent {
+    Move(dewpoint_voice::HudPosition), Nudge(i32, i32), Reset, OpenHud, CloseHud, Page(usize),
+}
+impl SpeechUiIntent {
+    fn parse(text: &str, wake: &str) -> Option<Self> {
+        use dewpoint_voice::{VoiceCommand as V, WakePhrase};
+        let command = match dewpoint_voice::parse_wake_phrase(text, wake) {
+            WakePhrase::Command(command) => command,
+            // The user explicitly pressed Record: unprefixed UI commands are
+            // allowed only because a separate Apply click is still required.
+            WakePhrase::NoWake => dewpoint_voice::parse_command(text)?,
+            WakePhrase::WakeOnly | WakePhrase::Unparsed => return None,
+        };
+        Some(match command {
+            V::MoveHud(pos) => Self::Move(pos),
+            V::NudgeHud { dx, dy } if (dx == 0) != (dy == 0)
+                && (-2000..=2000).contains(&dx) && (-2000..=2000).contains(&dy) => Self::Nudge(dx,dy),
+            V::ResetHudPosition => Self::Reset,
+            V::OpenHud => Self::OpenHud,
+            V::CloseHud => Self::CloseHud,
+            V::OpenTab(name) => Self::Page(match name.as_str() {
+                "dashboard" => 0, "curves" => 1, "profiles" => 2, "lantern" => 3,
+                "sessions" => 4, "achievements" => 5, "settings" => 6, "appearance" => 7,
+                _ => return None,
+            }),
+            V::ShowScores => Self::Page(4),
+            _ => return None,
+        })
+    }
+    fn description(self) -> String {
+        match self {
+            Self::Move(pos) => format!("Place HUD at {pos}"),
+            Self::Nudge(dx,dy) => format!("Move HUD ({dx:+}, {dy:+}) pixels"),
+            Self::Reset => "Reset HUD position".into(),
+            Self::OpenHud => "Open HUD".into(), Self::CloseHud => "Close HUD".into(),
+            Self::Page(page) => format!("Open {}", ["Control Deck","Heat Curve Studio","Profiles","Mood Lights","Session History","Achievements","Settings","Appearance"][page]),
+        }
+    }
+    fn apply(self, state: &mut State, tx: &mut Tx) -> String {
+        match self {
+            Self::Move(pos) => state.move_hud_to_anchor(crate::hud_native::HudPlacementAnchor::from_voice(pos),tx),
+            Self::Nudge(dx,dy) => state.nudge_hud_pixels(dx,dy),
+            Self::Reset => state.reset_hud_position(tx),
+            Self::OpenHud => { if !state.hud_lifecycle.wants_open() { state.toggle_hud(tx); } "HUD requested open".into() },
+            Self::CloseHud => { if state.hud_lifecycle.wants_open() { state.toggle_hud(tx); } "HUD requested closed".into() },
+            Self::Page(page) => { state.page(page); self.description() },
+        }
+    }
+}
+fn speech_review_wake(state: &State) -> String {
+    let carta = state.bridge.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
+    state.service_ui.status.as_ref().map(|s| s.voice_prefs.clone()).unwrap_or_default().effective_wake(carta)
+}
+fn speech_review_admitted(state: &State) -> bool {
+    state.live_launch && state.page == 6 && !state.bridge.is_closed()
 }
 #[derive(Default)]
 struct JobUpdates {
@@ -77,6 +215,12 @@ pub(crate) struct AiService {
     progress: Option<InstallProgress>,
     notice: Option<Notice>,
     confirm_uninstall: bool,
+    prompt: TextEdit,
+    reply: Option<AssistantReply>,
+    selected_image: Option<std::path::PathBuf>,
+    hud_caption: Option<HudCaptionEvent>,
+    speech_review: Option<String>,
+    hud_caption_allowed: bool,
     waker: Option<rune::Waker>,
 }
 impl std::fmt::Debug for AiService {
@@ -101,6 +245,12 @@ impl AiService {
             progress: None,
             notice: None,
             confirm_uninstall: false,
+            prompt: TextEdit::new(""),
+            reply: None,
+            selected_image: None,
+            hud_caption:None,
+            speech_review:None,
+            hud_caption_allowed:false,
             waker,
         }
     }
@@ -118,14 +268,9 @@ impl AiService {
             .as_ref()
             .is_some_and(|job| job.cancel.load(Ordering::Relaxed))
     }
-    pub(crate) fn request_install(&mut self) {
-        if !self.busy() && self.status.state != InstallState::Installed {
-            self.start_job(JobKind::Install);
-        }
-    }
     pub(crate) fn cancel_install(&self) {
         if let Some(job) = &self.running {
-            if job.kind == JobKind::Install {
+            if matches!(job.kind, JobKind::InstallFeature(_) | JobKind::InstallSpeechModel(_) | JobKind::InstallVisionModel(_) | JobKind::InstallVisionBackend(_)) {
                 // Independent cancellation flag, no other memory is published through it.
                 job.cancel.store(true, Ordering::Relaxed);
             }
@@ -144,6 +289,260 @@ impl AiService {
     fn cancel_uninstall(&mut self) {
         self.confirm_uninstall = false;
     }
+    fn cancel_ask(&mut self) {
+        let cancelled=self.running.as_ref().is_some_and(|job| {
+            if matches!(job.kind,JobKind::Ask|JobKind::Transcribe|JobKind::RecordSpeech) {
+                job.cancel.store(true,Ordering::Relaxed);true
+            } else { false }
+        });
+        if cancelled { self.discard_hud_caption(); }
+    }
+    /// Called when explicit owner leaves Settings, cancels, or supersedes a
+    /// request. A late worker success can update its result card, but cannot
+    /// publish a stale caption to a different navigation context.
+    pub(crate) fn discard_hud_caption(&mut self) {
+        self.speech_review=None;
+        if self.hud_caption_allowed || matches!(self.hud_caption.as_ref(),Some(HudCaptionEvent::Reply(_)|HudCaptionEvent::Transcript(_))) {
+            self.hud_caption=Some(HudCaptionEvent::Clear);
+        }
+        self.hud_caption_allowed=false;
+    }
+    pub(crate) fn take_hud_caption(&mut self)->Option<HudCaptionEvent> { self.hud_caption.take() }
+
+    fn speech_ready(&self) -> bool {
+        self.status.feature_available(Feature::Speech)
+    }
+    pub(crate) fn capture_pending(&self) -> bool {
+        self.running.as_ref().is_some_and(|job| job.kind == JobKind::RecordSpeech)
+    }
+    pub(crate) fn cancel_recording(&mut self) {
+        let cancelled=self.running.as_ref().is_some_and(|job|{
+            if job.kind==JobKind::RecordSpeech {job.cancel.store(true,Ordering::Relaxed);true} else {false}
+        });
+        if cancelled { self.discard_hud_caption(); }
+    }
+    fn request_transcribe(&mut self, path: std::path::PathBuf) {
+        self.request_speech_with(JobKind::Transcribe, move |dir, cancel| {
+            dewpoint_ai::speech::transcribe_wav_cancellable_in(dir, &path, &|| cancel.load(Ordering::Relaxed))
+        });
+    }
+    fn request_recording(&mut self, endpoint: String) {
+        self.request_speech_with(JobKind::RecordSpeech, move |dir, cancel| {
+            let pcm = dewpoint_voice::capture_owner::record_owned_pcm(&endpoint, std::time::Duration::from_secs(8), &|| cancel.load(Ordering::Relaxed))?;
+            dewpoint_ai::speech::transcribe_pcm_cancellable_in(dir, &pcm.samples, pcm.sample_rate, &|| cancel.load(Ordering::Relaxed))
+        });
+    }
+    fn request_speech_with(
+        &mut self, kind: JobKind,
+        backend: impl FnOnce(&std::path::Path, &AtomicBool) -> Result<String, String> + Send + 'static,
+    ) {
+        self.request_speech_checked_with(kind, backend, dewpoint_ai::status_in);
+    }
+    fn request_speech_checked_with(
+        &mut self, kind: JobKind,
+        backend: impl FnOnce(&std::path::Path, &AtomicBool) -> Result<String, String> + Send + 'static,
+        check_status: impl FnOnce(&std::path::Path) -> Status + Send + 'static,
+    ) {
+        if self.busy() || self.confirm_uninstall || !self.speech_ready() || !matches!(kind, JobKind::Transcribe | JobKind::RecordSpeech) { return; }
+        let dir = self.status.dir.clone();
+        self.spawn_job(kind, move |_, cancel, _| {
+            let status = check_status(&dir);
+            let mut transcript=None;
+            let notice = if cancel.load(Ordering::Relaxed) {
+                Notice::success("Local speech request cancelled.")
+            } else if !status.feature_available(Feature::Speech) {
+                Notice::failure("Enable local speech and install its verified components first.")
+            } else {
+                let result = backend(&dir, cancel);
+                match result {
+                    _ if cancel.load(Ordering::Relaxed) => Notice::success("Local speech request cancelled."),
+                    Ok(text) if text.trim().is_empty() => Notice::success("No speech was transcribed. No command executed."),
+                    Ok(text) => {
+                        let text=text.chars().take(8000).collect::<String>();
+                        let notice=Notice::success(format!("Unverified transcript (not a command): {text}"));
+                        transcript=Some(text);
+                        notice
+                    },
+                    Err(err) => Notice::failure(format!("Local transcription failed: {err}")),
+                }
+            };
+            Completion { notice, status, reply: None, transcript }
+        });
+    }
+    fn request_ask(&mut self) {
+        let image = self.selected_image.clone();
+        self.request_ask_with(
+            move |dir, prompt, cancel| {
+                if let Some(image) = image.as_deref() {
+                    return dewpoint_ai::vision::interpret_selected_image_cancellable_in(dir, prompt, image, &|| cancel.load(Ordering::Relaxed));
+                }
+                dewpoint_ai::vision::interpret_cancellable_in(
+                    dir,
+                    prompt,
+                    None,
+                    &dewpoint_ai::AiContext { hint: Some("Text-only request. Image is blank; no live scene, device or sensor data is available.".into()), ..Default::default() },
+                    &|| cancel.load(Ordering::Relaxed),
+                )
+            },
+            dewpoint_ai::status_in,
+        );
+    }
+    // Matches the selected-image interpreter's bounded question input.
+    // Never silently cut a recording into a different question.
+    fn transcript_image_eligible(&self) -> bool {
+        !self.busy() && !self.confirm_uninstall && self.speech_ready()
+            && self.status.feature_available(Feature::Vision)
+            && self.selected_image.is_some()
+            && self.speech_review.as_ref().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= 240)
+    }
+    fn request_transcript_image(&mut self) {
+        self.request_transcript_image_with(
+            |dir, prompt, image, cancel| dewpoint_ai::vision::interpret_selected_image_cancellable_in(
+                dir, prompt, image, &|| cancel.load(Ordering::Relaxed),
+            ),
+            dewpoint_ai::status_in,
+        );
+    }
+    fn request_transcript_image_with(
+        &mut self,
+        backend: impl FnOnce(&std::path::Path, &str, &std::path::Path, &AtomicBool)
+            -> Result<dewpoint_ai::AiResult, String> + Send + 'static,
+        check_status: impl FnOnce(&std::path::Path) -> Status + Send + 'static,
+    ) {
+        if !self.transcript_image_eligible() { return; }
+        let (Some(prompt), Some(image)) = (self.speech_review.clone(), self.selected_image.clone()) else { return; };
+        self.request_ask_prompt_with(prompt, move |dir, prompt, cancel| backend(dir, prompt, &image, cancel), check_status);
+    }
+    fn choose_image_for_request(&mut self, path: std::path::PathBuf) {
+        // Explicit file selection may follow a successful PTT recording.
+        // Preserve only that pending review, not any prior assistant reply.
+        let review = self.speech_review.take();
+        self.selected_image = Some(path);
+        self.reply = None;
+        self.discard_hud_caption();
+        if self.speech_ready() && self.status.feature_available(Feature::Vision) {
+            self.speech_review = review;
+        }
+    }
+    fn request_install_feature(&mut self, feature: Feature) {
+        if !self.status.feature_ready(feature) { self.start_job(JobKind::InstallFeature(feature)); }
+    }
+    fn request_install_speech_model(&mut self, model: SpeechModel) {
+        if !self.status.speech_model_ready(model) { self.start_job(JobKind::InstallSpeechModel(model)); }
+    }
+    fn request_select_speech_model(&mut self, model: SpeechModel) {
+        if model != self.status.speech_model && self.status.speech_model_ready(model) { self.start_job(JobKind::SelectSpeechModel(model)); }
+    }
+    fn request_install_vision_model(&mut self, model: VisionModel) {
+        if !self.status.vision_model_ready(model) { self.start_job(JobKind::InstallVisionModel(model)); }
+    }
+    fn request_select_vision_model(&mut self, model: VisionModel) {
+        if model != self.status.vision_model && self.status.vision_model_ready(model) { self.start_job(JobKind::SelectVisionModel(model)); }
+    }
+    fn request_install_vision_backend(&mut self, backend: VisionBackend) {
+        if !self.status.vision_backend_ready(backend) || backend == VisionBackend::Vulkan { self.start_job(JobKind::InstallVisionBackend(backend)); }
+    }
+    fn request_select_vision_backend(&mut self, backend: VisionBackend) {
+        if backend != self.status.vision_backend && self.status.vision_backend_ready(backend) { self.start_job(JobKind::SelectVisionBackend(backend)); }
+    }
+    fn request_feature_enabled(&mut self, feature: Feature) {
+        let enabled = !self.status.feature_enabled(feature);
+        self.start_job(JobKind::SetFeature(feature, enabled));
+    }
+    fn request_ask_with(
+        &mut self,
+        backend: impl FnOnce(
+            &std::path::Path,
+            &str,
+            &AtomicBool,
+        ) -> Result<dewpoint_ai::AiResult, String>
+        + Send
+        + 'static,
+        check_status: impl FnOnce(&std::path::Path) -> Status + Send + 'static,
+    ) {
+        let prompt = self.prompt.text.trim().chars().take(500).collect::<String>();
+        self.request_ask_prompt_with(prompt, backend, check_status);
+    }
+    fn request_ask_prompt_with(
+        &mut self,
+        prompt: String,
+        backend: impl FnOnce(&std::path::Path, &str, &AtomicBool)
+            -> Result<dewpoint_ai::AiResult, String> + Send + 'static,
+        check_status: impl FnOnce(&std::path::Path) -> Status + Send + 'static,
+    ) {
+        if self.busy() || !self.status.feature_available(Feature::Vision) || self.confirm_uninstall || prompt.trim().is_empty() {
+            return;
+        }
+        let dir = self.status.dir.clone();
+        let image_only = self.selected_image.is_some();
+        self.selected_image = None;
+        self.spawn_job(JobKind::Ask, move |_, cancel, _| {
+            let status = check_status(&dir);
+            if !status.feature_available(Feature::Vision) {
+                return Completion {
+                    notice: Notice::failure("Enable installed speech and vision components first."),
+                    status,
+                    reply: None,
+                    transcript:None,
+                };
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Completion {
+                    notice: Notice::success("Local assistant request cancelled."),
+                    status,
+                    reply: None,
+                    transcript:None,
+                };
+            }
+            match backend(&dir, &prompt, cancel) {
+                Ok(answer) if !cancel.load(Ordering::Relaxed) => {
+                    // Text only: relative screen requests cannot be grounded without an image.
+                    // Even allowed HUD suggestions never apply without a separate owner click.
+                    let deterministic = dewpoint_ai::commands::parse(&prompt);
+                    let proposal = if image_only || deterministic.sight_placement {
+                        None
+                    } else {
+                        dewpoint_ai::effective_actions(&prompt, &answer.actions)
+                            .iter()
+                            .find_map(HudSuggestion::from_action)
+                    };
+                    Completion {
+                        notice: Notice::success(
+                            "Local assistant finished. No actions were applied.",
+                        ),
+                        status,
+                        reply: Some(AssistantReply {
+                            text: answer
+                                .reply
+                                .chars()
+                                .take(dewpoint_ai::vision::MAX_REPLY_CHARS)
+                                .collect(),
+                            proposal,
+                        }),
+                        transcript:None,
+                    }
+                }
+                _ if cancel.load(Ordering::Relaxed) => Completion {
+                    notice: Notice::success("Local assistant request cancelled."),
+                    status,
+                    reply: None,
+                    transcript:None,
+                },
+                Err(err) => Completion {
+                    notice: Notice::failure(format!("Local assistant failed: {err}")),
+                    status,
+                    reply: None,
+                    transcript:None,
+                },
+                Ok(_) => Completion {
+                    notice: Notice::success("Local assistant request cancelled."),
+                    status,
+                    reply: None,
+                    transcript:None,
+                },
+            }
+        });
+    }
     fn request_refresh(&mut self) {
         self.start_job(JobKind::Refresh);
     }
@@ -158,7 +557,26 @@ impl AiService {
         let dir = self.status.dir.clone();
         self.spawn_job(kind, move |updates, cancel, waker| {
             let notice = match kind {
-                JobKind::Install => install(&dir, updates, cancel, waker),
+                JobKind::InstallFeature(feature) => install(&dir, Some(feature), None, None, None, updates, cancel, waker),
+                JobKind::InstallSpeechModel(model) => install(&dir, Some(Feature::Speech), Some(model), None, None, updates, cancel, waker),
+                JobKind::SelectSpeechModel(model) => match dewpoint_ai::store::set_speech_model_in(&dir, model) {
+                    Ok(_) => Notice::success(format!("{} selected for future explicit speech requests.", model.label())),
+                    Err(err) => Notice::failure(err),
+                },
+                JobKind::InstallVisionModel(model) => install(&dir, Some(Feature::Vision), None, Some(model), None, updates, cancel, waker),
+                JobKind::SelectVisionModel(model) => match dewpoint_ai::store::set_vision_model_in(&dir, model) {
+                    Ok(_) => Notice::success(format!("{} selected for future explicit vision requests.", model.label())),
+                    Err(err) => Notice::failure(err),
+                },
+                JobKind::InstallVisionBackend(backend) => install(&dir, Some(Feature::Vision), None, None, Some(backend), updates, cancel, waker),
+                JobKind::SelectVisionBackend(backend) => match dewpoint_ai::store::set_vision_backend_in(&dir, backend) {
+                    Ok(_) => Notice::success(format!("{} selected. Adapter/offload will be checked on an explicit vision request.", backend.label())),
+                    Err(err) => Notice::failure(err),
+                },
+                JobKind::SetFeature(feature, enabled) => match dewpoint_ai::store::set_feature_enabled_in(&dir, feature, enabled) {
+                    Ok(_) => Notice::success(format!("{} preference {}. No microphone or image capture started.", feature.label(), if enabled { "enabled" } else { "disabled" })),
+                    Err(err) => Notice::failure(err),
+                },
                 JobKind::Uninstall => match dewpoint_ai::uninstall_in(&dir) {
                     Ok(()) => Notice::success("Installed local AI components removed."),
                     Err(err) => Notice::failure(format!("Uninstall failed: {err}")),
@@ -169,10 +587,14 @@ impl AiService {
                     Ok(_) => Notice::success("Stored AI preference cleared."),
                     Err(err) => Notice::failure(format!("Unable to clear AI preference: {err}")),
                 },
+                JobKind::Ask => Notice::failure("Assistant requires an explicit prompt."),
+                JobKind::Transcribe | JobKind::RecordSpeech => Notice::failure("Speech requires an explicit file or recording request."),
             };
             Completion {
                 notice,
                 status: dewpoint_ai::status_in(&dir),
+                reply: None,
+                transcript:None,
             }
         });
     }
@@ -191,6 +613,13 @@ impl AiService {
         self.confirm_uninstall = false;
         self.progress = None;
         self.notice = None;
+        self.reply = None;
+        self.discard_hud_caption();
+        self.hud_caption_allowed=matches!(kind,JobKind::Ask|JobKind::Transcribe|JobKind::RecordSpeech);
+        if self.hud_caption_allowed { self.hud_caption=Some(HudCaptionEvent::Clear); }
+        if kind != JobKind::Ask && !(kind == JobKind::RecordSpeech && self.status.feature_available(Feature::Vision)) {
+            self.selected_image = None;
+        }
         let updates = Arc::new(Mutex::new(JobUpdates::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_updates = Arc::clone(&updates);
@@ -204,12 +633,17 @@ impl AiService {
             })).unwrap_or_else(|_| Completion {
                 notice: Notice::failure("Local component worker stopped unexpectedly; refresh status before retrying."),
                 status: last_status,
+                reply: None,
+                transcript:None,
             });
             lock_updates(&worker_updates).completion = Some(completion);
             if let Some(wake) = waker { wake(); }
         }) {
             Ok(worker) => self.running = Some(RunningJob { kind, updates, cancel, _worker: worker }),
-            Err(err) => self.notice = Some(Notice::failure(format!("Cannot start local component worker: {err}"))),
+            Err(err) => {
+                self.discard_hud_caption();
+                self.notice=Some(Notice::failure(format!("Cannot start local component worker: {err}")));
+            }
         }
     }
     pub(crate) fn poll(&mut self) -> bool {
@@ -220,12 +654,41 @@ impl AiService {
             let mut updates = lock_updates(&job.updates);
             (updates.progress.clone(), updates.completion.take())
         };
-        if let Some(completion) = completion {
+        if let Some(mut completion) = completion {
+            let kind=job.kind;
+            let cancelled=job.cancel.load(Ordering::Relaxed);
+            if kind==JobKind::Ask && cancelled {
+                completion.reply=None;
+                completion.notice=Notice::success("Local assistant request cancelled.");
+            }
+            if matches!(kind,JobKind::Transcribe|JobKind::RecordSpeech) && cancelled {
+                completion.reply=None;
+                completion.transcript=None;
+                completion.notice=Notice::success("Local speech request cancelled.");
+            }
+            if cancelled {
+                self.discard_hud_caption();
+                if kind == JobKind::RecordSpeech { self.selected_image = None; }
+            }
+            if self.hud_caption_allowed && !completion.notice.failed {
+                if kind == JobKind::RecordSpeech {
+                    self.speech_review=completion.transcript.as_ref().filter(|t| !t.trim().is_empty()).cloned();
+                }
+                let event=match kind {
+                    JobKind::Ask=>completion.reply.as_ref().filter(|r|!r.text.trim().is_empty())
+                        .map(|r|HudCaptionEvent::Reply(r.text.clone())),
+                    JobKind::Transcribe|JobKind::RecordSpeech=>completion.transcript.take()
+                        .filter(|t|!t.trim().is_empty()).map(HudCaptionEvent::Transcript),
+                    _=>None,
+                };
+                if let Some(event)=event { self.hud_caption=Some(event); }
+            }
             // Worker has completed disk activity; only wake may remain.
             self.running = None;
             self.progress = None;
             self.status = completion.status;
             self.notice = Some(completion.notice);
+            self.reply = completion.reply;
             return true;
         }
         let changed = self.progress != progress;
@@ -239,11 +702,16 @@ impl Drop for AiService {
     fn drop(&mut self) {
         // Cooperatively cancel an installation on shutdown: don't wait for network.
         self.cancel_install();
+        self.cancel_ask();
     }
 }
 
 fn install(
     dir: &std::path::Path,
+    feature: Option<Feature>,
+    model: Option<SpeechModel>,
+    vision: Option<VisionModel>,
+    backend: Option<VisionBackend>,
     updates: &Mutex<JobUpdates>,
     cancel: &AtomicBool,
     waker: &Option<rune::Waker>,
@@ -254,7 +722,9 @@ fn install(
             wake();
         }
     };
-    match dewpoint_ai::install_in(dir, &mut progress, &|| cancel.load(Ordering::Relaxed)) {
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    let result = if let Some(model) = model { dewpoint_ai::store::install_speech_model_in(dir, model, &mut progress, &cancelled) } else if let Some(model) = vision { dewpoint_ai::store::install_vision_model_in(dir, model, &mut progress, &cancelled) } else if let Some(backend) = backend { dewpoint_ai::store::install_vision_backend_in(dir, backend, &mut progress, &cancelled) } else if let Some(feature) = feature { dewpoint_ai::store::install_feature_in(dir, feature, &mut progress, &cancelled) } else { dewpoint_ai::install_in(dir, &mut progress, &cancelled) };
+    match result {
         Ok(report) => Notice::success(format!(
             "{} component(s) installed; {} already present.",
             report.installed.len(),
@@ -268,9 +738,7 @@ fn install(
 }
 
 fn copy(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
-    label(value, size, weight, color)
-        .wrap_anywhere()
-        .min_w(0.)
+    label(value, size, weight, color).wrap_anywhere().min_w(0.)
 }
 fn button(p: crate::palette::Palette, key: &'static str, title: &'static str, enabled: bool) -> El {
     interactive_feedback(
@@ -300,6 +768,17 @@ fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024. * 1024.))
 }
 
+/// Admission is intentionally false for preview, simulator, muted recognizers,
+/// unknown releases, pending control, and default microphone (not explicitly chosen).
+fn recording_endpoint(s: &State) -> Option<String> {
+    if !s.can_live_services() || s.page != 6 || s.bridge.service_pending() || s.service_ui.control_pending() { return None; }
+    let host = s.service_ui.status.as_ref()?;
+    if host.closing || !matches!(host.voice, crate::service_lifecycle::Phase::Off) || host.voice_status.is_some() { return None; }
+    let snapshot = s.bridge.snapshot();
+    let input = snapshot.settings.voice_input.as_ref()?;
+    (!input.id.trim().is_empty()).then(|| input.id.clone())
+}
+
 pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
     let Some(service) = &s.ai else {
         return copy(
@@ -317,9 +796,9 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
     };
     let mut card = col().key("local-ai").gap(7.).w_full().min_w(0.)
         .child(copy("OPTIONAL LOCAL AI COMPONENTS", 11., 600., MUTED))
-        .child(copy(format!("{state_text} · {}/{} components · {} of {} on disk", status.ok_count, status.components.len(), mib(status.installed_bytes), mib(dewpoint_ai::disk_bytes())), 11., 450., TEXT))
-        .child(copy(format!("Remaining download: {} (full install: {})", mib(status.missing_bytes), mib(status.download_bytes_total)), 11., 400., MUTED))
-        .child(copy("Whisper tiny.en and SmolVLM-256M components stay on this PC. Installing files does not start voice or screen capture; AI inference is not connected to the native app yet. Existing voice commands are controlled separately above.", 11., 400., MUTED));
+        .child(copy(format!("{state_text} | {} cached components | {} total on disk", status.ok_count, mib(status.installed_bytes)), 11., 450., TEXT))
+        .child(copy(format!("Selected tier + vision remaining: {} (full selected bundle: {})", mib(status.missing_bytes), mib(status.download_bytes_total)), 11., 400., MUTED))
+        .child(copy("Whisper and SmolVLM components stay on this PC. Installing files does not start voice or screen capture. The local text assistant can use installed components; microphone and screen access are not connected to it.", 11., 400., MUTED));
     if let Some(job) = &service.running {
         if let Some(progress) = &service.progress {
             card = card.child(
@@ -340,7 +819,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         } else {
             card = card.child(copy(job.kind.pending_label(), 11., 450., TEXT).role("status"));
         }
-        if job.kind == JobKind::Install {
+        if matches!(job.kind, JobKind::InstallFeature(_) | JobKind::InstallSpeechModel(_) | JobKind::InstallVisionModel(_) | JobKind::InstallVisionBackend(_)) {
             let cancelling = service.cancelling();
             card = card.child(
                 button(
@@ -355,6 +834,16 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 )
                 .on_press(|s: &mut State| s.request_ai_cancel()),
             );
+        } else if matches!(job.kind, JobKind::Ask | JobKind::Transcribe | JobKind::RecordSpeech) {
+            card = card.child(
+                button(p, "ai-ask-cancel", "Cancel request", !service.cancelling()).on_press(
+                    |s: &mut State| {
+                        if let Some(ai) = s.ai_service() {
+                            ai.cancel_ask();
+                        }
+                    },
+                ),
+            );
         }
     } else if service.confirm_uninstall {
         card = card.child(copy("Remove these downloaded runtimes, models and their AI configuration from the local AI store? Other Dewpoint settings and session data are not removed.", 11., 500., TEXT))
@@ -363,21 +852,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 .child(button(p, "ai-keep", "Keep files", true).on_press(|s: &mut State| if let Some(ai) = s.ai_service() { ai.cancel_uninstall(); })));
     } else {
         let mut buttons = row().gap(6.);
-        if status.state != InstallState::Installed {
-            buttons = buttons.child(
-                button(
-                    p,
-                    "ai-install",
-                    if status.state == InstallState::Partial {
-                        "Repair install"
-                    } else {
-                        "Install local AI"
-                    },
-                    true,
-                )
-                .on_press(|s: &mut State| s.request_ai_install()),
-            );
-        }
+        let mode = if status.vision_enabled && status.speech_enabled { "Speech + Vision" } else if status.speech_enabled { "Speech only" } else { "Off" };
         if status.state != InstallState::NotInstalled {
             buttons = buttons.child(
                 button(p, "ai-uninstall", "Uninstall", true)
@@ -392,10 +867,131 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             },
         ));
         card = card.child(buttons);
+        card = card.child(copy(format!("AI mode: {mode}"), 12., 600., TEXT));
+        for feature in [Feature::Speech, Feature::Vision] {
+            let ready = status.feature_ready(feature);
+            let requested = status.feature_enabled(feature);
+            let available = status.feature_available(feature);
+            let (install_key, toggle_key) = match feature { Feature::Speech => ("ai-install-speech", "ai-toggle-speech"), Feature::Vision => ("ai-install-vision", "ai-toggle-vision") };
+            let model = match feature { Feature::Speech => status.speech_model.label(), Feature::Vision => status.vision_model.label() };
+            card = card.child(copy(format!("{}: {} | {} download / {} installed", feature.label(), if available { "Enabled for explicit requests" } else if requested { "Enabled preference; components unavailable" } else if ready { "Installed, off" } else { "Not installed" }, mib(status.feature_download_bytes(feature)), mib(status.feature_disk_bytes(feature))), 11., 550., TEXT));
+            card = card.child(copy(model, 11., 450., MUTED));
+            if !ready && requested {
+                card = card.child(button(p, install_key, "Repair selected components", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_feature(feature); }));
+            }
+            let eligible = requested || (ready && (feature == Feature::Speech || status.feature_available(Feature::Speech)));
+            card = card.child(button(p, toggle_key, if requested { "Turn off" } else { "Enable for local requests" }, eligible).checked(requested)
+                .on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_feature_enabled(feature); }));
+            if feature == Feature::Speech {
+                card = card.child(copy("SPEECH QUALITY TIERS (CPU)", 11., 600., MUTED));
+                for tier in SpeechModel::ALL {
+                    let (install_key, select_key) = match tier {
+                        SpeechModel::TinyFast => ("ai-tier-install-tiny", "ai-tier-select-tiny"),
+                        SpeechModel::BaseBalanced => ("ai-tier-install-base", "ai-tier-select-base"),
+                        SpeechModel::SmallAccuracy => ("ai-tier-install-small", "ai-tier-select-small"),
+                    };
+                    let installed = status.speech_model_ready(tier);
+                    let selected = tier == status.speech_model;
+                    card = card.child(copy(format!("{} | {}", tier.label(), if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }), 11., 450., TEXT));
+                    if installed {
+                        card = card.child(button(p, select_key, if selected { "Selected" } else { "Select tier" }, !selected).checked(selected)
+                            .on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_select_speech_model(tier); }));
+                    } else {
+                        card = card.child(button(p, install_key, "Install this tier", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_speech_model(tier); }));
+                    }
+                }
+                card = card.child(copy("Installing a tier never changes the selected model. Larger English models can improve accuracy but may be slower; actual speed and accuracy on your recordings are unverified.", 11., 400., MUTED));
+            } else {
+                card = card.child(copy("VISION QUALITY TIERS (EXPERIMENTAL)", 11., 600., MUTED));
+                for tier in VisionModel::ALL {
+                    let (install_key, select_key) = match tier {
+                        VisionModel::CompactExperimental => ("ai-vision-install-compact", "ai-vision-select-compact"),
+                        VisionModel::DetailedExperimental => ("ai-vision-install-detailed", "ai-vision-select-detailed"),
+                    };
+                    let installed = status.vision_model_ready(tier);
+                    let selected = tier == status.vision_model;
+                    card = card.child(copy(format!("{} | {}", tier.label(), if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.vision_model_missing_bytes(tier))) }), 11., 450., TEXT));
+                    if installed {
+                        card = card.child(button(p, select_key, if selected { "Selected" } else { "Select tier" }, !selected).checked(selected).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_select_vision_model(tier); }));
+                    } else {
+                        card = card.child(button(p, install_key, "Install this tier", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_vision_model(tier); }));
+                    }
+                }
+                card = card.child(copy("VISION RUNTIME (SEPARATE FROM MODEL)", 11., 600., MUTED));
+                for backend in VisionBackend::ALL {
+                    let (install_key, select_key) = match backend {
+                        VisionBackend::Cpu => ("ai-vision-runtime-install-cpu", "ai-vision-runtime-select-cpu"),
+                        VisionBackend::Vulkan => ("ai-vision-runtime-install-vulkan", "ai-vision-runtime-select-vulkan"),
+                    };
+                    let installed = status.vision_backend_ready(backend);
+                    let selected = status.vision_backend == backend;
+                    card = card.child(copy(format!("{} | {}", backend.label(), if installed { "Files present".to_owned() } else { format!("{} remaining", mib(status.vision_backend_missing_bytes(backend))) }), 11., 450., TEXT));
+                    if installed {
+                        card = card.child(button(p, select_key, if selected { "Selected" } else { "Select runtime" }, !selected).checked(selected).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_select_vision_backend(backend); }));
+                        if backend == VisionBackend::Vulkan {
+                            card = card.child(button(p, install_key, "Verify / repair Vulkan runtime", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_vision_backend(backend); }));
+                        }
+                    } else {
+                        card = card.child(button(p, install_key, "Install runtime only", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_vision_backend(backend); }));
+                    }
+                }
+                card = card.child(copy("Vulkan explicitly checks a single Radeon RX adapter, memory headroom and actual model/projector GPU placement at each request. No automatic CPU fallback; CPU remains available by explicit selection.", 11., 400., MUTED));
+                card = card.child(copy("Compact vision failed a synthetic accuracy test. Detailed vision is an optional larger, unbenchmarked model (~1.59 GiB model/projector); neither is proven accurate. Installing does not select or enable it.", 11., 400., MUTED));
+            }
+        }
+        card = card.child(copy("Speech-only does not load or download vision. Vision needs enabled speech. Turning speech off also turns vision off. Enabling either preference does not start capture or inference.", 11., 400., MUTED));
+        if service.speech_ready() {
+            let endpoint = recording_endpoint(s);
+            card = card.child(copy("LOCAL VOICE TRANSCRIPTION", 11., 600., MUTED))
+                .child(copy("The selected Whisper tier runs locally. Transcribe a PCM16 WAV (mono/stereo, up to 60 seconds), or explicitly record the selected microphone. No physical commands are dispatched.", 11., 400., MUTED))
+                .child(button(p, "ai-transcribe-wav", "Transcribe WAV locally", true)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        if !s.ai_service().is_some_and(|ai| !ai.busy() && !ai.confirm_uninstall && ai.speech_ready()) { return; }
+                        let mut options = rune::FileDialogOptions::new().filter("PCM WAV", &["wav"]).add_to_recent(false);
+                        options.title = "Choose a WAV to transcribe locally".into();
+                        tx.open_file(options, |state: &mut State, result, _| {
+                            if let Some(ai) = state.ai_service() {
+                                if ai.busy() || ai.confirm_uninstall || !ai.speech_ready() { return; }
+                                match result {
+                                    Ok(Some(path)) => ai.request_transcribe(path),
+                                    Ok(None) => {},
+                                    Err(error) => ai.notice = Some(Notice::failure(format!("WAV picker failed: {error}"))),
+                                }
+                            }
+                        });
+                    }))
+                .child(button(p, "ai-record-voice", "Record locally (8 seconds)", endpoint.is_some())
+                    .on_press(|state: &mut State| {
+                        let Some(endpoint) = recording_endpoint(state) else { return; };
+                        if let Some(ai) = state.ai_service() { ai.request_recording(endpoint); }
+                    }))
+                .child(copy(if endpoint.is_some() { "Recording starts only by clicking Record. Cancel or leave Settings to discard the recording." } else { "Select a specific microphone and fully stop Windows voice recognition before recording locally." }, 11., 400., MUTED));
+        }
+        if service.speech_ready() && speech_review_admitted(s) {
+            if let Some((text,intent)) = service.speech_review.as_ref().and_then(|text| {
+                Some((text, SpeechUiIntent::parse(text, &speech_review_wake(s))?))
+            }) {
+                card = card.child(copy(format!("Unverified recording: {text}"),12.,400.,TEXT).role("status"))
+                    .child(copy(format!("Recognized UI request (not applied): {}",intent.description()),11.,500.,MUTED))
+                    .child(button(p,"ai-speech-apply-ui","Apply recognized UI command",true).on_press(move |state:&mut State,tx:&mut Tx| {
+                        if !speech_review_admitted(state) { return; }
+                        let wake=speech_review_wake(state);
+                        let Some(ai)=state.ai_service().filter(|ai| !ai.busy() && ai.speech_ready()) else { return; };
+                        // Recompute exact intent with current wake preferences and consume once.
+                        if ai.speech_review.as_deref().and_then(|text| SpeechUiIntent::parse(text,&wake)) != Some(intent) { return; }
+                        ai.speech_review=None;
+                        let feedback=intent.apply(state,tx);
+                        if let Some(ai)=state.ai_service() { ai.notice=Some(Notice::success(feedback)); }
+                    }))
+                    .child(button(p,"ai-speech-dismiss-ui","Dismiss",true).on_press(|state:&mut State| {
+                        if let Some(ai)=state.ai_service() { ai.speech_review=None; }
+                    }));
+            }
+        }
         if status.enabled {
             card = card
                 .child(copy(
-                    "An old saved AI preference is on, but no native AI runtime is active.",
+                    "An old automatic AI preference is on. The local assistant only runs on explicit request.",
                     11.,
                     400.,
                     0xffbd71,
@@ -404,6 +1000,79 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     button(p, "ai-disable-preference", "Clear old AI preference", true)
                         .on_press(|s: &mut State| s.toggle_ai_enabled()),
                 );
+        }
+        if status.feature_available(Feature::Vision) {
+            card = card.child(copy("LOCAL VISION ASSISTANT", 11., 600., MUTED))
+                .child(copy("Type a prompt and optionally select a PNG or 24-bit BMP. No microphone, live screen, device telemetry, or history is accessed. Image is used only for this request. Replies may be wrong; HUD suggestions require Apply.", 11., 400., MUTED))
+                .child(text_input(&service.prompt, TextStyle::new(12., 400.))
+                    .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).padding(8.).radius(8.)
+                    .fill(ca(p.base, 0.52)).border(1., ca(p.primary, 0.2)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
+                    .on_edit_opt(|s: &mut State| s.ai_service().filter(|ai| !ai.busy() && ai.status.feature_available(Feature::Vision)).map(|ai| &mut ai.prompt))
+                    .on_input_change(|s: &mut State, _| if let Some(ai) = s.ai_service() { ai.reply = None; ai.notice = None; ai.discard_hud_caption(); }))
+                .child(button(p, "ai-image-choose", "Choose local image", true).on_press(|_: &mut State, tx: &mut Tx| {
+                    let options = rune::FileDialogOptions { title: "Choose a local image".into(), ..Default::default() }.filter("PNG or 24-bit BMP", &["png", "bmp"]);
+                    tx.open_file(options, |s: &mut State, result, _| {
+                        let Some(ai) = s.ai_service().filter(|ai| !ai.busy() && !ai.confirm_uninstall && ai.status.feature_available(Feature::Vision)) else { return; };
+                        match result {
+                            Ok(Some(path)) => ai.choose_image_for_request(path),
+                            Ok(None) => {},
+                            Err(err) => ai.notice = Some(Notice::failure(format!("Could not choose image: {err}"))),
+                        }
+                    });
+                }))
+                .child(button(p, "ai-ask", "Ask locally", !service.prompt.text.trim().is_empty())
+                    .on_press(|s: &mut State| if let Some(ai) = s.ai_service() { ai.request_ask(); }));
+            if let Some(image) = &service.selected_image {
+                card = card.child(copy(format!("Selected image: {}", image.file_name().and_then(|f| f.to_str()).unwrap_or("image")), 11., 450., TEXT))
+                    .child(button(p, "ai-image-clear", "Remove image", true).on_press(|s: &mut State| if let Some(ai) = s.ai_service() { ai.selected_image = None; }));
+            }
+            if speech_review_admitted(s) {
+                if let Some(text) = service.speech_review.as_ref() {
+                    card = card.child(copy(format!("Recorded question (unverified): {text}"), 11., 450., TEXT).role("status"))
+                        .child(copy(if text.chars().count() > 240 {
+                            "The recording exceeds the 240-character image question limit. Record a shorter question; no partial transcript will be sent."
+                        } else if service.selected_image.is_none() {
+                            "Choose a local image to ask this recorded question."
+                        } else {
+                            "Use this recording and the selected image together. Observation only; no commands will be applied."
+                        }, 11., 400., MUTED))
+                        .child(button(p, "ai-ask-transcript-image", "Ask selected image with transcript", service.transcript_image_eligible()).on_press(|state: &mut State| {
+                            if !speech_review_admitted(state) { return; }
+                            if let Some(ai) = state.ai_service() { ai.request_transcript_image(); }
+                        }));
+                }
+            }
+            if let Some(reply) = &service.reply {
+                card = card.child(
+                    copy(
+                        format!("Model reply (not an executed action): {}", reply.text),
+                        12.,
+                        450.,
+                        TEXT,
+                    )
+                    .role("status"),
+                );
+                if let Some(proposal) = reply.proposal {
+                    card = card
+                        .child(copy(proposal.description(), 11., 450., TEXT))
+                        .child(
+                            button(p, "ai-apply-hud", "Apply HUD suggestion", true).on_press(
+                                |s: &mut State, tx: &mut Tx| {
+                                    // Taking the proposal makes it one-shot; no model action is automatically dispatched.
+                                    let proposal = s
+                                        .ai_service()
+                                        .and_then(|ai| ai.reply.as_mut()?.proposal.take());
+                                    if let Some(proposal) = proposal {
+                                        let feedback = proposal.apply(s, tx);
+                                        if let Some(ai) = s.ai_service() {
+                                            ai.notice = Some(Notice::success(feedback));
+                                        }
+                                    }
+                                },
+                            ),
+                        );
+                }
+            }
         }
     }
     if let Some(notice) = &service.notice {
@@ -432,7 +1101,12 @@ mod tests {
             dir: PathBuf::from("synthetic-ai-fixture-never-opened"),
             state,
             enabled: false,
-            components: vec![],
+            speech_enabled: state == InstallState::Installed,
+            vision_enabled: state == InstallState::Installed,
+            speech_model: SpeechModel::TinyFast,
+            vision_model: VisionModel::CompactExperimental,
+            vision_backend: VisionBackend::Cpu,
+            components: dewpoint_ai::catalog::COMPONENTS.iter().map(|c| dewpoint_ai::store::ComponentStatus { id:c.id, label:c.label, ok:state == InstallState::Installed, detail:"fixture".into(), download_bytes:c.size }).collect(),
             download_bytes_total: 359_335_858,
             missing_bytes: if state == InstallState::Installed {
                 0
@@ -447,6 +1121,55 @@ mod tests {
             ok_count: 0,
         }
     }
+    #[test]
+    fn fake_local_recording_is_transcript_only_and_feature_gated() {
+        let mut service = AiService::new(fixture(InstallState::Installed), None);
+        service.request_speech_checked_with(
+            JobKind::RecordSpeech,
+            |_, _| Ok("Dewpoint, start session.".into()),
+            |_| fixture(InstallState::Installed),
+        );
+        assert!(service.capture_pending());
+        complete(&mut service);
+        assert!(!service.capture_pending());
+        assert!(service.reply.is_none(), "no proposal, AI command, or auto-dispatch from any transcript");
+        assert!(service.notice.as_ref().unwrap().text.contains("Unverified transcript (not a command): Dewpoint, start session."));
+        assert_eq!(service.take_hud_caption(),Some(HudCaptionEvent::Transcript("Dewpoint, start session.".into())));
+        assert_eq!(service.take_hud_caption(),None,"caption event not replayed");
+
+        service.status.speech_enabled = false;
+        service.request_speech_checked_with(JobKind::RecordSpeech, |_, _| panic!("disabled capture"), |_| panic!("disabled status"));
+        assert!(!service.busy());
+
+        service.status.speech_enabled = true;
+        service.request_speech_checked_with(JobKind::RecordSpeech, |_, _| panic!("removed feature capture"), |_| {
+            let mut status = fixture(InstallState::Installed);
+            status.speech_enabled = false;
+            status
+        });
+        complete(&mut service);
+        assert!(service.notice.as_ref().unwrap().failed);
+    }
+
+    #[test]
+    fn cancelling_fake_recording_discards_even_completed_transcript() {
+        let mut service = AiService::new(fixture(InstallState::Installed), None);
+        service.request_speech_checked_with(
+            JobKind::RecordSpeech,
+            |_, cancel| {
+                while !cancel.load(Ordering::Relaxed) { std::thread::yield_now(); }
+                Ok("never publish this recording".into())
+            },
+            |_| fixture(InstallState::Installed),
+        );
+        service.cancel_recording();
+        complete(&mut service);
+        assert!(service.reply.is_none());
+        assert_eq!(service.notice.as_ref().unwrap().text, "Local speech request cancelled.");
+        assert_eq!(service.take_hud_caption(),Some(HudCaptionEvent::Clear));
+        assert_eq!(service.take_hud_caption(),None);
+    }
+
     fn complete(service: &mut AiService) {
         // Test-double worker is bounded by its synthetic body; app never waits.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -465,7 +1188,7 @@ mod tests {
         let mut service = AiService::new(fixture(InstallState::NotInstalled), None);
         let (released, barrier) = mpsc::channel();
         let (progress_ready, progress_observed) = mpsc::channel();
-        service.spawn_job(JobKind::Install, move |updates, cancel, _| {
+        service.spawn_job(JobKind::InstallFeature(Feature::Speech), move |updates, cancel, _| {
             lock_updates(updates).progress = Some(InstallProgress {
                 component_index: 1,
                 component_count: 2,
@@ -483,12 +1206,16 @@ mod tests {
             Completion {
                 notice: Notice::failure("fixture transfer cancelled"),
                 status: fixture(InstallState::Partial),
+                reply: None,
+                transcript:None,
             }
         });
         assert!(service.busy()); // No initial progress required for admission.
         service.spawn_job(JobKind::Uninstall, |_, _, _| panic!("second job admitted"));
-        assert_eq!(service.running.as_ref().unwrap().kind, JobKind::Install);
-        progress_observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(service.running.as_ref().unwrap().kind, JobKind::InstallFeature(Feature::Speech));
+        progress_observed
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
         assert!(service.poll());
         assert_eq!(service.install_progress().unwrap().percent(), 10);
         service.cancel_install();
@@ -499,9 +1226,11 @@ mod tests {
         assert!(service.install_progress().is_none());
         assert_eq!(service.status.state, InstallState::Partial);
         assert!(service.notice.as_ref().unwrap().failed);
-        service.spawn_job(JobKind::Install, |_, _, _| Completion {
+        service.spawn_job(JobKind::InstallFeature(Feature::Speech), |_, _, _| Completion {
             notice: Notice::success("fixture repaired"),
             status: fixture(InstallState::Installed),
+            reply: None,
+            transcript:None,
         });
         complete(&mut service);
         assert!(!service.busy());
@@ -528,5 +1257,226 @@ mod tests {
         rt.frame(0.0);
         assert!(!rt.state.ai.as_ref().unwrap().confirm_uninstall);
         assert!(!rt.state.ai.as_ref().unwrap().busy());
+    }
+
+    #[test]
+    fn local_ai_file_management_is_reachable_at_normal_window_sizes() {
+        for size in [(1180., 760.), (1440., 900.)] {
+            let mut state = State::default();
+            state.page(6);
+            state.ai = Some(AiService::new(fixture(InstallState::Installed), None));
+            let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.));
+            rt.frame(0.0);
+            let (_, y) = rt.find("ai-uninstall").expect("management control mounted");
+            // Scroll the actual settings viewport to the visible management row,
+            // not directly invoke handlers or bypass the hit-testing clip.
+            let offset = (y - size.1 * 0.5).max(0.);
+            rt.update(move |_, tx| tx.scroll_to_instant("settings-page", 0., offset));
+            rt.frame(0.0);
+            rt.click("ai-uninstall");
+            rt.frame(0.0);
+            assert!(rt.state.ai.as_ref().unwrap().confirm_uninstall);
+            assert!(!rt.state.ai.as_ref().unwrap().busy());
+            assert!(rt.find("ai-confirm-uninstall").is_some());
+            rt.click("ai-keep");
+            rt.frame(0.0);
+            assert!(!rt.state.ai.as_ref().unwrap().confirm_uninstall);
+            assert!(!rt.state.ai.as_ref().unwrap().busy());
+        }
+    }
+
+    #[test]
+    fn assistant_only_runs_installed_and_never_proposes_physical_actions() {
+        let mut service = AiService::new(fixture(InstallState::NotInstalled), None);
+        service.prompt = TextEdit::new("start a dab");
+        service.request_ask_with(
+            |_, _, _| panic!("uninstalled inference"),
+            |_| panic!("uninstalled status check"),
+        );
+        assert!(!service.busy());
+        service.status = fixture(InstallState::Installed);
+        service.request_ask_with(
+            |_, prompt, _| {
+                assert_eq!(prompt, "start a dab");
+                Ok(dewpoint_ai::AiResult {
+                    reply: "Suggestion only".into(),
+                    actions: vec![dewpoint_ai::AiAction::StartDab {
+                        duration_s: Some(5),
+                    }],
+                })
+            },
+            |_| fixture(InstallState::Installed),
+        );
+        complete(&mut service);
+        assert!(service.reply.as_ref().unwrap().proposal.is_none());
+        assert_eq!(service.take_hud_caption(),Some(HudCaptionEvent::Reply("Suggestion only".into())));
+        assert_eq!(service.take_hud_caption(),None);
+        service.prompt = TextEdit::new("move hud bottom left");
+        service.request_ask_with(
+            |_, _, _| {
+                Ok(dewpoint_ai::AiResult {
+                    reply: "Here's a placement".into(),
+                    actions: vec![dewpoint_ai::AiAction::Boost],
+                })
+            },
+            |_| fixture(InstallState::Installed),
+        );
+        complete(&mut service);
+        assert_eq!(
+            service.reply.as_ref().unwrap().proposal,
+            Some(HudSuggestion::Anchor(dewpoint_ai::HudAnchor::BottomLeft))
+        );
+    }
+
+    #[test]
+    fn selected_image_never_proposes_even_deterministic_hud_actions() {
+        let mut service = AiService::new(fixture(InstallState::Installed), None);
+        service.prompt = TextEdit::new("move hud bottom left");
+        service.selected_image = Some(PathBuf::from("synthetic-selected-image-never-opened.bmp"));
+        service.request_ask_with(
+            |_, _, _| Ok(dewpoint_ai::AiResult { reply: "Observation only".into(), actions: vec![] }),
+            |_| fixture(InstallState::Installed),
+        );
+        complete(&mut service);
+        assert!(service.reply.as_ref().unwrap().proposal.is_none());
+    }
+
+    #[test]
+    fn explicit_recorded_image_question_consumes_both_once_without_actions() {
+        let mut service = AiService::new(fixture(InstallState::Installed), None);
+        let image = PathBuf::from("synthetic-selected-image-never-opened.bmp");
+        service.choose_image_for_request(image.clone());
+        service.request_speech_checked_with(JobKind::RecordSpeech, |_, _| Ok("Move HUD 2 pixels left".into()), |_| fixture(InstallState::Installed));
+        complete(&mut service);
+        assert_eq!(service.speech_review.as_deref(), Some("Move HUD 2 pixels left"));
+        assert!(service.transcript_image_eligible());
+        let expected_image = image.clone();
+        service.request_transcript_image_with(move |_, text, image, _| {
+            assert_eq!(text, "Move HUD 2 pixels left");
+            assert_eq!(image, expected_image.as_path());
+            Ok(dewpoint_ai::AiResult { reply: "Image observation".into(), actions: vec![dewpoint_ai::AiAction::Boost] })
+        }, |_| fixture(InstallState::Installed));
+        complete(&mut service);
+        assert!(service.reply.as_ref().unwrap().proposal.is_none());
+        assert!(service.speech_review.is_none() && service.selected_image.is_none());
+        service.request_transcript_image_with(|_, _, _, _| panic!("repeat inference"), |_| panic!("repeat status"));
+        assert!(!service.busy());
+        // Choosing a file after successful PTT also preserves that recording.
+        service.request_speech_checked_with(JobKind::RecordSpeech, |_, _| Ok("What is visible?".into()), |_| fixture(InstallState::Installed));
+        complete(&mut service);
+        service.choose_image_for_request(image);
+        assert!(service.transcript_image_eligible());
+        service.status.vision_enabled = false;
+        service.request_transcript_image_with(|_, _, _, _| panic!("vision disabled"), |_| panic!("disabled status"));
+        assert!(!service.busy());
+        service.status.vision_enabled = true;
+        service.speech_review = Some("a".repeat(241));
+        assert!(!service.transcript_image_eligible());
+        service.speech_review = Some("What is visible?".into());
+        service.discard_hud_caption();
+        assert!(!service.transcript_image_eligible());
+    }
+
+    #[test]
+    fn speech_only_never_admits_vision_backend() {
+        let mut status = fixture(InstallState::Partial);
+        status.speech_enabled = true;
+        for component in &mut status.components { component.ok = Feature::Speech.ids().contains(&component.id); }
+        let mut service = AiService::new(status, None);
+        assert!(service.status.feature_available(Feature::Speech));
+        service.prompt = TextEdit::new("look at this");
+        service.request_ask_with(|_, _, _| panic!("vision inference in speech-only mode"), |_| panic!("vision worker admitted"));
+        assert!(!service.busy());
+    }
+
+    #[test]
+    fn cancelled_assistant_reply_is_discarded_before_publication() {
+        let mut service = AiService::new(fixture(InstallState::Installed), None);
+        service.prompt = TextEdit::new("move hud left");
+        let (release, wait) = mpsc::channel();
+        let (entered, started) = mpsc::channel();
+        service.request_ask_with(
+            move |_, _, _| {
+                entered.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(dewpoint_ai::AiResult {
+                    reply: "Cancelled stale suggestion".into(),
+                    actions: vec![dewpoint_ai::AiAction::HudMove { dx: -20, dy: 0 }],
+                })
+            },
+            |_| fixture(InstallState::Installed),
+        );
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        service.cancel_ask();
+        release.send(()).unwrap();
+        complete(&mut service);
+        assert!(service.reply.is_none());
+        assert!(!service.busy());
+        assert_eq!(service.take_hud_caption(),Some(HudCaptionEvent::Clear));
+        assert_eq!(service.take_hud_caption(),None);
+    }
+    #[test]
+    fn explicit_speech_ui_review_is_strict_and_local() {
+        use dewpoint_voice::HudPosition;
+        assert_eq!(SpeechUiIntent::parse("Puffco, move the HUD to the top center", "puffco"), Some(SpeechUiIntent::Move(HudPosition::TopCenter)));
+        assert_eq!(SpeechUiIntent::parse("opal assistant move hud 2 pixels left", "opal assistant"), Some(SpeechUiIntent::Nudge(-2,0)));
+        assert_eq!(SpeechUiIntent::parse("open appearance", "puffco"), Some(SpeechUiIntent::Page(7)));
+        for rejected in ["start session", "stop session", "boost", "set temperature to 500", "mute microphone", "move HUD top left and start session", "move hud 0 pixels left", "unrelated conversation"] {
+            assert_eq!(SpeechUiIntent::parse(rejected,"puffco"),None,"{rejected}");
+        }
+        let mut service=AiService::new(fixture(InstallState::Installed),None);
+        service.request_speech_checked_with(JobKind::RecordSpeech,|_,_|Ok("move hud to the top center".into()),|_|fixture(InstallState::Installed));
+        complete(&mut service);
+        assert_eq!(service.speech_review.as_deref(),Some("move hud to the top center"));
+        service.discard_hud_caption();
+        assert!(service.speech_review.is_none());
+        service.request_speech_checked_with(JobKind::Transcribe,|_,_|Ok("move hud to the top center".into()),|_|fixture(InstallState::Installed));
+        complete(&mut service);
+        assert!(service.speech_review.is_none(),"WAV files are never command proposals");
+    }
+    #[test]
+    fn navigation_discards_late_caption_but_keeps_explicit_result_card() {
+        let mut service=AiService::new(fixture(InstallState::Installed),None);
+        let (release,wait)=mpsc::channel();
+        let (entered,started)=mpsc::channel();
+        service.request_speech_checked_with(JobKind::Transcribe,move|_,_|{
+            entered.send(()).unwrap();wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            Ok("Explicit WAV result".into())
+        },|_|fixture(InstallState::Installed));
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        service.discard_hud_caption();
+        assert_eq!(service.take_hud_caption(),Some(HudCaptionEvent::Clear));
+        release.send(()).unwrap();complete(&mut service);
+        assert!(service.notice.as_ref().unwrap().text.contains("Explicit WAV result"));
+        assert!(service.reply.is_none());
+        assert_eq!(service.take_hud_caption(),None,"late completion must not open a stale HUD caption");
+    }
+    #[test]
+    fn one_shot_caption_event_reaches_shared_hud_state_without_action() {
+        let mut state=State::default();
+        let mut service=AiService::new(fixture(InstallState::Installed),None);
+        service.request_speech_checked_with(JobKind::Transcribe,|_,_|Ok("start session now".into()),|_|fixture(InstallState::Installed));
+        complete(&mut service);
+        state.apply_ai_hud_caption(service.take_hud_caption().unwrap());
+        let now=std::time::Instant::now();
+        let line=state.hud_subtitle.current(now).unwrap();
+        assert_eq!(line.kind,crate::hud_native::HudSubtitleKind::AiTranscript);
+        assert_eq!(line.text,"start session now");
+        assert_eq!(state.bridge.pending_count(),0);
+        assert!(state.hud_subtitle.current(now+crate::hud_native::HUD_SUBTITLE_HOLD).is_none());
+        state.apply_ai_hud_caption(HudCaptionEvent::Reply("Read-only assistance".into()));
+        assert_eq!(state.hud_subtitle.current(std::time::Instant::now()).unwrap().kind,crate::hud_native::HudSubtitleKind::AiReply);
+        state.apply_ai_hud_caption(HudCaptionEvent::Clear);
+        assert!(state.hud_subtitle.current(std::time::Instant::now()).is_none());
+        assert_eq!(state.bridge.pending_count(),0);
+    }
+}
+
+#[cfg(test)]
+mod local_speech_ui_tests {
+    use super::*;
+    #[test]
+    fn preview_cannot_admit_microphone_recording() {
+        assert!(recording_endpoint(&State::default()).is_none());
     }
 }

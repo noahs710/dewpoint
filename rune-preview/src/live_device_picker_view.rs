@@ -100,11 +100,12 @@ fn action(
     }
     e
 }
-pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize) -> Option<El> {
+pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
+    remember: &crate::device_picker_model::RememberFlow) -> Option<El> {
     if mode != Some(SessionMode::CallerOwnedStore) {
         return None;
     }
-    let mut list = col().w_full().h((s.scan.devices.len() as f32 * 74.).clamp(48., 280.)).gap(8.0).scroll(ScrollSpec::default());
+    let mut list = col().w_full().h((s.scan.devices.len() as f32 * 94.).clamp(48., 280.)).gap(8.0).scroll(ScrollSpec::default());
     if s.scan.devices.is_empty() {
         list = list.child(label(
             if s.scan.scanning {
@@ -121,19 +122,39 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize)
         let connected = s.connection.status == ConnStatus::Connected
             && s.connection.device_id.as_ref() == Some(&d.id);
         let compatible = d.is_compatible_candidate() && d.hint != "legacy";
+        let remember_choice = if !connected && compatible && d.is_puffco && d.hint != "carta" {
+            let allowed = crate::device_picker_model::RememberFlow::can_preselect(mode, s, pending, &d.id);
+            let checked = remember.checked(&d.id);
+            let id = d.id.clone();
+            let control = row().key(format!("live-device-remember-before-{}", d.id))
+                .role("checkbox").label("Remember this device on startup")
+                .checked(checked).aria_disabled(!allowed).disabled(!allowed)
+                .center_y().gap(6.0)
+                .child(el().size(15.0, 15.0).radius(4.0)
+                    .border(1.0, ca(if checked { p.primary } else { p.tint }, 0.85))
+                    .fill(ca(p.primary, if checked { 0.8 } else { 0.0 }))
+                    .center().child(label(if checked { "✓" } else { "" }, 11., 700., if checked { 0x0c1105 } else { DIM })))
+                .child(label("Remember on startup", 11.0, 500., if allowed { TEXT } else { DIM }));
+            if allowed {
+                crate::interactive_feedback(control, p.primary, true).focusable(true)
+                    .on_press(move |state: &mut State| {
+                        if !state.live_launch || state.bridge.is_closed() { return; }
+                        let snap = state.bridge.snapshot();
+                        state.remember_flow.toggle(state.bridge.owned_mode(), &snap, state.bridge.pending_count(), id.clone());
+                    })
+            } else { control }
+        } else { el() };
         let name = if d.name.is_empty() {
             "Unnamed device"
         } else {
             d.name.as_str()
         };
         let hint = if d.hint == "carta" {
-            "CARTA · read only"
+            format!("{} · read only", d.display_model())
         } else if d.hint == "legacy" {
-            "Legacy firmware — update first"
-        } else if d.is_puffco {
-            "Puffco"
+            format!("{} · update firmware first", d.display_model())
         } else {
-            "Other Bluetooth device"
+            d.display_model().to_owned()
         };
         let right = if connected {
             pill("Connected", p.primary)
@@ -178,7 +199,8 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize)
                                 ),
                                 10.5,
                                 MUTED,
-                            )),
+                            ))
+                            .child(remember_choice),
                     )
                     .child(right),
             ),

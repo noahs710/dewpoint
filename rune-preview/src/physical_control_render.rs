@@ -122,7 +122,7 @@ impl RenderControl {
         // do not let missing/nonfinite raw heater readings look verified.
         if matches!(
             &plan.op,
-            Op::Start { .. } | Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. }
+            Op::Start { .. } | Op::StartTimed { .. } | Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. }
         ) {
             if !current.live.temp_f.is_finite() {
                 return Err(Denied::ChamberTooHot);

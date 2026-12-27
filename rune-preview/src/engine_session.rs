@@ -109,6 +109,8 @@ pub enum ServiceShutdown {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShutdownReport {
     pub services: ServiceShutdown,
+    /// API snapshot publication is independent of proven listener/voice resource release.
+    pub api_publication_error_count: usize,
     pub disconnect: DisconnectReceipt,
     /// The Engine host's exclusive snapshot sender disappeared before runtime
     /// release. This observes host/channel closure, not a successful JoinHandle
@@ -132,6 +134,7 @@ pub struct EngineSession {
     service_host: Option<LiveServiceHost>,
     service_reply: Option<std::sync::mpsc::Receiver<Result<HostReply, HostError>>>,
     service_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    startup_owner_allowed: bool,
 }
 
 impl fmt::Debug for EngineSession {
@@ -153,9 +156,9 @@ impl EngineSession {
         Self::with_store(Store::load_in_memory(), SessionMode::SimulatorOnly, false)
     }
 
-    /// Explicit production constructor. Caller chooses/opens the Store; no
-    /// default path read or automatic device command is made here. Core owns its
-    /// normal startup daily/store bookkeeping for the passed Store.
+    /// Explicit caller-owned Store without live service startup, used by isolated
+    /// engine and UI fixtures. Production uses from_explicit_live_store.
+    #[cfg(test)]
     pub fn from_caller_store(store: Store) -> Result<Self, SessionError> {
         Self::with_store(store, SessionMode::CallerOwnedStore, false)
     }
@@ -182,6 +185,10 @@ impl EngineSession {
         mode: SessionMode,
         explicit_live: bool,
     ) -> Result<Self, SessionError> {
+        // A real persistent launch is the only owner allowed to initiate
+        // remembered startup. In-memory explicit-live tests are excluded.
+        let startup_owner_allowed = explicit_live && mode == SessionMode::CallerOwnedStore
+            && !store.path().as_os_str().is_empty();
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("dewpoint-rune-engine")
@@ -222,7 +229,21 @@ impl EngineSession {
             service_host,
             service_reply: None,
             service_wake: None,
+            startup_owner_allowed,
         })
+    }
+
+    /// Consume the explicit launch opportunity once. This is not a generic
+    /// UI operation and never runs on render or from in-memory fixture owners.
+    pub(crate) fn initialize_remembered_startup(&mut self) -> Result<Option<ActionId>, SessionError> {
+        if !std::mem::take(&mut self.startup_owner_allowed) { return Ok(None); }
+        let snapshot = self.snapshot();
+        let Some(target) = snapshot.settings.startup_device.as_ref().filter(|d| !d.id.trim().is_empty()) else {
+            return Ok(None);
+        };
+        self.bridge.as_mut().ok_or(DispatchError::Closed)?
+            .dispatch_initial_remembered_scan(&target.id)
+            .map(Some).map_err(Into::into)
     }
 
     /// Only owner-scoped wake registration; no device operations and no raw engine exposure.
@@ -317,6 +338,10 @@ impl EngineSession {
             .as_ref()
             .map(CoreBridge::pending_count)
             .unwrap_or(0)
+    }
+
+    pub(crate) fn pending_device(&self) -> Option<(ActionId, crate::core_bridge::PendingDevice)> {
+        self.bridge.as_ref()?.pending_device()
     }
 
     pub fn dispatch(&mut self, op: Op) -> Result<ActionId, SessionError> {
@@ -442,6 +467,7 @@ impl EngineSession {
         self.stop_wake();
         let started = Instant::now();
         let mut action_results = Vec::new();
+        let mut api_publication_error_count = 0;
         let services = match self.service_host.take() {
             None => ServiceShutdown::NotConfigured,
             Some(mut host) => {
@@ -453,11 +479,14 @@ impl EngineSession {
                     match runtime.block_on(async {
                         tokio::time::timeout(budget, host.shutdown_checked()).await
                     }) {
-                        Ok(Ok(r)) if r.safe_to_drain_engine() => ServiceShutdown::Verified,
-                        Ok(Ok(r)) => ServiceShutdown::Unconfirmed(format!(
-                            "Service release not verified: {:?}",
-                            r.error
-                        )),
+                        Ok(Ok(r)) => {
+                            api_publication_error_count = r.api_publication_errors.len();
+                            if r.safe_to_drain_engine() {
+                                ServiceShutdown::Verified
+                            } else {
+                                ServiceShutdown::Unconfirmed(format!("Service release not verified: {:?}", r.error))
+                            }
+                        },
                         Ok(Err(e)) => {
                             ServiceShutdown::Unconfirmed(format!("Service shutdown failed: {e:?}"))
                         }
@@ -540,6 +569,7 @@ impl EngineSession {
         );
         ShutdownReport {
             services,
+            api_publication_error_count,
             disconnect,
             host_snapshot_channel_closed,
             runtime_release,
@@ -695,6 +725,8 @@ mod tests {
         });
         let mut session = EngineSession::from_caller_store(store).unwrap();
         assert_eq!(session.mode(), SessionMode::CallerOwnedStore);
+        assert_eq!(session.initialize_remembered_startup().unwrap(), None);
+        assert_eq!(session.initialize_remembered_startup().unwrap(), None);
         let id = session.dispatch(Op::DismissResult).unwrap();
         assert_eq!(
             await_action(&mut session, id),
@@ -721,6 +753,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn explicit_live_in_memory_remembered_startup_remains_inert() {
+        let mut store = Store::load_in_memory();
+        store.data.settings.startup_device = Some(StartupDevice {
+            id: "never-connect-explicit-memory".into(),
+            name: "Fixture".into(),
+        });
+        let mut session = EngineSession::from_explicit_live_store(store).unwrap();
+        assert_eq!(session.initialize_remembered_startup().unwrap(), None);
+        assert_eq!(session.pending_count(), 0);
+        assert!(!session.snapshot().scan.scanning);
+        assert_eq!(session.snapshot().connection.status, ConnStatus::Disconnected);
+        let _ = session.shutdown(Duration::from_secs(2));
     }
 
     #[test]

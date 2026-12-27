@@ -40,7 +40,6 @@ pub enum HistoryDenied {
     ActiveSession,
     Missing,
     Ambiguous,
-    Incomplete,
     Changed,
     NoConfirmation,
     OldConfirmation,
@@ -60,9 +59,6 @@ impl fmt::Display for HistoryDenied {
             }
             Self::Missing => f.write_str("The selected full historical record is missing."),
             Self::Ambiguous => f.write_str("The selected historical identity is ambiguous."),
-            Self::Incomplete => {
-                f.write_str("Complete authoritative history could not be captured.")
-            }
             Self::Changed => {
                 f.write_str("History changed; review the latest scope and confirm again.")
             }

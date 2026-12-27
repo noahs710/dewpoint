@@ -1,6 +1,6 @@
 //! Signed GitHub Release updates through Rune's native updater service.
-use crate::{BUILD_VERSION, MUTED, State, TEXT, ca, label};
-use rune::{El, col, el, row};
+use crate::{BUILD_VERSION, State};
+use rune::El;
 use rune_update::{
     config::UpdaterConfig,
     feed::GitHubReleasesFeed,
@@ -66,26 +66,6 @@ pub(crate) fn start(waker: rune::Waker) -> Option<Updater> {
     Some(Updater { service: UpdaterService::start(&config, make, None, None, Some(quit), Some(waker)) })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Action { Check, Install, Download }
-
-fn status(answer: &rune_update::machine::View) -> (&'static str, Action) {
-    use rune_update::machine::View::*;
-    match answer {
-        Starting => ("Preparing signed updates...", Action::Check),
-        Disabled => ("Updates are unavailable for this install.", Action::Check),
-        Idle => ("Automatic update checks are on.", Action::Check),
-        Checking => ("Checking GitHub Releases...", Action::Check),
-        Downloading(version) => { let _ = version; ("Downloading and verifying...", Action::Check) },
-        UpToDate => ("Dewpoint is up to date.", Action::Check),
-        Installed(version) => { let _ = version; ("Update installed.", Action::Check) },
-        Ready(version) => { let _ = version; ("Verified update ready to install.", Action::Install) },
-        DownloadRequired(version) => { let _ = version; ("Update available from GitHub Releases.", Action::Download) },
-        Installing(version) => { let _ = version; ("Applying update and restarting...", Action::Check) },
-        Error(_) => ("Update check failed. Try again.", Action::Check),
-    }
-}
-
 pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
     let Some(updater) = &s.updater else {
         return crate::topbar_action("topbar-update", "\u{E895}", "Preview", "Updates unavailable in preview builds", crate::MUTED, false, false);
@@ -109,35 +89,4 @@ pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
                 }
             }
         })
-}
-
-pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
-    let Some(updater) = &s.updater else {
-        return label("Automatic signed updates are available in the normal Windows release.", 11., 400., MUTED);
-    };
-    let snapshot = updater.service.snapshot();
-    let (message, action) = status(&snapshot.state);
-    let button = match action {
-        Action::Install => el().key("update-install").role("button").label("Install verified update and restart")
-            .focusable(true).radius(12.).px(12.).h(30.).center()
-            .fill(ca(p.primary, 0.18)).border(1., ca(p.primary, 0.35))
-            .on_press(|s: &mut State| s.request_update_install())
-            .child(label("Install and restart", 11., 600., p.primary)),
-        Action::Download => el().key("update-download").role("button").label("Open the GitHub Releases download")
-            .focusable(true).radius(12.).px(12.).h(30.).center()
-            .fill(ca(p.primary, 0.18)).border(1., ca(p.primary, 0.35))
-            .on_press(|s: &mut State| s.request_update_install())
-            .child(label("Download update", 11., 600., p.primary)),
-        Action::Check => el().key("update-check").role("button").label("Check for updates")
-            .focusable(true).radius(12.).px(12.).h(30.).center()
-            .fill(ca(p.primary, 0.13)).border(1., ca(p.primary, 0.24))
-            .on_press(|s: &mut State| s.request_update_check())
-            .child(label("Check now", 11., 600., p.primary)),
-    };
-    col().key("signed-updater").gap(7.)
-        .child(row().center_y().gap(8.)
-            .child(label(format!("Version {}", snapshot.version), 11., 500., MUTED).grow(1.))
-            .child(button))
-        .child(label(message, 11., 450., if matches!(snapshot.state, rune_update::machine::View::Error(_)) { 0xffbd71 } else { TEXT }).wrap_anywhere())
-        .child(label("Signed release packages - automatic checks every 12 hours", 10., 400., MUTED))
 }

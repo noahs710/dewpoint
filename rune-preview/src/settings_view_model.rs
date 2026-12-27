@@ -136,6 +136,7 @@ impl SettingsView {
             ..Default::default()
         })))
     }
+    #[cfg(test)]
     pub fn set_api_port(&self, input: &str) -> Option<Op> {
         let port = input.trim().parse::<u16>().ok()?;
         if port == 0 || port == self.confirmed.api_port {

@@ -318,6 +318,7 @@ impl LanternViewModel {
             .clone()
             .unwrap_or_else(|| format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b))
     }
+    #[cfg(test)]
     pub fn set_hex(&mut self, input: String) {
         if let Some(c) = parse_color(&input) {
             self.selection.value.color = c;

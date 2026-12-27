@@ -5,19 +5,26 @@
 //! legacy HUD opacity is glass-card paint only, never glyph/control opacity.
 //! Rune's whole-window opacity API deliberately remains unused here: it changes
 //! Win32 WS_EX_LAYERED/LWA_ALPHA on the composed HWND and is not source-equivalent.
-use rune::{Color, El, WindowOptions, col};
+use rune::El;
+#[cfg(test)]
+use rune::{Color, WindowOptions, col};
 pub const MIN_OPACITY: f32 = 0.35;
+#[cfg(test)]
 pub const MAIN_MIN_SIZE: (f32, f32) = (1180.0, 760.0);
+#[cfg(test)]
 pub const HUD_MIN_SIZE: (f32, f32) = (300.0, 72.0);
+#[cfg(test)]
 pub const HUD_MAX_SIZE: (f32, f32) = (1600.0, 1000.0);
 
 /// A request, never proof of actual native DWM composition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum CompositionIntent {
     NativePerPixelRequested,
     OpaquePreview,
 }
 
+#[cfg(test)]
 impl CompositionIntent {
     pub fn requests_transparency(self) -> bool {
         self == Self::NativePerPixelRequested
@@ -26,6 +33,7 @@ impl CompositionIntent {
 
 /// Source-compatible shell geometry. Choose the native-alpha request only
 /// when testing owned native preview; opaque fallback is explicitly distinct.
+#[cfg(test)]
 pub fn main_options(intent: CompositionIntent) -> WindowOptions {
     WindowOptions::default()
         .borderless(true)
@@ -38,6 +46,7 @@ pub fn main_options(intent: CompositionIntent) -> WindowOptions {
         .windows(|w| w.skip_taskbar(false))
 }
 
+#[cfg(test)]
 pub fn hud_options(intent: CompositionIntent) -> WindowOptions {
     WindowOptions::default()
         .borderless(true)
@@ -54,6 +63,11 @@ pub fn hud_options(intent: CompositionIntent) -> WindowOptions {
 
 /// Core settings admit finite values clamped to [0.35,1]. Non-finite display
 /// fixture inputs fail to 1.0, never create an invisible/unrecoverable window.
+/// Scale already-mounted paint leaves without changing hit testing or whole-HWND alpha.
+pub fn apply_main_paint(root: El, opacity: f32) -> El {
+    root.dim(display_opacity(opacity))
+}
+
 pub fn display_opacity(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(MIN_OPACITY, 1.0)
@@ -63,11 +77,13 @@ pub fn display_opacity(value: f32) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(test)]
 pub struct OpacityIntent {
     pub composition: CompositionIntent,
     pub main_paint: f32,
     pub hud_glass: f32,
 }
+#[cfg(test)]
 impl OpacityIntent {
     pub fn new(composition: CompositionIntent, main: f32, hud: f32) -> Self {
         Self {
@@ -105,7 +121,7 @@ impl OpacityIntent {
     /// Not bitwise egui equivalence (renderer interpolation/overlay scoping differ).
     /// Native alpha mode additionally needs DWM; an opaque preview cannot prove it.
     pub fn apply_main_paint(self, root: El) -> El {
-        root.dim(self.main_paint)
+        apply_main_paint(root, self.main_paint)
     }
 
     /// Apply opacity only to card/effect paint. Leave HUD text, temperature,
@@ -118,6 +134,7 @@ impl OpacityIntent {
 /// Original hud.rs paint_card alpha coefficients. Colors, geometry and per-light
 /// blending remain the existing HUD renderer's job.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(test)]
 pub struct HudGlassAlphas {
     pub fill: f32,
     pub border: f32,
@@ -133,6 +150,7 @@ pub struct HudGlassAlphas {
     pub content_multiplier: f32,
     opacity: f32,
 }
+#[cfg(test)]
 impl HudGlassAlphas {
     pub fn from_opacity(value: f32) -> Self {
         let op = display_opacity(value);
@@ -166,11 +184,13 @@ impl HudGlassAlphas {
 /// Only observed DWM composition over controlled nonblack desktop content can
 /// satisfy the parity gate; a GPU or CPU headless render is insufficient.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum NativeAlphaEvidence {
     NotTested,
     NativeAlphaUnavailable,
     NativeDesktopCompositeObserved,
 }
+#[cfg(test)]
 pub fn may_claim_native_alpha(intent: CompositionIntent, evidence: NativeAlphaEvidence) -> bool {
     intent.requests_transparency()
         && evidence == NativeAlphaEvidence::NativeDesktopCompositeObserved
@@ -217,7 +237,7 @@ mod tests {
 
     #[test]
     fn hud_glass_alpha_keeps_content_opaque_and_original_source_factors() {
-        let a = HudGlassAlphas::from_opacity(0.35);
+        let a = OpacityIntent::new(CompositionIntent::NativePerPixelRequested, 1.0, 0.35).hud_glass_alphas();
         assert!((a.fill - 0.59 * 0.35).abs() < 1e-6);
         assert!((a.border - 0.19 * 0.35).abs() < 1e-6);
         assert_eq!(a.outer_shadow_u8, 4);
@@ -244,6 +264,7 @@ mod tests {
         assert!(hud_options(n).always_on_top);
         assert!(!hud_options(n).click_through);
         assert!(!may_claim_native_alpha(n, NativeAlphaEvidence::NotTested));
+        assert!(!may_claim_native_alpha(n, NativeAlphaEvidence::NativeAlphaUnavailable));
         assert!(!may_claim_native_alpha(
             o,
             NativeAlphaEvidence::NativeDesktopCompositeObserved

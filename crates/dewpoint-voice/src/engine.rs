@@ -10,6 +10,20 @@ use tokio::sync::broadcast;
 use crate::parser::{parse_command, parse_wake_phrase, WakePhrase};
 use crate::types::{command_label, VoiceCommand, VoiceEvent, VoicePrefs, VoiceState, VoiceStatus};
 
+/// Keep recognition feedback separate from the microphone input warning suffix.
+fn recognition_note(detail: &mut String, reason: Option<&str>) {
+    const MARK: &str = "\nRecognition check: ";
+    if let Some(start) = detail.find(MARK) {
+        let tail = start + MARK.len();
+        let end = detail[tail..].find('\n').map_or(detail.len(), |offset| tail + offset);
+        detail.replace_range(start..end, "");
+    }
+    if let Some(reason) = reason {
+        let position = detail.find("\nInput check: ").unwrap_or(detail.len());
+        detail.insert_str(position, &format!("{MARK}{reason}"));
+    }
+}
+
 /// How long a checked stop waits before returning unconfirmed; the handle is retained.
 const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Broadcast buffer; slow subscribers lag instead of blocking the recognizer.
@@ -118,14 +132,25 @@ impl Inner {
         self.lock_prefs().clone()
     }
 
+    pub(crate) fn wake_word_matches(&self, compiled: &str) -> bool {
+        self.lock_prefs().wake_word == compiled
+    }
+
     /// Applies sanitized options live. Changing any option drops a pending armed phrase window.
     pub(crate) fn set_prefs(&self, prefs: VoicePrefs) -> VoicePrefs {
         let prefs = prefs.sanitized();
         let mut current = self.lock_prefs();
         if *current != prefs {
+            let wake_changed = current.wake_word != prefs.wake_word;
             *current = prefs.clone();
             drop(current);
             self.disarm();
+            if wake_changed {
+                // Native fixed-grammar backends compare their compiled wake word
+                // and recycle themselves. A generic recognizer can apply the gate
+                // in place; do not consume mute/stop generations for preference edits.
+                self.wake();
+            }
         }
         prefs
     }
@@ -270,6 +295,41 @@ impl Inner {
         st.input_level = level;
     }
 
+    /// A recognizer's credible alternate disagrees with the primary phrase only if
+    /// our existing parser would interpret their intents differently. Do not replace
+    /// the primary text or use an alternate as a command.
+    pub(crate) fn alternative_conflicts(&self, primary: &str, alternate: &str) -> bool {
+        let prefs = self.prefs();
+        if !prefs.wake_enabled {
+            return parse_command(primary) != parse_command(alternate);
+        }
+        let a = parse_wake_phrase(primary, &prefs.wake_word);
+        let b = parse_wake_phrase(alternate, &prefs.wake_word);
+        match (&a, &b) {
+            (WakePhrase::NoWake, WakePhrase::NoWake) =>
+                parse_command(primary) != parse_command(alternate),
+            _ => a != b,
+        }
+    }
+
+    /// The backend finalized an uncertain phrase. Keep the verbatim primary result
+    /// for feedback, never invoke the parser or dispatch a command, and consume any
+    /// existing wake window so the next unrelated phrase cannot accidentally run.
+    pub(crate) fn on_untrusted_result(&self, text: &str, reason: &'static str) {
+        if self.is_stopped() || self.is_muted() { return; }
+        self.disarm();
+        let mut st = self.lock_status();
+        if self.is_stopped() || self.is_muted() { return; }
+        st.partial_phrase = None;
+        st.input_level = 0.0;
+        let text = text.trim();
+        if !text.is_empty() {
+            st.last_phrase = Some(text.to_owned());
+            st.last_phrase_seq = st.last_phrase_seq.wrapping_add(1);
+        }
+        recognition_note(&mut st.detail, Some(reason));
+    }
+
     /// Handles a finalized phrase: applies the wake gate, updates status and emits a command event
     /// only for an accepted command.
     pub(crate) fn on_result(&self, text: &str) {
@@ -319,6 +379,7 @@ impl Inner {
             st.last_phrase_seq = st.last_phrase_seq.wrapping_add(1);
             st.partial_phrase = None;
             st.input_level = 0.0;
+            recognition_note(&mut st.detail, None);
             if let Some(label) = &label {
                 st.last_command = Some(label.clone());
                 st.last_command_at = Some(SystemTime::now());
@@ -660,12 +721,37 @@ impl Drop for VoiceEngine {
 }
 
 #[cfg(windows)]
-fn platform_backend(online: bool, device_id: Option<String>) -> Box<dyn Backend> {
-    if online && device_id.is_none() {
-        // WinRT has the modern online dictation engine and follows the Windows default mic.
-        return Box::new(crate::winrt::WindowsBackend::new(true));
+struct OwnedMicrophoneBackend {
+    // Drop the native backend before releasing exclusive process ownership.
+    backend: Box<dyn Backend>,
+    lease: Option<crate::capture_owner::CaptureLease<'static>>,
+}
+#[cfg(windows)]
+impl Backend for OwnedMicrophoneBackend {
+    fn run(&mut self, inner: &Arc<Inner>) -> SessionOutcome {
+        if self.lease.is_none() {
+            self.lease = crate::capture_owner::MIC_OWNER.acquire();
+        }
+        if self.lease.is_none() {
+            return SessionOutcome::Failed {
+                state: VoiceState::Error,
+                detail: "Local recording owns the microphone. Stop recording before using Windows recognition.".into(),
+            };
+        }
+        self.backend.run(inner)
     }
-    Box::new(crate::sapi::SapiBackend::new(online, device_id))
+}
+#[cfg(windows)]
+fn platform_backend(online: bool, device_id: Option<String>) -> Box<dyn Backend> {
+    let backend: Box<dyn Backend> = if online && device_id.is_none() {
+        // WinRT follows the Windows default microphone.
+        Box::new(crate::winrt::WindowsBackend::new(true))
+    } else {
+        Box::new(crate::sapi::SapiBackend::new(online, device_id))
+    };
+    // The lease stays alive even during mute and is released only once the
+    // recognition worker drops its backend, not when UI requests a stop.
+    Box::new(OwnedMicrophoneBackend { backend, lease: None })
 }
 
 #[cfg(not(windows))]
@@ -1292,5 +1378,73 @@ mod tests {
         wait_for(Duration::from_secs(2), || (mock.engine.status().last_phrase.as_deref() == Some("boost")).then_some(())).expect("recorded");
         assert!(next_event(&mut rx, Duration::from_millis(80)).is_none());
         assert_eq!(mock.runs.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod recognition_quality_tests {
+    use super::*;
+
+    #[test]
+    fn grammar_revision_does_not_consume_mute_generation() {
+        let inner = Inner::new();
+        let original = inner.control().seq;
+        assert!(inner.wake_word_matches("puffco"));
+        inner.set_prefs(VoicePrefs { wake_word: "carta".into(), ..VoicePrefs::default() });
+        assert_eq!(inner.control().seq, original);
+        assert!(!inner.wake_word_matches("puffco"));
+        assert!(inner.wake_word_matches("carta"));
+    }
+
+    #[test]
+    fn uncertainty_keeps_primary_text_but_never_dispatches_or_arms() {
+        let inner = Inner::new();
+        inner.set_prefs(VoicePrefs { wake_enabled: false, ..VoicePrefs::default() });
+        inner.set_listening("fixture", "Listening");
+        let mut rx = inner.events.subscribe();
+        inner.on_partial("start");
+        inner.on_level(0.65);
+        inner.on_untrusted_result("start session", "Uncertain; no command executed.");
+        let st = inner.status();
+        assert_eq!(st.last_phrase.as_deref(), Some("start session"));
+        assert_eq!(st.last_phrase_seq, 1);
+        assert_eq!(st.partial_phrase, None);
+        assert_eq!(st.input_level, 0.0);
+        assert!(st.detail.contains("Uncertain; no command executed."));
+        assert!(st.last_command.is_none());
+        assert!(rx.try_recv().is_err());
+        // High/accepted result still uses the existing pipeline and clears warning.
+        inner.on_result("stop session");
+        assert!(rx.try_recv().is_ok());
+        assert!(!inner.status().detail.contains("Recognition check:"));
+    }
+
+    #[test]
+    fn uncertain_follow_up_consumes_wake_window_and_ambiguous_commands_differ() {
+        let inner = Inner::new();
+        inner.set_prefs(VoicePrefs { wake_enabled: true, wake_word: "dewpoint".into(), ..VoicePrefs::default() });
+        inner.set_listening("fixture", "Listening");
+        let mut rx = inner.events.subscribe();
+        inner.on_result("Dewpoint");
+        assert!(inner.status().wake_armed);
+        assert!(inner.alternative_conflicts("Dewpoint boost", "Dewpoint stop session"));
+        assert!(!inner.alternative_conflicts("Dewpoint stop", "Dewpoint stop session"));
+        assert!(inner.alternative_conflicts("Dewpoint", "Dewpoint stop"));
+        assert!(inner.alternative_conflicts("boost", "stop"));
+        inner.on_untrusted_result("boost", "Competing words; no command executed.");
+        assert!(!inner.status().wake_armed);
+        inner.on_result("stop session");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn uncertainty_and_input_warning_keep_separate_feedback() {
+        let mut detail = "Listening\nInput check: noisy".to_owned();
+        recognition_note(&mut detail, Some("Uncertain"));
+        assert_eq!(detail, "Listening\nRecognition check: Uncertain\nInput check: noisy");
+        recognition_note(&mut detail, Some("Ambiguous"));
+        assert_eq!(detail, "Listening\nRecognition check: Ambiguous\nInput check: noisy");
+        recognition_note(&mut detail, None);
+        assert_eq!(detail, "Listening\nInput check: noisy");
     }
 }

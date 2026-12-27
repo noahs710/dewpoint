@@ -1,6 +1,6 @@
 [package]
 name = "dewpoint-rune-preview"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 publish = false
 
@@ -20,11 +20,13 @@ dewpoint-voice = { path = "../crates/dewpoint-voice" }
 dewpoint-ai = { path = "../crates/dewpoint-ai" }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"] }
-rune-update = { path = "sdk/crates/rune-update", features = ["net", "in-app", "tar-zst", "ed25519"] }
+rune-update = { path = "sdk/crates/rune-update", features = ["net", "in-app", "tar-zst", "ed25519", "win-install"] }
 
 [features]
 default = ["native-tray"]
 native-tray = ["rune/desktop-shell"]
+# Opt-in build; Windows 11 native per-element blur is experimental until the owned DWM gate passes.
+native-hud-material = ["rune/windows-system-material"]
 # Development, test capture and profiling only: Rune devtools (implies headless + json), PNG
 # snapshot encoding and release-build CLI tooling (--snap, --tree, --trace, ...).
 # Not enabled for release builds; use: cargo build --features devtools

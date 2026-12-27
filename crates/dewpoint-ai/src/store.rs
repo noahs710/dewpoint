@@ -1,7 +1,7 @@
 //! On-demand local-AI store: directory resolution, verified downloads, safe extraction,
 //! install status, uninstall, and the persisted enable flag.
 
-use crate::catalog::{self, Component, ComponentKind};
+use crate::catalog::{self, Component, ComponentKind, SpeechModel, VisionModel, VisionBackend};
 use rune_update::model::Checksum;
 use rune_update::transport::{HttpRequest, Transport, UreqTransport, copy_verified};
 use serde_json::{Value, json};
@@ -20,6 +20,28 @@ const MANIFEST_FILE: &str = "installed.json";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
+    pub speech_enabled: bool,
+    pub vision_enabled: bool,
+    pub speech_model: SpeechModel,
+    pub vision_model: VisionModel,
+    pub vision_backend: VisionBackend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature { Speech, Vision }
+impl Feature {
+    pub fn ids(self) -> &'static [&'static str] {
+        match self { Self::Speech => SpeechModel::TinyFast.required_ids(), Self::Vision => VisionModel::CompactExperimental.required_ids() }
+    }
+    pub fn ids_for(self, speech_model: SpeechModel, vision_model: VisionModel, backend: VisionBackend) -> &'static [&'static str] {
+        match self {
+            Self::Speech => speech_model.required_ids(),
+            Self::Vision => vision_model.required_ids_for(backend),
+        }
+    }
+    pub fn label(self) -> &'static str { match self { Self::Speech => "AI speech", Self::Vision => "AI vision" } }
+    pub fn download_bytes(self) -> u64 { self.ids().iter().filter_map(|id| catalog::component(id)).map(|c| c.size).sum() }
+    pub fn disk_bytes(self) -> u64 { self.ids().iter().filter_map(|id| catalog::component(id)).map(component_disk_bytes).sum() }
 }
 
 pub fn ai_dir() -> PathBuf {
@@ -43,19 +65,79 @@ pub fn load_config_in(dir: &Path) -> Config {
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return Config::default();
     };
-    Config { enabled: value.get("enabled").and_then(Value::as_bool).unwrap_or(false) }
+    let speech_enabled = value.get("speech_enabled").and_then(Value::as_bool).unwrap_or(false);
+    let backend = value.get("vision_backend").and_then(Value::as_str).map(VisionBackend::from_id).unwrap_or(Some(VisionBackend::Cpu));
+    Config { enabled: value.get("enabled").and_then(Value::as_bool).unwrap_or(false), speech_enabled,
+        vision_enabled: speech_enabled && backend.is_some() && value.get("vision_enabled").and_then(Value::as_bool).unwrap_or(false),
+        speech_model: value.get("speech_model").and_then(Value::as_str).and_then(SpeechModel::from_id).unwrap_or_default(),
+        vision_model: value.get("vision_model").and_then(Value::as_str).and_then(VisionModel::from_id).unwrap_or_default(), vision_backend: backend.unwrap_or_default() }
 }
 
 pub fn save_config_in(dir: &Path, config: &Config) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let body = json!({ "enabled": config.enabled }).to_string();
+    let body = json!({ "enabled": config.enabled, "speech_enabled": config.speech_enabled, "vision_enabled": config.speech_enabled && config.vision_enabled, "speech_model": config.speech_model.id(), "vision_model": config.vision_model.id(), "vision_backend": config.vision_backend.id() }).to_string();
     write_atomic(&dir.join(CONFIG_FILE), body.as_bytes())
 }
 
 pub fn set_enabled_in(dir: &Path, enabled: bool) -> Result<Config, String> {
-    let config = Config { enabled };
+    let mut config = load_config_in(dir);
+    config.enabled = enabled;
     save_config_in(dir, &config)?;
     Ok(config)
+}
+
+pub fn set_feature_enabled_in(dir: &Path, feature: Feature, enabled: bool) -> Result<Config, String> {
+    let mut config = load_config_in(dir);
+    let status = status_in(dir);
+    config.choose_feature(feature, enabled, status.feature_ready(Feature::Speech), status.feature_ready(Feature::Vision))?;
+    save_config_in(dir, &config)?;
+    Ok(config)
+}
+
+/// Only select an already-installed tier. Explicit separate installation keeps
+/// the previous working selection intact if a download is cancelled or fails.
+pub fn set_speech_model_in(dir: &Path, model: SpeechModel) -> Result<Config, String> {
+    let mut config = load_config_in(dir);
+    if !status_in(dir).speech_model_ready(model) { return Err("Install this speech tier before selecting it.".into()); }
+    config.speech_model = model;
+    save_config_in(dir, &config)?;
+    Ok(config)
+}
+
+/// Explicit requests use the selected local model path; never substitute Tiny
+/// when the chosen model is missing or corrupt.
+pub fn selected_speech_model_path(dir: &Path) -> PathBuf {
+    let model = load_config_in(dir).speech_model;
+    dir.join(model.model_dest())
+}
+pub fn set_vision_model_in(dir: &Path, model: VisionModel) -> Result<Config, String> {
+    let mut config = load_config_in(dir);
+    if !status_in(dir).vision_model_ready(model) { return Err("Install this complete vision tier before selecting it.".into()); }
+    config.vision_model = model;
+    save_config_in(dir, &config)?;
+    Ok(config)
+}
+
+pub fn set_vision_backend_in(dir: &Path, backend: VisionBackend) -> Result<Config, String> {
+    let mut config = load_config_in(dir);
+    if !status_in(dir).vision_backend_ready(backend) { return Err("Install the selected vision runtime before switching.".into()); }
+    config.vision_backend = backend;
+    save_config_in(dir, &config)?;
+    Ok(config)
+}
+
+impl Config {
+fn choose_feature(&mut self, feature: Feature, enabled: bool, speech_ready: bool, vision_ready: bool) -> Result<(), String> {
+    if enabled && !match feature { Feature::Speech => speech_ready, Feature::Vision => vision_ready } { return Err("Install the selected AI components first.".into()); }
+    match feature {
+        Feature::Speech => { self.speech_enabled = enabled; if !enabled { self.vision_enabled = false; } }
+        Feature::Vision => {
+            if enabled && (!self.speech_enabled || !speech_ready) { return Err("Enable installed AI speech before enabling AI vision.".into()); }
+            self.vision_enabled = enabled;
+        }
+    }
+    Ok(())
+}
 }
 
 pub fn enabled() -> bool {
@@ -93,6 +175,11 @@ pub struct Status {
     pub dir: PathBuf,
     pub state: InstallState,
     pub enabled: bool,
+    pub speech_enabled: bool,
+    pub vision_enabled: bool,
+    pub speech_model: SpeechModel,
+    pub vision_model: VisionModel,
+    pub vision_backend: VisionBackend,
     pub components: Vec<ComponentStatus>,
     pub download_bytes_total: u64,
     pub missing_bytes: u64,
@@ -102,11 +189,23 @@ pub struct Status {
 
 impl Status {
     pub fn whisper_ready(&self) -> bool {
-        self.components.iter().filter(|c| c.id.starts_with("whisper-")).all(|c| c.ok)
+        self.feature_ready(Feature::Speech)
     }
     pub fn vision_ready(&self) -> bool {
-        self.components.iter().filter(|c| c.id.starts_with("vision-")).all(|c| c.ok)
+        self.feature_ready(Feature::Vision)
     }
+    pub fn feature_ready(&self, feature: Feature) -> bool { feature.ids_for(self.speech_model, self.vision_model, self.vision_backend).iter().all(|id| self.components.iter().any(|c| c.id == *id && c.ok)) }
+    pub fn speech_model_ready(&self, model: SpeechModel) -> bool { model.required_ids().iter().all(|id| self.components.iter().any(|c| c.id == *id && c.ok)) }
+    pub fn vision_model_ready(&self, model: VisionModel) -> bool { model.pair_ids().iter().all(|id| self.components.iter().any(|c| c.id == *id && c.ok)) }
+    pub fn vision_model_missing_bytes(&self, model: VisionModel) -> u64 { model.pair_ids().iter().filter(|id| !self.components.iter().any(|c| c.id == **id && c.ok)).filter_map(|id| catalog::component(id)).map(|c| c.size).sum() }
+    pub fn vision_backend_ready(&self, backend: VisionBackend) -> bool { self.components.iter().any(|c| c.id == backend.runtime_id() && c.ok) }
+    pub fn vision_backend_missing_bytes(&self, backend: VisionBackend) -> u64 { if self.vision_backend_ready(backend) { 0 } else { catalog::component(backend.runtime_id()).map_or(0, |c| c.size) } }
+    pub fn speech_model_missing_bytes(&self, model: SpeechModel) -> u64 { model.required_ids().iter().filter(|id| !self.components.iter().any(|c| c.id == **id && c.ok)).filter_map(|id| catalog::component(id)).map(|c| c.size).sum() }
+    pub fn feature_download_bytes(&self, feature: Feature) -> u64 { feature.ids_for(self.speech_model, self.vision_model, self.vision_backend).iter().filter_map(|id| catalog::component(id)).map(|c| c.size).sum() }
+    pub fn feature_disk_bytes(&self, feature: Feature) -> u64 { feature.ids_for(self.speech_model, self.vision_model, self.vision_backend).iter().filter_map(|id| catalog::component(id)).map(component_disk_bytes).sum() }
+    pub fn feature_enabled(&self, feature: Feature) -> bool { match feature { Feature::Speech => self.speech_enabled, Feature::Vision => self.speech_enabled && self.vision_enabled } }
+    pub fn feature_available(&self, feature: Feature) -> bool { self.feature_enabled(feature) && self.feature_ready(feature) && (feature == Feature::Speech || self.feature_ready(Feature::Speech)) }
+    pub fn feature_missing_bytes(&self, feature: Feature) -> u64 { feature.ids_for(self.speech_model, self.vision_model, self.vision_backend).iter().filter(|id| !self.components.iter().any(|c| c.id == **id && c.ok)).filter_map(|id| catalog::component(id)).map(|c| c.size).sum() }
 }
 
 pub fn status() -> Status {
@@ -115,7 +214,9 @@ pub fn status() -> Status {
 
 pub fn status_in(dir: &Path) -> Status {
     let manifest = load_manifest(dir);
-    let mut components = Vec::with_capacity(catalog::COMPONENTS.len());
+    let config = load_config_in(dir);
+    let selected = |id: &str| [Feature::Speech, Feature::Vision].into_iter().any(|f| f.ids_for(config.speech_model, config.vision_model, config.vision_backend).contains(&id));
+    let mut components = Vec::with_capacity(catalog::all_components().count());
     let mut ok_count = 0;
     let mut missing_bytes = 0u64;
     let mut any_present = manifest
@@ -123,7 +224,8 @@ pub fn status_in(dir: &Path) -> Status {
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty());
     let mut installed_bytes = 0u64;
-    for comp in catalog::COMPONENTS {
+    let mut selected_ready = 0usize;
+    for comp in catalog::all_components() {
         let (ok, detail) = component_state(dir, comp, &manifest);
         if dir.join(comp.dest).exists() {
             any_present = true;
@@ -131,7 +233,8 @@ pub fn status_in(dir: &Path) -> Status {
         if ok {
             ok_count += 1;
             installed_bytes = installed_bytes.saturating_add(component_disk_bytes(comp));
-        } else {
+            if selected(comp.id) { selected_ready += 1; }
+        } else if selected(comp.id) {
             missing_bytes = missing_bytes.saturating_add(comp.size);
         }
         components.push(ComponentStatus {
@@ -142,7 +245,7 @@ pub fn status_in(dir: &Path) -> Status {
             download_bytes: comp.size,
         });
     }
-    let state = if ok_count == catalog::COMPONENTS.len() {
+    let state = if selected_ready == Feature::Speech.ids_for(config.speech_model, config.vision_model, config.vision_backend).len() + Feature::Vision.ids_for(config.speech_model, config.vision_model, config.vision_backend).len() {
         InstallState::Installed
     } else if any_present {
         InstallState::Partial
@@ -152,9 +255,14 @@ pub fn status_in(dir: &Path) -> Status {
     Status {
         dir: dir.to_path_buf(),
         state,
-        enabled: load_config_in(dir).enabled,
+        enabled: config.enabled,
+        speech_enabled: config.speech_enabled,
+        vision_enabled: config.vision_enabled,
+        speech_model: config.speech_model,
+        vision_model: config.vision_model,
+        vision_backend: config.vision_backend,
         components,
-        download_bytes_total: catalog::total_download_bytes(),
+        download_bytes_total: catalog::all_components().filter(|c| selected(c.id)).map(|c| c.size).sum(),
         missing_bytes,
         installed_bytes,
         ok_count,
@@ -199,6 +307,38 @@ fn component_state(dir: &Path, comp: &Component, manifest: &Value) -> (bool, Str
             (true, "installed".into())
         }
     }
+}
+
+/// Verify the complete Vulkan executable/DLL set from immutable member pins
+/// immediately before device discovery and inference. No automatic repair or
+/// CPU substitution; changed or extra members require explicit reinstallation.
+pub(crate) fn verify_vulkan_runtime(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<(), String> {
+    let component = catalog::component(catalog::VISION_VULKAN_RUNTIME).ok_or("Vulkan catalog entry missing.")?;
+    let base = dir.join(component.dest);
+    if !fs::symlink_metadata(&base).map(|m| m.file_type().is_dir()).unwrap_or(false) {
+        return Err("Vulkan runtime directory missing or not a regular directory.".into());
+    }
+    let entries = fs::read_dir(&base).map_err(|_| "Vulkan runtime is missing. Install it in Local AI settings.")?;
+    let mut seen = 0;
+    for entry in entries {
+        let entry = entry.map_err(|_| "Reading Vulkan runtime directory failed.")?;
+        let name = entry.file_name();
+        let expected = component.members.iter().any(|m| name == std::ffi::OsStr::new(m.installed_name));
+        let regular = entry.file_type().map_err(|_| "Reading Vulkan runtime entry failed.")?.is_file();
+        if !expected || !regular { return Err("Unexpected Vulkan runtime file. Reinstall the pinned runtime.".into()); }
+        seen += 1;
+    }
+    if seen != component.members.len() { return Err("Vulkan runtime is incomplete. Reinstall it.".into()); }
+    for member in component.members {
+        if cancel() { return Err("Local AI request cancelled.".into()); }
+        let (_, hash) = catalog::VULKAN_MEMBER_HASHES.iter().find(|(name, _)| *name == member.installed_name).ok_or("Vulkan runtime member hash missing.")?;
+        let checksum = Checksum::from_hex_sha256(hash).map_err(|_| "Invalid Vulkan runtime checksum.")?;
+        let mut file = File::open(base.join(member.installed_name)).map_err(|_| "Vulkan runtime file missing.")?;
+        let cancelled = Cell::new(false);
+        let mut reader = CancelReader { inner: &mut file, cancel, cancelled: &cancelled };
+        copy_verified(&mut reader, &mut io::sink(), member.installed_size, checksum, |_, _| {}).map_err(|_| if cancelled.get() { "Local AI request cancelled.".to_owned() } else { format!("Vulkan runtime member {} failed verification. Reinstall it.", member.installed_name) })?;
+    }
+    Ok(())
 }
 
 fn load_manifest(dir: &Path) -> Value {
@@ -311,27 +451,66 @@ pub fn install_in(
     progress: &mut dyn FnMut(&InstallProgress),
     cancel: &dyn Fn() -> bool,
 ) -> Result<InstallReport, InstallError> {
+    install_selected_in(dir, None, None, None, progress, cancel)
+}
+
+pub fn install_feature_in(dir: &Path, feature: Feature, progress: &mut dyn FnMut(&InstallProgress), cancel: &dyn Fn() -> bool) -> Result<InstallReport, InstallError> {
+    install_selected_in(dir, Some(feature), None, None, progress, cancel)
+}
+
+pub fn install_speech_model_in(dir: &Path, model: SpeechModel, progress: &mut dyn FnMut(&InstallProgress), cancel: &dyn Fn() -> bool) -> Result<InstallReport, InstallError> {
+    install_selected_in(dir, Some(Feature::Speech), Some(model), None, progress, cancel)
+}
+
+pub fn install_vision_model_in(dir: &Path, model: VisionModel, progress: &mut dyn FnMut(&InstallProgress), cancel: &dyn Fn() -> bool) -> Result<InstallReport, InstallError> {
+    install_ids_in(dir, model.pair_ids(), progress, cancel)
+}
+
+pub fn install_vision_backend_in(dir: &Path, backend: VisionBackend, progress: &mut dyn FnMut(&InstallProgress), cancel: &dyn Fn() -> bool) -> Result<InstallReport, InstallError> {
+    if cancel() { return Err(InstallError::Cancelled); }
+    // Explicit owner install/repair may replace a same-sized corrupted member;
+    // do not make hash verification part of frequent passive status refresh.
+    let force = backend == VisionBackend::Vulkan && verify_vulkan_runtime(dir, cancel).is_err();
+    if cancel() { return Err(InstallError::Cancelled); }
+    install_ids_in_with_force(dir, &[backend.runtime_id()], force, progress, cancel)
+}
+
+fn install_selected_in(dir: &Path, feature: Option<Feature>, model_override: Option<SpeechModel>, vision_override: Option<VisionModel>, progress: &mut dyn FnMut(&InstallProgress), cancel: &dyn Fn() -> bool) -> Result<InstallReport, InstallError> {
+    let config = load_config_in(dir);
+    let speech_model = model_override.unwrap_or(config.speech_model);
+    let vision_model = vision_override.unwrap_or(config.vision_model);
+    let ids: Vec<_> = [Feature::Speech, Feature::Vision].into_iter().filter(|f| feature.is_none_or(|only| only == *f)).flat_map(|f| f.ids_for(speech_model, vision_model, config.vision_backend).iter().copied()).collect();
+    install_ids_in(dir, &ids, progress, cancel)
+}
+
+fn install_ids_in(dir: &Path, ids: &[&str], progress: &mut dyn FnMut(&InstallProgress), cancel: &dyn Fn() -> bool) -> Result<InstallReport, InstallError> {
+    install_ids_in_with_force(dir, ids, false, progress, cancel)
+}
+
+fn install_ids_in_with_force(dir: &Path, ids: &[&str], force: bool, progress: &mut dyn FnMut(&InstallProgress), cancel: &dyn Fn() -> bool) -> Result<InstallReport, InstallError> {
     let status = status_in(dir);
-    let pending: Vec<&'static Component> = catalog::COMPONENTS
-        .iter()
-        .filter(|c| !status.components.iter().any(|s| s.id == c.id && s.ok))
+    let selected = |c: &&Component| ids.contains(&c.id);
+    let selected_total = catalog::all_components().filter(selected).map(|c| c.size).sum();
+    let pending: Vec<&'static Component> = catalog::all_components()
+        .filter(selected)
+        .filter(|c| force || !status.components.iter().any(|s| s.id == c.id && s.ok))
         .collect();
-    let skipped: Vec<&'static str> = catalog::COMPONENTS
-        .iter()
-        .filter(|c| status.components.iter().any(|s| s.id == c.id && s.ok))
+    let skipped: Vec<&'static str> = catalog::all_components()
+        .filter(selected)
+        .filter(|c| !force && status.components.iter().any(|s| s.id == c.id && s.ok))
         .map(|c| c.id)
         .collect();
     if pending.is_empty() {
         let done = InstallProgress {
-            component_index: catalog::COMPONENTS.len(),
-            component_count: catalog::COMPONENTS.len(),
+            component_index: skipped.len(),
+            component_count: skipped.len(),
             component_id: "",
             label: "Local AI",
             phase: InstallPhase::Done,
             component_done: 0,
             component_total: 0,
-            overall_done: catalog::total_download_bytes(),
-            overall_total: catalog::total_download_bytes(),
+            overall_done: selected_total,
+            overall_total: selected_total,
         };
         progress(&done);
         return Ok(InstallReport {
@@ -344,12 +523,34 @@ pub fn install_in(
     }
     let overall_total: u64 = pending.iter().map(|c| c.size).sum();
     fs::create_dir_all(dir).map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
-    let tmp = dir.join("tmp");
-    let _ = fs::remove_dir_all(&tmp);
-    fs::create_dir_all(&tmp).map_err(|e| InstallError::Failed(format!("creating {}: {e}", tmp.display())))?;
-    let result = install_pending(dir, &tmp, &pending, overall_total, progress, cancel);
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = InstallScratch::new(dir).map_err(InstallError::Failed)?;
+    let result = install_pending(dir, &tmp.path, &pending, overall_total, progress, cancel).map(|mut report| { report.skipped = skipped; report });
     result
+}
+
+struct InstallScratch { path: PathBuf, root: PathBuf }
+impl InstallScratch {
+    fn new(dir: &Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let root = dir.join("tmp");
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        for _ in 0..64 {
+            let path = root.join(format!("install-{}-{}", std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path, root }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("Could not reserve isolated install scratch.".into())
+    }
+}
+impl Drop for InstallScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+        let _ = fs::remove_dir(&self.root);
+    }
 }
 
 fn install_pending(
@@ -584,7 +785,7 @@ pub fn uninstall_in(dir: &Path) -> Result<(), String> {
     if manifest.exists() {
         fs::remove_file(&manifest).map_err(|e| format!("removing {}: {e}", manifest.display()))?;
     }
-    save_config_in(dir, &Config { enabled: false })
+    save_config_in(dir, &Config::default())
 }
 
 pub fn uninstall() -> Result<(), String> {
@@ -600,6 +801,58 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn backend_selection_is_independent_and_no_cpu_fallback() {
+        let dir = scratch("vision-backend");
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_enabled":true,"vision_enabled":true}"#).unwrap();
+        assert_eq!(load_config_in(&dir).vision_backend, VisionBackend::Cpu);
+        assert!(set_vision_backend_in(&dir, VisionBackend::Vulkan).is_err());
+        assert!(verify_vulkan_runtime(&dir, &|| false).is_err());
+        let mut status = status_in(&dir);
+        for c in &mut status.components { c.ok = SpeechModel::TinyFast.required_ids().contains(&c.id) || VisionModel::CompactExperimental.required_ids().contains(&c.id); }
+        assert!(status.feature_available(Feature::Vision));
+        status.vision_backend = VisionBackend::Vulkan;
+        assert!(status.vision_model_ready(VisionModel::CompactExperimental));
+        assert!(!status.feature_available(Feature::Vision));
+        assert!(status.feature_available(Feature::Speech));
+        status.components.iter_mut().find(|c| c.id == catalog::VISION_VULKAN_RUNTIME).unwrap().ok = true;
+        assert!(status.feature_available(Feature::Vision));
+        status.speech_enabled = false;
+        assert!(!status.feature_available(Feature::Vision));
+        assert_eq!(install_vision_backend_in(&dir, VisionBackend::Vulkan, &mut |_| {}, &|| true).unwrap_err(), InstallError::Cancelled);
+        assert_eq!(load_config_in(&dir).vision_backend, VisionBackend::Cpu);
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_enabled":true,"vision_enabled":true,"vision_backend":"invalid"}"#).unwrap();
+        assert!(!load_config_in(&dir).vision_enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vision_tier_migration_pair_readiness_and_cancel_are_independent() {
+        let dir = scratch("vision-tier");
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_enabled":true,"vision_enabled":true}"#).unwrap();
+        assert_eq!(load_config_in(&dir).vision_model, VisionModel::CompactExperimental);
+        assert!(set_vision_model_in(&dir, VisionModel::DetailedExperimental).is_err());
+        let mut status = status_in(&dir);
+        for c in &mut status.components {
+            c.ok = SpeechModel::TinyFast.required_ids().contains(&c.id) || VisionModel::CompactExperimental.required_ids().contains(&c.id);
+        }
+        assert!(status.feature_available(Feature::Vision));
+        status.vision_model = VisionModel::DetailedExperimental;
+        assert!(!status.feature_available(Feature::Vision));
+        assert!(status.feature_available(Feature::Speech));
+        assert_eq!(status.vision_model_missing_bytes(VisionModel::DetailedExperimental), 1_705_125_856);
+        status.components.iter_mut().find(|c| c.id == catalog::VISION_DETAILED_MODEL).unwrap().ok = true;
+        assert!(!status.feature_available(Feature::Vision));
+        status.components.iter_mut().find(|c| c.id == catalog::VISION_DETAILED_MMPROJ).unwrap().ok = true;
+        assert!(status.feature_available(Feature::Vision));
+        status.speech_enabled = false;
+        assert!(!status.feature_available(Feature::Vision));
+        let result = install_vision_model_in(&dir, VisionModel::DetailedExperimental, &mut |_| {}, &|| true);
+        assert_eq!(result.unwrap_err(), InstallError::Cancelled);
+        assert_eq!(load_config_in(&dir).vision_model, VisionModel::CompactExperimental);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -621,11 +874,76 @@ mod tests {
     #[test]
     fn config_roundtrip_and_defaults() {
         let dir = scratch("config");
-        assert_eq!(load_config_in(&dir), Config { enabled: false });
-        save_config_in(&dir, &Config { enabled: true }).unwrap();
+        assert_eq!(load_config_in(&dir), Config::default());
+        save_config_in(&dir, &Config { enabled: true, ..Config::default() }).unwrap();
         assert!(load_config_in(&dir).enabled);
         fs::write(dir.join(CONFIG_FILE), "not json").unwrap();
         assert!(!load_config_in(&dir).enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feature_modes_fail_closed_and_migrate_without_automatic_enable() {
+        let dir = scratch("feature-modes");
+        fs::write(dir.join(CONFIG_FILE), r#"{"enabled":true}"#).unwrap();
+        let mut config = load_config_in(&dir);
+        assert!(config.enabled && !config.speech_enabled && !config.vision_enabled);
+        assert!(config.choose_feature(Feature::Vision, true, true, true).is_err());
+        assert!(config.choose_feature(Feature::Speech, true, false, true).is_err());
+        config.choose_feature(Feature::Speech, true, true, false).unwrap();
+        assert!(config.speech_enabled && !config.vision_enabled);
+        assert!(config.choose_feature(Feature::Vision, true, true, false).is_err());
+        config.choose_feature(Feature::Vision, true, true, true).unwrap();
+        assert!(config.speech_enabled && config.vision_enabled);
+        config.choose_feature(Feature::Speech, false, false, false).unwrap();
+        assert!(!config.speech_enabled && !config.vision_enabled);
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_enabled":false,"vision_enabled":true}"#).unwrap();
+        assert!(!load_config_in(&dir).vision_enabled);
+        assert_eq!(Feature::Speech.download_bytes() + Feature::Vision.download_bytes(), catalog::total_download_bytes());
+        assert_eq!(Feature::Speech.disk_bytes() + Feature::Vision.disk_bytes(), catalog::total_disk_bytes());
+        assert!(Feature::Speech.ids().iter().all(|id| !Feature::Vision.ids().contains(id)));
+        let s = status_in(&dir);
+        assert!(!s.feature_available(Feature::Speech) && !s.feature_available(Feature::Vision));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speech_tier_selection_is_opt_in_and_readiness_uses_exact_model() {
+        let dir = scratch("speech-tier");
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_enabled":true}"#).unwrap();
+        assert_eq!(load_config_in(&dir).speech_model, SpeechModel::TinyFast);
+        assert_eq!(selected_speech_model_path(&dir), dir.join(SpeechModel::TinyFast.model_dest()));
+        assert!(set_speech_model_in(&dir, SpeechModel::SmallAccuracy).is_err());
+        assert_eq!(load_config_in(&dir).speech_model, SpeechModel::TinyFast);
+        let mut status = status_in(&dir);
+        for component in &mut status.components { component.ok = SpeechModel::TinyFast.required_ids().contains(&component.id); }
+        assert!(status.feature_available(Feature::Speech));
+        assert!(!status.speech_model_ready(SpeechModel::BaseBalanced));
+        status.speech_model = SpeechModel::BaseBalanced;
+        assert!(!status.feature_available(Feature::Speech));
+        status.components.iter_mut().find(|c| c.id == catalog::WHISPER_BASE_MODEL).unwrap().ok = true;
+        assert!(status.feature_available(Feature::Speech));
+        assert!(!status.feature_available(Feature::Vision));
+        assert_eq!(status.speech_model_missing_bytes(SpeechModel::SmallAccuracy), 487_614_201);
+        let mut config = load_config_in(&dir);
+        config.speech_model = SpeechModel::SmallAccuracy;
+        save_config_in(&dir, &config).unwrap();
+        assert_eq!(selected_speech_model_path(&dir), dir.join(SpeechModel::SmallAccuracy.model_dest()));
+        assert_eq!(load_config_in(&dir).speech_model, SpeechModel::SmallAccuracy);
+        let res = install_speech_model_in(&dir, SpeechModel::BaseBalanced, &mut |_| {}, &|| true);
+        assert_eq!(res.unwrap_err(), InstallError::Cancelled);
+        assert_eq!(load_config_in(&dir).speech_model, SpeechModel::SmallAccuracy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_feature_install_preserves_another_owned_scratch() {
+        let dir = scratch("feature-scratch");
+        fs::create_dir_all(dir.join("tmp/other-job")).unwrap();
+        fs::write(dir.join("tmp/other-job/image.bmp"), b"fixture").unwrap();
+        let result = install_feature_in(&dir, Feature::Speech, &mut |_| {}, &|| true);
+        assert_eq!(result.unwrap_err(), InstallError::Cancelled);
+        assert_eq!(fs::read(dir.join("tmp/other-job/image.bmp")).unwrap(), b"fixture");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -676,7 +994,7 @@ mod tests {
         fs::create_dir_all(dir.join("models/vision")).unwrap();
         fs::write(dir.join("models/vision/model.gguf"), b"x").unwrap();
         fs::write(dir.join(MANIFEST_FILE), "{}").unwrap();
-        save_config_in(&dir, &Config { enabled: true }).unwrap();
+        save_config_in(&dir, &Config { enabled: true, ..Config::default() }).unwrap();
         uninstall_in(&dir).unwrap();
         assert!(!dir.join("bin").exists());
         assert!(!dir.join("models").exists());

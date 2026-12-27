@@ -7,7 +7,7 @@ use dewpoint_core::snapshot::{ConnStatus, Snapshot};
 /// Capability matrix for the slot editor: the connected device's family, or the remembered
 /// last family when nothing is connected. CARTA has no flash profile slots.
 pub fn editor_caps(s: &Snapshot) -> Option<ProfileCaps> {
-    s.device_family().puffco().map(Family::profile_caps)
+    editor_family(s).puffco().map(Family::profile_caps)
 }
 
 pub fn editor_family(s: &Snapshot) -> DeviceFamily {
@@ -432,6 +432,7 @@ impl ProfileViewModel {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn reset_fields(&mut self, slot: u8) -> Result<(), Denied> {
         self.edit_fields(slot, |p| *p = Profile::default_slot(slot))
     }
@@ -605,10 +606,14 @@ fn valid_lighting(draft: &Profile, saved: &Profile, family: Family) -> bool {
                     && matches!(
                         saved.lighting_format,
                         ProfileLightingFormat::CborColor | ProfileLightingFormat::CborMood
-                    );
+                    )
+                || family == Family::Proxy
+                    && matches!(saved.lighting_format, ProfileLightingFormat::ToadCborColor | ProfileLightingFormat::ToadCborMood);
             let anim_ok = match family {
                 Family::Peak => true,
-                Family::Proxy => family.profile_caps().animation_supported(draft.color.anim),
+                Family::Proxy if saved.lighting_format == ProfileLightingFormat::Compact =>
+                    family.profile_caps().animation_supported(draft.color.anim),
+                Family::Proxy => draft.color.anim == ANIM_STEADY,
             };
             format_ok && anim_ok
         }

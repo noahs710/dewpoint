@@ -6,7 +6,7 @@ use crate::lantern::{LanternKind, LedParams};
 use crate::led_show::LedShow;
 use crate::session::SessionRecord;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const STORE_VERSION: u32 = 2;
@@ -45,6 +45,10 @@ pub struct Settings {
     pub notify_unlocks: bool,
     #[serde(default)]
     pub last_device_serial: Option<String>,
+    /// Devices whose remember question has already been explicitly answered.
+    /// The last_device_serial field is retained as legacy migration evidence.
+    #[serde(default)]
+    pub remember_decided_serials: BTreeSet<String>,
     /// Last connected device family; the UI keeps this family's settings and wording when offline.
     #[serde(default)]
     pub last_device_family: crate::fields::DeviceFamily,
@@ -97,6 +101,7 @@ impl Default for Settings {
             startup_device: None,
             voice_input: None,
             last_device_serial: None,
+            remember_decided_serials: BTreeSet::new(),
             last_device_family: crate::fields::DeviceFamily::Peak,
             curve_driver_live: true,
             live_scoring: true,
@@ -114,11 +119,22 @@ impl Default for Settings {
 /// Raw backup of the curve scratch profile, persisted so an interrupted curve run can be restored later.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CurveVaultBackup {
+    /// Older backups did not carry ownership. Retain them for manual recovery;
+    /// never guess which physical device owns them.
+    #[serde(default)]
+    pub owner: Option<CurveVaultOwner>,
     pub curve_id: String,
     pub slot: u8,
     pub original_slot: u8,
     pub leaves: Vec<(String, Vec<u8>)>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurveVaultOwner {
+    pub serial: String,
+    pub family: crate::fields::Family,
+    pub simulator: bool,
 }
 
 /// Daily window during which the device lantern turns on automatically.

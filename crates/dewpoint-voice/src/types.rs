@@ -111,6 +111,10 @@ impl std::fmt::Display for VoiceState {
 /// Screen position for the HUD overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HudPosition {
+    TopCenter,
+    MiddleLeft,
+    MiddleRight,
+    BottomCenter,
     TopLeft,
     TopRight,
     BottomLeft,
@@ -121,6 +125,10 @@ pub enum HudPosition {
 impl std::fmt::Display for HudPosition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            HudPosition::TopCenter => "top center",
+            HudPosition::MiddleLeft => "middle left",
+            HudPosition::MiddleRight => "middle right",
+            HudPosition::BottomCenter => "bottom center",
             HudPosition::TopLeft => "top left",
             HudPosition::TopRight => "top right",
             HudPosition::BottomLeft => "bottom left",
@@ -158,7 +166,7 @@ fn default_hud_anchor() -> String {
 /// Default HUD anchor preset (ids shared with `HudPlacement` in the app).
 pub const DEFAULT_HUD_ANCHOR: &str = "top_right";
 /// HUD anchor ids accepted in preferences.
-pub const HUD_ANCHORS: &[&str] = &["top_left", "top_right", "bottom_left", "bottom_right", "center"];
+pub const HUD_ANCHORS: &[&str] = &["top_left", "top_center", "top_right", "middle_left", "center", "middle_right", "bottom_left", "bottom_center", "bottom_right"];
 /// Largest HUD pixel offset magnitude kept in preferences; the window is clamped to the work area.
 pub const MAX_HUD_OFFSET_PX: i32 = 10_000;
 
@@ -171,6 +179,11 @@ pub struct VoicePrefs {
     /// Wake word id from [`crate::parser::WAKE_WORDS`].
     #[serde(default = "default_wake_word")]
     pub wake_word: String,
+    /// Optional per-family wake override; absent uses the family default (or legacy custom).
+    #[serde(default)]
+    pub puffco_wake_word: Option<String>,
+    #[serde(default)]
+    pub carta_wake_word: Option<String>,
     /// How long a wake-only phrase arms the engine for a follow-up command, in milliseconds.
     #[serde(default = "default_phrase_window_ms")]
     pub phrase_window_ms: u64,
@@ -187,6 +200,8 @@ impl Default for VoicePrefs {
         Self {
             wake_enabled: true,
             wake_word: default_wake_word(),
+            puffco_wake_word: None,
+            carta_wake_word: None,
             phrase_window_ms: DEFAULT_PHRASE_WINDOW_MS,
             hud_anchor: default_hud_anchor(),
             hud_offset: [0, 0],
@@ -195,6 +210,31 @@ impl Default for VoicePrefs {
 }
 
 impl VoicePrefs {
+    pub fn family_default(carta: bool) -> &'static str { if carta { "carta" } else { "puffco" } }
+
+    pub fn effective_wake(&self, carta: bool) -> String {
+        let override_word = if carta { &self.carta_wake_word } else { &self.puffco_wake_word };
+        if let Some(word) = override_word { return word.clone(); }
+        // Old built-in selections represented a device default, not an explicit override.
+        if crate::parser::wake_word(&self.wake_word.to_ascii_lowercase()).is_some() {
+            Self::family_default(carta).into()
+        } else {
+            crate::parser::custom_wake_phrase(&self.wake_word).unwrap_or_else(|| Self::family_default(carta).into())
+        }
+    }
+
+    pub fn for_family(&self, carta: bool) -> Self {
+        let mut prefs = self.clone();
+        prefs.wake_word = self.effective_wake(carta);
+        prefs
+    }
+
+    pub fn set_family_wake(&mut self, carta: bool, phrase: &str) -> bool {
+        let Some(phrase) = crate::parser::custom_wake_phrase(phrase) else { return false; };
+        if carta { self.carta_wake_word = Some(phrase); } else { self.puffco_wake_word = Some(phrase); }
+        true
+    }
+
     /// Clamps the phrase window to the supported range and step, and replaces unknown wake words.
     pub fn sanitized(mut self) -> Self {
         let clamped = self.phrase_window_ms.clamp(MIN_PHRASE_WINDOW_MS, MAX_PHRASE_WINDOW_MS);
@@ -207,6 +247,8 @@ impl VoicePrefs {
         } else {
             self.wake_word = trimmed;
         }
+        self.puffco_wake_word = self.puffco_wake_word.as_deref().and_then(crate::parser::custom_wake_phrase);
+        self.carta_wake_word = self.carta_wake_word.as_deref().and_then(crate::parser::custom_wake_phrase);
         if !HUD_ANCHORS.contains(&self.hud_anchor.as_str()) {
             self.hud_anchor = default_hud_anchor();
         }
@@ -242,6 +284,36 @@ impl VoicePrefs {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, path)
+    }
+}
+
+#[cfg(test)]
+mod family_wake_tests {
+    use super::*;
+    #[test]
+    fn defaults_and_independent_custom_wake_round_trip() {
+        let mut prefs = VoicePrefs::default();
+        assert_eq!(prefs.effective_wake(false), "puffco");
+        assert_eq!(prefs.effective_wake(true), "carta");
+        assert!(prefs.set_family_wake(false, "Opal Assistant"));
+        assert!(prefs.set_family_wake(true, "Blue Moon"));
+        assert_eq!(prefs.effective_wake(false), "opal assistant");
+        assert_eq!(prefs.effective_wake(true), "blue moon");
+        assert!(!prefs.set_family_wake(true, "boost"));
+        assert!(!prefs.set_family_wake(true, "  "));
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let mut back: VoicePrefs = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.for_family(false).wake_word, "opal assistant");
+        assert!(back.set_family_wake(true, "carta"));
+        assert_eq!(back.effective_wake(true), "carta");
+        assert_eq!(back.effective_wake(false), "opal assistant");
+    }
+    #[test]
+    fn legacy_default_selects_family_but_custom_is_preserved() {
+        let legacy: VoicePrefs = serde_json::from_str(r#"{"wake_word":"puffco"}"#).unwrap();
+        assert_eq!(legacy.effective_wake(true), "carta");
+        let legacy: VoicePrefs = serde_json::from_str(r#"{"wake_word":"Dab AI"}"#).unwrap();
+        assert_eq!(legacy.effective_wake(false), "dab ai");
     }
 }
 /// Snapshot of the engine, cheap to clone for UI polling.
@@ -495,6 +567,9 @@ mod tests {
         assert_eq!(partial.phrase_window_ms, MAX_PHRASE_WINDOW_MS);
         let moved = VoicePrefs { hud_anchor: "bottom_left".into(), hud_offset: [-12, 34], ..VoicePrefs::default() }.sanitized();
         assert_eq!(moved.hud_anchor, "bottom_left");
+        for anchor in HUD_ANCHORS {
+            assert_eq!(VoicePrefs { hud_anchor: (*anchor).into(), ..VoicePrefs::default() }.sanitized().hud_anchor, *anchor);
+        }
         assert_eq!(moved.hud_offset, [-12, 34]);
         assert_eq!(VoicePrefs { hud_anchor: "nope".into(), ..VoicePrefs::default() }.sanitized().hud_anchor, DEFAULT_HUD_ANCHOR);
         assert_eq!(VoicePrefs { hud_offset: [99_999, 0], ..VoicePrefs::default() }.sanitized().hud_offset, [MAX_HUD_OFFSET_PX, 0]);

@@ -36,7 +36,6 @@ pub struct HistoryRow<'a> {
     pub selected: bool,
     pub date_label: String,
     pub duration_label: String,
-    pub kind_label: &'static str,
 }
 /// Full score/details are present only if caller passes the corresponding fetched record
 /// (or Snapshot::last_result matches the selected id). Never use Snapshot::trace here;
@@ -107,7 +106,6 @@ pub fn history<'a>(
             selected: selected_id == Some(s.id.as_str()),
             date_label: date_label(&s.started_at),
             duration_label: duration_label(s.duration_s),
-            kind_label: kind_label(s),
         })
         .collect();
     let detail = match selected {
@@ -269,7 +267,6 @@ pub enum AchievementFilter {
 pub struct AchievementCard<'a> {
     pub achievement: &'a AchievementView,
     pub fraction: Option<f64>,
-    pub unlocked_date: Option<String>,
     pub progress_label: String,
 }
 #[derive(Debug)]
@@ -402,7 +399,6 @@ fn achievement_card(a: &AchievementView) -> AchievementCard<'_> {
     AchievementCard {
         achievement: a,
         fraction,
-        unlocked_date,
         progress_label,
     }
 }
@@ -533,14 +529,15 @@ mod tests {
         assert_eq!(a.percentages, Some(25));
         assert_eq!(a.groups[0].cards[0].fraction, Some(1.));
         assert_eq!(
-            a.groups[0].cards[0].unlocked_date.as_deref(),
-            Some("Dec 26 • 09:03")
+            a.groups[0].cards[0].progress_label,
+            "Unlocked Dec 26 • 09:03"
         );
         assert_eq!(a.groups[0].cards[1].progress_label, "0:30 / 1:25");
         assert_eq!(a.groups[1].cards[0].fraction, None);
         let filtered = achievements(&s, AchievementFilter::Category(Category::Curves));
         assert_eq!(filtered.groups.len(), 1);
         assert_eq!(filtered.groups[0].heading, None);
+        assert_eq!(filtered.groups[0].category, Category::Curves);
         assert_eq!(filtered.groups[0].cards[0].fraction, Some(0.4));
         s.achievements.clear();
         assert_eq!(achievements(&s, AchievementFilter::All).percentages, None);

@@ -162,7 +162,10 @@ static PEAK_FIELDS: &[FieldDef] = &[
 static PROXY_FIELDS: &[FieldDef] = &[
     f("user_temp", "/p/app/htr/temp", Kind::TempF, false),
     f("heater_cmd", "/p/app/htr/tcmd", Kind::TempF, false),
-    f("heater_raw", "/p/htr/temp", Kind::TempF, false),
+    // Official Toad (Proxy) registry exposes heaterTempcoTemp, the separate
+    // read-only, temperature-coefficient-derived heater telemetry. The Peak
+    // heaterTemp path is absent on Toad. It is not the commanded temperature.
+    f("heater_raw", "/p/htr/tcrt", Kind::TempF, false),
     f("heater_power", "/p/htr/pwr", Kind::I32 { div: 1000.0 }, false),
     f("state", "/p/app/stat/id", Kind::U8, false),
     f("elapsed", "/p/app/stat/elap", Kind::Seconds { div: 200.0 }, false),
@@ -177,8 +180,10 @@ static PROXY_FIELDS: &[FieldDef] = &[
     f("batt_cap", "/p/bat/cap", Kind::I32 { div: 1000.0 }, false),
     f("active_slot", "/p/app/hcs", Kind::I8, true),
     f("mode_cmd", "/p/app/mc", Kind::U8, true),
-    f("temp_override", "/p/app/tmpo", Kind::F32 { div: 0.0 }, true),
-    f("time_override", "/p/app/timo", Kind::F32 { div: 0.0 }, true),
+    // Official Toad registry uses signed int32, with tenths Celsius and
+    // 200 ticks/second respectively. Peak alone uses float32.
+    f("temp_override", "/p/app/tmpo", Kind::I32 { div: 10.0 }, true),
+    f("time_override", "/p/app/timo", Kind::Seconds { div: 200.0 }, true),
     f("chamber_type", "/p/htr/chmt", Kind::U8, false),
     f("session_target", "/p/app/thc/temp", Kind::TempF, true),
     f("dabs_remaining", "/p/app/info/drem", Kind::U32 { div: 256.0 }, false),
@@ -199,7 +204,6 @@ static PROXY_FIELDS: &[FieldDef] = &[
     f("birthday", "/u/sys/bday", Kind::U32 { div: 0.0 }, true),
     f("stealth", "/u/app/ui/stlm", Kind::U8, true),
     f("brightness", "/u/app/ui/lbrt", Kind::Bytes, true),
-    f("ready_slot", "/u/app/rdym/hc", Kind::F32 { div: 0.0 }, true),
     f("lantern_cmd", "/p/app/ltrn/cmd", Kind::U8, true),
     f("lantern_time", "/p/app/ltrn/time", Kind::Seconds { div: 200.0 }, true),
     f("lantern_rem", "/p/app/ltrn/remt", Kind::Seconds { div: 200.0 }, false),
@@ -264,9 +268,12 @@ pub enum OpState {
 impl OpState {
     pub fn from_raw(family: Family, raw: u8) -> OpState {
         match (family, raw) {
-            (_, 0..=2) => OpState::Idle,
+            // Official Peak and Proxy enumerate 0..=2 as initialization,
+            // not an idle device. Keep unsupported initialization states
+            // unverified so neither idle selection nor Start can admit them.
+            (_, 0..=2) => OpState::Unknown,
             (_, 3) => OpState::Off,
-            (_, 4) => OpState::CoolDown,
+            (_, 4) => OpState::Sleep,
             (_, 5) => OpState::Idle,
             (_, 6) => OpState::TempSelect,
             (_, 7) => OpState::Preheat,
@@ -320,6 +327,19 @@ pub enum ChamberType {
 }
 
 impl ChamberType {
+    /// Toad's raw heaterType scale maps 0 to no chamber and 1 to the Proxy
+    /// chamber enum (4); other bytes are not valid Toad chamber readings.
+    pub fn from_wire(family: Family, raw: u8) -> Self {
+        match family {
+            Family::Peak => Self::from_raw(raw),
+            Family::Proxy => match raw {
+                0 => Self::None,
+                1 => Self::Toad,
+                _ => Self::Unknown,
+            },
+        }
+    }
+
     pub fn from_raw(raw: u8) -> Self {
         match raw {
             0 => ChamberType::None,
@@ -342,6 +362,7 @@ impl ChamberType {
     }
 }
 
+pub const START_MIN_BATTERY_PCT: f64 = 12.0;
 pub const UI_TEMP_MIN_F: f64 = 400.0;
 pub const UI_TEMP_MAX_F: f64 = 644.0;
 pub const UI_DURATION_MIN_S: f64 = 15.0;
@@ -362,12 +383,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_thermal_registry_is_distinct_and_chamber_scale_is_family_specific() {
+        let peak = field(Family::Peak, "heater_raw").unwrap();
+        let proxy = field(Family::Proxy, "heater_raw").unwrap();
+        assert_eq!(peak.path, "/p/htr/temp");
+        assert_eq!(proxy.path, "/p/htr/tcrt");
+        assert_eq!(proxy.kind, Kind::TempF);
+        assert_ne!(proxy.path, field(Family::Proxy, "user_temp").unwrap().path);
+        assert_ne!(proxy.path, field(Family::Proxy, "heater_cmd").unwrap().path);
+        assert_eq!(ChamberType::from_wire(Family::Peak, 1), ChamberType::Classic);
+        assert_eq!(ChamberType::from_wire(Family::Proxy, 0), ChamberType::None);
+        assert_eq!(ChamberType::from_wire(Family::Proxy, 1), ChamberType::Toad);
+        for raw in [2, 3, 4, 255] {
+            assert_eq!(ChamberType::from_wire(Family::Proxy, raw), ChamberType::Unknown);
+        }
+    }
+
+    #[test]
     fn registry_has_core_fields_for_both_families() {
         for fam in [Family::Peak, Family::Proxy] {
             for key in [
                 "user_temp", "heater_cmd", "state", "elapsed", "battery", "charge_state", "active_slot",
                 "mode_cmd", "temp_override", "time_override", "chamber_type", "device_name", "stealth",
-                "brightness", "lantern_color", "lantern_cmd", "ready_slot", "odom_cycles", "fw_version",
+                "brightness", "lantern_color", "lantern_cmd", "odom_cycles", "fw_version",
                 "session_target",
             ] {
                 let d = field(fam, key).unwrap_or_else(|| panic!("missing {key}"));
@@ -376,6 +414,8 @@ mod tests {
         }
         assert!(field(Family::Peak, "device_name").unwrap().rw);
         assert!(!field(Family::Proxy, "mode_cmd").unwrap().rw == false);
+        assert!(field(Family::Peak, "ready_slot").is_some());
+        assert!(field(Family::Proxy, "ready_slot").is_none());
     }
 
     #[test]
@@ -386,6 +426,28 @@ mod tests {
         assert_eq!(OpState::from_raw(Family::Proxy, 12), OpState::Bonding);
         assert!(OpState::from_raw(Family::Peak, 7).is_heating());
         assert!(!OpState::from_raw(Family::Peak, 5).is_heating());
+    }
+
+    #[test]
+    fn official_initialization_and_sleep_states_are_never_idle_admitted() {
+        for family in [Family::Peak, Family::Proxy] {
+            for raw in 0..=2 {
+                assert_eq!(OpState::from_raw(family, raw), OpState::Unknown);
+            }
+            assert_eq!(OpState::from_raw(family, 3), OpState::Off);
+            assert_eq!(OpState::from_raw(family, 4), OpState::Sleep);
+            assert_eq!(OpState::from_raw(family, 5), OpState::Idle);
+            assert_eq!(OpState::from_raw(family, 6), OpState::TempSelect);
+            assert_eq!(OpState::from_raw(family, 7), OpState::Preheat);
+            assert_eq!(OpState::from_raw(family, 8), OpState::Active);
+            let idle_codes: Vec<_> = (0u8..=255)
+                .filter(|&raw| matches!(OpState::from_raw(family, raw), OpState::Idle | OpState::TempSelect))
+                .collect();
+            assert_eq!(idle_codes, vec![5, 6]);
+            assert!(!OpState::from_raw(family, 4).is_heating());
+            assert!(OpState::from_raw(family, 7).is_heating());
+            assert!(OpState::from_raw(family, 8).is_heating());
+        }
     }
 
     #[test]

@@ -47,6 +47,9 @@ pub struct ScannedDevice {
     pub is_puffco: bool,
     /// "lorax", "proxy", "legacy", "puffco", "carta", or "ble"
     pub hint: String,
+    /// Display-only model from a validated vendor advertisement; never transport admission.
+    #[serde(default)]
+    pub model_label: Option<String>,
     pub services: Vec<String>,
 }
 
@@ -116,7 +119,72 @@ fn carta_advertisement(manufacturer: &HashMap<u16, Vec<u8>>) -> Option<carta_pro
     })
 }
 
+/// Puffco Connect public web asset `index-f296f3f31006d636657b0f51640db143.js`,
+/// modules 2290 (broadcast versions) and 1407 (product mapping). The company
+/// identifier is already stripped by btleplug. V0 battery-only frames have no
+/// product code; V1 needs its whole header, V2 also has eight battery bytes.
+fn puffco_product_label(payload: &[u8]) -> Option<&'static str> {
+    if payload.len() == 6 && payload[0] >> 4 == 0 {
+        return None;
+    }
+    let [version, connectability, product, ..] = payload else { return None };
+    if *connectability > 3 || !matches!((*version, payload.len()), (1, 3) | (2, 11..)) {
+        return None;
+    }
+    Some(match product {
+        21 => "Peak Pro V1",
+        22 => "Peak Pro V1 · Opal",
+        25 => "Peak Pro V1 · Indiglow",
+        26 => "Peak Pro V1 · Guardian",
+        51 => "Peak Pro", // official raichu family, exact marketed generation unknown
+        71 | 79 => "Peak Pro V2 · Onyx",
+        72 | 80 => "Peak Pro V2 · Pearl",
+        74 => "Peak Pro V2 · Desert",
+        75 => "Peak Pro V2 · Flourish",
+        78 => "Peak Pro V2 · Storm",
+        81 => "Peak Pro V2 · Daybreak",
+        83 => "Peak Pro V2 · Plasma",
+        84 => "Peak Pro V2 · Glacier",
+        10 => "Proxy · Onyx",
+        11 => "Proxy · Haze",
+        14 => "Proxy · Pine",
+        12 => "Proxy · Onyx Core",
+        13 => "Proxy · Pine Core",
+        17 => "Proxy · Haze Core",
+        _ => return None,
+    })
+}
+
+fn advertisement_model_label(hint: &str, manufacturer: &HashMap<u16, Vec<u8>>) -> Option<&'static str> {
+    if hint == "carta" {
+        let model = carta_advertisement(manufacturer)?.model_hint;
+        // OpenCarta PROTOCOL.md records S3BL on a physical CARTA Sport.
+        // Do not extrapolate that mapping to unobserved S3 suffixes.
+        if model.eq_ignore_ascii_case("S3BL") || model.eq_ignore_ascii_case("Carta Sport") {
+            return Some("CARTA Sport");
+        }
+        if model.eq_ignore_ascii_case("Carta 2") {
+            return Some("CARTA 2");
+        }
+        return None;
+    }
+    if matches!(hint, "puffco" | "lorax" | "proxy" | "legacy") {
+        return puffco_product_label(manufacturer.get(&COMPANY_PUFFCO)?);
+    }
+    None
+}
+
 impl ScannedDevice {
+    /// The configured Bluetooth name is not a device model. Keep unknowns honest.
+    pub fn display_model(&self) -> &str {
+        self.model_label.as_deref().unwrap_or(match self.hint.as_str() {
+            "carta" => "CARTA · model unknown",
+            "legacy" => "Puffco · legacy protocol",
+            _ if self.is_puffco => "Puffco · model unknown",
+            _ => "Bluetooth device",
+        })
+    }
+
     pub fn is_compatible_candidate(&self) -> bool {
         self.is_puffco || self.hint == "carta"
     }
@@ -142,6 +210,7 @@ fn scanned_from_props(p: &Peripheral, props: &PeripheralProperties) -> ScannedDe
         .to_owned();
     let services = props.services.clone();
     let (is_puffco, hint) = classify(&name, &props.manufacturer_data, &services);
+    let model_label = advertisement_model_label(&hint, &props.manufacturer_data).map(str::to_owned);
     ScannedDevice {
         id: p.id().to_string(),
         name,
@@ -149,6 +218,7 @@ fn scanned_from_props(p: &Peripheral, props: &PeripheralProperties) -> ScannedDe
         rssi: props.rssi,
         is_puffco,
         hint,
+        model_label,
         services: services.iter().map(|u| u.to_string()).collect(),
     }
 }
@@ -225,7 +295,8 @@ impl ScanState {
             return first_compatible;
         };
         let identity_changed =
-            prev.is_puffco != dev.is_puffco || prev.name != dev.name || prev.hint != dev.hint;
+            prev.is_puffco != dev.is_puffco || prev.name != dev.name || prev.hint != dev.hint
+            || prev.model_label != dev.model_label;
         let services_changed = prev.services != dev.services;
         let rssi_moved = match (prev.rssi, dev.rssi) {
             (Some(a), Some(b)) => (a - b).abs() >= RSSI_REPORT_DELTA,
@@ -498,6 +569,7 @@ impl std::fmt::Debug for BleLink {
 
 #[async_trait]
 impl Link for BleLink {
+    fn mtu(&self) -> Option<u16> { Some(self.peripheral.mtu()) }
     async fn send(&self, data: Vec<u8>) -> Result<(), CoreError> {
         let wt = if self.write_without_response { WriteType::WithoutResponse } else { WriteType::WithResponse };
         self.peripheral.write(&self.cmd_char, &data, wt).await.map_err(map_ble_error)
@@ -685,6 +757,43 @@ mod tests {
     }
 
     #[test]
+    fn puffco_model_requires_versioned_vendor_product_code() {
+        assert_eq!(puffco_product_label(&[1, 2, 21]), Some("Peak Pro V1"));
+        assert_eq!(puffco_product_label(&[1, 1, 83]), Some("Peak Pro V2 · Plasma"));
+        assert_eq!(puffco_product_label(&[1, 0, 51]), Some("Peak Pro"));
+        assert_eq!(puffco_product_label(&[2, 2, 10, 0, 0, 0, 0, 0, 0, 0, 0]), Some("Proxy · Onyx"));
+        for invalid in [vec![], vec![1], vec![1, 4, 83], vec![3, 2, 83],
+            vec![1, 2, 99], vec![1, 2, 83, 0, 0, 0], vec![2, 2, 10]] {
+            assert_eq!(puffco_product_label(&invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn model_labels_do_not_depend_on_alias_or_service_family() {
+        let mut m = HashMap::new();
+        let pup = [crate::protocol::uuid(SVC_PUP)];
+        let (_, h) = classify("Plasma", &m, &pup);
+        assert_eq!(advertisement_model_label(&h, &m), None);
+        m.insert(COMPANY_PUFFCO, vec![1, 2, 83]);
+        let (_, h) = classify("Proxy", &m, &pup);
+        assert_eq!(advertisement_model_label(&h, &m), Some("Peak Pro V2 · Plasma"));
+        m.insert(carta_protocol::MANUFACTURER, b"{S3BL|TEST123~\x32^\x08}".to_vec());
+        let (_, h) = classify("Peak", &m, &[]);
+        assert_eq!(advertisement_model_label(&h, &m), Some("CARTA Sport"));
+        m.insert(carta_protocol::MANUFACTURER, b"{Carta 2|TEST123~\x32^\x08}".to_vec());
+        assert_eq!(advertisement_model_label(&h, &m), Some("CARTA 2"));
+        m.insert(carta_protocol::MANUFACTURER, b"{S3XX|TEST123~\x32^\x08}".to_vec());
+        assert_eq!(advertisement_model_label(&h, &m), None);
+    }
+
+    #[test]
+    fn old_pickup_json_without_model_remains_compatible() {
+        let d: ScannedDevice = serde_json::from_str(r#"{"id":"fixture","name":"Peak Pro V2","address":"","rssi":null,"is_puffco":true,"hint":"puffco","services":[]}"#).unwrap();
+        assert!(d.is_compatible_candidate());
+        assert_eq!(d.display_model(), "Puffco · model unknown");
+    }
+
+    #[test]
     fn sorting_puts_compatible_first_then_name() {
         let dev = |id: &str, name: &str, is_puffco: bool| ScannedDevice {
             id: id.into(),
@@ -693,6 +802,7 @@ mod tests {
             rssi: None,
             is_puffco,
             hint: if is_puffco { "puffco".into() } else { "ble".into() },
+            model_label: None,
             services: Vec::new(),
         };
         let mut list = vec![

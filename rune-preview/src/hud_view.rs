@@ -1,8 +1,15 @@
-//! Read-only Rune floating HUD visual. Real Snapshot + accepted display sample only.
-//! No engine operations, storage, BLE or simulated telemetry are generated here.
-use crate::hud_native::{CARD_MARGIN, CARD_RADIUS, HudLayout, HudTier, resize_grips};
+//! Isolated native HUD control draft. Default view remains read-only. The optional
+//! live gate is derived from the same ControlIntents/RenderControl as Dashboard.
+//! Only explicit pointer callbacks request the shell-owned physical control route.
+use crate::hud_native::{
+    CARD_MARGIN, CARD_RADIUS, HudLayout, HudSubtitle, HudSubtitleKind, HudTier, resize_grips,
+};
 use crate::palette::Palette;
 use crate::{DIM, MUTED, TEXT, c, ca, icon, label, mix, mono};
+use crate::{
+    State, control_intents::ControlAction, engine_session::SessionMode,
+    physical_control_render::RenderControl,
+};
 use dewpoint_core::{
     display_temp::DisplayTemperatureState,
     fields::OpState,
@@ -30,7 +37,8 @@ pub struct HudModel<'a> {
     pub name: Option<&'a str>,
     pub state: &'static str,
     pub state_color: u32,
-    pub temp_f: Option<f64>,
+    pub temp_f: Option<f64>, // exact accepted reading
+    display_temp_f: Option<f64>, // presentation only
     pub target_f: Option<f64>,
     pub battery_pct: Option<f64>,
     pub charging: bool,
@@ -69,12 +77,14 @@ fn ratio(elapsed: f64, planned: f64) -> Option<f32> {
     Some((nonnegative(elapsed)? / pos(planned)?).clamp(0., 1.) as f32)
 }
 impl<'a> HudModel<'a> {
+    #[cfg(test)]
     pub fn from_snapshot(
-        p: Palette,
-        s: &'a Snapshot,
-        temp: &DisplayTemperatureState,
-        now: Instant,
-    ) -> Self {
+        p:Palette,s:&'a Snapshot,temp:&DisplayTemperatureState,now:Instant,
+    )->Self { Self::from_snapshot_with_display(p,s,temp,now,None) }
+    fn from_snapshot_with_display(
+        p:Palette,s:&'a Snapshot,temp:&DisplayTemperatureState,now:Instant,
+        observer:Option<&crate::display_observer::DisplayObserver>,
+    )->Self {
         let op = s.settings.hud_opacity;
         let mut d = Self {
             source: Source::Offline,
@@ -82,6 +92,7 @@ impl<'a> HudModel<'a> {
             state: "Offline",
             state_color: DIM,
             temp_f: None,
+            display_temp_f: None,
             target_f: None,
             battery_pct: None,
             charging: false,
@@ -105,6 +116,8 @@ impl<'a> HudModel<'a> {
                 "Offline"
             } else if c.stale {
                 "CARTA stale"
+            } else if c.sample.is_none() {
+                "CARTA waiting"
             } else {
                 "CARTA read-only"
             };
@@ -116,6 +129,7 @@ impl<'a> HudModel<'a> {
             if c.connected && !c.stale {
                 if let Some(sample) = c.sample.as_ref() {
                     d.temp_f = sample.current_temp_f.and_then(|x| valid(x as f64));
+                    d.display_temp_f=d.temp_f; // CARTA read-only sample remains exact.
                     d.battery_pct = battery(sample.battery_percent as f64);
                     d.charging = sample.charging;
                     // CARTA's reported setting and timer are not verified active session/target.
@@ -152,15 +166,10 @@ impl<'a> HudModel<'a> {
         };
         d.name = Some(&device.name);
         // Exact ID, sequence, age and connected gate. Never substitute raw live.temp_f.
-        d.temp_f = temp
-            .visible(
-                true,
-                s.live.temp_display_epoch,
-                s.live.temp_display_sequence,
-                now,
-            )
-            .map(|t| t.temp_f)
-            .and_then(valid);
+        let accepted=temp.visible(!s.live.stale,s.live.temp_display_epoch,
+            s.live.temp_display_sequence,now).filter(|t|t.temp_f.is_finite());
+        d.temp_f=accepted.map(|t|t.temp_f);
+        d.display_temp_f=accepted.map(|t|observer.map_or(t.temp_f,|o|o.presentation_for(t,now)));
         if s.live.stale {
             d.state = "Telemetry stale";
             d.state_color = GOLD;
@@ -218,16 +227,17 @@ impl<'a> HudModel<'a> {
             _ => None,
         }
     }
+    #[cfg(test)]
     pub fn shows_stop_boost(&self) -> bool {
         self.hot || self.curve
     }
     fn temp_label(&self) -> String {
-        self.temp_f
+        self.display_temp_f
             .map(|v| format!("{v:.0}"))
-            .unwrap_or_else(|| "—".into())
+            .unwrap_or_else(|| "â€”".into())
     }
     fn temp_color(&self, p: Palette) -> u32 {
-        match (self.temp_f, self.hot) {
+        match (self.display_temp_f, self.hot) {
             (Some(v), true) => {
                 let t = ((v.clamp(400., 644.) - 400.) / 244.) as f32;
                 if t < 0.33 {
@@ -244,7 +254,7 @@ impl<'a> HudModel<'a> {
     }
     fn battery_label(&self) -> Option<String> {
         self.battery_pct
-            .map(|v| format!("{} {:.0}%", if self.charging { "ϟ" } else { "▱" }, v))
+            .map(|v| format!("{} {:.0}%", if self.charging { "ÏŸ" } else { "â–±" }, v))
     }
     fn status_label(&self) -> String {
         if self.hot {
@@ -253,7 +263,7 @@ impl<'a> HudModel<'a> {
                     let n = v.round() as u64;
                     format!("{}:{:02}", n / 60, n % 60)
                 })
-                .unwrap_or_else(|| "—".into())
+                .unwrap_or_else(|| "â€”".into())
         } else {
             self.state.to_string()
         }
@@ -278,8 +288,11 @@ fn temperature(p: Palette, d: &HudModel<'_>, size: f32, unit: f32) -> El {
     row()
         .gap(2.)
         .center_y()
+        .help(d.temp_f.map_or_else(||"No fresh accepted temperature".into(),
+            |v|if d.source==Source::CartaReadOnly {format!("Latest accepted CARTA reading: {v} F.")}
+                else {format!("Latest accepted sensor reading: {v} F. Display easing only.")}))
         .child(mono(d.temp_label(), size, d.temp_color(p)))
-        .child(label("°F", unit, 600., d.temp_color(p)))
+        .child(label("Â°F", unit, 600., d.temp_color(p)))
 }
 fn track(frac: Option<f32>, accent: u32, height: f32) -> El {
     let mut bar = row()
@@ -348,9 +361,9 @@ fn score_cluster(p: Palette, sc: &LiveScore, large: bool) -> El {
     if large && sc.trend.is_finite() {
         r = r.child(label(
             if sc.trend > 0.05 {
-                format!("↑ {:.1}", sc.trend)
+                format!("â†‘ {:.1}", sc.trend)
             } else if sc.trend < -0.05 {
-                format!("↓ {:.1}", sc.trend.abs())
+                format!("â†“ {:.1}", sc.trend.abs())
             } else {
                 "steady".into()
             },
@@ -395,7 +408,7 @@ fn score_bars(p: Palette, sc: &LiveScore) -> El {
                 if val.is_finite() {
                     format!("{val:.1} / {max:.0}")
                 } else {
-                    "—".into()
+                    "â€”".into()
                 }
             ))
             .child(label(name, 8.5, 500., DIM).w(17.))
@@ -443,22 +456,162 @@ fn disabled_action(text: &str, glyph: &str, accent: u32, circular: bool, d: f32)
     }
     b
 }
-fn primary_action(d: &HudModel<'_>, p: Palette, circular: bool, size: f32) -> El {
-    disabled_action(
-        if d.curve {
-            "Stop Curve"
-        } else if d.hot {
-            "Stop"
+/// Render-time eligibility only. Each enabled button carries the exact
+/// shared RenderControl and State rechecks current identity/safety before dispatch.
+#[derive(Clone, Debug)]
+pub struct HudControls {
+    expected: RenderControl,
+    start: bool,
+    stop: bool,
+    boost: bool,
+    prefer_stop: bool,
+    start_reason: Option<String>,
+}
+impl HudControls {
+    pub fn capture(
+        mode: Option<SessionMode>,
+        live_launch: bool,
+        closed: bool,
+        snap: &Snapshot,
+        now_ms: u64,
+        pending_nonstop: bool,
+    ) -> Option<Self> {
+        let expected = RenderControl::capture(mode, live_launch, closed, snap)?;
+        let can = |intent| {
+            expected.permits(
+                mode,
+                live_launch,
+                closed,
+                snap,
+                now_ms,
+                pending_nonstop,
+                intent,
+            )
+        };
+        let start_reason = expected
+            .plan(mode, live_launch, closed, snap, now_ms, pending_nonstop, ControlAction::Start)
+            .err()
+            .map(|reason| reason.reason());
+        let start = start_reason.is_none();
+        let stop = can(ControlAction::Stop);
+        let boost = can(ControlAction::Boost);
+        // Do not rely on stale presentation `hot`: Stop is still available on
+        // the verified device during stale/uncertain or pending-start states.
+        let prefer_stop = snap.live.heating
+            || snap.live.state.is_heating()
+            || snap.session.active
+            || snap.curve_run.is_some()
+            || pending_nonstop
+            || (!start && stop);
+        Some(Self {
+            expected,
+            start,
+            stop,
+            boost,
+            prefer_stop,
+            start_reason,
+        })
+    }
+    pub fn permits(&self, intent: &ControlAction) -> bool {
+        match intent {
+            ControlAction::Start => self.start,
+            ControlAction::Stop => self.stop,
+            ControlAction::Boost => self.boost,
+            _ => false,
+        }
+    }
+    pub fn primary_intent(&self) -> ControlAction {
+        if self.prefer_stop {
+            ControlAction::Stop
+        } else {
+            ControlAction::Start
+        }
+    }
+}
+fn live_action(
+    text: &str,
+    glyph: &str,
+    accent: u32,
+    circular: bool,
+    d: f32,
+    controls: Option<&HudControls>,
+    intent: ControlAction,
+) -> El {
+    let Some(bound) = controls.filter(|c| c.permits(&intent)) else {
+        return disabled_action(text, glyph, accent, circular, d);
+    };
+    let key = match intent {
+        ControlAction::Start => "hud-live-start",
+        ControlAction::Stop => "hud-live-stop",
+        ControlAction::Boost => "hud-live-boost",
+        _ => return disabled_action(text, glyph, accent, circular, d),
+    };
+    let expected = bound.expected.clone();
+    let mut b = el()
+        .key(key)
+        .radius(d / 2.)
+        .h(d)
+        .center()
+        .fill(ca(accent, 0.14))
+        .border(1., ca(accent, 0.55))
+        .role("button")
+        .label(text)
+        .focusable(true)
+        .no_window_drag()
+        .hover(ca(accent, 0.23))
+        .help(match intent {
+            ControlAction::Stop => match &bound.start_reason {
+                Some(reason) if !bound.boost => format!("Stop heating. {reason}"),
+                _ => "Stop heating on the currently verified device".into(),
+            },
+            ControlAction::Start => String::from("Start the verified active profile"),
+            _ => String::from("Boost the verified current session"),
+        })
+        .on_press(move |s: &mut State| {
+            s.request_physical_control(expected.clone(), intent.clone())
+        });
+    if circular {
+        b = b.w(d).child(icon(glyph, 15., accent, true));
+    } else {
+        b = b.px(12.).child(
+            row()
+                .gap(4.)
+                .center_y()
+                .child(icon(glyph, 12., accent, true))
+                .child(label(text, 11.5, 600., accent)),
+        );
+    }
+    b
+}
+fn primary_action(
+    d: &HudModel<'_>,
+    p: Palette,
+    circular: bool,
+    size: f32,
+    gate: Option<&HudControls>,
+) -> El {
+    let stopping = gate
+        .map(|g| g.primary_intent() == ControlAction::Stop)
+        .unwrap_or(d.hot || d.curve);
+    live_action(
+        if stopping {
+            if d.curve { "Stop Curve" } else { "Stop" }
         } else {
             "Start"
         },
-        if d.hot { "\u{E46C}" } else { "\u{E3D0}" },
-        if d.hot { RED } else { p.primary },
+        if stopping { "\u{E46C}" } else { "\u{E3D0}" },
+        if stopping { RED } else { p.primary },
         circular,
         size,
+        gate,
+        if stopping {
+            ControlAction::Stop
+        } else {
+            ControlAction::Start
+        },
     )
 }
-fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout) -> El {
+fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout, gate: Option<&HudControls>) -> El {
     if d.source == Source::CartaReadOnly {
         return row()
             .center_y()
@@ -468,21 +621,29 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout) -> El {
         .gap(8.)
         .center_y()
         .no_window_drag()
-        .child(primary_action(d, p, false, 26.));
+        .child(primary_action(d, p, false, 26., gate));
     if d.hot || d.curve {
-        row = row.child(disabled_action("Boost", "\u{E2DE}", p.iris, false, 26.));
+        row = row.child(live_action(
+            "Boost",
+            "\u{E2DE}",
+            p.iris,
+            false,
+            26.,
+            gate,
+            ControlAction::Boost,
+        ));
     }
     if layout.show_quick_chips && d.hot {
         row = row
             .child(disabled_action(
-                "−10°F",
+                "âˆ’10Â°F",
                 "\u{E32A}",
                 p.secondary,
                 false,
                 24.,
             ))
             .child(disabled_action(
-                "+10°F",
+                "+10Â°F",
                 "\u{E3D4}",
                 p.secondary,
                 false,
@@ -491,7 +652,14 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout) -> El {
     }
     row
 }
-fn full(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: f32) -> El {
+fn full(
+    p: Palette,
+    d: &HudModel<'_>,
+    layout: HudLayout,
+    width: f32,
+    height: f32,
+    gate: Option<&HudControls>,
+) -> El {
     let mut header = row()
         .w_full()
         .h(22.)
@@ -535,7 +703,7 @@ fn full(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: f32
                 col()
                     .gap(2.)
                     .child(label("SETPOINT", 9., 500., DIM))
-                    .child(mono(format!("{t:.0}°F"), 13., p.secondary)),
+                    .child(mono(format!("{t:.0}Â°F"), 13., p.secondary)),
             );
         }
     }
@@ -560,9 +728,16 @@ fn full(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: f32
         .child(header.window_drag_only())
         .child(main.window_drag_only())
         .child(rail(p, d, (width - 2. * CARD_MARGIN - 32.).max(0.)))
-        .child(controls(p, d, layout))
+        .child(controls(p, d, layout, gate))
 }
-fn compact(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: f32) -> El {
+fn compact(
+    p: Palette,
+    d: &HudModel<'_>,
+    layout: HudLayout,
+    width: f32,
+    height: f32,
+    gate: Option<&HudControls>,
+) -> El {
     let bsize = (height - 2. * CARD_MARGIN - 16. - 4.).clamp(24., 30.);
     let mut band = row()
         .grow(1.)
@@ -596,7 +771,7 @@ fn compact(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: 
                     .gap(4.)
                     .center_y()
                     .child(label("SET", 9., 500., DIM))
-                    .child(mono(format!("{t:.0}°F"), 12.5, p.secondary)),
+                    .child(mono(format!("{t:.0}Â°F"), 12.5, p.secondary)),
             );
         }
     }
@@ -616,18 +791,36 @@ fn compact(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: 
             band = band.child(capsule(b, MUTED, 20.));
         }
     }
-    row()
+    let mut r = row()
         .w_full()
         .h_full()
-        .px(12.)
-        .py(8.)
-        .gap(6.)
+        .px(10.)
+        .py(6.)
+        .gap(5.)
         .center_y()
         .child(band)
-        .child(disabled_action("Boost", "\u{E2DE}", p.iris, true, bsize))
-        .child(primary_action(d, p, true, bsize))
+        .child(primary_action(d, p, true, bsize, gate));
+    if d.hot || d.curve {
+        r = r.child(live_action(
+            "Boost",
+            "\u{E2DE}",
+            p.iris,
+            true,
+            bsize,
+            gate,
+            ControlAction::Boost,
+        ));
+    }
+    r
 }
-fn tiny(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: f32) -> El {
+fn tiny(
+    p: Palette,
+    d: &HudModel<'_>,
+    layout: HudLayout,
+    width: f32,
+    height: f32,
+    gate: Option<&HudControls>,
+) -> El {
     let bsize = (height - 2. * CARD_MARGIN - 16. - 4.).clamp(28., 36.);
     let mut band = row()
         .grow(1.)
@@ -665,13 +858,13 @@ fn tiny(p: Palette, d: &HudModel<'_>, layout: HudLayout, width: f32, height: f32
     let mut r = row()
         .w_full()
         .h_full()
-        .px(14.)
-        .py(8.)
-        .gap(8.)
+        .px(11.)
+        .py(6.)
+        .gap(6.)
         .center_y()
         .child(band);
     if d.source != Source::CartaReadOnly {
-        r = r.child(primary_action(d, p, true, bsize));
+        r = r.child(primary_action(d, p, true, bsize, gate));
     }
     r
 }
@@ -706,21 +899,32 @@ fn micro(p: Palette, d: &HudModel<'_>, width: f32, height: f32) -> El {
     }
     content
 }
-/// Actual visual component. The parent shared window supplies size and now, and owns
-/// lifecycle/transparency. Device controls are intentionally disabled/read-only.
-pub fn view(
-    p: Palette,
-    s: &Snapshot,
-    temp: &DisplayTemperatureState,
-    size: (f32, f32),
-    now: Instant,
+/// Native HUD: reserve a dedicated caption area below the original telemetry
+/// only once the native window reports that the expansion is complete.
+pub fn view_with_hud_glass(
+    p: Palette, s:&Snapshot, temp:&DisplayTemperatureState, size:(f32,f32),
+    now:Instant, gate:Option<&HudControls>, subtitle:Option<&HudSubtitle>,
+    glass: crate::glass_surface_candidate::HudGlass, expansion:Option<(f32,f32)>,
+    observer:Option<&crate::display_observer::DisplayObserver>,
 ) -> El {
     let (w, h) = size;
-    let d = HudModel::from_snapshot(p, s, temp, now);
+    let (base_h, reserve) = subtitle
+        .and(expansion)
+        .filter(|(base,reserve)| *base >= crate::hud_native::MIN_SIZE.1 && *reserve >= 40.
+            && h + 1. >= *base + *reserve)
+        .map_or((h,0.), |(base,reserve)| (base,reserve));
+    let d = HudModel::from_snapshot_with_display(p,s,temp,now,observer);
+    // Even a mistakenly retained live gate cannot make demo/CARTA/offline
+    // presentation interactive. State additionally rechecks exact identity.
+    let gate = if d.source == Source::Puffco {
+        gate
+    } else {
+        None
+    };
     if !w.is_finite() || !h.is_finite() || w < 48. || h < 36. {
         return el().key("hud-too-small");
     }
-    let layout = HudLayout::from_size(w, h);
+    let layout = HudLayout::from_size(w, base_h);
     let border = ca(p.tint, 0.19 * d.opacity);
     let base = mix(p.bottom, p.tint, 0.035);
     let rim = if let Some(led) = d.led {
@@ -736,36 +940,38 @@ pub fn view(
             .child(label("Offline, please connect", 24., 700., DIM))
     } else {
         match layout.tier {
-            HudTier::Full => full(p, &d, layout, w, h),
-            HudTier::Compact => compact(p, &d, layout, w, h),
-            HudTier::Tiny => tiny(p, &d, layout, w, h),
-            HudTier::Micro => micro(p, &d, w, h),
+            HudTier::Full => full(p, &d, layout, w, base_h, gate),
+            HudTier::Compact => compact(p, &d, layout, w, base_h, gate),
+            HudTier::Tiny => tiny(p, &d, layout, w, base_h, gate),
+            HudTier::Micro => micro(p, &d, w, base_h),
         }
     };
     let cw = w - 2. * CARD_MARGIN;
     let ch = h - 2. * CARD_MARGIN;
+    let native_leaf=crate::glass_surface_candidate::native_hud_leaf(glass,base,(cw,ch),CARD_RADIUS,d.opacity);
     let mut card = el()
         .key("hud-card")
         .window_drag_only()
         .absolute(CARD_MARGIN, CARD_MARGIN)
         .size(cw, ch)
         .radius(CARD_RADIUS)
-        .fill(ca(base, 0.59 * d.opacity))
-        .border(1., rim);
+        .fill(if native_leaf.is_some() {rune::Color::TRANSPARENT} else {ca(base,glass.alpha()*d.opacity)})
+        .border_gradient(1., ca(0xffffff, (0.16 + 0.34 * glass.light()) * d.opacity), rim);
+    if let Some(leaf)=native_leaf { card=card.child(leaf); }
     if let Some(led) = d.led {
         card = card.child(
             el().absolute(0., 0.)
                 .w_full()
                 .h_full()
                 .radius(CARD_RADIUS)
-                .fill(ca(led, 0.05 * d.opacity)),
+                .fill(ca(led, 0.04 * d.opacity)),
         );
     }
     card = card.child(
         el().absolute(1., 1.)
             .size((cw - 2.).max(1.), (ch * 0.44).clamp(14., 72.))
             .radius(21.)
-            .fill(ca(0xffffff, 0.045 * d.opacity)),
+            .gradient(ca(0xffffff, 0.13 * glass.light() * d.opacity), rune::Color::TRANSPARENT),
     );
     let inset = (cw * 0.09).clamp(12., 26.);
     if cw > inset * 2. + 8. {
@@ -793,7 +999,12 @@ pub fn view(
                 .size(cw, ch)
                 .shape(hint.view_box(cw, ch)),
         )
-        .child(content);
+        .child(content.key("hud-telemetry").absolute(0.,0.).size(cw, (base_h - 2.*CARD_MARGIN).max(1.)));
+    if reserve > 0. {
+        if let Some(layer) = subtitle.and_then(|s| subtitle_layer(p, s, cw, base_h-2.*CARD_MARGIN, reserve)) {
+            card = card.child(layer);
+        }
+    }
     let mut root = el()
         .key("dewpoint-hud-view")
         .w_full()
@@ -822,11 +1033,111 @@ pub fn view(
     }
     root
 }
+fn subtitle_layer(
+    p:Palette, subtitle:&HudSubtitle, cw:f32, top:f32, reserved:f32,
+) -> Option<El> {
+    let inset=8.;
+    if cw-2.*inset<40. || reserved<40. { return None; }
+    let (accent, title)=match subtitle.kind {
+        HudSubtitleKind::Heard => (p.primary, "HEARD"),
+        HudSubtitleKind::AiReply => (p.secondary, "AI RESPONSE"),
+        HudSubtitleKind::AiTranscript => (p.primary,"TRANSCRIPT / NOT A COMMAND"),
+    };
+    let raw=if subtitle.partial { format!("{}...",subtitle.text) } else { subtitle.text.clone() };
+    let base=mix(0x0a101c,accent,0.1);
+    Some(col().key("hud-subtitle")
+        .absolute(inset,top+3.).size(cw-2.*inset,reserved-7.)
+        .radius(13.).padding(6.).gap(3.).no_window_drag()
+        .fill(ca(base,0.42)).border(1.,ca(accent,0.40)).role("status").label(raw.clone())
+        .child(label(title,9.,700.,accent))
+        .child(col().w_full().grow(1.).min_h(0.).scroll(rune::ScrollSpec::default())
+            .child(label(raw,12.,600.,TEXT).w_full().wrap_anywhere().min_w(0.))))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::palette::THEMES;
     use dewpoint_core::snapshot::{CartaPreviewInfo, CartaStatusView, DeviceInfo};
+    fn physical_fixture() -> Snapshot {
+        let mut s = Snapshot::default();
+        s.connection.status = ConnStatus::Connected;
+        s.connection.device_id = Some("hud-fixture-transport".into());
+        s.device = Some(DeviceInfo {
+            serial: "hud-fixture-serial".into(),
+            family: dewpoint_core::fields::Family::Peak,
+            chamber: dewpoint_core::fields::ChamberType::Xl,
+            is_demo: false,
+            ..Default::default()
+        });
+        s.live.temp_display_epoch = Some(11);
+        s.live.updated_ms = 10_000;
+        s.live.state = OpState::Idle;
+        s.live.temp_f = 75.;
+        s.live.heater_raw_f = 75.;
+        s.live.battery_pct = 50.;
+        s.active_slot = Some(0);
+        s
+    }
+    #[test]
+    fn live_hud_gate_is_shared_and_stop_survives_stale_or_pending() {
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let mut s = physical_fixture();
+        let gate = HudControls::capture(mode, true, false, &s, 10_000, false).unwrap();
+        assert!(gate.permits(&ControlAction::Start));
+        assert!(gate.permits(&ControlAction::Stop));
+        assert!(!gate.permits(&ControlAction::Boost));
+        assert_eq!(gate.primary_intent(), ControlAction::Start);
+        let pending = HudControls::capture(mode, true, false, &s, 10_000, true).unwrap();
+        assert_eq!(pending.primary_intent(), ControlAction::Stop);
+        assert!(pending.permits(&ControlAction::Stop));
+        assert!(!pending.permits(&ControlAction::Start));
+        s.live.stale = true;
+        let stale = HudControls::capture(mode, true, false, &s, 14_001, false).unwrap();
+        assert_eq!(stale.primary_intent(), ControlAction::Stop);
+        assert!(stale.permits(&ControlAction::Stop));
+        assert!(!stale.permits(&ControlAction::Boost));
+    }
+    #[test]
+    fn hud_gate_denies_default_demo_carta_and_unsupported_tuning() {
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let mut s = physical_fixture();
+        assert!(HudControls::capture(None, false, false, &s, 10_000, false).is_none());
+        assert!(HudControls::capture(mode, false, false, &s, 10_000, false).is_none());
+        assert!(HudControls::capture(mode, true, true, &s, 10_000, false).is_none());
+        s.live.state = OpState::Active;
+        s.live.heating = true;
+        s.session.active = true;
+        s.session.started_at = Some("hud-fixture-session".into());
+        s.live.target_f = 480.;
+        s.live.total_s = 50.;
+        s.live.elapsed_s = 10.;
+        let hot = HudControls::capture(mode, true, false, &s, 10_000, false).unwrap();
+        assert_eq!(hot.primary_intent(), ControlAction::Stop);
+        assert!(hot.permits(&ControlAction::Boost));
+        assert!(!hot.permits(&ControlAction::AdjustTemp(
+            crate::control_intents::Step::Plus
+        )));
+        s.device.as_mut().unwrap().is_demo = true;
+        assert!(
+            HudControls::capture(
+                Some(SessionMode::SimulatorOnly),
+                true,
+                false,
+                &s,
+                10_000,
+                false
+            )
+            .is_none()
+        );
+        s.carta = Some(CartaPreviewInfo {
+            name: "CARTA fixture".into(),
+            model_hint: None,
+            connected: true,
+            stale: false,
+            sample: None,
+        });
+        assert!(HudControls::capture(mode, true, false, &s, 10_000, false).is_none());
+    }
     #[test]
     fn disconnected_and_stale_never_fabricate_live_values() {
         let mut s = Snapshot::default();
@@ -908,4 +1219,99 @@ mod tests {
         assert_eq!(d.temp_f, None);
         assert_eq!(d.battery_pct, None);
     }
+    #[test]
+    fn idle_hides_stop_and_boost_buttons() {
+        let mut s = Snapshot::default();
+        s.connection.status = ConnStatus::Connected;
+        s.device = Some(DeviceInfo::default());
+        let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
+        assert!(!d.shows_stop_boost());
+    }
+    #[test]
+    fn hud_glass_and_caption_use_real_separate_drawn_regions() {
+        use crate::glass_surface_candidate::HudGlass;
+        struct Fixture { glass:HudGlass, subtitle:Option<HudSubtitle> }
+        fn fixture(f:&Fixture,cx:&mut rune::Cx<Fixture>) -> El {
+            let snapshot=physical_fixture();
+            let gate=HudControls::capture(Some(SessionMode::CallerOwnedStore),true,false,&snapshot,10_000,false);
+            view_with_hud_glass(THEMES[0],&snapshot,&Default::default(),cx.window_size(),
+                Instant::now(),gate.as_ref(),f.subtitle.as_ref(),f.glass,
+                f.subtitle.as_ref().map(|sub|(88.,crate::hud_native::subtitle_space(470.,sub))),None)
+        }
+        let caption=HudSubtitle { kind:HudSubtitleKind::AiReply,text:"A detailed but bounded fixture response.".into(),partial:false };
+        let reserve=crate::hud_native::subtitle_space(470.,&caption);
+        let mut rt=rune::Runtime::new(Fixture { glass:HudGlass::CLEAR,subtitle:Some(caption) },
+            fixture,(470.,88.+reserve),rune::Env::new(true,1.));
+        rt.frame(0.);
+        let elements=rt.elements();
+        let get=|key:&str|elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key);
+        let tel=get("hud-telemetry");
+        let sub=get("hud-subtitle");
+        assert!(sub.rect[1]>=tel.rect[1]+tel.rect[3], "caption overlaps telemetry: {:?} {:?}",sub.rect,tel.rect);
+        assert!(sub.rect[1]+sub.rect[3]<=88.+reserve, "caption clipped: {:?}",sub.rect);
+        assert!(elements.iter().any(|e|e.key.as_deref()==Some("hud-live-start")));
+        assert!(!elements.iter().any(|e|matches!(e.key.as_deref(),Some("hud-live-stop"|"hud-live-boost"))));
+        let clear_alpha=get("hud-card").fill.a;
+        assert!(clear_alpha<0.2);
+        drop(elements);
+        // Rune interpolates paint across frames; a zero-time second frame
+        // still reports the earlier fill. Exercise the same immediate update
+        // as the live appearance slider and advance the presentation clock.
+        rt.update(|s,tx| { s.glass=HudGlass::MICA; tx.instant(); });
+        rt.frame(0.25);
+        rt.frame(0.5);
+        let mica_alpha=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("hud-card")).unwrap().fill.a;
+        assert!((clear_alpha-0.14).abs()<0.01 && (mica_alpha-0.64).abs()<0.01 &&
+            mica_alpha>clear_alpha+0.25, "unexpected presented alpha: clear={clear_alpha}, mica={mica_alpha}");
+    }
+
+    #[cfg(all(target_os="windows",feature="native-hud-material"))]
+    #[test]
+    fn optional_native_material_is_one_rounded_leaf_with_exact_fallback_alpha() {
+        use crate::glass_surface_candidate::HudGlass;
+        fn view(glass:&HudGlass,cx:&mut rune::Cx<HudGlass>)->El {
+            let mut s=physical_fixture();
+            s.settings.hud_opacity=0.35;
+            view_with_hud_glass(THEMES[0],&s,&Default::default(),cx.window_size(),
+                Instant::now(),None,None,*glass,None,None)
+        }
+        let requested=HudGlass {native_blur_requested:true,..HudGlass::CLEAR};
+        let mut rt=rune::Runtime::new(requested,view,(470.,88.),rune::Env::new(true,1.));
+        rt.set_transparent(true);
+        rt.frame(0.);
+        assert_eq!(rt.clear_color(),[0.;4]);
+        let draws=rt.system_materials();
+        assert_eq!(draws.len(),1);
+        assert_eq!(draws[0].rect,[CARD_MARGIN,CARD_MARGIN,458.,76.]);
+        assert_eq!(draws[0].radius,CARD_RADIUS);
+        assert!((draws[0].opacity-0.35).abs()<0.001);
+        assert!(rt.instances().iter().any(|i|i.rect==draws[0].rect && (i.fill[3]-0.14*0.35).abs()<0.001),
+            "headless native unavailability must keep exact authored glass fallback");
+        let telemetry=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("hud-telemetry")).unwrap();
+        assert_eq!(telemetry.opacity,1.);
+        rt.update(|s,tx| {s.native_blur_requested=false;tx.instant();});
+        rt.frame(0.25);rt.frame(0.5);
+        assert!(rt.system_materials().is_empty());
+    }
+
+    #[test]
+    fn local_transcript_caption_draws_unverified_header_and_text() {
+        struct Fixture;
+        fn view(_: &Fixture,cx:&mut rune::Cx<Fixture>)->El {
+            let sub=HudSubtitle {kind:HudSubtitleKind::AiTranscript,text:"Dewpoint, start session.".into(),partial:false};
+            let reserve=crate::hud_native::subtitle_space(470.,&sub);
+            view_with_hud_glass(THEMES[0],&Snapshot::default(),&Default::default(),cx.window_size(),
+                Instant::now(),None,Some(&sub),crate::glass_surface_candidate::HudGlass::CLEAR,
+                Some((88.,reserve)),None)
+        }
+        let sub=HudSubtitle {kind:HudSubtitleKind::AiTranscript,text:"Dewpoint, start session.".into(),partial:false};
+        let reserve=crate::hud_native::subtitle_space(470.,&sub);
+        let mut rt=rune::Runtime::new(Fixture,view,(470.,88.+reserve),rune::Env::new(true,1.));
+        rt.frame(0.);
+        let text=rt.elements().into_iter().filter_map(|e|e.text).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("TRANSCRIPT / NOT A COMMAND"),"{text}");
+        assert!(text.contains("Dewpoint, start session."),"{text}");
+        assert!(rt.find("hud-live-start").is_none());
+    }
+
 }

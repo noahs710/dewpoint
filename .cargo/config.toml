@@ -1,0 +1,5 @@
+# Rune is the production app. Keep the nested historical workspace for release CI compatibility.
+[alias]
+dewpoint-build = ["build", "--locked", "--manifest-path", "rune-preview/Cargo.toml"]
+dewpoint-run = ["run", "--locked", "--manifest-path", "rune-preview/Cargo.toml"]
+dewpoint-test = ["test", "--locked", "--manifest-path", "rune-preview/Cargo.toml"]

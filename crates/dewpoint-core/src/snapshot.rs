@@ -172,6 +172,9 @@ pub struct LiveTelemetry {
     pub state: OpState,
     pub elapsed_s: f64,
     pub total_s: f64,
+    /// Planned length of the active session, including any temporary duration override.
+    #[serde(default)]
+    pub planned_s: f64,
     pub remaining_s: f64,
     pub session_target_f: f64,
     pub battery_pct: f64,
@@ -209,6 +212,7 @@ impl Default for LiveTelemetry {
             state: OpState::Unknown,
             elapsed_s: 0.0,
             total_s: 0.0,
+            planned_s: 0.0,
             remaining_s: 0.0,
             session_target_f: 0.0,
             battery_pct: 0.0,

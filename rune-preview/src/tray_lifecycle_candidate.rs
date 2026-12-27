@@ -33,19 +33,8 @@ impl TrayLifecycle {
 #[cfg(feature = "native-tray")]
 fn icon() -> rune::TrayIcon {
     const N: u32 = 32;
-    let mut rgba = vec![0; (N * N * 4) as usize];
-    for y in 0..N {
-        for x in 0..N {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            let a = (12.8 - r).clamp(0., 1.);
-            let ring = (2.0 - (r - 9.0).abs()).clamp(0., 1.);
-            let dot = (4.5 - r).clamp(0., 1.);
-            let i = ((y * N + x) * 4) as usize;
-            rgba[i..i + 4].copy_from_slice(&[179, 246, 107, ((ring.max(dot) * a) * 255.) as u8]);
-        }
-    }
+    // Exactly the 32px frame embedded in the executable and shortcut icon.
+    let rgba = include_bytes!("../../assets/icon-rgba32.bin").to_vec();
     rune::TrayIcon::rgba(N, N, rgba)
 }
 #[cfg(feature = "native-tray")]

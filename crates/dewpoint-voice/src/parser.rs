@@ -42,6 +42,26 @@ pub fn wake_word(id: &str) -> Option<&'static WakeWord> {
     WAKE_WORDS.iter().find(|w| w.id == id)
 }
 
+/// A custom wake phrase must remain recognizable after normalization, and
+/// cannot itself be a command or consist only of a filler/lead-in.
+pub fn custom_wake_phrase(input: &str) -> Option<String> {
+    let canonical = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !(2..=40).contains(&canonical.len()) || canonical.split_whitespace().count() > 4
+        || !canonical.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ') {
+        return None;
+    }
+    let words = normalize(&canonical);
+    let first = canonical.split_whitespace().next()?.to_ascii_lowercase();
+    if LEAD_IN_TOKENS.contains(&first.as_str()) || FILLER_TOKENS.contains(&first.as_str()) {
+        return None;
+    }
+    if words.is_empty() || words.iter().all(|word| LEAD_IN_TOKENS.contains(&word.as_str()))
+        || parse_command(&canonical).is_some() {
+        return None;
+    }
+    Some(canonical.to_ascii_lowercase())
+}
+
 fn is_wake_alias(tok: &str) -> bool {
     WAKE_NAMES.contains(&tok)
 }
@@ -110,16 +130,14 @@ pub fn parse_wake_phrase(input: &str, wake_id: &str) -> WakePhrase {
     let Some(first) = tokens.first() else {
         return WakePhrase::NoWake;
     };
-    let custom = wake_word(wake_id).is_none();
-    let wake_aliases: Vec<String> = if custom {
-        vec![wake_id.to_lowercase()]
+    let prefix_len = if let Some(wake) = wake_word(&wake_id.to_ascii_lowercase()) {
+        if wake.aliases.contains(&first.as_str()) { 1 } else { return WakePhrase::NoWake; }
     } else {
-        wake_word(wake_id).unwrap().aliases.iter().map(|s| (*s).to_string()).collect()
+        let prefix = normalize(wake_id);
+        if prefix.is_empty() || !tokens.starts_with(&prefix) { return WakePhrase::NoWake; }
+        prefix.len()
     };
-    if !wake_aliases.iter().any(|a| a == first) {
-        return WakePhrase::NoWake;
-    }
-    let mut rest = &tokens[1..];
+    let mut rest = &tokens[prefix_len..];
     // Fillers and lead-ins between the wake word and the command are not part of the command.
     while let Some(first) = rest.first() {
         if LEAD_IN_TOKENS.contains(&first.as_str()) || is_wake_alias(first) {
@@ -694,6 +712,10 @@ fn parse_hud_position(s: &[String]) -> Option<HudPosition> {
         (true, false, false, true, false) => Some(HudPosition::TopRight),
         (false, true, true, false, false) => Some(HudPosition::BottomLeft),
         (false, true, false, true, false) => Some(HudPosition::BottomRight),
+        (true, false, false, false, true) => Some(HudPosition::TopCenter),
+        (false, true, false, false, true) => Some(HudPosition::BottomCenter),
+        (false, false, true, false, true) => Some(HudPosition::MiddleLeft),
+        (false, false, false, true, true) => Some(HudPosition::MiddleRight),
         (false, false, false, false, true) => Some(HudPosition::Center),
         _ => None,
     }
@@ -2442,6 +2464,27 @@ mod tests {
         assert_eq!(parse_wake_phrase("hello", "Puffco"), NoWake);
         assert_eq!(parse_wake_phrase("", "Puffco"), NoWake);
     }
+    #[test]
+    fn all_nine_hud_anchors_are_exact_and_conflicts_rejected() {
+        use HudPosition::*;
+        for (phrase, anchor) in [("top left", TopLeft), ("top center", TopCenter),
+            ("top right", TopRight), ("middle left", MiddleLeft), ("center", Center),
+            ("middle right", MiddleRight), ("bottom left", BottomLeft),
+            ("bottom center", BottomCenter), ("bottom right", BottomRight)] {
+            let command = VoiceCommand::MoveHud(anchor);
+            for prefix in ["move hud to the ", "open hud in the ", "put the hud in the "] {
+                let input = format!("{prefix}{phrase}");
+                assert_eq!(parse_command(&input), Some(command.clone()));
+                assert_eq!(parse_wake_phrase(&format!("Puffco, {input}"), "Puffco"), WakePhrase::Command(command.clone()));
+            }
+        }
+        for ambiguous in ["move hud left", "move hud to upper bottom center", "move hud left right center", "move hud top center left", "move hud center and start"] {
+            assert_eq!(parse_command(ambiguous), None, "{ambiguous}");
+        }
+        assert_eq!(parse_command("move the hud to the center left"), Some(VoiceCommand::MoveHud(MiddleLeft)));
+        assert_eq!(parse_command("move the hud two pixels to the left"), Some(VoiceCommand::NudgeHud { dx:-2, dy:0 }));
+    }
+
     #[test]
     fn hud_pixel_movement_variants() {
         assert_parse(

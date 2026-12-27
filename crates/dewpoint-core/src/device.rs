@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::codec::{self, c_to_f, f_to_c, Rgb, Value};
-use crate::error::CoreError;
+use crate::codec::{self, f_to_c, Rgb, Value};
+use crate::error::{CoreError, StartStage};
 use crate::fields::*;
 use crate::lantern::LanternFrame;
 use crate::link::Link;
@@ -40,8 +40,15 @@ impl DeviceIdentity {
 const LANTERN_COLOR: &str = "/p/app/ltrn/colr";
 const PROFILE_COLOR_LIMIT: usize = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LanternWire {
+    Compact,
+    PeakCbor,
+    ToadCbor,
+}
+
 pub struct PuffcoDevice {
-    lantern_format: tokio::sync::OnceCell<bool>,
+    lantern_format: tokio::sync::OnceCell<LanternWire>,
     mood_rejected: std::sync::atomic::AtomicBool,
     pub client: Arc<LoraxClient>,
     pub family: Family,
@@ -108,6 +115,11 @@ impl PuffcoDevice {
         let def = self.def(key)?;
         let limit = if def.path == LANTERN_COLOR { 512 } else { 64 };
         let raw = self.client.read(def.path, limit).await?;
+        // Thermal admission must consume a whole scalar sample, not a
+        // truncated or malformed read with extra bytes.
+        if matches!(key, "user_temp" | "heater_raw" | "temp_override" | "time_override") && raw.len() != 4 {
+            return Err(CoreError::Protocol(format!("invalid {key} numeric read length")));
+        }
         codec::decode(def.kind, self.family, &raw)
     }
 
@@ -166,15 +178,18 @@ impl PuffcoDevice {
 
     pub async fn read_chamber_type(&self) -> Result<ChamberType, CoreError> {
         let raw = self.client.read("/p/htr/chmt", 4).await?;
-        Ok(ChamberType::from_raw(*raw.first().unwrap_or(&0xff)))
+        Ok(if raw.len() == 1 {
+            ChamberType::from_wire(self.family, raw[0])
+        } else {
+            ChamberType::Unknown
+        })
     }
 
     // ---------------------------------------------------------------- profiles
 
     async fn read_leaf(&self, slot: u8, leaf: &str) -> Result<Value, CoreError> {
-        let kind = profile_kind(leaf, self.family).ok_or_else(|| CoreError::Invalid(format!("unknown profile leaf {leaf}")))?;
         let raw = self.client.read(&profile_path(slot, leaf), if leaf == "name" { 120 } else { 48 }).await?;
-        codec::decode(kind, self.family, &raw)
+        codec::decode_profile_leaf(leaf, self.family, &raw)
     }
 
     pub async fn write_leaf_raw(&self, slot: u8, leaf: &str, raw: &[u8]) -> Result<(), CoreError> {
@@ -235,7 +250,7 @@ impl PuffcoDevice {
         let temp_f = self.read_leaf(slot, "temp").await.ok().and_then(|v| v.as_f64()).unwrap_or(fallback.temp_f);
         let duration_s = self.read_leaf(slot, "time").await.ok().and_then(|v| v.as_f64()).unwrap_or(fallback.duration_s);
         let (lighting_format, display_color) = match self.read_leaf_raw(slot, "colr").await {
-            Ok(raw) => codec::profile_lighting_format(&raw),
+            Ok(raw) => self.profile_color_format(&raw),
             Err(_) => (ProfileLightingFormat::Unknown, None),
         };
         let color = display_color.unwrap_or(SLOT_COLORS[slot as usize]);
@@ -342,6 +357,33 @@ impl PuffcoDevice {
         Ok(())
     }
 
+    fn profile_color_format(&self, raw: &[u8]) -> (ProfileLightingFormat, Option<Rgb>) {
+        use ProfileLightingFormat::*;
+        let (format, rgb) = codec::profile_lighting_format(raw);
+        match (self.family, format) {
+            // Known Toad API3 must never authorize compact V2 writes from
+            // a stale/previously malformed profile, while unknown legacy
+            // firmware requires actual full format evidence.
+            (Family::Proxy, Compact) if self.identity.fw_api != 0 => (Opaque, None),
+            (Family::Proxy, CborColor | CborMood) => (Opaque, None),
+            (Family::Peak, ToadCborColor | ToadCborMood) => (Opaque, None),
+            _ => (format, rgb),
+        }
+    }
+
+    /// For scratch/profile edits use the exact observed register format,
+    /// never infer an LED generation from product family alone.
+    pub(crate) fn encode_profile_color_for(&self, current_raw: &[u8], color: &Rgb) -> Result<Vec<u8>, CoreError> {
+        use ProfileLightingFormat::*;
+        match self.profile_color_format(current_raw).0 {
+            Compact => Ok(codec::encode_rgb(color)),
+            CborColor | CborMood if self.family == Family::Peak => Ok(codec::encode_color_cbor(color)),
+            ToadCborColor | ToadCborMood if self.family == Family::Proxy && color.anim == codec::ANIM_STEADY =>
+                Ok(codec::encode_toad_steady(color)),
+            _ => Err(CoreError::Unsupported("Unverified profile lighting wire format; existing lighting preserved".into())),
+        }
+    }
+
     async fn write_profile_lighting(&self, p: &Profile) -> Result<(), CoreError> {
         use ProfileLighting::*;
         use ProfileLightingFormat as F;
@@ -352,23 +394,22 @@ impl PuffcoDevice {
             Err(_) if p.lighting == Legacy => return Ok(()),
             Err(e) => return Err(e),
         };
-        let (format, rgb) = codec::profile_lighting_format(&current);
-        if p.lighting == Legacy && (!matches!(format, F::Compact | F::CborColor) || rgb == Some(p.color)) {
+        let (format, rgb) = self.profile_color_format(&current);
+        if p.lighting == Legacy && (!matches!(format, F::Compact | F::CborColor | F::ToadCborColor) || rgb == Some(p.color)) {
             return Ok(());
         }
         let raw = match &p.lighting {
-            Color | Legacy => match format {
-                F::Compact => codec::encode_rgb(&p.color),
-                F::CborColor | F::CborMood if self.family == Family::Peak => codec::encode_color_cbor(&p.color),
-                _ => return Err(CoreError::Unsupported("unknown profile color format; existing lighting preserved".into())),
-            },
+            Color | Legacy => self.encode_profile_color_for(&current, &p.color)?,
             Mood { kind, params } => {
                 if !format.supports_native_mood(self.family) {
-                    return Err(CoreError::Unsupported("native mood requires a recognized Peak CBOR profile".into()));
+                    return Err(CoreError::Unsupported("native mood requires recognized device-specific LED3 profile format".into()));
                 }
                 let mood = crate::lantern::mood(*kind, p.color, &params.normalized())
                     .ok_or_else(|| CoreError::Unsupported("this mood needs desktop playback; cannot save it in flash".into()))?;
-                codec::encode_mood(&mood)
+                if self.family == Family::Proxy {
+                    codec::encode_toad_mood(*kind, &mood)
+                        .ok_or_else(|| CoreError::Unsupported("This effect needs desktop animation on Proxy; cannot save it in flash".into()))?
+                } else { codec::encode_mood(&mood) }
             }
             Preserve => return Ok(()),
         };
@@ -394,7 +435,7 @@ impl PuffcoDevice {
         if slot as usize >= SLOT_COUNT {
             return Err(CoreError::Invalid(format!("slot {slot} out of range")));
         }
-        self.client.write("/p/app/hcs", &[slot], WRITE_FLAG_TRUNCATE).await
+        self.client.write("/p/app/hcs", &[slot], 0).await
     }
 
     /// Wake from off/sleep to idle.
@@ -406,9 +447,9 @@ impl PuffcoDevice {
         if slot as usize >= SLOT_COUNT {
             return Err(CoreError::Invalid(format!("slot {slot} out of range")));
         }
-        self.select_slot(slot).await?;
+        self.select_slot(slot).await.map_err(|e| e.at_start_stage(StartStage::SelectProfile))?;
         tokio::time::sleep(Duration::from_millis(30)).await;
-        self.mode_cmd(7).await
+        self.mode_cmd(7).await.map_err(|e| e.at_start_stage(StartStage::StartCommand))
     }
 
     pub async fn stop_session(&self) -> Result<(), CoreError> {
@@ -420,12 +461,60 @@ impl PuffcoDevice {
     }
 
     pub async fn boost(&self, temp_delta_c: f64, time_delta_s: f64) -> Result<(), CoreError> {
-        self.client
-            .write("/p/app/tmpo", &(temp_delta_c as f32).to_le_bytes(), WRITE_FLAG_TRUNCATE)
-            .await?;
-        self.client
-            .write("/p/app/timo", &(time_delta_s as f32).to_le_bytes(), WRITE_FLAG_TRUNCATE)
-            .await
+        codec::relative_override_wire(self.family, temp_delta_c, time_delta_s)?;
+        // UI/API adjustments are deltas, but the official registers hold
+        // cumulative values. Read only the axes being adjusted; an error or
+        // invalid current value prevents any subsequent write.
+        let mut temp = None;
+        let mut time = None;
+        if temp_delta_c != 0.0 {
+            let current = self.read_f("temp_override").await?;
+            codec::absolute_override_wire(self.family, current, 0.0)?;
+            temp = Some(current + temp_delta_c);
+        }
+        if time_delta_s != 0.0 {
+            let current = self.read_f("time_override").await?;
+            codec::absolute_override_wire(self.family, 0.0, current)?;
+            time = Some(current + time_delta_s);
+        }
+        self.set_absolute_overrides(temp, time).await
+    }
+
+    /// Set only explicitly supplied cumulative axes. Values are engineering
+    /// Celsius differences and seconds. No automatic retries or zeroing of
+    /// an unrelated override register.
+    pub(crate) async fn set_absolute_overrides(&self, temp_c: Option<f64>, time_s: Option<f64>) -> Result<(), CoreError> {
+        let (temp_wire, time_wire) = codec::absolute_override_wire(self.family, temp_c.unwrap_or(0.0), time_s.unwrap_or(0.0))?;
+        // Decode the exact wire forms up front. Readback comparisons are
+        // against these quantized values, never an unquantized float request.
+        let decode = |key, bytes: &[u8]| -> Result<f64, CoreError> {
+            let def = self.def(key)?;
+            codec::decode(def.kind, self.family, bytes)?.as_f64()
+                .filter(|v| v.is_finite()).ok_or_else(|| CoreError::Protocol("Invalid override encoding".into()))
+        };
+        let expected_temp = decode("temp_override", &temp_wire)?;
+        let expected_time = decode("time_override", &time_wire)?;
+        if temp_c.is_some() {
+            self.client.write("/p/app/tmpo", &temp_wire, WRITE_FLAG_TRUNCATE).await?;
+            if self.read_f("temp_override").await? != expected_temp {
+                return Err(CoreError::Protocol("Temperature override readback mismatch".into()));
+            }
+        }
+        if time_s.is_some() {
+            let time_result = async {
+                self.client.write("/p/app/timo", &time_wire, WRITE_FLAG_TRUNCATE).await?;
+                if self.read_f("time_override").await? != expected_time {
+                    return Err(CoreError::Protocol("Time override readback mismatch".into()));
+                }
+                Ok(())
+            }.await;
+            if let Err(e) = time_result {
+                return Err(if temp_c.is_some() {
+                    CoreError::Protocol(format!("Temperature override confirmed; time override not confirmed: {e}"))
+                } else { e });
+            }
+        }
+        Ok(())
     }
 
     pub async fn power_off(&self) -> Result<(), CoreError> {
@@ -438,13 +527,39 @@ impl PuffcoDevice {
     }
 
     pub(crate) async fn lantern_cbor(&self) -> Result<bool, CoreError> {
+        Ok(self.lantern_wire().await? != LanternWire::Compact)
+    }
+
+    pub(crate) fn lantern_encoding_label(&self) -> &'static str {
+        match self.lantern_format.get() {
+            Some(LanternWire::ToadCbor) => "Proxy LED3 numeric CBOR",
+            Some(LanternWire::PeakCbor) => "Peak LED3 textual CBOR",
+            Some(LanternWire::Compact) => "Verified compact RGB",
+            None => "Unverified LED format",
+        }
+    }
+
+    async fn lantern_wire(&self) -> Result<LanternWire, CoreError> {
         self.lantern_format.get_or_try_init(|| async {
-            if self.family == Family::Proxy { return Ok(false) }
+            if self.family == Family::Proxy {
+                let raw = self.client.read_complete(LANTERN_COLOR, PROFILE_COLOR_LIMIT).await?;
+                // Official Toad API series 1 maps the lantern register to
+                // LED3 across its defined versions (minimum X*=0). A previous
+                // incompatible write may have corrupted the old value: a
+                // readable register plus known series permits correct recovery.
+                if self.identity.fw_api >> 16 == 1 || codec::decode_toad_rgb(&raw).is_some() {
+                    return Ok(LanternWire::ToadCbor);
+                }
+                if self.identity.fw_api == 0 && codec::is_compact_lantern_color(&raw) {
+                    return Ok(LanternWire::Compact);
+                }
+                return Err(CoreError::Unsupported("Unverified Proxy lantern wire format".into()));
+            }
             let header = self.read_raw(LANTERN_COLOR, 16).await?;
             if codec::has_lamp_header(&header) {
-                Ok(true)
+                Ok(LanternWire::PeakCbor)
             } else if header.len() >= 8 && header[3] <= 1 {
-                Ok(false)
+                Ok(LanternWire::Compact)
             } else {
                 Err(CoreError::Unsupported("Unknown lantern color format".into()))
             }
@@ -478,6 +593,18 @@ impl PuffcoDevice {
 
     pub(crate) async fn try_mood(&self, mood: &crate::lantern::Mood) -> Result<bool, CoreError> {
         use std::sync::atomic::Ordering;
+        if self.lantern_wire().await? == LanternWire::ToadCbor {
+            // Peak's 20-offset native projector is not a Toad projector.
+            // Only the official single-color steady shape is directly
+            // representable here; all other effects use the existing local
+            // animation loop with valid Toad color frames.
+            if mood.len == 32 && mood.anim == codec::ANIM_STEADY && mood.phase == (0, 1) {
+                let c = Rgb::steady(mood.colors[0], mood.colors[1], mood.colors[2]);
+                self.set_lantern_frame(&codec::encode_toad_steady(&c)).await?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if self.mood_rejected.load(Ordering::Relaxed) || !self.lantern_cbor().await? {
             return Ok(false);
         }
@@ -492,10 +619,10 @@ impl PuffcoDevice {
     }
 
     async fn lantern_rgb(&self, color: &Rgb) -> Result<(), CoreError> {
-        let data = if self.lantern_cbor().await? {
-            codec::encode_color_cbor(&Rgb::steady(color.r, color.g, color.b))
-        } else {
-            codec::encode_rgb(color)
+        let data = match self.lantern_wire().await? {
+            LanternWire::ToadCbor => codec::encode_toad_steady(color),
+            LanternWire::PeakCbor => codec::encode_color_cbor(&Rgb::steady(color.r, color.g, color.b)),
+            LanternWire::Compact => codec::encode_rgb(color),
         };
         self.set_lantern_frame(&data).await
     }
@@ -515,6 +642,16 @@ impl PuffcoDevice {
     }
 
     pub async fn set_lantern_frame(&self, frame: &[u8]) -> Result<(), CoreError> {
+        if self.family == Family::Proxy {
+            let valid = match self.lantern_wire().await? {
+                LanternWire::ToadCbor => codec::decode_toad_rgb(frame).is_some(),
+                LanternWire::Compact => codec::is_compact_lantern_color(frame),
+                LanternWire::PeakCbor => false,
+            };
+            if !valid {
+                return Err(CoreError::Protocol("Lantern frame does not match verified Proxy LED format".into()));
+            }
+        }
         self.client.write(LANTERN_COLOR, frame, WRITE_FLAG_TRUNCATE).await
     }
 
@@ -537,8 +674,8 @@ impl PuffcoDevice {
                 family: "proxy".into(),
                 brightness_channels: 1,
                 min_brightness: 38,
-                supports_raw_animation: true,
-                animations: crate::profile::PROFILE_ANIMATIONS.to_vec(),
+                supports_raw_animation: self.lantern_format.get() == Some(&LanternWire::Compact),
+                animations: if self.lantern_format.get() == Some(&LanternWire::Compact) { crate::profile::PROFILE_ANIMATIONS.to_vec() } else { Vec::new() },
             },
         }
     }
@@ -552,7 +689,7 @@ impl PuffcoDevice {
         let level = level.clamp(38, 255);
         let payload: Vec<u8> = match self.family {
             Family::Peak => vec![level, level, level, level],
-            Family::Proxy => vec![level, 0, 0, 0],
+            Family::Proxy => codec::encode_proxy_brightness(level).to_vec(),
         };
         self.client.write("/u/app/ui/lbrt", &payload, WRITE_FLAG_TRUNCATE).await
     }
@@ -562,6 +699,9 @@ impl PuffcoDevice {
     }
 
     pub async fn set_ready_slot(&self, slot: Option<u8>) -> Result<(), CoreError> {
+        if self.family != Family::Peak {
+            return Err(CoreError::Unsupported("Ready mode is not supported by the Proxy register map".into()));
+        }
         let v: f32 = match slot {
             Some(s) if s < SLOT_COUNT as u8 => s as f32,
             _ => -1.0,
@@ -586,11 +726,14 @@ impl PuffcoDevice {
 
     pub async fn read_live_target_f(&self) -> Result<Option<f64>, CoreError> {
         let raw = self.read_live_target_raw().await?;
-        Ok(codec::decode_temp_c_auto(&raw).map(c_to_f))
+        Ok(if raw.len() == 4 { codec::decode_temp_f(&raw, self.family) } else { None })
     }
 
     /// Write the live session base target in the device's own temperature encoding.
     pub async fn write_live_target_f(&self, temp_f: f64) -> Result<(), CoreError> {
+        if !temp_f.is_finite() || !(SAFE_TEMP_MIN_F..=SAFE_TEMP_MAX_F).contains(&temp_f) {
+            return Err(CoreError::Invalid("Live target outside safe temperature bounds".into()));
+        }
         let raw = codec::encode_temp_c(f_to_c(temp_f), self.family);
         self.client.write("/p/app/thc/temp", &raw, WRITE_FLAG_TRUNCATE).await
     }
@@ -603,6 +746,39 @@ impl PuffcoDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proxy_overrides_are_typed_cumulative_independent_and_readback_verified() {
+        let dev = PuffcoDevice::open(crate::virtual_dev::virtual_link(Family::Proxy, "Override fixture")).await.unwrap();
+        dev.boost(2.5, 3.25).await.unwrap();
+        dev.boost(1.0, 0.0).await.unwrap();
+        assert_eq!(dev.read_raw("/p/app/tmpo", 4).await.unwrap(), 35i32.to_le_bytes());
+        assert_eq!(dev.read_raw("/p/app/timo", 4).await.unwrap(), 650i32.to_le_bytes());
+        dev.set_absolute_overrides(Some(-1.5), None).await.unwrap();
+        assert_eq!(dev.read_f("temp_override").await.unwrap(), -1.5);
+        assert_eq!(dev.read_f("time_override").await.unwrap(), 3.25);
+        dev.boost(0.0, 1.25).await.unwrap();
+        assert_eq!(dev.read_raw("/p/app/timo", 4).await.unwrap(), 900i32.to_le_bytes());
+        assert_eq!(dev.read_f("temp_override").await.unwrap(), -1.5);
+        assert!(dev.boost(f64::NAN, 1.0).await.is_err());
+        assert!(dev.write_raw("/p/app/tmpo", &2.0f32.to_le_bytes()).await.is_err());
+        assert!(dev.write_raw("/p/app/timo", &[1, 0]).await.is_err());
+        assert_eq!(dev.read_f("time_override").await.unwrap(), 4.5);
+        assert_eq!(dev.read_state().await.unwrap(), OpState::Idle);
+        assert!(dev.set_ready_slot(None).await.is_err());
+        dev.client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dual_override_second_failure_reports_confirmed_first_without_retry() {
+        let dev = PuffcoDevice::open(crate::virtual_dev::proxy_link_rejecting_time_override()).await.unwrap();
+        let failure = dev.boost(2.5, 3.25).await.unwrap_err();
+        assert!(failure.to_string().contains("Temperature override confirmed; time override not confirmed"));
+        assert_eq!(dev.read_f("temp_override").await.unwrap(), 2.5);
+        assert_eq!(dev.read_f("time_override").await.unwrap(), 0.0);
+        assert_eq!(dev.read_state().await.unwrap(), OpState::Idle);
+        dev.client.shutdown().await;
+    }
 
     #[tokio::test]
     async fn profile_save_respects_family_vapor_capabilities() {

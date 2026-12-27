@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -9,11 +9,15 @@ use crate::link::Link;
 use crate::protocol::*;
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(4500);
+pub const SEND_TIMEOUT: Duration = Duration::from_millis(4000);
+const REPLY_FAILURES_BEFORE_DEAD: u32 = 5;
+const SEND_FAILURES_BEFORE_DEAD: u32 = 3;
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const REQUEST_GRACE: Duration = Duration::from_millis(250);
 
 struct Request {
     opcode: u8,
     payload: Vec<u8>,
-    close: bool,
     reply: oneshot::Sender<Result<Vec<u8>, CoreError>>,
 }
 
@@ -22,55 +26,64 @@ pub struct LoraxClient {
     tx: mpsc::Sender<Request>,
     limits: Arc<RwLock<Limits>>,
     dead: Arc<AtomicBool>,
+    link: Arc<dyn Link>,
+    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    request_timeout: Duration,
+}
+
+impl Drop for LoraxClient {
+    fn drop(&mut self) {
+        self.dead.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            handle.abort();
+        }
+    }
 }
 
 impl LoraxClient {
     pub fn spawn(link: Arc<dyn Link>) -> Arc<Self> {
+        Self::spawn_with(link, SEND_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    fn spawn_with(link: Arc<dyn Link>, send_timeout: Duration, reply_timeout: Duration) -> Arc<Self> {
         let (tx, mut rx) = mpsc::channel::<Request>(64);
         let limits = Arc::new(RwLock::new(Limits::default()));
         let dead = Arc::new(AtomicBool::new(false));
         let limits_bg = limits.clone();
         let dead_bg = dead.clone();
-        tokio::spawn(async move {
+        let link_bg = link.clone();
+        let worker = tokio::spawn(async move {
             let mut seq: u16 = 0;
             let mut failures: u32 = 0;
             while let Some(req) = rx.recv().await {
-                if req.close {
-                    dead_bg.store(true, Ordering::Relaxed);
-                    link.disconnect().await;
-                    let _ = req.reply.send(Ok(Vec::new()));
-                    break;
-                }
-                if dead_bg.load(Ordering::Relaxed) {
+                if dead_bg.load(Ordering::Acquire) {
                     let _ = req.reply.send(Err(CoreError::NotConnected));
                     continue;
                 }
-                seq = seq.wrapping_add(1);
-                if seq == 0 {
-                    seq = 1;
-                }
+                seq = next_client_seq(seq);
                 let frame = build_command(seq, req.opcode, &req.payload);
-                let send_res = match tokio::time::timeout(std::time::Duration::from_secs(4), link.send(frame)).await {
+                let send_res = match tokio::time::timeout(send_timeout, link_bg.send(frame)).await {
                     Ok(r) => r,
                     Err(_) => Err(CoreError::Timeout),
                 };
                 if let Err(e) = send_res {
                     failures += 1;
-                    if failures >= 3 {
-                        dead_bg.store(true, Ordering::Relaxed);
+                    if failures >= SEND_FAILURES_BEFORE_DEAD {
+                        dead_bg.store(true, Ordering::Release);
                     }
                     let _ = req.reply.send(Err(e));
                     continue;
                 }
-                let res = wait_reply(link.as_ref(), seq).await;
+                let res = wait_reply(link_bg.as_ref(), seq, reply_timeout).await;
                 match &res {
                     Ok(_) => failures = 0,
                     Err(CoreError::Timeout) => {
                         failures += 1;
-                        if failures >= 5 {
-                            dead_bg.store(true, Ordering::Relaxed);
+                        if failures >= REPLY_FAILURES_BEFORE_DEAD {
+                            dead_bg.store(true, Ordering::Release);
                         }
                     }
+                    Err(CoreError::NotConnected) => dead_bg.store(true, Ordering::Release),
                     Err(_) => {}
                 }
                 if req.opcode == OP_GET_LIMITS {
@@ -82,9 +95,20 @@ impl LoraxClient {
                 }
                 let _ = req.reply.send(res);
             }
-            let _ = limits_bg;
         });
-        Arc::new(LoraxClient { tx, limits, dead })
+        Arc::new(LoraxClient {
+            tx,
+            limits,
+            dead,
+            link,
+            worker: Mutex::new(Some(worker)),
+            request_timeout: send_timeout + reply_timeout + REQUEST_GRACE,
+        })
+    }
+
+    #[cfg(test)]
+    fn spawn_timed(link: Arc<dyn Link>, send_timeout: Duration, reply_timeout: Duration) -> Arc<Self> {
+        Self::spawn_with(link, send_timeout, reply_timeout)
     }
 
     pub fn limits(&self) -> Limits {
@@ -92,29 +116,40 @@ impl LoraxClient {
     }
 
     pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Relaxed)
+        self.dead.load(Ordering::Acquire)
     }
 
     pub fn mark_dead(&self) {
-        self.dead.store(true, Ordering::Relaxed);
+        self.dead.store(true, Ordering::Release);
     }
 
     pub async fn request(&self, opcode: u8, payload: Vec<u8>) -> Result<Vec<u8>, CoreError> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err(CoreError::NotConnected);
+        }
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Request { opcode, payload, close: false, reply: tx })
+            .send(Request { opcode, payload, reply: tx })
             .await
             .map_err(|_| CoreError::NotConnected)?;
-        rx.await.map_err(|_| CoreError::NotConnected)?
+        match tokio::time::timeout(self.request_timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(CoreError::NotConnected),
+            Err(_) => Err(CoreError::Timeout),
+        }
     }
 
-    /// Stop the background task and disconnect the underlying link.
+    /// Stop the background task and disconnect the underlying link. A stale
+    /// client can never disconnect a newer connection: the worker is aborted
+    /// and disconnection is owned by the link's generation check.
     pub async fn shutdown(&self) {
-        self.dead.store(true, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(Request { opcode: 0, payload: Vec::new(), close: true, reply: tx }).await.is_ok() {
-            let _ = rx.await;
+        self.dead.store(true, Ordering::Release);
+        let worker = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(handle) = worker {
+            handle.abort();
+            let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, handle).await;
         }
+        let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, self.link.disconnect()).await;
     }
 
     pub async fn fetch_limits(&self) -> Result<Limits, CoreError> {
@@ -129,9 +164,17 @@ impl LoraxClient {
         Ok(())
     }
 
+    fn frame_cap(&self) -> usize {
+        let protocol_cap = self.limits().max_payload as usize;
+        match self.link.mtu() {
+            Some(mtu) => protocol_cap.min((mtu as usize).saturating_sub(3).max(1)),
+            None => protocol_cap,
+        }
+    }
+
     fn max_read(&self, want: u16) -> u16 {
-        let payload_cap = self.limits().max_payload.saturating_sub(12).max(16);
-        want.min(payload_cap.max(64))
+        let payload_cap = self.frame_cap().saturating_sub(12).max(16);
+        want.min(payload_cap.min(u16::MAX as usize) as u16)
     }
 
     pub async fn read(&self, path: &str, max_len: u16) -> Result<Vec<u8>, CoreError> {
@@ -151,7 +194,7 @@ impl LoraxClient {
             Ok(n)
         };
         let n = stat(&self.request(OP_STAT_SHORT, path.as_bytes().to_vec()).await?)?;
-        let chunk_limit = self.limits().max_payload.saturating_sub(12) as usize;
+        let chunk_limit = self.frame_cap().saturating_sub(12);
         if chunk_limit < 8 { return Err(CoreError::Unsupported("register transport limit".into())); }
         let mut out = Vec::with_capacity(n);
         while out.len() < n {
@@ -169,15 +212,53 @@ impl LoraxClient {
     }
 
     pub async fn write(&self, path: &str, data: &[u8], flags: u8) -> Result<(), CoreError> {
-        let payload = write_short_payload(path, flags, data);
-        let cap = self.limits().max_payload as usize;
-        if payload.len() + 3 > cap {
-            return Err(CoreError::Protocol(format!(
-                "write too large for one frame ({} + 3 > {cap})",
-                payload.len()
-            )));
+        let cap = self.frame_cap();
+        let overhead = 7 + path.len();
+        let max_data = cap.checked_sub(overhead).filter(|n| *n >= 1)
+            .ok_or_else(|| CoreError::Protocol(format!("write path too long for frame ({overhead} > {cap})")))?;
+        if data.len() > u16::MAX as usize {
+            return Err(CoreError::Protocol("write exceeds 65535 bytes".into()));
         }
-        self.request(OP_WRITE_SHORT, payload).await.map(|_| ())
+        if data.len() <= max_data {
+            let payload = write_short_payload(path, flags, data);
+            return self.request(OP_WRITE_SHORT, payload).await.map(|_| ());
+        }
+        self.write_file(path, flags, data, cap).await
+    }
+
+    async fn write_file(&self, path: &str, flags: u8, data: &[u8], cap: usize) -> Result<(), CoreError> {
+        let open_overhead = 4 + path.len();
+        if open_overhead > cap {
+            return Err(CoreError::Protocol(format!("write path too long for file open ({open_overhead} > {cap})")));
+        }
+        let chunk_len = cap.saturating_sub(7);
+        if chunk_len == 0 {
+            return Err(CoreError::Protocol("frame too small for file write".into()));
+        }
+        let mut open = Vec::with_capacity(1 + path.len());
+        open.push(flags);
+        open.extend_from_slice(path.as_bytes());
+        let handle = self.request(OP_FILE_OPEN, open).await?;
+        let fd = handle.get(..2).ok_or_else(|| CoreError::Protocol("short file handle".into()))?.to_vec();
+        let mut result = Ok(());
+        for (index, chunk) in data.chunks(chunk_len).enumerate() {
+            let mut packet = Vec::with_capacity(4 + chunk.len());
+            packet.extend_from_slice(&fd);
+            packet.extend_from_slice(&((index * chunk_len) as u16).to_le_bytes());
+            packet.extend_from_slice(chunk);
+            if let Err(e) = self.request(OP_FILE_WRITE, packet).await {
+                result = Err(e);
+                break;
+            }
+        }
+        let close = self.request(OP_FILE_CLOSE, fd).await;
+        match result {
+            Err(e) => {
+                let _ = close;
+                Err(e)
+            }
+            Ok(()) => close.map(|_| ()),
+        }
     }
 
     pub async fn stat(&self, path: &str) -> Result<u32, CoreError> {
@@ -186,8 +267,8 @@ impl LoraxClient {
     }
 }
 
-async fn wait_reply(link: &dyn Link, seq: u16) -> Result<Vec<u8>, CoreError> {
-    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+async fn wait_reply(link: &dyn Link, seq: u16, timeout: Duration) -> Result<Vec<u8>, CoreError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -204,5 +285,424 @@ async fn wait_reply(link: &dyn Link, seq: u16) -> Result<Vec<u8>, CoreError> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    type AutoReply = Box<dyn FnMut(&[u8]) -> Vec<Vec<u8>> + Send>;
+
+    struct MockInner {
+        sent: Vec<Vec<u8>>,
+        queue: VecDeque<Result<Vec<u8>, CoreError>>,
+        auto: Option<AutoReply>,
+        recv_hang: bool,
+        send_hang: bool,
+        send_error: Option<CoreError>,
+        disconnects: usize,
+    }
+
+    struct MockLink {
+        inner: AsyncMutex<MockInner>,
+    }
+
+    impl MockLink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: AsyncMutex::new(MockInner {
+                    sent: Vec::new(),
+                    queue: VecDeque::new(),
+                    auto: None,
+                    recv_hang: false,
+                    send_hang: false,
+                    send_error: None,
+                    disconnects: 0,
+                }),
+            })
+        }
+        async fn set_auto(&self, f: impl FnMut(&[u8]) -> Vec<Vec<u8>> + Send + 'static) {
+            self.inner.lock().await.auto = Some(Box::new(f));
+        }
+        async fn push(&self, frame: Vec<u8>) {
+            self.inner.lock().await.queue.push_back(Ok(frame));
+        }
+        async fn set_recv_hang(&self, v: bool) {
+            self.inner.lock().await.recv_hang = v;
+        }
+        async fn set_send_hang(&self, v: bool) {
+            self.inner.lock().await.send_hang = v;
+        }
+        async fn set_send_error(&self, e: Option<CoreError>) {
+            self.inner.lock().await.send_error = e;
+        }
+        async fn sent(&self) -> Vec<Vec<u8>> {
+            self.inner.lock().await.sent.clone()
+        }
+        async fn disconnects(&self) -> usize {
+            self.inner.lock().await.disconnects
+        }
+    }
+
+    #[async_trait]
+    impl Link for MockLink {
+        async fn send(&self, data: Vec<u8>) -> Result<(), CoreError> {
+            let mut g = self.inner.lock().await;
+            if g.send_hang {
+                drop(g);
+                return std::future::pending::<Result<(), CoreError>>().await;
+            }
+            if let Some(e) = g.send_error.clone() {
+                return Err(e);
+            }
+            g.sent.push(data.clone());
+            if let Some(auto) = g.auto.as_mut() {
+                let frames = auto(&data);
+                for f in frames {
+                    g.queue.push_back(Ok(f));
+                }
+            }
+            Ok(())
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> {
+            loop {
+                let hang = {
+                    let mut g = self.inner.lock().await;
+                    if let Some(f) = g.queue.pop_front() {
+                        return f;
+                    }
+                    g.recv_hang
+                };
+                if hang {
+                    return std::future::pending::<Result<Vec<u8>, CoreError>>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        async fn disconnect(&self) {
+            self.inner.lock().await.disconnects += 1;
+        }
+    }
+
+    fn reply(frame: &[u8], status: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(3 + data.len());
+        out.extend_from_slice(&frame[..2]);
+        out.push(status);
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn ok_echo(data: Vec<u8>) -> impl FnMut(&[u8]) -> Vec<Vec<u8>> + Send + 'static {
+        move |frame| vec![reply(frame, 0, &data)]
+    }
+
+    #[tokio::test]
+    async fn write_and_read_frames_match_reference_layout() {
+        let link = MockLink::new();
+        link.set_auto(|frame| {
+            let opcode = frame[2];
+            if opcode == OP_WRITE_SHORT {
+                vec![reply(frame, 0, &[])]
+            } else {
+                vec![reply(frame, 0, &[0x2a])]
+            }
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        client.write("/p/app/mc", &[7], WRITE_FLAG_TRUNCATE).await.unwrap();
+        assert_eq!(client.read("/x", 10).await.unwrap(), vec![0x2a]);
+        let sent = link.sent().await;
+        assert_eq!(sent[0], vec![1, 0, OP_WRITE_SHORT, 0, 0, 4, b'/', b'p', b'/', b'a', b'p', b'p', b'/', b'm', b'c', 0, 7]);
+        assert_eq!(sent[1][..3], [2, 0, OP_READ_SHORT]);
+        assert_eq!(&sent[1][3..], &[0, 0, 10, 0, b'/', b'x']);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unlock_sends_reference_token() {
+        let link = MockLink::new();
+        let seed = [0x11u8; 16];
+        link.set_auto(move |frame| match frame[2] {
+            OP_GET_ACCESS_SEED => vec![reply(frame, 0, &seed)],
+            _ => vec![reply(frame, 0, &[])],
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        client.unlock().await.unwrap();
+        let sent = link.sent().await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0][2], OP_GET_ACCESS_SEED);
+        assert_eq!(sent[1][2], OP_UNLOCK_ACCESS);
+        assert_eq!(&sent[1][3..], &auth_token(&seed).unwrap());
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stale_replies_and_junk_are_ignored_until_matching_seq() {
+        let link = MockLink::new();
+        link.push(vec![0x77, 0x77, 0, 9]).await;
+        link.push(vec![1, 2]).await;
+        link.set_auto(|frame| vec![reply(frame, 0, &[0x55])]).await;
+        let client = LoraxClient::spawn(link.clone());
+        assert_eq!(client.request(OP_READ_SHORT, vec![]).await.unwrap(), vec![0x55]);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn nonzero_status_maps_to_lorax_error() {
+        let link = MockLink::new();
+        link.set_auto(|frame| vec![reply(frame, 0x06, &[])]).await;
+        let client = LoraxClient::spawn(link.clone());
+        assert!(matches!(client.write("/p/app/mc", &[7], WRITE_FLAG_TRUNCATE).await, Err(CoreError::Lorax(0x06))));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn timeout_is_bounded_and_next_request_recovers() {
+        let link = MockLink::new();
+        link.set_recv_hang(true).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_millis(20), Duration::from_millis(25));
+        let start = tokio::time::Instant::now();
+        assert!(matches!(client.request(OP_READ_SHORT, vec![]).await, Err(CoreError::Timeout)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!client.is_dead());
+        link.set_recv_hang(false).await;
+        link.set_auto(ok_echo(vec![7])).await;
+        assert_eq!(client.request(OP_READ_SHORT, vec![]).await.unwrap(), vec![7]);
+        let sent = link.sent().await;
+        assert_eq!(u16::from_le_bytes([sent[0][0], sent[0][1]]), 1);
+        assert_eq!(u16::from_le_bytes([sent[1][0], sent[1][1]]), 2);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_reply_for_timed_out_seq_is_dropped() {
+        let link = MockLink::new();
+        link.set_recv_hang(true).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_millis(20), Duration::from_millis(20));
+        assert!(client.request(OP_READ_SHORT, vec![]).await.is_err());
+        link.set_recv_hang(false).await;
+        link.push(vec![1, 0, 0, 0xEE]).await;
+        link.set_auto(|frame| vec![reply(frame, 0, &[0xAB])]).await;
+        assert_eq!(client.request(OP_READ_SHORT, vec![]).await.unwrap(), vec![0xAB]);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn five_reply_timeouts_mark_dead() {
+        let link = MockLink::new();
+        link.set_recv_hang(true).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_millis(20), Duration::from_millis(10));
+        for _ in 0..5 {
+            assert!(matches!(client.request(OP_READ_SHORT, vec![]).await, Err(CoreError::Timeout)));
+        }
+        assert!(client.is_dead());
+        assert!(matches!(client.request(OP_READ_SHORT, vec![]).await, Err(CoreError::NotConnected)));
+        assert_eq!(link.sent().await.len(), 5);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn three_send_failures_mark_dead() {
+        let link = MockLink::new();
+        link.set_send_error(Some(CoreError::Ble("write failed".into()))).await;
+        let client = LoraxClient::spawn(link.clone());
+        for _ in 0..3 {
+            assert!(matches!(client.request(OP_READ_SHORT, vec![]).await, Err(CoreError::Ble(_))));
+        }
+        assert!(client.is_dead());
+        assert!(matches!(client.request(OP_READ_SHORT, vec![]).await, Err(CoreError::NotConnected)));
+        assert!(link.sent().await.is_empty());
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_inflight_request_and_never_sends_late_close() {
+        let link = MockLink::new();
+        link.set_recv_hang(true).await;
+        let client = LoraxClient::spawn(link.clone());
+        let c = client.clone();
+        let task = tokio::spawn(async move { c.request(OP_READ_SHORT, vec![]).await });
+        while link.sent().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let start = tokio::time::Instant::now();
+        client.shutdown().await;
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(matches!(task.await.unwrap(), Err(CoreError::NotConnected)));
+        assert_eq!(link.disconnects().await, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(link.disconnects().await, 1);
+        assert_eq!(link.sent().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_client_aborts_worker_without_disconnecting() {
+        let link = MockLink::new();
+        link.set_recv_hang(true).await;
+        let client = LoraxClient::spawn(link.clone());
+        let c = client.clone();
+        let task = tokio::spawn(async move { c.request(OP_READ_SHORT, vec![]).await });
+        while link.sent().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Drop the last client handle only after the task completes would keep c alive;
+        // aborting the request task releases its Arc so the client Drop runs.
+        task.abort();
+        let _ = task.await;
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(link.disconnects().await, 0);
+    }
+
+    #[tokio::test]
+    async fn small_limits_cap_read_length_without_64_floor() {
+        let link = MockLink::new();
+        link.set_auto(|frame| match frame[2] {
+            OP_GET_LIMITS => vec![reply(frame, 0, &[32, 0, 36, 0, 8, 0])],
+            _ => vec![reply(frame, 0, &[])],
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        assert_eq!(client.fetch_limits().await.unwrap().max_payload, 32);
+        client.read("/p/x", 64).await.unwrap();
+        let sent = link.sent().await;
+        let read_frame = &sent[1];
+        assert_eq!(&read_frame[3..7], &[0, 0, 20, 0]);
+        assert!(read_frame.len() <= 32);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn long_write_uses_file_handles_with_bounded_chunks() {
+        let link = MockLink::new();
+        let writes = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let writes_bg = writes.clone();
+        link.set_auto(move |frame| match frame[2] {
+            OP_GET_LIMITS => vec![reply(frame, 0, &[32, 0, 36, 0, 8, 0])],
+            OP_FILE_OPEN => vec![reply(frame, 0, &[1, 0])],
+            OP_FILE_WRITE => {
+                writes_bg.lock().unwrap().push(frame[3..].to_vec());
+                vec![reply(frame, 0, &[])]
+            }
+            OP_FILE_CLOSE => vec![reply(frame, 0, &[])],
+            _ => vec![reply(frame, 0, &[])],
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        client.fetch_limits().await.unwrap();
+        let data: Vec<u8> = (0..60u8).collect();
+        client.write("/u/app/hc/0/name", &data, WRITE_FLAG_TRUNCATE).await.unwrap();
+        let sent = link.sent().await;
+        assert!(sent.iter().all(|f| f.len() <= 32));
+        let opcodes: Vec<u8> = sent[1..].iter().map(|f| f[2]).collect();
+        assert_eq!(opcodes, vec![OP_FILE_OPEN, OP_FILE_WRITE, OP_FILE_WRITE, OP_FILE_WRITE, OP_FILE_CLOSE]);
+        assert_eq!(&sent[1][3..], b"/u/app/hc/0/name");
+        let chunks = writes.lock().unwrap();
+        let mut assembled = Vec::new();
+        for (i, w) in chunks.iter().enumerate() {
+            assert_eq!(&w[..2], &[1, 0]);
+            assert_eq!(u16::from_le_bytes([w[2], w[3]]) as usize, i * 25);
+            assembled.extend_from_slice(&w[4..]);
+        }
+        assert_eq!(assembled, data);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn write_boundary_stays_single_frame_until_cap() {
+        let link = MockLink::new();
+        link.set_auto(|frame| match frame[2] {
+            OP_GET_LIMITS => vec![reply(frame, 0, &[32, 0, 36, 0, 8, 0])],
+            _ => vec![reply(frame, 0, &[])],
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        client.fetch_limits().await.unwrap();
+        client.write("/p/app/mc", &[7u8; 16], WRITE_FLAG_TRUNCATE).await.unwrap();
+        let sent = link.sent().await;
+        assert_eq!(sent[1][2], OP_WRITE_SHORT);
+        assert_eq!(sent[1].len(), 32);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_complete_chunks_offsets_and_verifies_stat() {
+        let link = MockLink::new();
+        let content: Vec<u8> = (0..50u8).map(|v| v.wrapping_mul(3)).collect();
+        let content_bg = content.clone();
+        link.set_auto(move |frame| match frame[2] {
+            OP_GET_LIMITS => vec![reply(frame, 0, &[32, 0, 36, 0, 8, 0])],
+            OP_STAT_SHORT => vec![reply(frame, 0, &(content_bg.len() as u32).to_le_bytes())],
+            OP_READ_SHORT => {
+                let off = u16::from_le_bytes([frame[3], frame[4]]) as usize;
+                let len = u16::from_le_bytes([frame[5], frame[6]]) as usize;
+                let end = (off + len).min(content_bg.len());
+                vec![reply(frame, 0, &content_bg[off..end])]
+            }
+            _ => vec![reply(frame, 1, &[])],
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        client.fetch_limits().await.unwrap();
+        let got = client.read_complete("/p/long", 128).await.unwrap();
+        assert_eq!(got, content);
+        let sent = link.sent().await;
+        let reads: Vec<&Vec<u8>> = sent.iter().filter(|f| f[2] == OP_READ_SHORT).collect();
+        assert_eq!(reads.len(), 3);
+        assert_eq!(&reads[0][3..7], &[0, 0, 20, 0]);
+        assert_eq!(&reads[1][3..7], &[20, 0, 20, 0]);
+        assert_eq!(&reads[2][3..7], &[40, 0, 10, 0]);
+        assert!(sent.iter().all(|f| f.len() <= 32));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_complete_rejects_changed_or_invalid_stat() {
+        let link = MockLink::new();
+        let stats = Arc::new(AtomicUsize::new(0));
+        let stats_bg = stats.clone();
+        link.set_auto(move |frame| match frame[2] {
+            OP_GET_LIMITS => vec![reply(frame, 0, &[32, 0, 36, 0, 8, 0])],
+            OP_STAT_SHORT => {
+                let n = stats_bg.fetch_add(1, Ordering::Relaxed);
+                let len = if n == 0 { 10u32 } else { 8u32 };
+                vec![reply(frame, 0, &len.to_le_bytes())]
+            }
+            OP_READ_SHORT => {
+                let len = u16::from_le_bytes([frame[5], frame[6]]) as usize;
+                vec![reply(frame, 0, &vec![0u8; len])]
+            }
+            _ => vec![reply(frame, 1, &[])],
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        client.fetch_limits().await.unwrap();
+        let err = client.read_complete("/p/x", 128).await.unwrap_err();
+        assert!(matches!(err, CoreError::Protocol(_)));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn read_complete_rejects_zero_stat() {
+        let link = MockLink::new();
+        link.set_auto(move |frame| match frame[2] {
+            OP_GET_LIMITS => vec![reply(frame, 0, &[32, 0, 36, 0, 8, 0])],
+            OP_STAT_SHORT => vec![reply(frame, 0, &0u32.to_le_bytes())],
+            _ => vec![reply(frame, 1, &[])],
+        }).await;
+        let client = LoraxClient::spawn(link.clone());
+        client.fetch_limits().await.unwrap();
+        assert!(matches!(client.read_complete("/p/x", 128).await, Err(CoreError::Unsupported(_))));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hanging_send_times_out() {
+        let link = MockLink::new();
+        link.set_send_hang(true).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_millis(20), Duration::from_millis(20));
+        let start = tokio::time::Instant::now();
+        assert!(matches!(client.request(OP_READ_SHORT, vec![]).await, Err(CoreError::Timeout)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        client.shutdown().await;
     }
 }

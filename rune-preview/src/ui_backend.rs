@@ -2,7 +2,7 @@
 //! The Rune State receives a handle, while the caller retains the only shutdown token outside
 //! the event loop. No Drop implementation dispatches a hardware command or claims shutdown.
 use crate::{
-    core_bridge::{ActionEvidence, ActionId, ActionResult, BridgeMode, CoreBridge, DispatchError},
+    core_bridge::{ActionEvidence, ActionId, BridgeMode, CoreBridge, DispatchError},
     engine_session::{EngineSession, SessionError, SessionMode, ShutdownReport},
 };
 use dewpoint_core::{
@@ -13,6 +13,8 @@ use dewpoint_core::{
     },
     snapshot::Snapshot,
 };
+#[cfg(test)]
+use crate::core_bridge::ActionResult;
 use std::{cell::RefCell, fmt, rc::Rc, sync::Arc, time::Duration};
 
 #[derive(Debug)]
@@ -219,6 +221,13 @@ impl UiBackend {
                 .unwrap_or(0),
         }
     }
+    pub(crate) fn pending_device(&self) -> Option<(ActionId, crate::core_bridge::PendingDevice)> {
+        match self {
+            Self::Preview(x) => x.pending_device(),
+            Self::Owned(h) => h.slot.borrow().session.as_ref()?.pending_device(),
+        }
+    }
+
     pub fn dispatch(&mut self, op: Op) -> Result<ActionId, UiDispatchError> {
         match self {
             Self::Preview(x) => x.dispatch(op).map_err(UiDispatchError::Bridge),
@@ -363,6 +372,7 @@ impl UiBackend {
                 .unwrap_or_default(),
         }
     }
+    #[cfg(test)]
     pub fn poll_completions(&mut self) -> Vec<ActionResult> {
         match self {
             Self::Preview(x) => x.poll_completions(),

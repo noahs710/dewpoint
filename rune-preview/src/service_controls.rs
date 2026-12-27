@@ -10,27 +10,22 @@ use crate::{
 use dewpoint_core::engine::PhysicalDeviceScope;
 use dewpoint_voice::{
     clamp_dab_duration, wake_word, VoicePrefs, VoiceState,
-    MAX_PHRASE_WINDOW_MS, MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS, WAKE_WORDS,
+    MAX_PHRASE_WINDOW_MS, MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS,
 };
-use rune::{El, Tx, col, el, row};
+use rune::{El, Tx, TextEdit, TextStyle, col, el, row, text_input};
 use std::time::{Duration, Instant};
 
 fn current_voice_prefs(s: &State) -> VoicePrefs {
-    let mut prefs = s.service_ui
+    s.service_ui
         .status
         .as_ref()
         .map(|h| h.voice_prefs.clone())
-        .unwrap_or_default();
-    if s.service_ui.status.is_none() {
-        prefs.wake_word = if s.bridge.snapshot().device_family()
-            == dewpoint_core::fields::DeviceFamily::Carta
-        {
-            "carta".into()
-        } else {
-            "puffco".into()
-        };
-    }
-    prefs
+        .unwrap_or_default()
+}
+fn carta_family(s: &State) -> bool { s.bridge.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta }
+struct WakeEditor { carta: bool, edit: TextEdit }
+impl std::fmt::Debug for WakeEditor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("WakeEditor").field("carta", &self.carta).finish_non_exhaustive() }
 }
 fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     base_label(value, size, weight, color)
@@ -153,6 +148,7 @@ pub struct ServiceUi {
     voice_feedback: Option<ServiceFeedback>,
     pub preferences: preference_ui::PreferencesUi,
     pub note: Option<String>,
+    wake_editor: Option<WakeEditor>,
     last_poll: Option<Instant>,
     routes: Vec<VoiceRoute>,
 }
@@ -172,6 +168,10 @@ impl State {
         self.live_launch && self.bridge.has_live_services() && !self.bridge.is_closed()
     }
     pub(crate) fn request_live_service(&mut self, action: HostRequest) {
+        if matches!(&action, HostRequest::Voice(Some(_))) && self.ai.as_ref().is_some_and(|ai| ai.capture_pending()) {
+            self.service_ui.note = Some("Local recording is still running. Cancel or finish it before enabling Windows voice recognition.".into());
+            return;
+        }
         if !self.can_live_services() || self.bridge.service_pending() {
             return;
         }
@@ -437,6 +437,8 @@ pub fn api_controls(p: Palette, s: &State) -> El {
 }
 pub fn voice_controls(p: Palette, s: &State) -> El {
     let prefs = current_voice_prefs(s);
+    let carta = carta_family(s);
+    let requested_wake = prefs.effective_wake(carta);
     let phase_ref = s.service_ui.status.as_ref().map(|v| &v.voice);
     let running = matches!(phase_ref, Some(Phase::Running { .. }));
     let unconfirmed = matches!(phase_ref, Some(Phase::Unconfirmed { .. }));
@@ -469,7 +471,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         .gap(6.)
         .child(pill(format!("Microphone: {input_label}"), input_color))
         .child(label(
-            "Explicit local speech capture; online recognition is off. Hardware commands require manual confirmation.",
+            "Voice provider: Windows offline command grammar. Installed local AI is a separate text assistant, not the microphone recognizer. Hardware commands require manual confirmation.",
             11.5,
             400.,
             MUTED,
@@ -503,9 +505,8 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         );
     }
     // Wake-word status and what the engine last heard.
-    let wake_label = wake_word(&prefs.wake_word)
-        .map(|w| w.label)
-        .unwrap_or("Dewpoint");
+    let effective_wake = if running { status.map(|v| v.wake_word.as_str()).unwrap_or(&requested_wake) } else { &requested_wake };
+    let wake_label = wake_word(effective_wake).map(|w| w.label).unwrap_or(effective_wake);
     let window_s = prefs.phrase_window_ms as f32 / 1000.;
     let (caption, caption_color) = if !prefs.wake_enabled {
         (
@@ -599,25 +600,40 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             )
             .child(label("Require the wake word before any command runs.", 11., 400., MUTED)),
     );
-    let carta = s.bridge.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
-    let mut words = row().gap(6.).center_y().child(label("Wake word", 11., 500., MUTED));
-    for w in WAKE_WORDS {
-        if (w.id == "puffco" && carta) || (w.id == "carta" && !carta) {
-            continue;
-        }
-        let selected = prefs.wake_word == w.id;
-        let key = match w.id {
-            "puffco" => "service-voice-wake-puffco",
-            "carta" => "service-voice-wake-carta",
-            _ => "service-voice-wake-custom",
-        };
-        words = words.child(choice_chip(p, key, w.label, eligible, selected, move |s: &mut State| {
-            let mut next = current_voice_prefs(s);
-            next.wake_word = w.id.to_string();
-            s.request_live_service(HostRequest::VoicePrefs(next));
-        }));
+    let default_wake = VoicePrefs::family_default(carta);
+    let default_label = if carta { "Carta" } else { "Puffco" };
+    let default_key = if carta { "service-voice-wake-carta" } else { "service-voice-wake-puffco" };
+    body = body.child(label(format!("Wake phrase: {} (saved for {})", requested_wake, default_label), 11.5, 600., TEXT));
+    if running && effective_wake != requested_wake {
+        body = body.child(label("Waiting for the recognizer to apply the selected wake phrase.", 11., 400., 0xfbbf24));
     }
-    body = body.child(words);
+    body = body.child(row().gap(6.).center_y()
+        .child(choice_chip(p, default_key, default_label, eligible, requested_wake == default_wake, move |s: &mut State| {
+            let mut next = current_voice_prefs(s);
+            if next.set_family_wake(carta, default_wake) { s.request_live_service(HostRequest::VoicePrefs(next)); }
+            s.service_ui.wake_editor = None;
+        }))
+        .child(button(p, "service-voice-wake-custom", "Custom phrase", eligible).on_press(move |s: &mut State| {
+            s.service_ui.wake_editor = Some(WakeEditor { carta, edit: TextEdit::new(current_voice_prefs(s).effective_wake(carta)) });
+        })));
+    if let Some(editor) = s.service_ui.wake_editor.as_ref().filter(|editor| editor.carta == carta) {
+        let mut validation = prefs.clone();
+        let valid = validation.set_family_wake(carta, &editor.edit.text);
+        body = body.child(text_input(&editor.edit, TextStyle::new(12., 500.))
+            .key("service-voice-wake-input").label("Custom wake phrase").single_line().max_len(40).w_full().h(37.).px(10.).radius(8.)
+            .fill(ca(p.base, 0.5)).border(1., ca(p.tint, 0.3)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
+            .invalid(!valid).disabled(!eligible)
+            .on_edit_opt(move |s: &mut State| s.service_ui.wake_editor.as_mut().filter(|e| e.carta == carta).map(|e| &mut e.edit)))
+            .child(label("Use 1–4 English words (2–40 letters/spaces), not an existing command.", 11., 400., MUTED))
+            .child(row().gap(6.)
+                .child(button(p, "service-voice-wake-save", "Save phrase", eligible && valid).on_press(move |s: &mut State| {
+                    if carta_family(s) != carta { return; }
+                    let Some(editor) = s.service_ui.wake_editor.as_ref().filter(|e| e.carta == carta) else { return; };
+                    let mut next = current_voice_prefs(s);
+                    if next.set_family_wake(carta, &editor.edit.text) { s.request_live_service(HostRequest::VoicePrefs(next)); s.service_ui.wake_editor = None; }
+                }))
+                .child(button(p, "service-voice-wake-cancel", "Cancel", true).on_press(|s: &mut State| s.service_ui.wake_editor = None)));
+    }
     let dec_enabled = eligible && prefs.phrase_window_ms > MIN_PHRASE_WINDOW_MS;
     let inc_enabled = eligible && prefs.phrase_window_ms < MAX_PHRASE_WINDOW_MS;
     body = body.child(
@@ -646,7 +662,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             .child(label("Time to say the command after a wake-only phrase (1.5-10 s).", 11., 400., MUTED)),
     );
     if let Some(v) = status {
-        body = body.child(mono(format!("{}: {}", v.state, v.detail), 11., MUTED));
+        body = body.child(mono(format!("{} | {}: {}", v.engine, v.state, v.detail), 11., MUTED).wrap_anywhere());
     }
     if let Some(feedback) = &s.service_ui.voice_feedback {
         body = body.child(feedback_view(p, "service-voice-feedback", feedback));
@@ -675,8 +691,8 @@ enum TimedDabPhase {
     AwaitSession,
 }
 
-/// A voice-requested start awaiting verified same-device telemetry. A timed request
-/// must match the saved duration until the core has a scoped, atomic duration override.
+/// A voice-requested start awaiting verified same-device telemetry. The core applies
+/// the temporary session-length override atomically with the scoped start.
 #[derive(Debug)]
 pub(crate) struct TimedDab {
     target_s: u32,
@@ -690,23 +706,22 @@ pub(crate) struct TimedDab {
 }
 
 fn voice_timed_profile(snap: &dewpoint_core::snapshot::Snapshot, target_s: u32) -> Result<u8, String> {
+    if !(dewpoint_voice::DAB_MIN_DURATION_S..=dewpoint_voice::DAB_MAX_DURATION_S).contains(&target_s) {
+        return Err(format!(
+            "Timed dab duration must be between {} and {} seconds.",
+            dewpoint_voice::DAB_MIN_DURATION_S, dewpoint_voice::DAB_MAX_DURATION_S
+        ));
+    }
     let slot = snap.active_slot.ok_or_else(|| "Active profile duration is unavailable.".to_owned())?;
     let mut profiles = snap.profiles.iter().filter(|profile| profile.slot == slot);
     let profile = profiles.next().ok_or_else(|| "Active profile duration is unavailable.".to_owned())?;
-    if profiles.next().is_some() || !profile.duration_s.is_finite() {
+    if profiles.next().is_some() || !profile.duration_s.is_finite() || profile.duration_s <= 0.0 {
         return Err("Active profile duration is not verified.".into());
-    }
-    if (profile.duration_s - f64::from(target_s)).abs() >= 0.5 {
-        return Err(format!("No session started: the active profile is {:.0} s, not {target_s} s. Set the profile duration first; a safe scoped temporary duration override is not available yet.", profile.duration_s));
     }
     Ok(slot)
 }
 
 impl State {
-    pub(crate) fn hud_placement(&self) -> HudPlacement {
-        self.hud_lifecycle.placement()
-    }
-
     fn persist_hud_placement(&mut self, placement: HudPlacement) {
         self.hud_lifecycle.set_placement(placement);
         if self.service_ui.status.is_none() || !self.can_live_services() {
@@ -730,7 +745,7 @@ impl State {
             self.toggle_hud(tx);
         }
         self.persist_hud_placement(placement);
-        format!("HUD placed at {}", anchor.label().to_lowercase())
+        format!("HUD anchor requested: {}", anchor.label().to_lowercase())
     }
 
     /// Returns the HUD to its default anchor (top right) and clears any pixel offset.
@@ -752,20 +767,35 @@ impl State {
             return "HUD was not moved.".into();
         }
         let Some(actual) = self.hud_lifecycle.nudge_visible(dx, dy) else {
-            return "HUD is not open; say \"open hud\" first.".into();
+            return "HUD position unavailable; open HUD and wait for native coordinates.".into();
         };
         if actual == (0, 0) {
             return "HUD is already at the edge of the work area.".into();
         }
-        let mut placement = self.hud_lifecycle.placement();
-        placement.offset[0] = placement.offset[0].saturating_add(actual.0);
-        placement.offset[1] = placement.offset[1].saturating_add(actual.1);
+        // Native move already calculated the exact anchor-relative offset
+        // from the clamped base coordinates, including queued rapid presses.
+        let placement=self.hud_lifecycle.placement();
         self.persist_hud_placement(placement);
-        let message = format!("HUD moved {}", hud_delta_words(actual.0, actual.1));
+        let message = format!("HUD move requested {}", hud_delta_words(actual.0, actual.1));
         if actual != (dx, dy) {
             format!("{message} (clamped at the work-area edge)")
         } else {
             message
+        }
+    }
+
+    /// Direct user-entered physical desktop coordinates; no recognition model,
+    /// screenshot, or command parser involved.
+    pub(crate) fn set_hud_absolute_pixels(&mut self,x:i32,y:i32)->String {
+        let Some(receipt)=self.hud_lifecycle.set_absolute_visible(x,y) else {
+            return "Open the HUD and wait for native position readback first.".into();
+        };
+        let placement=self.hud_lifecycle.placement();
+        self.persist_hud_placement(placement);
+        if receipt.applied==receipt.requested {
+            format!("Position requested: X {} / Y {} px. Awaiting native readback.",receipt.applied.0,receipt.applied.1)
+        } else {
+            format!("Clamped to current monitor: X {} / Y {} px. Awaiting native readback.",receipt.applied.0,receipt.applied.1)
         }
     }
 
@@ -775,9 +805,19 @@ impl State {
         self.hud_subtitle.set_ai_reply(text.into(), Instant::now());
     }
 
-    /// Removes any HUD AI reply immediately.
+    /// Clears a previously shown local assistant response or explicit transcription.
     pub(crate) fn clear_ai_reply(&mut self) {
         self.hud_subtitle.clear_ai_reply();
+    }
+    /// Presentation-only handoff of an explicit local AI job result. The event
+    /// is never fed into a parser, voice route, physical command, or service op.
+    pub(crate) fn apply_ai_hud_caption(&mut self,event:crate::ai_controls::HudCaptionEvent) {
+        use crate::ai_controls::HudCaptionEvent;
+        match event {
+            HudCaptionEvent::Reply(text)=>self.set_ai_reply(text),
+            HudCaptionEvent::Transcript(text)=>self.hud_subtitle.set_ai_transcript(text,Instant::now()),
+            HudCaptionEvent::Clear=>self.clear_ai_reply(),
+        }
     }
 
     fn timed_dab_note(&self, target_s: u32, requested_s: u32, suffix: &str) -> String {
@@ -798,8 +838,8 @@ impl State {
         }
     }
 
-    /// Voice-requested start through the guarded physical-control path. Never starts a
-    /// different duration and then attempts an unscoped write to make up the difference.
+    /// Voice-requested start through the guarded physical-control path. The core starts
+    /// the active profile and applies the temporary session-length override in one scoped command.
     pub(crate) fn start_dab_timed(&mut self, requested_s: u32) -> String {
         if self.timed_dab.is_some() {
             return "A timed dab is already starting.".into();
@@ -839,7 +879,7 @@ impl State {
             &snap,
             now_ms(),
             self.bridge.pending_count() != 0,
-            crate::control_intents::ControlAction::Start,
+            crate::control_intents::ControlAction::StartTimed(target_s),
         );
         match plan {
             Ok((scope, op)) => match self.bridge.dispatch_control_scoped(scope, op) {
@@ -907,8 +947,7 @@ impl State {
         }
     }
 
-    /// Observes the accepted start only. Expiry and identity changes retire the request,
-    /// and no later session can trigger a duration write.
+    /// Observes the accepted start only. Expiry and identity changes retire the request.
     pub(crate) fn step_timed_dab(&mut self) -> bool {
         let timed = match self.timed_dab.as_ref() {
             Some(t) => t,
@@ -928,16 +967,16 @@ impl State {
         if timed.phase != TimedDabPhase::AwaitSession
             || snap.live.stale || snap.live.updated_ms <= timed.observed_ms
             || now_ms().checked_sub(snap.live.updated_ms).is_none_or(|age| age > crate::control_intents::MAX_TELEMETRY_AGE_MS)
-            || !snap.live.heating || !snap.live.total_s.is_finite() || snap.live.total_s <= 0.0 {
+            || !snap.live.heating || !snap.live.planned_s.is_finite() || snap.live.planned_s <= 0.0 {
             return false;
         }
         let target_s = timed.target_s;
         let requested_s = timed.requested_s;
         self.timed_dab = None;
-        self.action_note = Some(if (snap.live.total_s - f64::from(target_s)).abs() < 0.5 {
+        self.action_note = Some(if (snap.live.planned_s - f64::from(target_s)).abs() < 0.5 {
             self.timed_dab_note(target_s, requested_s, "Confirmed from device telemetry.")
         } else {
-            format!("Device reports {:.0} s instead of {target_s} s; no duration override was sent.", snap.live.total_s)
+            format!("Device reports a {:.0} s session instead of {target_s} s; check device state.", snap.live.planned_s)
         });
         true
     }
@@ -987,15 +1026,39 @@ mod tests {
     use super::*;
     use crate::live_service_host_candidate::HostError;
     #[test]
-    fn voice_timed_start_never_guesses_or_starts_a_different_duration() {
+    fn voice_timed_start_accepts_in_bounds_duration_for_unique_active_profile() {
         let mut snap = dewpoint_core::snapshot::Snapshot::default();
         assert!(voice_timed_profile(&snap, 120).is_err());
         snap.active_slot = Some(0);
         snap.profiles[0].duration_s = 45.0;
-        assert!(voice_timed_profile(&snap, 120).unwrap_err().contains("No session started"));
+        assert_eq!(voice_timed_profile(&snap, 120), Ok(0));
         assert_eq!(voice_timed_profile(&snap, 45), Ok(0));
+        assert!(voice_timed_profile(&snap, 5).is_err());
+        assert!(voice_timed_profile(&snap, 300).is_err());
         snap.profiles[0].duration_s = f64::NAN;
         assert!(voice_timed_profile(&snap, 45).is_err());
+    }
+    #[test]
+    fn timed_observer_confirms_planned_duration_from_telemetry() {
+        use dewpoint_core::{fields::Family, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.connection.device_id = Some("fixture-link".into());
+        snap.device = Some(DeviceInfo { serial: "fixture-serial".into(), family: Family::Peak, is_demo: false, ..Default::default() });
+        snap.live.temp_display_epoch = Some(1);
+        snap.active_slot = Some(0);
+        snap.profiles[0].duration_s = 45.0;
+        let identity = PhysicalDeviceScope::from_snapshot(&snap).unwrap();
+        snap.live.heating = true;
+        let now = now_ms();
+        snap.live.updated_ms = now.saturating_sub(10);
+        snap.live.planned_s = 120.0;
+        snap.live.total_s = 50.0;
+        let mut state = crate::State::from_preview_snapshot(snap);
+        state.timed_dab = Some(TimedDab { target_s: 120, requested_s: 120, device: identity, slot: 0, observed_ms: now.saturating_sub(20), deadline: Instant::now()+Duration::from_secs(20), start_action: None, phase: TimedDabPhase::AwaitSession });
+        assert!(state.step_timed_dab());
+        assert!(state.timed_dab.is_none());
+        assert!(state.action_note.as_deref().is_some_and(|n| n.contains("Confirmed from device telemetry")));
     }
     #[test]
     fn timed_observer_retires_expired_or_reconnected_requests_without_dispatch() {

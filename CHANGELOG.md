@@ -5,6 +5,29 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-27
+
+### Added and improved
+- Match puffco-py slot selection flags and update the idle target and duration together after device confirmation. Tested on simulated Peak Pro and Proxy devices.
+- Discover model names from validated vendor advertisements, including Peak Pro I/II, Proxy editions, CARTA 2 and CARTA Sport. Unknown model data remains explicitly unknown. CARTA stays read-only.
+- Automatic scan on picker open, exact-device auto-close and remember decision, opt-in remembered startup reconnect, and Windows startup preference.
+- Bound and smooth only the displayed temperature on the HUD and Control Deck. Large changes appear immediately; the raw sample remains authoritative for telemetry, safety, history and controls.
+- Independent local AI Speech and Speech + Vision, explicit selected WAV/image and bounded selected-microphone recordings, early Finish, discard cancellation, and optional verified Tiny/Base/Small speech model tiers. Local transcripts and AI suggestions never silently execute physical commands.
+- Family-specific wake words, custom multi-word wake phrases, refreshed Windows grammar, additional HUD/navigation aliases and low-confidence/ambiguous recognition feedback.
+- Timed voice starts ("start a dab for 2 minutes") apply a scoped temporary 15-120 s session-length override atomically with the start; the active profile temperature and saved flash profile stay unchanged.
+- Responsive fullscreen curve editor and reachable appearance palette controls; adjustable HUD glass with optional native Windows material support. Existing fallback is preserved when the native material is unavailable.
+
+### Fixed
+- Proxy profiles saved at 400°F stay selectable when the device returns the equivalent 399.92°F value. Sensor readings and the lower neighboring profile code remain unchanged.
+- The dashboard explains why Start is unavailable, including when the battery falls below 12%. Stop stays available on the same verified device.
+- Setup identifies an existing Windows startup entry and leaves another installation in place if you decline to switch.
+- Curve backup/restore is identity-bound, verifies every supported leaf and preserves recovery data on failure.
+- True Dewpoint tray/window/installer icon, redirected Windows Desktop shortcut creation and targeted notification of the published icon after successful updates.
+- Removed the obsolete egui desktop workspace, duplicate UI and one-time migration source; Rune is the production build. Pruned legacy dependencies without upgrading surviving package identities. Release packaging is production-only, with explicit device-free preview and simulator launchers retained.
+- More reliable release automation, bounded cross-workspace Cargo caches and compact vendored warnings with full diagnostic logs retained.
+
+Native BLE, actual microphone and vision inference, installed signed upgrades and desktop compositor appearance still need owner-controlled acceptance. The software gate does not simulate or claim real heating-appliance safety certification.
+
 ## [1.0.1] - 2026-12-27
 
 ### Fixed

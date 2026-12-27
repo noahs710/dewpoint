@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import zipfile
 
-PACKAGER = pathlib.Path(__file__).with_name("package_rune_preview.py")
+PACKAGER = pathlib.Path(__file__).with_name("package_rune_release.py")
 
 
 class PackageContractTest(unittest.TestCase):
@@ -41,16 +41,14 @@ class PackageContractTest(unittest.TestCase):
             (path / "LICENSE").write_text("fixture", encoding="utf-8")
         (self.notices / "index.json").write_text(json.dumps({"packages": groups}), encoding="utf-8")
 
-    def package(self, name, release=False, digest=None):
+    def package(self, name, digest=None):
         out = self.root / name
         cmd = [sys.executable, str(PACKAGER), "--exe", str(self.exe), "--sha256", digest or self.digest,
                "--notices", str(self.notices), "--readme", str(self.readme), "--out", str(out)]
-        if release:
-            cmd.append("--release")
         return out, subprocess.run(cmd, capture_output=True, text=True, check=False)
 
     def test_release_routes_and_no_legacy_preview_only_launcher(self):
-        out, proc = self.package("release.zip", release=True)
+        out, proc = self.package("release.zip")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         receipt = json.loads(proc.stdout)
         self.assertEqual(receipt["package_mode"], "release")
@@ -69,7 +67,7 @@ class PackageContractTest(unittest.TestCase):
             self.assertNotIn("Dewpoint/Experimental-Live-Existing-Data.cmd", zip_.namelist())
 
     def test_carta_launch_is_isolated_and_logging_is_opt_in(self):
-        out, proc = self.package("carta.zip", release=True)
+        out, proc = self.package("carta.zip")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         with zipfile.ZipFile(out) as z:
             route = z.read("Dewpoint/CARTA Test.cmd").decode("ascii")
@@ -82,24 +80,27 @@ class PackageContractTest(unittest.TestCase):
             self.assertNotIn(b'DEWPOINT_CARTA_LOG', z.read("Dewpoint/Dewpoint.cmd"))
             self.assertNotIn("Dewpoint/CARTA-report.txt", z.namelist())
 
-    def test_legacy_packager_unchanged(self):
-        out, proc = self.package("preview.zip")
+    def test_only_production_package_exists(self):
+        out, proc = self.package("default.zip")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         receipt = json.loads(proc.stdout)
-        self.assertEqual(receipt["package_mode"], "preview")
+        self.assertEqual(receipt["package_mode"], "release")
         with zipfile.ZipFile(out) as zip_:
-            self.assertTrue(zip_.read("Dewpoint-Rune-Preview/Preview.cmd").decode().endswith('dewpoint-rune-preview.exe"\r\n'))
-            self.assertTrue(zip_.read("Dewpoint-Rune-Preview/Experimental-Live-Existing-Data.cmd").decode().endswith('" --live\r\n'))
-            self.assertIn("Dewpoint-Rune-Preview/Native-Transparency-Preview.cmd", zip_.namelist())
+            names = zip_.namelist()
+            self.assertTrue(all(name.startswith("Dewpoint/") for name in names))
+            self.assertIn("Dewpoint/Device-Free-Preview.cmd", names)
+            self.assertNotIn("Dewpoint/Preview.cmd", names)
+            self.assertNotIn("Dewpoint/Experimental-Live-Existing-Data.cmd", names)
+            self.assertNotIn("Dewpoint/Native-Transparency-Preview.cmd", names)
 
     def test_release_requires_real_readme_and_hash(self):
         self.readme.write_text("@VERIFIED@", encoding="utf-8")
-        out, proc = self.package("placeholder.zip", release=True)
+        out, proc = self.package("placeholder.zip")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("completed verification evidence", proc.stderr)
         self.assertFalse(out.exists())
         self.readme.write_text("Synthetic evidence only.", encoding="utf-8")
-        out, proc = self.package("badhash.zip", release=True, digest="0" * 64)
+        out, proc = self.package("badhash.zip", digest="0" * 64)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("hash mismatch", proc.stderr)
         self.assertFalse(out.exists())
@@ -107,7 +108,7 @@ class PackageContractTest(unittest.TestCase):
     def test_existing_archive_refuses_overwrite(self):
         out = self.root / "existing.zip"
         out.write_bytes(b"retain this")
-        _, proc = self.package(out.name, release=True)
+        _, proc = self.package(out.name)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("overwrite", proc.stderr)
         self.assertEqual(out.read_bytes(), b"retain this")

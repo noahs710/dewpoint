@@ -18,12 +18,8 @@ pub enum LightingIntent {
     Params,
     Brightness,
     Stealth(bool),
-    AutoSessionLed(bool),
-    Schedule,
     RunShow(String),
     StopShow,
-    SaveShow,
-    DeleteShow(String),
 }
 
 impl State {
@@ -186,14 +182,8 @@ impl State {
                 LightingIntent::Params => self.lantern_model.request_params(&snap),
                 LightingIntent::Brightness => self.lantern_model.request_brightness(&snap),
                 LightingIntent::Stealth(on) => LanternViewModel::request_stealth(&snap, on),
-                LightingIntent::AutoSessionLed(on) => {
-                    Ok(LanternViewModel::request_auto_session_led(on))
-                }
-                LightingIntent::Schedule => self.lantern_model.request_schedule(&snap),
                 LightingIntent::RunShow(id) => LanternViewModel::request_run_show(&snap, &id),
                 LightingIntent::StopShow => LanternViewModel::request_stop_show(&snap),
-                LightingIntent::SaveShow => self.lantern_model.request_save_show(&snap),
-                LightingIntent::DeleteShow(id) => LanternViewModel::request_delete_show(&snap, &id),
             }
             .map_err(|d| format!("Lighting action unavailable: {d:?}"))?;
             if !gate::lighting_operation(&op) {
