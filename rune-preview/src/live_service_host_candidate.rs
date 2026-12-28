@@ -346,7 +346,7 @@ impl ServiceDriver for LiveDriver {
                 ));
             }
             let snap = self.engine.snapshot();
-            let mut decoder_updates = None;
+            let decoder_updates;
             let engine = match config.provider {
                 // Independent hard gate: even if a legacy request somehow
                 // reaches this driver, it acquires neither SAPI nor WinRT,

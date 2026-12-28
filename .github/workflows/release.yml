@@ -39,8 +39,8 @@ jobs:
       sequence: ${{ steps.detect.outputs.sequence }}
       should_release: ${{ steps.detect.outputs.should_release }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -133,8 +133,8 @@ jobs:
       PYTHONIOENCODING: utf-8
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -163,7 +163,7 @@ jobs:
       - name: Restore release and dependency cache
         id: release-cache
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -174,7 +174,7 @@ jobs:
             target/release/build
           key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-release-${{ steps.cache-keys.outputs.sdk }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v2-release-${{ steps.cache-keys.outputs.sdk }}-
+            dewpoint-rust-${{ runner.os }}-1.98.1-v2-release-
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -251,7 +251,7 @@ jobs:
 
       - name: Archive Cargo compiler diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cargo-diagnostics-${{ needs.version.outputs.version }}
           path: work/ci-diagnostics/
@@ -259,21 +259,21 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload release executable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dewpoint-app-${{ needs.version.outputs.version }}
           path: target/release/dewpoint-rune-preview.exe
           retention-days: 3
 
       - name: Upload release installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dewpoint-setup-${{ needs.version.outputs.version }}
           path: target/release/dewpoint-setup.exe
           retention-days: 3
 
       - name: Upload manifest signer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dewpoint-signer-${{ needs.version.outputs.version }}
           path: target/release/rune-update-sign.exe
@@ -281,14 +281,14 @@ jobs:
 
       - name: Upload delta helper
         if: needs.version.outputs.previous != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dewpoint-delta-${{ needs.version.outputs.version }}
           path: target/release/examples/release_delta.exe
           retention-days: 3
 
       - name: Upload dependency notices
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dewpoint-notices-${{ needs.version.outputs.version }}
           path: work/notices
@@ -304,7 +304,7 @@ jobs:
       - name: Save bounded release and dependency cache
         if: success() && steps.cache-budget.outputs.release == 'true' && steps.release-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -335,8 +335,8 @@ jobs:
       DEWPOINT_NO_VOICE: "1"
       DEWPOINT_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -365,7 +365,7 @@ jobs:
       - name: Restore release dependency cache
         id: release-cache
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -376,12 +376,12 @@ jobs:
             target/release/build
           key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-release-${{ steps.cache-keys.outputs.sdk }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v2-release-${{ steps.cache-keys.outputs.sdk }}-
+            dewpoint-rust-${{ runner.os }}-1.98.1-v2-release-
 
       - name: Restore debug test dependency cache
         id: debug-cache
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             target/debug/.fingerprint
@@ -389,7 +389,7 @@ jobs:
             target/debug/build
           key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-debug-${{ steps.cache-keys.outputs.sdk }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v2-debug-${{ steps.cache-keys.outputs.sdk }}-
+            dewpoint-rust-${{ runner.os }}-1.98.1-v2-debug-
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -434,7 +434,7 @@ jobs:
 
       - name: Archive test diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-diagnostics-${{ needs.version.outputs.version }}
           path: work/ci-diagnostics/
@@ -451,7 +451,7 @@ jobs:
       - name: Save bounded debug test cache
         if: success() && steps.cache-budget.outputs.debug == 'true' && steps.debug-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             target/debug/.fingerprint
@@ -474,38 +474,38 @@ jobs:
       PREVIOUS_SHA: ${{ needs.version.outputs.previous_sha }}
       SEQUENCE: ${{ needs.version.outputs.sequence }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Download release executable
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dewpoint-app-${{ needs.version.outputs.version }}
           path: work/bin
 
       - name: Download release installer
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dewpoint-setup-${{ needs.version.outputs.version }}
           path: work/bin
 
       - name: Download manifest signer
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dewpoint-signer-${{ needs.version.outputs.version }}
           path: work/bin
 
       - name: Download delta helper
         if: needs.version.outputs.previous != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dewpoint-delta-${{ needs.version.outputs.version }}
           path: work/bin
 
       - name: Download dependency notices
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dewpoint-notices-${{ needs.version.outputs.version }}
           path: work/notices
@@ -632,7 +632,7 @@ jobs:
             }
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: release-receipt-${{ needs.version.outputs.tag }}

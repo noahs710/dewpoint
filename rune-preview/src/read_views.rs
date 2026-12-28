@@ -47,6 +47,7 @@ pub enum SelectedDetail<'a> {
     Complete {
         summary: &'a SessionSummary,
         record: &'a SessionRecord,
+        #[allow(dead_code)]
         trace: &'a [TracePoint],
         score: Option<&'a ScoreBreakdown>,
     },

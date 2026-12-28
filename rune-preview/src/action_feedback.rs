@@ -20,12 +20,12 @@ pub enum Kind {
 impl Kind {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Pending => "Applying…",
-            Self::Confirmed => "Confirmed",
-            Self::Accepted => "Request accepted",
+            Self::Pending => "Working…",
+            Self::Confirmed => "Done",
+            Self::Accepted => "Sent",
             Self::Preview => "Preview only",
-            Self::Denied => "Not applied",
-            Self::Notice => "Status",
+            Self::Denied => "Couldn't do that",
+            Self::Notice => "Update",
         }
     }
     fn duration(self) -> Option<f64> {
@@ -55,9 +55,9 @@ pub fn candidate(
         return Some(Notice {
             kind: Kind::Pending,
             message: if pending > 1 {
-                format!("Waiting for {pending} actions to finish.")
+                format!("Finishing {pending} actions...")
             } else {
-                "Waiting for a response. Displayed state follows the latest readback.".into()
+                "Waiting for your device...".into()
             },
             receipt: None,
         });
@@ -67,32 +67,32 @@ pub fn candidate(
             (Err(err), _) => (Kind::Denied, err.clone()),
             (Ok(ActionOutcome::PreviewRecorded), _) => (
                 Kind::Preview,
-                "Recorded locally; no real setting or device state was changed.".into(),
+                "Nothing was changed; this is a preview.".into(),
             ),
             (
                 Ok(ActionOutcome::EngineAccepted),
                 Some(Finished::Curve(curve_view_model::Receipt::Saved(_))),
-            ) => (Kind::Confirmed, "Curve saved and readback verified.".into()),
+            ) => (Kind::Confirmed, "Curve saved.".into()),
             (
                 Ok(ActionOutcome::EngineAccepted),
                 Some(Finished::Curve(curve_view_model::Receipt::Deleted(_))),
             ) => (
                 Kind::Confirmed,
-                "Curve deleted and readback verified.".into(),
+                "Curve deleted.".into(),
             ),
             (
                 Ok(ActionOutcome::EngineAccepted),
                 Some(Finished::Profile(profile_view_model::Receipt::Confirmed)),
             ) => (
                 Kind::Confirmed,
-                "Profile saved and readback verified.".into(),
+                "Profile saved.".into(),
             ),
             (
                 Ok(ActionOutcome::EngineAccepted),
                 Some(Finished::Profile(profile_view_model::Receipt::ConfirmedNewerDraftRetained)),
             ) => (
                 Kind::Confirmed,
-                "Profile saved and verified; newer draft retained.".into(),
+                "Profile saved. Your newer draft was kept.".into(),
             ),
             (
                 Ok(ActionOutcome::EngineAccepted),
@@ -103,12 +103,11 @@ pub fn candidate(
             ) => (Kind::Denied, err.clone()),
             (Ok(ActionOutcome::EngineAccepted), Some(_)) => (
                 Kind::Accepted,
-                "Readback has not confirmed the requested change.".into(),
+                "Sent, but the change is not confirmed yet. Check the device.".into(),
             ),
             (Ok(ActionOutcome::EngineAccepted), None) => (
                 Kind::Accepted,
-                "The engine accepted the request. Displayed state follows the latest readback."
-                    .into(),
+                "Request accepted. Check the device to confirm it changed.".into(),
             ),
         };
         let message = match note.filter(|n| !n.is_empty() && *n != message) {

@@ -377,6 +377,7 @@ pub fn subtitle_space_scaled(width: f32, subtitle: &HudSubtitle, scale: f32) -> 
     let lines = chars.div_ceil(per_line).clamp(1, 6);
     HUD_SUBTITLE_MIN_RESERVE * scale + (lines - 1) as f32 * 18. * scale
 }
+#[cfg(test)]
 pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
     subtitle_space_scaled(width, subtitle, 1.0)
 }
@@ -763,6 +764,7 @@ impl HudLifecycle {
 
     /// Run only on the UI thread. Native growth is temporary; every subsequent
     /// observed manual move/resize updates the original logical base geometry.
+    #[cfg(test)]
     pub fn poll_subtitle(&mut self, now: Instant, subtitle: Option<HudSubtitle>) -> bool {
         self.poll_subtitle_scaled(now, subtitle, 1.0)
     }

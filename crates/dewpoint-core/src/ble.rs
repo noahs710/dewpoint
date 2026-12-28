@@ -676,7 +676,7 @@ async fn subscribe_reply_stream(
     {
         tracing::debug!("balanced BLE connection parameters unavailable: {error}");
     }
-    let mut stream = peripheral.notifications().await?;
+    let stream = peripheral.notifications().await?;
     peripheral.subscribe(reply).await?;
     if let Err(error) = peripheral.subscribe(event).await {
         tracing::warn!("subscribing to event characteristic failed: {error}");

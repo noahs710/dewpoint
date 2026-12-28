@@ -406,6 +406,7 @@ fn hero(
     simulator_enabled: bool,
     live_key: Option<&ControlKey>,
     pending: Option<crate::core_bridge::PendingDevice>,
+    width: f32,
 ) -> El {
     let active = vm::active_output(s);
     let stealth = s.led.stealth || s.device.as_ref().is_some_and(|d| d.stealth);
@@ -450,11 +451,12 @@ fn hero(
         crate::core_bridge::PendingDevice::Brightness | crate::core_bridge::PendingDevice::Stealth |
         crate::core_bridge::PendingDevice::ShowStart | crate::core_bridge::PendingDevice::ShowStop));
     let mut info = col()
-        .grow(1.0)
+        .min_w(0.0)
         .gap(9.0)
         .child(
             row()
                 .center_y()
+                .flex_wrap()
                 .gap(8.0)
                 .child(pill("LIGHTING STUDIO", p.secondary))
                 .child(pill(
@@ -462,8 +464,8 @@ fn hero(
                     if active.is_some() { p.primary } else { p.iris },
                 )),
         )
-        .child(label(title, 27.0, 700.0, TEXT))
-        .child(label(description, 13.0, 400.0, MUTED))
+        .child(label(title, 27.0, 700.0, TEXT).min_w(0.0).wrap())
+        .child(label(description, 13.0, 400.0, MUTED).min_w(0.0).wrap())
         .child(strip(&if active.is_some() {
             vec![color]
         } else {
@@ -471,21 +473,22 @@ fn hero(
         }))
         .child(
             row()
+                .flex_wrap()
                 .gap(7.0)
                 .child(simulator_action(p,"Start effect","lantern-simulator-start",LightingAction::Start,verified_device&&!stealth,live_key))
                 .child(simulator_action(p,"Stop","lantern-simulator-stop",LightingAction::Stop,verified_device&&(active.is_some()||s.live.lantern_on),live_key))
                 .child(toggle_state(simulator_action(p,if stealth{"Disable stealth"}else{"Enable stealth"},"lantern-simulator-stealth",LightingAction::Stealth,verified_device,live_key),p,stealth&&connected(s))),
         )
-        .child(label(device_state, 12.0, 500.0, DIM))
+        .child(label(device_state, 12.0, 500.0, DIM).min_w(0.0).wrap())
         .child(if let Some(action) = lighting_pending {
-            label(format!("{}… waiting for device response", action.caption()), 12.0, 650.0, p.secondary).wrap()
+            label(format!("{}… waiting for device response", action.caption()), 12.0, 650.0, p.secondary).min_w(0.0).wrap()
         } else { el().h(0.0) })
         .child(label(
             if verified_live {"Explicit live scoped controls; output shown only from device readback."}else if verified_demo {"Temporary simulator only; confirmed state comes from simulator readback."}else{"Preview effects, palette and tuning locally. Physical command buttons remain disabled."},
             11.0,
             400.0,
             DIM,
-        ));
+        ).min_w(0.0).wrap());
     if let Some(a) = active {
         if let Some(id) = a.show_id {
             info = info.child(label(
@@ -524,19 +527,32 @@ fn hero(
                 .child(strip(&palette_colors(s, m)));
         }
         if !a.message.is_empty() {
-            info = info.child(label(a.message, 11.0, 400.0, MUTED));
+            info = info.child(label(a.message, 11.0, 400.0, MUTED).min_w(0.0).wrap());
         }
     }
-    panel(p).padding(18.0).gap(12.0).w_full().child(
+    let orb_el = orb(
+        color,
+        effect_accent(kind.unwrap_or(m.selected_kind()), p),
+    );
+    let content = if width < 780.0 {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(row().w_full().justify_center().child(orb_el))
+            .child(info.w_full().min_w(0.0))
+    } else {
         row()
             .center_y()
             .gap(18.0)
-            .child(orb(
-                color,
-                effect_accent(kind.unwrap_or(m.selected_kind()), p),
-            ))
-            .child(info),
-    )
+            .child(orb_el)
+            .child(info.grow(1.0).min_w(0.0))
+    };
+    panel(p)
+        .padding(18.0)
+        .gap(12.0)
+        .w_full()
+        .child(content)
 }
 fn effects(p: Palette, m: &LanternViewModel) -> El {
     let mut grid = col().gap(8.0).w_full();
@@ -1560,44 +1576,61 @@ pub fn view(
     simulator_enabled: bool,
     live_key: Option<&ControlKey>,
     editor: &StudioEditor,
+    width: f32,
     pending: Option<crate::core_bridge::PendingDevice>,
 ) -> El {
     let simulator_enabled =
         simulator_enabled && connected(snap) && snap.device.as_ref().is_some_and(|d| d.is_demo);
+    let left = col()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(scene_card(p, snap))
+        .child(effects(p, model))
+        .child(color_card(p, model, simulator_enabled, live_key));
+    let right = col()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(tuning(p, snap, model, simulator_enabled, live_key))
+        .child(shows(p, snap, model, simulator_enabled, live_key, editor))
+        .child(schedule(
+            p,
+            snap,
+            model,
+            editor,
+            studio::render_key(snap, simulator_enabled, live_key).as_ref(),
+        ));
+    let body = if width < 900.0 {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(left.w_full())
+            .child(right.w_full())
+    } else {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(left.grow(1.6))
+            .child(right.grow(1.0))
+    };
     col()
         .key("lantern-page")
         .grow(1.0)
         .w_full()
+        .min_w(0.0)
         .gap(12.0)
         .scroll(ScrollSpec::default())
-        .child(hero(p, snap, model, simulator_enabled, live_key, pending))
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(
-                    col()
-                        .grow(1.6)
-                        .gap(12.0)
-                        .child(scene_card(p, snap))
-                        .child(effects(p, model))
-                        .child(color_card(p, model, simulator_enabled, live_key)),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(12.0)
-                        .child(tuning(p, snap, model, simulator_enabled, live_key))
-                        .child(shows(p, snap, model, simulator_enabled, live_key, editor))
-                        .child(schedule(
-                            p,
-                            snap,
-                            model,
-                            editor,
-                            studio::render_key(snap, simulator_enabled, live_key).as_ref(),
-                        )),
-                ),
-        )
+        .child(hero(
+            p,
+            snap,
+            model,
+            simulator_enabled,
+            live_key,
+            pending,
+            width,
+        ))
+        .child(body)
 }
 
 #[cfg(test)]
