@@ -1,0 +1,475 @@
+use super::{BACKUP_FILES, BackupPreview, line, preview_backup, queue_restore, write_backup};
+use crate::{
+    Palette, State,
+    experience::{Experience, chip},
+};
+use rune::{El, row};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+impl BackupPreview {
+    fn toggle(&mut self, name: &str) {
+        if self.selected.iter().any(|n| n == name) {
+            self.selected.retain(|n| n != name);
+        } else if self.files.iter().any(|n| n == name) {
+            self.selected.push(name.to_owned());
+        }
+    }
+    fn filtered(&self) -> Result<String, String> {
+        let mut value: Value = serde_json::from_str(&self.raw).map_err(|e| e.to_string())?;
+        let files = value["files"].as_object_mut().ok_or("Missing files")?;
+        files.retain(|k, _| self.selected.contains(k));
+        if files.is_empty() {
+            return Err("Choose at least one category.".into());
+        }
+        Ok(value.to_string())
+    }
+}
+
+pub(super) fn guard_store(dir: &Path, preview: &BackupPreview) -> Result<(), String> {
+    if !preview.files.iter().any(|name| name == "store.json") {
+        return Ok(());
+    }
+    let path = dir.join("store.json");
+    if path.try_exists().map_err(|e| e.to_string())? {
+        let value: Value =
+            serde_json::from_reader(fs::File::open(path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        if !value["curve_vault"].is_null() {
+            return Err("Finish device profile recovery before replacing the store.".into());
+        }
+    }
+    Ok(())
+}
+
+fn files(dir: &Path) -> Result<Vec<fs::DirEntry>, String> {
+    let folder = dir.join("backups");
+    if !folder.try_exists().map_err(|e| e.to_string())? {
+        return Ok(vec![]);
+    }
+    if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return Err("Unsafe backup directory.".into());
+    }
+    let mut entries = Vec::new();
+    for item in fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let item = item.map_err(|e| e.to_string())?;
+        if item.file_type().is_ok_and(|t| t.is_file()) {
+            entries.push(item)
+        }
+    }
+    Ok(entries)
+}
+
+fn list_auto(dir: &Path) -> Result<Vec<(i64, PathBuf)>, String> {
+    let mut list = vec![];
+    for entry in files(dir)? {
+        let name = entry.file_name();
+        let Some(stamp) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("dewpoint-auto-"))
+            .and_then(|s| s.strip_suffix(".json"))
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        if stamp > 0 && name == format!("dewpoint-auto-{stamp}.json").as_str() {
+            list.push((stamp, entry.path()));
+        }
+    }
+    list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    Ok(list)
+}
+
+fn latest(dir: &Path, auto: bool) -> Result<PathBuf, String> {
+    if auto {
+        return list_auto(dir)?
+            .into_iter()
+            .next()
+            .map(|(_, p)| p)
+            .ok_or_else(|| "No automatic backup yet.".into());
+    }
+    files(dir)?
+        .into_iter()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("dewpoint-backup-") && s.ends_with(".json"))
+        })
+        .max()
+        .ok_or_else(|| "No manual backup yet.".into())
+}
+
+fn prune(dir: &Path, keep: usize) -> Result<String, String> {
+    let mut count = 0;
+    for (_, path) in list_auto(dir)?.into_iter().skip(keep.max(1)) {
+        if fs::metadata(&path).is_ok_and(|m| m.len() <= 32 * 1024 * 1024)
+            && fs::read_to_string(&path).is_ok_and(|raw| preview_backup(&raw).is_ok())
+        {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+    }
+    Ok(format!("Removed {count} older automatic backups."))
+}
+
+fn automatic(dir: &Path, now: i64, days: i64, keep: usize) -> Result<String, String> {
+    let entries = list_auto(dir)?;
+    if days == 0
+        || entries.iter().any(|(stamp, p)| {
+            *stamp <= now
+                && now - *stamp < days * 86400
+                && fs::metadata(p).is_ok_and(|m| m.len() <= 32 * 1024 * 1024)
+                && fs::read_to_string(p).is_ok_and(|raw| preview_backup(&raw).is_ok())
+        })
+    {
+        return Ok(String::new());
+    }
+    if entries.first().is_some_and(|(stamp, _)| *stamp > now) {
+        return Err("Check the system clock before automatic backup.".into());
+    }
+    let path = dir
+        .join("backups")
+        .join(format!("dewpoint-auto-{now}.json"));
+    write_backup(dir, &path)?;
+    let cleanup = prune(dir, keep)?;
+    Ok(format!("Automatic backup saved. {cleanup}"))
+}
+
+enum Action {
+    Auto(i64, usize),
+    Save,
+    Preview(bool),
+    Restore(BackupPreview),
+    Storage,
+    Cleanup,
+}
+#[derive(Debug)]
+enum Outcome {
+    Note(String),
+    Preview(BackupPreview),
+    Storage(String),
+}
+
+fn execute(dir: &Path, action: Action) -> Result<Outcome, String> {
+    let note = match action {
+        Action::Auto(days, keep) => automatic(dir, chrono::Utc::now().timestamp(), days, keep)?,
+        Action::Save => {
+            let path = dir.join("backups").join(format!(
+                "dewpoint-backup-{}.json",
+                chrono::Local::now().format("%Y%m%d-%H%M%S")
+            ));
+            let count = write_backup(dir, &path)?;
+            format!("Saved {count} files to {}.", path.display())
+        }
+        Action::Preview(auto) => {
+            let path = latest(dir, auto)?;
+            if fs::metadata(&path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
+                return Err("Backup exceeds 32 MiB.".into());
+            }
+            let mut preview =
+                preview_backup(&fs::read_to_string(&path).map_err(|e| e.to_string())?)?;
+            preview.name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            return Ok(Outcome::Preview(preview));
+        }
+        Action::Restore(preview) => {
+            queue_restore(&preview.filtered()?, dir)?;
+            "Restore scheduled. Quit and reopen Dewpoint.".into()
+        }
+        Action::Storage => {
+            let bytes = |p: PathBuf| {
+                fs::symlink_metadata(p)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map_or(0, |m| m.len())
+            };
+            let data = BACKUP_FILES
+                .map(|name| bytes(dir.join(name)))
+                .iter()
+                .sum::<u64>();
+            let backups = files(dir)?.iter().map(|e| bytes(e.path())).sum::<u64>();
+            let autos = list_auto(dir)?;
+            let reclaim = autos
+                .iter()
+                .skip(1)
+                .map(|(_, p)| bytes(p.clone()))
+                .sum::<u64>();
+            let mib = |n: u64| n as f64 / 1048576.;
+            return Ok(Outcome::Storage(format!(
+                "Data: {:.2} MiB · Backups folder: {:.2} MiB · {} automatic copies · Up to {:.2} MiB in older copies.",
+                mib(data),
+                mib(backups),
+                autos.len(),
+                mib(reclaim)
+            )));
+        }
+        Action::Cleanup => prune(dir, 1)?,
+    };
+    Ok(Outcome::Note(note))
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Backups {
+    result: Option<mpsc::Receiver<Result<Outcome, String>>>,
+    next: Option<Instant>,
+    preview: Option<BackupPreview>,
+    status: String,
+    storage: Option<String>,
+    confirm: bool,
+}
+
+impl Backups {
+    fn start(&mut self, action: Action) {
+        if self.result.is_some() {
+            return;
+        }
+        self.confirm = false;
+        if matches!(action, Action::Preview(_)) {
+            self.preview = None
+        }
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("dewpoint-backup".into())
+            .spawn(move || {
+                let _ = tx.send(execute(&dewpoint_core::store::data_dir(), action));
+            }) {
+            Ok(_) => self.result = Some(rx),
+            Err(e) => self.status = e.to_string(),
+        }
+    }
+}
+
+fn settings(x: &Experience) -> (i64, usize) {
+    let prefs = &x.prefs["backups"];
+    let days = match prefs["days"].as_i64() {
+        Some(d @ (1 | 7)) => d,
+        _ => 0,
+    };
+    let keep = match prefs["keep"].as_u64() {
+        Some(k @ (3 | 7 | 14)) => k as usize,
+        _ => 7,
+    };
+    (days, keep)
+}
+
+pub(super) fn poll(x: &mut Experience, tx: &mut rune::Tx, now: Instant) -> bool {
+    let (days, keep) = settings(x);
+    let state = &mut x.backups;
+    if let Some(rx) = &state.result {
+        let result = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                tx.wake_after(Duration::from_millis(150));
+                return false;
+            }
+            Err(_) => Err("Backup worker stopped.".into()),
+            Ok(result) => result,
+        };
+        state.result = None;
+        match result {
+            Ok(Outcome::Preview(v)) => {
+                state.preview = Some(v);
+                state.status.clear();
+            }
+            Ok(Outcome::Storage(text)) => state.storage = Some(text),
+            Ok(Outcome::Note(text)) if !text.is_empty() => {
+                state.status = text;
+                state.storage = None;
+            }
+            Ok(_) => {}
+            Err(e) => state.status = format!("Backup and restore: {e}"),
+        }
+        return true;
+    }
+    if days > 0 {
+        if state.next.is_none_or(|at| now >= at) {
+            state.next = Some(now + Duration::from_secs(3600));
+            state.start(Action::Auto(days, keep));
+            tx.wake_after(Duration::from_millis(150));
+            return true;
+        }
+        if let Some(at) = state.next {
+            tx.wake_after(at.saturating_duration_since(now));
+        }
+    }
+    false
+}
+
+pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
+    let x = &s.experience;
+    let state = &x.backups;
+    let (days, keep) = settings(x);
+    let disabled = !s.live_launch || state.result.is_some();
+    let mut controls = row().gap(6.).flex_wrap();
+    for (key, title) in [
+        ("backup-now", "Backup now"),
+        ("backup-preview", "Preview latest manual"),
+        ("auto-preview", "Preview latest automatic"),
+        ("storage-check", "Check storage"),
+    ] {
+        controls = controls.child(chip(p, title).key(key).disabled(disabled).on_press(
+            move |s: &mut State| {
+                if s.live_launch {
+                    s.experience.backups.start(match key {
+                        "backup-now" => Action::Save,
+                        "backup-preview" => Action::Preview(false),
+                        "auto-preview" => Action::Preview(true),
+                        _ => Action::Storage,
+                    })
+                }
+            },
+        ));
+    }
+    card = card.child(controls);
+    let schedule = match days {
+        1 => "Daily",
+        7 => "Weekly",
+        _ => "Off",
+    };
+    let mut choices = row().gap(6.).flex_wrap();
+    for (key, title, d, k) in [
+        (
+            "backup-schedule",
+            format!("Automatic: {schedule}"),
+            match days {
+                0 => 1,
+                1 => 7,
+                _ => 0,
+            },
+            keep,
+        ),
+        (
+            "backup-keep",
+            format!("Keep {keep} copies"),
+            days,
+            match keep {
+                3 => 7,
+                7 => 14,
+                _ => 3,
+            },
+        ),
+    ] {
+        choices = choices.child(chip(p, title).key(key).disabled(disabled).on_press(
+            move |s: &mut State| {
+                if !s.live_launch {
+                    return;
+                }
+                let x = &mut s.experience;
+                x.prefs["backups"] = json!({"days":d,"keep":k});
+                x.backups.next = None;
+                x.save(true);
+            },
+        ));
+    }
+    card = card.child(choices).child(line(
+        "Automatic backups run while Dewpoint is open. Retention only affects automatic copies.",
+    ));
+    if state.result.is_some() {
+        card = card.child(line("Checking local files…"))
+    }
+    if !state.status.is_empty() {
+        card = card.child(line(state.status.clone()))
+    }
+    if let Some(text) = &state.storage {
+        card = card.child(line(text.clone()));
+        let confirm = state.confirm;
+        card = card.child(
+            chip(
+                p,
+                if confirm {
+                    "Confirm: keep only newest automatic backup"
+                } else {
+                    "Clean older automatic backups"
+                },
+            )
+            .key("backup-prune")
+            .disabled(disabled)
+            .on_press(move |s: &mut State| {
+                if !s.live_launch {
+                    return;
+                }
+                let b = &mut s.experience.backups;
+                if confirm {
+                    b.start(Action::Cleanup)
+                } else {
+                    b.confirm = true
+                }
+            }),
+        );
+        if confirm {
+            card = card.child(
+                chip(p, "Cancel cleanup")
+                    .key("cancel-prune")
+                    .on_press(|s: &mut State| s.experience.backups.confirm = false),
+            )
+        }
+    }
+    if let Some(v) = &state.preview {
+        card = card.child(line(format!(
+            "{} · Replace selected categories on restart. Current files are backed up first.",
+            v.name
+        )));
+        let mut categories = row().gap(6.).flex_wrap();
+        for (name, label) in [
+            ("store.json", "History, curves & settings"),
+            ("voice.json", "Voice"),
+            ("experience.json", "Journal & preferences"),
+        ] {
+            if !v.files.iter().any(|file| file == name) {
+                continue;
+            }
+            let selected = v.selected.iter().any(|file| file == name);
+            categories = categories.child(
+                chip(
+                    p,
+                    format!(
+                        "{}: {label}",
+                        if selected { "Restore" } else { "Keep current" }
+                    ),
+                )
+                .key(format!("restore-{name}"))
+                .disabled(disabled)
+                .on_press(move |s: &mut State| {
+                    if let Some(v) = &mut s.experience.backups.preview {
+                        v.toggle(name)
+                    }
+                }),
+            );
+        }
+        card = card.child(categories).child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .child(
+                    chip(p, "Restore selected")
+                        .key("backup-restore")
+                        .disabled(disabled || v.selected.is_empty())
+                        .on_press(|s: &mut State| {
+                            let b = &mut s.experience.backups;
+                            if s.live_launch
+                                && let Some(v) = b.preview.take()
+                            {
+                                b.start(Action::Restore(v))
+                            }
+                        }),
+                )
+                .child(
+                    chip(p, "Cancel")
+                        .key("backup-cancel")
+                        .on_press(|s: &mut State| s.experience.backups.preview = None),
+                ),
+        );
+    }
+    card
+}
+
+#[cfg(test)]
+mod tests;

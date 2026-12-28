@@ -1212,6 +1212,8 @@ pub fn validate_recipe(raw: &str, snap: &Snapshot) -> Result<RecipePreview, Stri
     })
 }
 
+pub(crate) mod backups;
+
 pub const BACKUP_FILES: [&str; 3] = ["store.json", "voice.json", "experience.json"];
 pub fn build_backup(dir: &std::path::Path) -> Result<String, String> {
     let mut files = serde_json::Map::new();
@@ -1230,13 +1232,7 @@ pub fn build_backup(dir: &std::path::Path) -> Result<String, String> {
 }
 pub fn write_backup(dir: &std::path::Path, out: &std::path::Path) -> Result<usize, String> {
     let raw = build_backup(dir)?;
-    let count = serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|v| v["files"].as_object().map(|m| m.len()))
-        .unwrap_or(0);
-    if count == 0 {
-        return Err("No local data files were available to back up.".into());
-    }
+    let count = preview_backup(&raw)?.files.len();
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1246,11 +1242,17 @@ pub fn write_backup(dir: &std::path::Path, out: &std::path::Path) -> Result<usiz
         .open(out)
         .map_err(|e| format!("Cannot create new backup: {e}"))?;
     use std::io::Write;
-    file.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(out);
+        return Err(e.to_string());
+    }
     Ok(count)
 }
 #[derive(Debug, Clone)]
 pub struct BackupPreview {
+    name: String,
+    selected: Vec<String>,
     pub files: Vec<String>,
     pub raw: String,
 }
@@ -1304,6 +1306,8 @@ pub fn preview_backup(raw: &str) -> Result<BackupPreview, String> {
     }
     names.sort();
     Ok(BackupPreview {
+        name: String::new(),
+        selected: names.clone(),
         files: names,
         raw: raw.to_string(),
     })
@@ -1314,7 +1318,12 @@ pub fn apply_pending_restore(dir: &std::path::Path) -> Result<(), String> {
         return Ok(());
     }
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    preview_backup(&raw)?;
+    let preview = preview_backup(&raw)?;
+    if let Err(reason) = backups::guard_store(dir, &preview) {
+        let cancelled = dir.join(format!("restore-cancelled-{}.json", chrono::Utc::now().timestamp_millis()));
+        std::fs::rename(path, cancelled).map_err(|e| e.to_string())?;
+        return Err(format!("Restore cancelled: {reason} Reopen Dewpoint to continue."));
+    }
     let recovery = dir.join("backups").join(format!(
         "before-restore-{}.json",
         chrono::Utc::now().timestamp_millis()
@@ -1327,7 +1336,7 @@ pub fn apply_pending_restore(dir: &std::path::Path) -> Result<(), String> {
 }
 fn queue_restore(raw: &str, dir: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
-    preview_backup(raw)?;
+    backups::guard_store(dir, &preview_backup(raw)?)?;
     let path = dir.join("restore-pending.json");
     if path.exists() {
         return Err("A restore is already scheduled.".into());
@@ -3897,77 +3906,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             .child(line("Routines only change local pages or display size; they can never start, schedule or change heating.")));
 
         card = card.child(head(p, "BACKUP & RESTORE", "flow-backup"));
-        card = card.child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child(
-                    crate::experience::chip(p, "Backup now")
-                        .key("backup-now")
-                        .disabled(!s.live_launch)
-                        .on_press(|s: &mut State| {
-                            let dir = dewpoint_core::store::data_dir();
-                            let out = dir.join("backups").join(format!(
-                                "dewpoint-backup-{}.json",
-                                chrono::Local::now().format("%Y%m%d-%H%M%S")
-                            ));
-                            match write_backup(&dir, &out) {
-                                Ok(n) => {
-                                    s.experience.note =
-                                        format!("Backup saved ({n} files) to {}.", out.display())
-                                }
-                                Err(e) => s.experience.note = format!("Backup failed: {e}"),
-                            }
-                        }),
-                )
-                .child(
-                    crate::experience::chip(p, "Preview latest backup")
-                        .key("backup-preview")
-                        .disabled(!s.live_launch)
-                        .on_press(|s: &mut State| {
-                            let dir = dewpoint_core::store::data_dir().join("backups");
-                            let latest = std::fs::read_dir(&dir).ok().and_then(|it| {
-                                it.filter_map(Result::ok)
-                                    .filter(|e| {
-                                        e.file_name()
-                                            .to_string_lossy()
-                                            .starts_with("dewpoint-backup-")
-                                    })
-                                    .max_by_key(|e| e.file_name())
-                            });
-                            let res = latest
-                                .ok_or_else(|| "No local backup found.".to_string())
-                                .and_then(|e| {
-                                    std::fs::read_to_string(e.path()).map_err(|e| e.to_string())
-                                })
-                                .and_then(|raw| preview_backup(&raw));
-                            match res {
-                                Ok(v) => s.experience.pending_backup = Some(v),
-                                Err(e) => s.experience.note = format!("Backup preview failed: {e}"),
-                            }
-                        }),
-                ),
-        );
-        if let Some(v) = &x.pending_backup {
-            card = card.child(line(format!("Backup preview contains: {}. Restore replaces these files on next launch. Current files will be backed up first.", v.files.join(", "))));
-            card = card.child(
-                crate::experience::chip(p, "Restore reviewed backup")
-                    .key("backup-restore")
-                    .disabled(!s.live_launch)
-                    .on_press(|s: &mut State| {
-                        let Some(v) = s.experience.pending_backup.take() else {
-                            return;
-                        };
-                        match queue_restore(&v.raw, &dewpoint_core::store::data_dir()) {
-                            Ok(()) => {
-                                s.experience.note =
-                                    "Restore scheduled. Quit and reopen Dewpoint.".into()
-                            }
-                            Err(e) => s.experience.note = format!("Restore failed: {e}"),
-                        }
-                    }),
-            );
-        }
+        card = backups::panel(card, p, s);
 
         card = card.child(head(
             p,
@@ -4054,7 +3993,7 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     let snap = s.bridge.snapshot();
     let now = Instant::now();
     let live = s.live_launch;
-    let mut changed = false;
+    let mut changed = live && backups::poll(&mut s.experience, tx, now);
     if let Some(updater) = &s.updater {
         let label = updater.history_label();
         let x = &mut s.experience;

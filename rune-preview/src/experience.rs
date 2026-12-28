@@ -21,7 +21,7 @@ pub struct Experience {
     pub(crate) share_ready: Option<String>,
     pub(crate) correction_preview: Option<crate::flow::CorrectionPreview>,
     pub(crate) pending_recipe: Option<crate::flow::RecipePreview>,
-    pub(crate) pending_backup: Option<crate::flow::BackupPreview>,
+    pub(crate) backups: crate::flow::backups::Backups,
     pub(crate) diagnostic_preview: Option<String>,
     pub(crate) conversation: Option<(String, Instant)>,
     pub(crate) routine_launch_done: bool,
