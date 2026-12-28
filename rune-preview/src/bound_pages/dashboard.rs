@@ -642,6 +642,33 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
     use crate::dashboard_view_model::DailyAction;
     let d = &m.daily;
     let present = !d.id.is_empty();
+    if present && d.dismissed {
+        let title = if present { d.title.as_str() } else { "Daily challenge" };
+        let mut bar = panel(p).key("dashboard-daily-challenge").w_full().min_w(0.0)
+            .padding(10.0).gap(8.0).center_y()
+            .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                .child(label("DAILY CHALLENGE MINIMIZED", 10.0, 650.0, MUTED))
+                .child(label(title, 14.0, 600.0, TEXT).w_full().min_w(0.0).wrap_anywhere()))
+            .child(pill(format!("{} day streak", d.streak), p.secondary).key("dashboard-daily-streak"));
+        if m.daily_action(DailyAction::Show).is_some() {
+            let date = d.date.clone();
+            let id = d.id.clone();
+            let round = d.round;
+            bar = bar.child(pill("Show", p.primary).key("daily-Show")
+                .role("button").label("Show daily challenge").focusable(true)
+                .with_feedback(p.primary, true)
+                .on_press(move |state: &mut State| {
+                    if state.bridge.pending_count() != 0 { return; }
+                    let snap = state.bridge.snapshot();
+                    let latest = DeckView::from_snapshot(&snap, &state.bridge.temperature_display(), std::time::Instant::now());
+                    if latest.daily.date != date || latest.daily.id != id || latest.daily.round != round || !latest.daily.dismissed { return; }
+                    if let Some(op) = latest.daily_action(DailyAction::Show) {
+                        state.submit_daily_action(op);
+                    }
+                }));
+        }
+        return bar;
+    }
     let title = if present {
         d.title.as_str()
     } else {
@@ -735,7 +762,7 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
                                 return;
                             }
                             if let Some(op) = latest.daily_action(action) {
-                                let _ = state.submit_preview_or_attached(op);
+                                state.submit_daily_action(op);
                             }
                         }),
                 );
@@ -989,6 +1016,70 @@ fn flash_profiles_grid(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<
     }
     grid
 }
+fn reorder_module(s: &mut State, id: usize, dir: i32, hidden_only: bool) {
+    let ids = crate::studio::order(&s.experience);
+    let Some(index) = ids.iter().position(|v| *v == id) else { return };
+    let fields = ["profiles_size", "target_size", "battery_size", "lights_size"];
+    let matches_tray = |s: &State, candidate: usize| {
+        let hidden = s.experience.setting(fields[ids[candidate]]) == 3;
+        if hidden_only { hidden } else { !hidden }
+    };
+    let dest = if dir < 0 {
+        (0..index).rev().find(|i| matches_tray(s, *i))
+    } else {
+        (index + 1..ids.len()).find(|i| matches_tray(s, *i))
+    };
+    if let Some(to) = dest {
+        let mut ids = ids;
+        ids.swap(index, to);
+        if s.experience.layout.is_some() {
+            s.experience.preview_layout("order", serde_json::json!(ids));
+        } else {
+            s.experience.set("order", serde_json::json!(ids), s.live_launch);
+        }
+    }
+}
+fn hidden_tray(p: Palette, x: &crate::experience::Experience) -> Option<El> {
+    let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
+    let modules = ["Profiles", "Target", "Battery", "Lights"];
+    let hidden: Vec<usize> = crate::studio::order(x).into_iter().filter(|id| x.setting(sizes[*id]) == 3).collect();
+    if hidden.is_empty() { return None; }
+    let mut tray = panel(p)
+        .key("dashboard-hidden-cards")
+        .w_full()
+        .padding(12.)
+        .gap(8.)
+        .child(heading(p, "HIDDEN CARDS", "Drag to reorder or show a card"));
+    for id in hidden {
+        let module = modules[id];
+        let field = sizes[id];
+        let dragging = x.moving_card == Some(id);
+        tray = tray.child(row().w_full().gap(6.).center_y().flex_wrap().no_window_drag()
+            .child(crate::experience::chip(p, if dragging { "Release to place" } else { "Drag to reorder" })
+                .key(format!("hidden-drag-{id}"))
+                .label(format!("Drag hidden {module} card"))
+                .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut rune::Tx| {
+                    s.experience.moving_card = (d.phase != rune::Phase::Up).then_some(id);
+                    if d.phase == rune::Phase::Up && !d.cancelled() && d.dy.abs() >= 16. {
+                        reorder_module(s, id, if d.dy > 0. { 1 } else { -1 }, true);
+                    }
+                }))
+            .child(label(module, 12., 650., TEXT).grow(1.).min_w(70.))
+            .child(crate::experience::chip(p, "Move up").key(format!("hidden-up-{id}")).label(format!("Move hidden {module} up"))
+                .on_press(move |s: &mut State| reorder_module(s, id, -1, true)))
+            .child(crate::experience::chip(p, "Move down").key(format!("hidden-down-{id}")).label(format!("Move hidden {module} down"))
+                .on_press(move |s: &mut State| reorder_module(s, id, 1, true)))
+            .child(crate::experience::chip(p, "Show").key(format!("dashboard-show-{id}")).label(format!("Show {module} card"))
+                .on_press(move |s: &mut State| {
+                    if s.experience.layout.is_some() {
+                        s.experience.preview_layout(field, serde_json::json!(0));
+                    } else {
+                        s.experience.set(field, serde_json::json!(0), s.live_launch);
+                    }
+                })));
+    }
+    Some(tray)
+}
 fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, right_w: f32,x:&crate::experience::Experience) -> El {
     let ready = fresh_puffco(s, m);
     let active = active_profile(s, m);
@@ -1023,29 +1114,18 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     } else {
         "Device lighting unavailable".into()
     };
-fn reorder_module(s: &mut State, id: usize, dir: i32) {
-    let ids = crate::studio::order(&s.experience);
-    let Some(index) = ids.iter().position(|v| *v == id) else { return };
     let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
-    let dest = if dir < 0 {
-        (0..index).rev().find(|i| s.experience.setting(sizes[ids[*i]]) != 3)
-    } else {
-        (index + 1..ids.len()).find(|i| s.experience.setting(sizes[ids[*i]]) != 3)
-    };
-    if let Some(to) = dest {
-        let mut ids = ids;
-        ids.swap(index, to);
-        s.experience.preview_layout("order", serde_json::json!(ids));
+    let order = crate::studio::order(x);
+    let mut stack = col().gap(12.);
+    if let Some(pin) = crate::studio::pin(s, x) {
+        stack = stack.child(label(pin, 12., 600., p.primary).wrap());
     }
-}
-    let mut stack=col().gap(12.);
-    if let Some(pin)=crate::studio::pin(s,x){stack=stack.child(label(pin,12.,600.,p.primary).wrap())}
-    for id in crate::studio::order(x){
-        let mode=x.setting(["profiles_size","target_size","battery_size","lights_size"][id]);
-        if mode==3{continue}
-        let card=match id{
-            0=>flash_profiles_grid(p,s,m,controls,right_w),
-1=>panel(p)
+    for id in order {
+        let mode = x.setting(sizes[id]);
+        if mode == 3 { continue; }
+        let card = match id {
+            0 => flash_profiles_grid(p, s, m, controls, right_w),
+            1 => panel(p)
                 .padding(15.0)
                 .gap(12.0)
                 .child(heading(p, title, active_name))
@@ -1081,7 +1161,7 @@ fn reorder_module(s: &mut State, id: usize, dir: i32) {
                     400.0,
                     MUTED,
                 )),
-2=>panel(p)
+            2 => panel(p)
                 .padding(15.0)
                 .gap(10.0)
                 .child(heading(
@@ -1112,7 +1192,7 @@ fn reorder_module(s: &mut State, id: usize, dir: i32) {
                         .child(mono(number(battery, "%"), 11.0, DIM)),
                 )
                 .child(progress(p, battery.unwrap_or(0.0) / 100.0, p.secondary)),
-_=>panel(p)
+            _ => panel(p)
                 .padding(15.0)
                 .gap(10.0)
                 .child(heading(p, "MOOD LIGHTS", "Device actions disabled"))
@@ -1135,14 +1215,13 @@ _=>panel(p)
                     .child(col().gap(3.).child(el().size(11.,2.).fill(c(p.primary))).child(el().size(11.,2.).fill(c(p.primary))))
                     .child(label(module,11.,600.,TEXT))
                     .on_drag(move|s:&mut State,d:&mut rune::Drag,_:&mut rune::Tx|{
-                        if s.experience.layout.is_none(){return}
                         s.experience.moving_card=(d.phase!=rune::Phase::Up).then_some(id);
                         if d.phase==rune::Phase::Up && !d.cancelled() && d.dy.abs()>=16. {
-                            reorder_module(s,id,if d.dy>0. {1}else{-1});
+                            reorder_module(s,id,if d.dy>0. {1}else{-1},false);
                         }
                     }))
-                .child(crate::experience::chip(p, "↑").key(format!("dashboard-up-{id}")).label(format!("Move {module} up")).on_press(move|s:&mut State|reorder_module(s,id,-1)))
-                .child(crate::experience::chip(p, "↓").key(format!("dashboard-down-{id}")).label(format!("Move {module} down")).on_press(move|s:&mut State|reorder_module(s,id,1)))
+                .child(crate::experience::chip(p, "↑").key(format!("dashboard-up-{id}")).label(format!("Move {module} up")).on_press(move|s:&mut State|reorder_module(s,id,-1,false)))
+                .child(crate::experience::chip(p, "↓").key(format!("dashboard-down-{id}")).label(format!("Move {module} down")).on_press(move|s:&mut State|reorder_module(s,id,1,false)))
                 .child(crate::experience::chip(p,size).key(format!("dashboard-resize-{id}")).label(format!("Resize {module}: {size}")).on_press(move|s:&mut State|{
                     s.experience.preview_layout(field,serde_json::json!((mode.min(2)+1)%3));
                 }))
@@ -1324,27 +1403,32 @@ pub fn view(
         return disconnected_landing(p, snap, model, viewport.0);
     }
     let available = (viewport.0 - 12.0).max(2.0);
+    let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
+    let has_right = crate::studio::order(x).into_iter().any(|id| x.setting(sizes[id]) != 3);
+    let stacked = available < 720.0;
+    let single_w = viewport.0.max(2.0);
     let ratio = crate::layout_editor::split(x);
-    let left_w = if available < 710. { available * 0.52 } else { (available * ratio).clamp(370., available - 340.) };
-    let right_w = available - left_w;
-    col()
-        .w_full()
-        .grow(1.0)
-        .scroll(ScrollSpec::default())
-        .py(4.0)
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                // Rune grow() sets a zero flex basis; grow(0) is not an
-                // inverse and collapses the explicit column widths. Do not
-                // use grow() after resolving this row's exact width budget.
-                .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot")).w(left_w).min_w(0.0))
-                .child(right(p, snap, model, controls, right_w,x).key("dashboard-right").w(right_w).min_w(0.0)),
-        )
+    let left_w = if stacked || !has_right {
+        single_w
+    } else {
+        (available * ratio).clamp(370.0, available - 340.0)
+    };
+    let right_w = if stacked { single_w } else { available - left_w };
+    let mut page = col().w_full().grow(1.0).scroll(ScrollSpec::default()).py(4.0).gap(10.0);
+    if let Some(tray) = hidden_tray(p, x) { page = page.child(tray); }
+    if stacked || !has_right {
+        let mut column = col().w_full().gap(12.0)
+            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot")).w(left_w).min_w(0.0));
+        if has_right {
+            column = column.child(right(p, snap, model, controls, right_w, x).key("dashboard-right").w(right_w).min_w(0.0));
+        }
+        page.child(column)
+    } else {
+        page.child(row().w_full().gap(12.0)
+            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot")).w(left_w).min_w(0.0))
+            .child(right(p, snap, model, controls, right_w, x).key("dashboard-right").w(right_w).min_w(0.0)))
+    }
 }
-
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
@@ -1594,6 +1678,96 @@ mod interaction_tests {
         assert_eq!(target_slider_value(20.0, 0.0), None);
     }
 
+    #[test]
+    fn dismissed_daily_card_collapses_to_a_compact_bar_with_show() {
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.device = Some(Default::default());
+        snap.daily.id = "daily-compact".into();
+        snap.daily.date = "2026-12-26".into();
+        snap.daily.title = "Long Haul".into();
+        snap.daily.description = "Complete a session lasting 60 seconds or longer.".into();
+        snap.daily.completed = true;
+        snap.daily.dismissed = true;
+        snap.daily.streak = 1;
+        snap.daily.goal = 1.0;
+        snap.daily.progress = 1.0;
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(0);
+        let mut rt = Runtime::new(state, crate::view, (1180., 760.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains("DAILY CHALLENGE MINIMIZED") && text.contains("Long Haul"), "{text}");
+        assert!(!text.contains("DISMISSED") && !text.contains("Completed challenge dismissed"), "{text}");
+        assert!(rt.find("daily-Show").is_some());
+        assert!(rt.find("dashboard-daily-description").is_none());
+        let (x, y) = rt.find("daily-Show").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert!(rt.state.last_action.is_some());
+        assert_eq!(rt.state.quiet_action, rt.state.last_action.as_ref().map(|r| r.id));
+    }
+    #[test]
+    fn hidden_dashboard_cards_have_a_visible_tray_with_show_and_reorder() {
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.device = Some(Default::default());
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(0);
+        state.experience.set("target_size", serde_json::json!(3), false);
+        state.experience.set("lights_size", serde_json::json!(3), false);
+        let mut rt = Runtime::new(state, crate::view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("dashboard-hidden-cards").is_some());
+        assert!(rt.find("dashboard-module-1").is_none());
+        assert!(rt.find("hidden-drag-1").is_some());
+        let (x, y) = rt.find("hidden-up-3").expect("hidden keyboard reorder");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        let order = crate::studio::order(&rt.state.experience);
+        assert!(order.iter().position(|id| *id == 3) < order.iter().position(|id| *id == 1));
+        let (x, y) = rt.find("dashboard-show-1").expect("show hidden card");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.2);
+        assert_eq!(rt.state.experience.setting("target_size"), 0);
+        assert!(rt.find("dashboard-module-1").is_some());
+        assert!(rt.find("dashboard-hidden-cards").is_some(), "lights stays hidden");
+    }
+
+    #[test]
+    fn dashboard_uses_full_width_without_right_cards_and_stacks_when_narrow() {
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.device = Some(Default::default());
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(0);
+        for field in ["profiles_size", "target_size", "battery_size", "lights_size"] {
+            state.experience.set(field, serde_json::json!(3), false);
+        }
+        let mut rt = Runtime::new(state, crate::view, (1080., 700.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let els = rt.elements();
+        let page = els.iter().find(|e| e.key.as_deref() == Some("dashboard-page")).unwrap().rect;
+        let left = els.iter().find(|e| e.key.as_deref() == Some("dashboard-left")).unwrap().rect;
+        assert!(els.iter().all(|e| e.key.as_deref() != Some("dashboard-right")), "no empty right column");
+        assert!(left[2] > page[2] * 0.9, "left uses the freed width: left {left:?} page {page:?}");
+
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.device = Some(Default::default());
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(0);
+        let mut rt = Runtime::new(state, crate::view, (700., 700.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let els = rt.elements();
+        let left = els.iter().find(|e| e.key.as_deref() == Some("dashboard-left")).unwrap().rect;
+        let right = els.iter().find(|e| e.key.as_deref() == Some("dashboard-right")).unwrap().rect;
+        assert!(right[1] >= left[1] + left[3] - 1., "narrow dashboards stack: left {left:?} right {right:?}");
+        assert!((left[2] - right[2]).abs() < 2., "stacked columns share the width");
+    }
     #[test]
     fn dashboard_drag_reorders_without_device_requests() {
         let mut snap=Snapshot::default();

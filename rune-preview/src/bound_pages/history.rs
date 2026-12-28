@@ -106,7 +106,7 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
     } else {
         p.secondary
     };
-    let mut tag_row = row().gap(4.0);
+    let mut tag_row = row().gap(4.0).min_w(0.0).flex_wrap();
     for tag in s.tags.iter().take(2) {
         tag_row = tag_row.child(pill(tag, kind));
     }
@@ -127,6 +127,7 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
             }
         })
         .w_full()
+        .min_w(0.0)
         .h(80.0)
         .radius(18.0)
         .px(12.0)
@@ -154,8 +155,9 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(3.0)
-                .child(label(&s.title, 14.0, 600.0, TEXT))
+                .child(label(&s.title, 14.0, 600.0, TEXT).w_full().min_w(0.0).wrap_anywhere())
                 .child(mono(
                     format!("{} • {}", r.date_label, r.duration_label),
                     10.5,
@@ -188,13 +190,15 @@ fn metric(name: &str, v: impl Into<String>) -> El {
 }
 fn detail_header(p: Palette, s: &SessionSummary) -> El {
     let g = grade_color(p, &s.grade);
-    let mut tags = row().gap(4.0);
+    let mut tags = row().gap(4.0).min_w(0.0).flex_wrap();
     for tag in &s.tags {
         tags = tags.child(pill(tag, p.primary));
     }
     row()
         .gap(12.0)
         .center_y()
+        .w_full()
+        .min_w(0.0)
         .child(
             el().size(84.0, 84.0).center().child(
                 el().size(76.0, 76.0)
@@ -208,19 +212,25 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(3.0)
-                .child(label(&s.title, 21.0, 600.0, TEXT))
-                .child(label(
-                    format!(
-                        "{} • {} • {}",
-                        read_views::date_label(&s.started_at),
-                        s.device_name,
-                        read_views::kind_label(s)
-                    ),
-                    12.0,
-                    400.0,
-                    MUTED,
-                ))
+                .child(label(&s.title, 21.0, 600.0, TEXT).w_full().min_w(0.0).wrap_anywhere())
+                .child(
+                    label(
+                        format!(
+                            "{} • {} • {}",
+                            read_views::date_label(&s.started_at),
+                            s.device_name,
+                            read_views::kind_label(s)
+                        ),
+                        12.0,
+                        400.0,
+                        MUTED,
+                    )
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+                )
                 .child(tags),
         )
         .child(
@@ -421,7 +431,7 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         ]
     };
     let weight = if !v2 && sc.draw_estimate.is_some() { 0.6 } else { 1.0 };
-    let mut list = col().grow(1.0).gap(4.0);
+    let mut list = col().grow(1.0).min_w(0.0).gap(4.0);
     for (name, score, max, accent) in labels {
         list = list.child(score_bar(name, score, max, weight, accent));
     }
@@ -475,9 +485,10 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         .w_full()
         .gap(8.0)
         .child(
-            row().gap(8.0).child(list).child(
+            row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(list).child(
                 col()
                     .grow(1.0)
+                    .min_w(0.0)
                     .gap(4.0)
                     .child(mono(
                         format!(
@@ -495,7 +506,10 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         .child(label(&sc.summary, 12.0, 400.0, MUTED))
         .child(
             row()
+                .w_full()
+                .min_w(0.0)
                 .gap(8.0)
+                .flex_wrap()
                 .child(metric("AVG TEMP", format!("{}°F", scalar(m.avg_temp_f, 0))))
                 .child(metric(
                     "EXTRACTION",
@@ -505,8 +519,9 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
                 .child(metric("SAMPLES", m.samples.to_string())),
         )
 }
-fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::SessionSummary],x:&crate::experience::Experience,owned_storage:bool) -> El {
-    let mut d = panel(p).grow(1.25).padding(18.0).radius(24.0).gap(8.0);
+fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::SessionSummary],x:&crate::experience::Experience,owned_storage:bool,stacked:bool) -> El {
+    let mut d = panel(p).padding(18.0).radius(24.0).gap(8.0).min_w(0.0);
+    d = if stacked { d.w_full() } else { d.grow(1.25) };
     match &model.detail {
         SelectedDetail::NoSelection => {
             d.child(label("Session detail", 14.0, 500.0, TEXT))
@@ -549,13 +564,8 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
             d=d.child(crate::insights::ratings(p,x,record,rows,owned_storage));
             if record.score.is_some(){
                 let id=record.id.clone();
-                let bg = (x.setting("card_bg") as usize) % crate::insights::CARD_BACKGROUNDS.len();
                 let bg_id = record.id.clone();
                 d=d.child(label(crate::experience::comparison(rows,record),12.,500.,MUTED).w_full().wrap())
-                    .child(crate::experience::chip(p,format!("Card background · {}",crate::insights::CARD_BACKGROUNDS[bg])).key("score-background").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
-                        let next=(s.experience.setting("card_bg")+1)%crate::insights::CARD_BACKGROUNDS.len() as u64;
-                        s.experience.set("card_bg",serde_json::json!(next),s.live_launch)
-                    }))
                     .child(crate::experience::chip(p,"Journal & share cards").key("score-image").disabled(!owned_storage).on_press(move|s:&mut crate::State|{if s.selected_session.as_ref()==Some(&bg_id){s.page(6);s.experience.section=Some(1);s.experience.expanded=false;}}))
                     .child(crate::experience::chip(p,"Save report card").key("save-report").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
                         if !s.can_curve_persist(){return}
@@ -577,7 +587,7 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
         }
     }
 }
-pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot::SessionSummary], x:&crate::experience::Experience, can_delete: bool, owned_storage: bool) -> El {
+pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot::SessionSummary], x:&crate::experience::Experience, can_delete: bool, owned_storage: bool, width: f32) -> El {
     let s = model.stats;
     let f = model.filter;
     let mut devices = std::collections::BTreeSet::new();
@@ -647,6 +657,8 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
             row()
                 .gap(10.0)
                 .w_full()
+                .min_w(0.0)
+                .flex_wrap()
                 .child(stat(
                     "Total Sessions",
                     s.total_sessions.to_string(),
@@ -763,16 +775,22 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
             ),
         );
     }
-    let mut list = col().grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(8.0);
+    let mut list = col().grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(8.0).min_w(0.0);
     for r in &visible {
         list = list.child(session_row(p, r));
     }
     if visible.is_empty() && !device.is_empty() {
-        list = list.child(label("No matching sessions for this device.", 12.0, 400.0, MUTED));
+        list = list.child(label("No matching sessions for this device.", 12.0, 400.0, MUTED).min_w(0.0).wrap_anywhere());
     }
     if model.truncated {
-        list = list.child(label("Showing first 80 matching records", 11.0, 400.0, DIM));
+        list = list.child(label("Showing first 80 matching records", 11.0, 400.0, DIM).min_w(0.0).wrap_anywhere());
     }
-    page = page.child(row().w_full().gap(12.0).child(list).child(detail(p, model,rows,x,owned_storage)));
+    let stacked = width < 760.0;
+    let detail = detail(p, model, rows, x, owned_storage, stacked);
+    if stacked {
+        page = page.child(col().w_full().min_w(0.0).gap(12.0).child(list.w_full()).child(detail));
+    } else {
+        page = page.child(row().w_full().min_w(0.0).gap(12.0).child(list.grow(1.0)).child(detail));
+    }
     page
 }

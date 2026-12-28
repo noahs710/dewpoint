@@ -1262,10 +1262,10 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
         .scroll(ScrollSpec::default()).py(4.0);
     let header = panel(p).w_full().padding(16.0).gap(9.0)
         .child(row().center_y().gap(12.0).child(tile("i", p.secondary, 40.0))
-            .child(col().gap(4.0)
-                .child(label("CARTA monitor", 18.0, 650.0, TEXT))
-                .child(label("Profiles live on your CARTA. Dewpoint only shows the status CARTA reports.", 12.0, 400.0, MUTED)))
-            .child(el().grow(1.0)).child(pill("READ ONLY", p.secondary)));
+            .child(col().grow(1.0).min_w(0.0).gap(4.0)
+                .child(label("CARTA monitor", 18.0, 650.0, TEXT).wrap())
+                .child(label("Profiles live on your CARTA. Dewpoint only shows the status CARTA reports.", 12.0, 400.0, MUTED).wrap()))
+            .child(pill("READ ONLY", p.secondary)));
     let read_only_note = "Dewpoint writes only the UTC clock sync handshake when a CARTA session starts; heat, profile, preset and LED settings are never written.";
     let Some(c) = &snap.carta else {
         return page.child(header).child(
@@ -1288,9 +1288,9 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
     let mut card = col().key("profiles-carta").w_full().radius(16.0).padding(18.0).gap(12.0)
         .fill(ca(TEXT, 0.025)).border(1.0, ca(TEXT, 0.08))
         .child(row().center_y().gap(10.0)
-            .child(col().grow(1.0).gap(3.0)
-                .child(label(if c.name.is_empty() { "CARTA" } else { c.name.as_str() }, 21.0, 650.0, TEXT))
-                .child(label(c.model_hint.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or("Model not reported"), 12.0, 450.0, MUTED)))
+            .child(col().grow(1.0).min_w(0.0).gap(3.0)
+                .child(label(if c.name.is_empty() { "CARTA" } else { c.name.as_str() }, 21.0, 650.0, TEXT).wrap())
+                .child(label(c.model_hint.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or("Model not reported"), 12.0, 450.0, MUTED).wrap()))
             .child(pill(status, p.secondary)))
         .child(label(hint, 13.0, 450.0, MUTED).wrap());
     if c.connected && !c.stale {
@@ -1348,10 +1348,10 @@ pub fn view(
         .py(4.0)
         .child(panel(p).w_full().padding(16.0).gap(9.0)
             .child(row().center_y().gap(12.0).child(tile("i",p.secondary,40.0))
-                .child(col().gap(4.0)
-                    .child(label(title,18.0,650.0,TEXT))
-                    .child(label(lead,12.0,400.0,MUTED)))
-                .child(el().grow(1.0)).child(pill("4 FLASH SLOTS",p.secondary)))
+                .child(col().grow(1.0).min_w(0.0).gap(4.0)
+                    .child(label(title,18.0,650.0,TEXT).wrap())
+                    .child(label(lead,12.0,400.0,MUTED).wrap()))
+                .child(pill("4 FLASH SLOTS",p.secondary)))
             .child(label(if live_key.is_some() {"Select a slot to use it. Tap Save to store your edits on this device."} else if simulator_enabled {"Changes apply only to this temporary simulator."} else {"You can edit a draft here. Connect a device to select or save."},12.0,400.0,DIM)))
         ;
     let card = |i| profile_card(p,i,snap,model,simulator_enabled,editor,live_key,pending);

@@ -61,7 +61,7 @@ fn voice_surface_requires_ready_unconcealed_shown_non_minimized_observation() {
 }
 pub const TITLE: &str = "Dewpoint - Control Deck";
 pub const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
-pub const MIN_SIZE: (f32, f32) = (1080.0, 700.0);
+pub const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 pub const CAPTION_SIZE: (f32, f32) = (32.0, 30.0);
 pub const CAPTION_RADIUS: f32 = 9.0;
 pub const CAPTION_ICON_SIZE: f32 = 13.0;

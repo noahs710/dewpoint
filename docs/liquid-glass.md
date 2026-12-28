@@ -9,7 +9,7 @@ Reference: https://liquidglassdesign.com (six-part glass anatomy: translucent fi
 
 ## Palette helpers (`palette.rs`)
 
-Existing fields, `THEMES` ids/names/values and persisted ids unchanged. Added `Palette::is_light()`, `Palette::ink()`, `Palette::pearl()`. Current themes are dark so `ink()` equals the existing near-white text colour; a future light theme gets dark ink automatically.
+Existing fields, `THEMES` ids/names/values and persisted ids unchanged. Added `Palette::pearl()` for the shared glass rim highlight; caption ink stays the fixed light text colour for the dark HUD surface.
 
 ## HUD card and captions (`hud_view.rs`, `hud_native.rs`)
 

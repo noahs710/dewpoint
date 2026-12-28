@@ -143,6 +143,8 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool) -> El {
         .map(|v| format!("{:.0}%", v * 100.))
         .unwrap_or_else(|| "—".into());
     let mut head = row()
+        .w_full()
+        .min_w(0.0)
         .gap(12.0)
         .center_y()
         .child(
@@ -156,13 +158,19 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool) -> El {
             col()
                 .gap(3.0)
                 .grow(1.0)
+                .min_w(0.0)
                 .child(label(
                     a.tier.label().to_uppercase(),
                     10.5,
                     600.0,
                     if unlocked { t } else { DIM },
                 ))
-                .child(label(&a.name, 14.5, 600.0, TEXT)),
+                .child(
+                    label(&a.name, 14.5, 600.0, TEXT)
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                ),
         );
     if unlocked {
         head = head.child(label("✓", 21.0, 600.0, t));
@@ -170,7 +178,8 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool) -> El {
     col()
         .key(format!("achievement-{}", a.id))
         .grow(1.0)
-        .h(164.0)
+        .min_w(0.0)
+        .min_h(164.0)
         .radius(20.0)
         .padding(16.0)
         .gap(8.0)
@@ -186,28 +195,40 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool) -> El {
             ),
         )
         .child(head)
-        .child(label(if carta && a.id == "dual_wielder" { "CARTA monitoring does not count toward this badge." } else { a.description.as_str() }, 12.0, 400.0, MUTED))
+        .child(
+            label(if carta && a.id == "dual_wielder" { "CARTA monitoring does not count toward this badge." } else { a.description.as_str() }, 12.0, 400.0, MUTED)
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
         .child(el().grow(1.0))
         .child(track(d.fraction, if unlocked { t } else { p.secondary }))
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .center_y()
                 .child(label(
                     &d.progress_label,
                     11.0,
                     400.0,
                     if unlocked { t } else { MUTED },
-                ))
+                ).min_w(0.0).shrink().wrap_anywhere())
                 .child(el().grow(1.0))
                 .child(mono(pct, 11.0, TEXT)),
         )
 }
-pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
+pub fn view(p: Palette, model: &AchievementsView<'_>, width: f32) -> El {
     let n = model.total;
     let lvl = model.level;
     let s = model.stats;
-    let mut cats = row().gap(8.0).w_full().center_y().child(chip(
+    let mut cats = row()
+        .gap(8.0)
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .flex_wrap()
+        .child(chip(
         format!("All  {n}"),
         model.filter == AchievementFilter::All,
         p,
@@ -221,7 +242,7 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
             AchievementFilter::Category(cat),
         ));
     }
-    cats = cats.child(el().grow(1.0)).child(label(
+    let summary = label(
         format!(
             "{} of {n} unlocked • {}",
             model.unlocked,
@@ -233,7 +254,10 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
         12.0,
         400.0,
         MUTED,
-    ));
+    )
+    .w_full()
+    .min_w(0.0)
+    .wrap_anywhere();
     let best = if s.best_grade.is_empty() || !s.best_score.is_finite() {
         "—".into()
     } else {
@@ -267,6 +291,8 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
         .child(
             panel(p).w_full().radius(24.0).padding(20.0).child(
                 row()
+                    .w_full()
+                    .min_w(0.0)
                     .gap(10.0)
                     .center_y()
                     .child(
@@ -294,19 +320,23 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
                     .child(
                         col()
                             .grow(1.0)
+                            .min_w(0.0)
                             .gap(6.0)
                             .child(label(
                                 format!("Level {} • {}", lvl.level, lvl.title),
                                 23.0,
                                 600.0,
                                 TEXT,
-                            ))
-                            .child(label(level_text, 12.5, 400.0, MUTED))
+                            ).w_full().min_w(0.0).wrap_anywhere())
+                            .child(label(level_text, 12.5, 400.0, MUTED).w_full().min_w(0.0).wrap_anywhere())
                             .child(track(model.level_fraction, p.primary))
                             .child(el().h(2.0))
                             .child(
                                 row()
+                                    .w_full()
+                                    .min_w(0.0)
                                     .gap(8.0)
+                                    .flex_wrap()
                                     .child(stat(
                                         "Sessions",
                                         s.total_sessions.to_string(),
@@ -328,7 +358,14 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
                     ),
             ),
         )
-        .child(cats);
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(cats)
+                .child(summary),
+        );
     if model.groups.is_empty() {
         return page.child(panel(p).w_full().padding(20.0).child(label(
             if model.total == 0 {
@@ -341,7 +378,8 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
             MUTED,
         )));
     }
-    page=page.child(label(format!("Prestige {} · HUD collectibles in Settings",crate::studio::rank(model.unlocked)),12.,600.,p.primary));
+    page=page.child(label(format!("Prestige {} · HUD collectibles in Settings",crate::studio::rank(model.unlocked)),12.,600.,p.primary).w_full().min_w(0.0).wrap_anywhere());
+    let cols = if width < 780.0 { 2 } else { 3 };
     for group in &model.groups {
         if group.heading.is_some() {
             let h = group.category.label();
@@ -352,7 +390,7 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
                 MUTED,
             ));
         }
-        let columns = 3 - p.arrangement.min(2);
+        let columns = (3 - p.arrangement.min(2)).min(cols);
         for chunk in group.cards.chunks(columns) {
             let mut line = row().w_full().gap(12.0);
             for d in chunk {

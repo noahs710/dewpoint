@@ -346,7 +346,7 @@ fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
         card
     }
 }
-fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel) -> El {
+fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel, width: f32) -> El {
     let mut cards = col()
         .w_full()
         .gap(6.0)
@@ -377,7 +377,7 @@ fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel) -> El {
         cards = cards.child(panel(p).radius(13.).padding(10.).child(label("No saved custom curves yet. Use + New Curve to build one.", 10.5, 450., DIM).wrap()));
     }
     cards = cards.child(label("Choose a curve, then select Edit.", 9.5, 450., DIM).wrap().pt(4.));
-    glass_panel(p).w(248.0).padding(13.0).gap(10.0).key("curve-catalogue").child(cards)
+    glass_panel(p).w(width).min_w(0.0).padding(13.0).gap(10.0).key("curve-catalogue").child(cards)
 }
 fn fresh(s: &Snapshot) -> bool {
     s.connection.status == ConnStatus::Connected
@@ -947,79 +947,90 @@ pub fn view(
     } else {
         "Idle"
     };
-    let library_width = [248_f32, 212., 312.][p.arrangement.min(2)].min((viewport.0-600.).max(212.));
-    let stage_size = ((viewport.0 - library_width - 12.0).max(1.0), (viewport.1 - 52.0).max(1.0));
+    let stacked = viewport.0 < 840.0;
+    let library_width = [248_f32, 212., 312.][p.arrangement.min(2)]
+        .min((viewport.0 - 600.0).max(212.0));
+    let stage_size = if stacked {
+        (viewport.0.max(1.0), (viewport.1 - 52.0).max(1.0))
+    } else {
+        ((viewport.0 - library_width - 12.0).max(1.0), (viewport.1 - 52.0).max(1.0))
+    };
     let edited = presets_modified(snap);
+    let header_left = col().gap(3.).min_w(0.)
+        .child(row().gap(8.).center_y()
+            .child(label(
+                format!("{builtin} presets / {custom} custom / {status}"),
+                12.0,
+                500.0,
+                MUTED,
+            ))
+            .child(pill(if edited { "PRESETS EDITED" } else { "PRESETS FACTORY" }, if edited { p.secondary } else { DIM })))
+        .child(label(
+            "Reset restores all presets and keeps your custom curves.",
+            10.0,
+            400.0,
+            DIM,
+        ));
+    let header_actions = row()
+        .gap(8.0)
+        .child(local_control(
+            p,
+            "curve-reset-presets",
+            "Reset presets",
+            false,
+            126.0,
+            can_persist && model.draft().is_none() && !model.is_pending() && edited && snap.curve_run.is_none(),
+            |s| s.request_curve_preset_reset(),
+        ))
+        .child(local_control(
+            p,
+            "curve-new",
+            "+ New Curve",
+            true,
+            117.0,
+            model.draft().is_none() && !model.is_pending(),
+            |state| {
+                let snap = state.bridge.snapshot();
+                if state.curve_model.begin_new(&snap).is_ok() {
+                    state.curve_text.sync(&state.curve_model);
+                }
+            },
+        ))
+        .child(local_control(
+            p,
+            "curve-import",
+            "Import code",
+            false,
+            104.0,
+            model.draft().is_none() && !model.is_pending(),
+            |s| s.open_curve_import(),
+        ));
+    let header = if stacked {
+        col().w_full().gap(8.0)
+            .child(header_left)
+            .child(header_actions)
+    } else {
+        row().w_full().center_y().justify_between()
+            .child(header_left)
+            .child(header_actions)
+    };
+    let content = if stacked {
+        col().w_full().gap(12.0)
+            .child(catalogue(p, snap, model, viewport.0).min_w(0.0))
+            .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size))
+    } else {
+        row().w_full().gap(12.0)
+            .child(catalogue(p, snap, model, library_width).min_h(stage_size.1))
+            .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size))
+    };
     col()
         .w_full()
         .grow(1.0)
         .scroll(ScrollSpec::default())
         .py(4.0)
         .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(col().gap(3.).min_w(0.)
-                    .child(row().gap(8.).center_y()
-                        .child(label(
-                            format!("{builtin} presets / {custom} custom / {status}"),
-                            12.0,
-                            500.0,
-                            MUTED,
-                        ))
-                        .child(pill(if edited { "PRESETS EDITED" } else { "PRESETS FACTORY" }, if edited { p.secondary } else { DIM })))
-                    .child(label(
-                        "Reset restores all presets and keeps your custom curves.",
-                        10.0,
-                        400.0,
-                        DIM,
-                    )))
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(local_control(
-                            p,
-                            "curve-reset-presets",
-                            "Reset presets",
-                            false,
-                            126.0,
-                            can_persist && model.draft().is_none() && !model.is_pending() && edited && snap.curve_run.is_none(),
-                            |s| s.request_curve_preset_reset(),
-                        ))
-                        .child(local_control(
-                            p,
-                            "curve-new",
-                            "+ New Curve",
-                            true,
-                            117.0,
-                            model.draft().is_none() && !model.is_pending(),
-                            |state| {
-                                let snap = state.bridge.snapshot();
-                                if state.curve_model.begin_new(&snap).is_ok() {
-                                    state.curve_text.sync(&state.curve_model);
-                                }
-                            },
-                        ))
-                        .child(local_control(
-                            p,
-                            "curve-import",
-                            "Import code",
-                            false,
-                            104.0,
-                            model.draft().is_none() && !model.is_pending(),
-                            |s| s.open_curve_import(),
-                        )),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(catalogue(p, snap, model).w(library_width).min_h(stage_size.1))
-                .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size)),
-        )
+        .child(header)
+        .child(content)
 }
 
 #[cfg(test)]
@@ -1169,5 +1180,44 @@ mod interaction_tests {
         assert!(!draft.builtin && draft.id.is_empty());
         assert_eq!(rt.state.bridge.snapshot().curves, snap.curves);
         assert!(rt.state.last_action.is_none());
+    }
+
+    #[test]
+    fn curve_page_stacks_and_fits_at_minimum_window_in_view_and_draft() {
+        let mut snap = Snapshot::default();
+        snap.curves = Curve::builtin_presets();
+        let mut custom = snap.curves[0].clone();
+        custom.id = "long-custom".into();
+        custom.name = "Long custom curve name that must wrap inside the catalogue".into();
+        custom.builtin = false;
+        snap.curves.push(custom);
+        for draft in [false, true] {
+            let mut state = State::from_preview_snapshot(snap.clone());
+            state.page(1);
+            if draft {
+                state.curve_model.begin_new(&snap).expect("local draft");
+                state.curve_text.sync(&state.curve_model);
+            }
+            let mut rt = Runtime::new(state, view, (720.0, 520.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).expect(key).rect;
+            let page = rect("curves-page");
+            let catalogue = rect("curve-catalogue");
+            let stage = rect("curve-stage");
+            let plot = rect("curve-plot");
+            assert_eq!(elements.iter().find(|e| e.key.as_deref() == Some("curves-page")).unwrap().scroll_axes, [false, true]);
+            assert!(stage[1] >= catalogue[1] + catalogue[3], "narrow layout stacks catalogue above stage: {catalogue:?} {stage:?}");
+            assert!(plot[2] > 450.0 && plot[2] / plot[3] <= 3.51, "narrow plot readable: {plot:?}");
+            for e in elements {
+                if e.rect[0] >= 0.0 && e.rect[2] > 0.0 {
+                    assert!(e.rect[0] + e.rect[2] <= 721.0, "horizontal crop in draft={draft}: {:?} {:?} {:?}", e.key, e.text, e.rect);
+                }
+            }
+            assert!(page[0] + page[2] <= 721.0, "page fits window: {page:?}");
+            if draft {
+                assert!(rt.state.curve_model.draft().is_some());
+            }
+        }
     }
 }

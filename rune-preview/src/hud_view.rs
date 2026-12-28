@@ -989,6 +989,7 @@ fn micro(p: Palette, d: &HudModel<'_>, width: f32, height: f32) -> El {
 }
 /// Native HUD: reserve a dedicated caption area below the original telemetry
 /// only once the native window reports that the expansion is complete.
+#[cfg(test)]
 pub fn view_with_hud_glass(
     p: Palette, s:&Snapshot, temp:&DisplayTemperatureState, size:(f32,f32),
     now:Instant, gate:Option<&HudControls>, subtitle:Option<&HudSubtitle>,

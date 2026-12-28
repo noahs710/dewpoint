@@ -180,6 +180,8 @@ struct State {
     /// Voice-requested timed dab in progress (active profile temperature, overridden length).
     timed_dab: Option<service_controls::TimedDab>,
     last_action: Option<core_bridge::ActionResult>,
+    quiet_action: Option<core_bridge::ActionId>,
+    pending_since: Option<f64>,
     action_tracker: action_receipts::ActionTracker,
     last_tracked: Option<action_receipts::Finished>,
     last_tracked_id: Option<core_bridge::ActionId>,
@@ -191,28 +193,24 @@ struct State {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ErrorPopupKind {
-    News,
     Device,
     Blocked,
 }
 impl ErrorPopupKind {
     fn title(self) -> &'static str {
         match self {
-            Self::News => "What’s new",
             Self::Device => "Device error",
             Self::Blocked => "Action blocked",
         }
     }
     fn accent(self) -> u32 {
         match self {
-            Self::News => 0x79ebdd,
             Self::Device => 0xff6b7d,
             Self::Blocked => 0xffbd71,
         }
     }
     fn guidance(self) -> &'static str {
         match self {
-            Self::News => "Explore the latest changes in Settings.",
             Self::Device => "The device did not complete this request. Read the message above before trying again.",
             Self::Blocked => "Dewpoint stopped this request before it was sent to the device.",
         }
@@ -326,6 +324,8 @@ impl State {
             hud_subtitle: Default::default(),
             timed_dab: None,
             last_action: None,
+            quiet_action: None,
+            pending_since: None,
             action_tracker: Default::default(),
             last_tracked: None,
             last_tracked_id: None,
@@ -339,6 +339,20 @@ impl State {
     }
 }
 impl State {
+    fn submit_daily_action(&mut self, op: dewpoint_core::engine::Op) {
+        if self.bridge.pending_count() != 0 {
+            return;
+        }
+        let quiet = matches!(&op, dewpoint_core::engine::Op::DismissDaily | dewpoint_core::engine::Op::ShowDaily);
+        match self.submit_preview_or_attached(op) {
+            Ok(id) if quiet => {
+                self.quiet_action = Some(id);
+                self.action_feedback.dismiss();
+            }
+            Ok(_) => {}
+            Err(e) => self.action_note = Some(format!("Couldn't update the daily challenge: {e}")),
+        }
+    }
     fn submit_preview_or_attached(
         &mut self,
         op: dewpoint_core::engine::Op,
@@ -915,21 +929,52 @@ impl State {
     }
 
     fn poll_action_feedback(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        if let Some(qid) = self.quiet_action {
+            if let Some(receipt) = self.last_action.as_ref().filter(|r| r.id == qid) {
+                let ok = receipt.outcome.is_ok();
+                self.quiet_action = None;
+                if ok {
+                    self.last_action = None;
+                    let (changed, _) = self.action_feedback.observe(None, now);
+                    return changed;
+                }
+            }
+        }
+        let pending_live = self.bridge.pending_count() != 0 || self.service_ui.control_pending();
+        if pending_live {
+            self.pending_since.get_or_insert(now);
+        } else {
+            self.pending_since = None;
+        }
+        // Brief actions should not flash a toast. Only show a pending notice if the
+        // device or service is still working after a short pause.
+        let pending_visible = pending_live
+            && self.quiet_action.is_none()
+            && self.pending_since.is_some_and(|started| now - started >= 0.45);
+        let pending = if pending_visible {
+            self.bridge.pending_count().max(usize::from(self.service_ui.control_pending()))
+        } else {
+            0
+        };
+        let service_pending = pending_visible && self.service_ui.control_pending();
         let tracked = self.last_action.as_ref()
             .filter(|r| self.last_tracked_id == Some(r.id))
             .and(self.last_tracked.as_ref());
         let mut next = action_feedback::candidate(
-            self.bridge.pending_count(), self.service_ui.control_pending(),
+            pending, service_pending,
             self.last_action.as_ref(), tracked, self.action_note.as_deref(),
         );
-        if let Some((id, action)) = self.bridge.pending_device() {
-            if let Some(notice) = next.as_mut().filter(|n| n.kind == action_feedback::Kind::Pending) {
-                notice.message = format!("{} — awaiting device response. Current state remains observed.", action.caption());
-                notice.receipt = Some(id);
+        if pending_visible {
+            if let Some((id, action)) = self.bridge.pending_device() {
+                if let Some(notice) = next.as_mut().filter(|n| n.kind == action_feedback::Kind::Pending) {
+                    notice.message = format!("{}...", action.caption().trim_end_matches('.'));
+                    notice.receipt = Some(id);
+                }
             }
         }
         let (changed, wake) = self.action_feedback.observe(next, now);
         if let Some(delay) = wake { tx.wake_after(delay); }
+        else if pending_live && !pending_visible { tx.wake_after(std::time::Duration::from_millis(150)); }
         changed
     }
     fn page(&mut self, i: usize) {
@@ -1218,10 +1263,11 @@ fn tile(glyph: &str, color: u32, size: f32) -> El {
             },
         )
 }
-fn side(s: &State, p: Palette, height: f32) -> El {
+fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     let snap = s.bridge.snapshot();
     use dewpoint_core::snapshot::ConnStatus;
     let compact = height < 840.0;
+    let narrow = window_width < 820.0;
     let simulator = s.is_simulator_owner();
     let live = s.live_launch && s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !s.bridge.is_closed();
     let connected = snap.connection.status == ConnStatus::Connected;
@@ -1251,7 +1297,7 @@ fn side(s: &State, p: Palette, height: f32) -> El {
     let mut nav = col().gap(if compact { 3.0 } else { 4.0 }).w_full();
     for (i, (id, name, _, glyph)) in NAV.iter().enumerate() {
         let active = s.page == i;
-        let entry = row()
+        let mut entry = row()
             .key(format!("nav-{id}"))
             .role("button")
             .label(*name)
@@ -1261,155 +1307,119 @@ fn side(s: &State, p: Palette, height: f32) -> El {
             .w_full()
             .h(if compact { 36.0 } else { 44.0 })
             .radius(if compact { 18. } else { 22. })
-            .px(13.)
-            .gap(10.)
+            .px(if narrow { 0. } else { 13. })
+            .gap(if narrow { 0. } else { 10. })
             .center_y();
+        if narrow { entry = entry.justify_center(); }
         let entry = if active {
             glass_surface_candidate::lens(entry, p)
         } else {
             entry.fill(Color::TRANSPARENT)
         };
-        nav = nav.child(
-            interactive_feedback(entry, p.primary, true)
-                .on_press(move |state: &mut State| state.page(i))
-                .child(icon(glyph, 20., if active { p.primary } else { DIM }, active))
-                .child(label(
-                    *name,
-                    13.5,
-                    if active { 650. } else { 500. },
-                    if active { TEXT } else { MUTED },
-                )),
-        );
+        let mut item = interactive_feedback(entry, p.primary, true)
+            .on_press(move |state: &mut State| state.page(i))
+            .child(icon(glyph, 20., if active { p.primary } else { DIM }, active));
+        if !narrow {
+            item = item.child(label(*name, 13.5, if active { 650. } else { 500. }, if active { TEXT } else { MUTED }));
+        }
+        nav = nav.child(item);
     }
-    if s.experience.layout.is_some() { return layout_editor::inspector(s,p,nav); }
-    panel(p)
+    if s.experience.layout.is_some() {
+        return layout_editor::inspector(s, p, nav);
+    }
+    let logo = el().size(36.0, 36.0)
+        .radius(12.0)
+        .center()
+        .fill(c(mix(p.primary, p.secondary, 0.30)))
+        .border(1.0, ca(0xffffff, 0.38))
+        .child(el().absolute(3.0, 2.0).size(30.0, 15.0).radius(11.0).fill(ca(0xffffff, 0.26)))
+        .child(icon("\u{E624}", 22.0, 0x0c1105, true));
+    let mut brand = row().gap(8.0).center_y().h(38.0).child(logo);
+    if narrow {
+        brand = brand.w_full().justify_center();
+    } else {
+        brand = brand.child(col().gap(1.0).child(
+            row().gap(4.0).center_y().child(
+                text("DEWPOINT").font(TextStyle::new(19.0, 700.0).family(Family::Named("Space Grotesk"))).color(c(TEXT)),
+            ).child(mono("v1", 9.5, p.primary)),
+        ).child(label(match family {
+            dewpoint_core::fields::DeviceFamily::Carta => "CARTA MONITOR",
+            _ if snap.device.is_some() && connected => "PUFFCO CONTROL DECK",
+            dewpoint_core::fields::DeviceFamily::Proxy => "PROXY DECK",
+            dewpoint_core::fields::DeviceFamily::Peak => "PEAK PRO DECK",
+        }, 9.0, 600.0, DIM)));
+    }
+    let mut sidebar = panel(p)
         .key("sidebar")
-        .radius(28.0)
+        .radius(if narrow { 20.0 } else { 28.0 })
         .fill(ca(0x080d19, p.glass.tint() + 0.16))
-        .w(220.0)
+        .w(if narrow { 72.0 } else { 220.0 })
         .h_full()
-        .padding(12.0)
+        .padding(if narrow { 8.0 } else { 12.0 })
         .gap(if compact { 8.0 } else { 12.0 })
-        .child(
+        .child(brand);
+    if !narrow {
+        sidebar = sidebar.child(
             row()
-                .gap(8.0)
+                .w_full()
                 .center_y()
-                .h(38.0)
-                .child(
-                    el().size(36.0, 36.0)
-                        .radius(12.0)
-                        .center()
-                        .fill(c(mix(p.primary, p.secondary, 0.30)))
-                        .border(1.0, ca(0xffffff, 0.38))
-                        .child(
-                            el().absolute(3.0, 2.0)
-                                .size(30.0, 15.0)
-                                .radius(11.0)
-                                .fill(ca(0xffffff, 0.26)),
-                        )
-                        .child(icon("\u{E624}", 22.0, 0x0c1105, true)),
-                )
-                .child(
-                    col()
-                        .gap(1.0)
-                        .child(
-                            row()
-                                .gap(4.0)
-                                .center_y()
-                                .child(
-                                    text("DEWPOINT")
-                                        .font(
-                                            TextStyle::new(19.0, 700.0)
-                                                .family(Family::Named("Space Grotesk")),
-                                        )
-                                        .color(c(TEXT)),
-                                )
-                                .child(mono("v1", 9.5, p.primary)),
-                        )
-                        .child(label(match family {
-                            dewpoint_core::fields::DeviceFamily::Carta => "CARTA MONITOR",
-                            _ if snap.device.is_some() && connected => "PUFFCO CONTROL DECK",
-                            dewpoint_core::fields::DeviceFamily::Proxy => "PROXY DECK",
-                            dewpoint_core::fields::DeviceFamily::Peak => "PEAK PRO DECK",
-                        }, 9.0, 600.0, DIM)),
-                ),
-        )
-        .child(row().w_full().center_y().justify_between().child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0)).child(layout_editor::enter(p,"edit-layout")))
-        .child(nav)
-        .child(label("DEVICE", 10.0, 500.0, DIM).pl(8.0))
-        .child(
-            interactive_feedback(row()
-                .center_y()
-                .gap(8.0)
-                .px(10.0)
-                .h(36.0)
-                .radius(10.0)
-                .fill(if s.navigation.overlay == navigation_model::Overlay::DevicePicker { ca(p.primary, 0.16) } else { Color::TRANSPARENT })
-                .child(icon("\u{E0DA}", 20.0, DIM, false))
-                .child(label(device_action, 13.0, 500.0, MUTED))
-                .key("open-device-picker")
-                .role("button")
-                .label(device_action)
-                .checked(s.navigation.overlay == navigation_model::Overlay::DevicePicker)
-                .focusable(true), p.primary, true)
-                .on_press(|s: &mut State| s.overlay(navigation_model::Overlay::DevicePicker)),
-        )
-        .child(el().grow(1.0))
-        .child(
-            if compact { el().size(0.0, 0.0) } else {
-                plain_panel(p)
-                    .padding(10.0)
-                    .gap(8.0)
+                .justify_between()
+                .child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0))
+                .child(layout_editor::enter(p, "edit-layout")),
+        );
+    } else {
+        sidebar = sidebar.child(layout_editor::enter(p, "edit-layout").w_full());
+    }
+    sidebar = sidebar.child(nav);
+    let show_bottom = !narrow && height >= 680.0;
+    if show_bottom {
+        sidebar = sidebar.child(label("DEVICE", 10.0, 500.0, DIM).pl(8.0));
+    } else if narrow {
+        sidebar = sidebar.child(label("DEVICE", 10.0, 500.0, DIM).pl(8.0));
+    }
+    let mut device_button = interactive_feedback(row()
+        .center_y()
+        .gap(8.0)
+        .px(if narrow { 0.0 } else { 10.0 })
+        .h(36.0)
+        .radius(10.0)
+        .fill(if s.navigation.overlay == navigation_model::Overlay::DevicePicker { ca(p.primary, 0.16) } else { Color::TRANSPARENT })
+        .child(icon("\u{E0DA}", 20.0, DIM, false))
+        .key("open-device-picker")
+        .role("button")
+        .label(device_action)
+        .checked(s.navigation.overlay == navigation_model::Overlay::DevicePicker)
+        .focusable(true), p.primary, true)
+        .on_press(|s: &mut State| s.overlay(navigation_model::Overlay::DevicePicker));
+    if narrow { device_button = device_button.w_full().justify_center(); }
+    else { device_button = device_button.child(label(device_action, 13.0, 500.0, MUTED)); }
+    if narrow || show_bottom {
+        sidebar = sidebar.child(device_button);
+    }
+    sidebar = sidebar.child(el().grow(1.0));
+    if show_bottom {
+        sidebar = sidebar
+            .child(if compact { el().size(0.0, 0.0) } else {
+                plain_panel(p).padding(10.0).gap(8.0)
                     .child(label("SHORTCUTS", 10.0, 600.0, DIM))
                     .child(shortcut("Command palette", "Ctrl K", p))
                     .child(shortcut("Shortcuts sheet", "?", p))
-                    .child(shortcut("Switch pages", "Ctrl 1–8", p))
-            },
-        )
-        .child(
-            plain_panel(p)
-                .padding(10.0)
-                .gap(7.0)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(8.0)
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(c(if connected { p.primary } else { DIM })))
-                        .child(label(device_title, 13.0, 600.0, TEXT).grow(1.0).truncate()),
-                )
-                .child(label(device_detail, 11.0, 400.0, DIM).wrap()),
-        )
-        .child(
-            col()
-                .gap(8.0)
-                .px(1.0)
-                .py(5.0)
-                .child(
-                    row()
-                        .justify_between()
-                        .child(label(
-                            format!("LV {} - {}", snap.level.level, snap.level.title),
-                            11.0,
-                            600.0,
-                            0xffd36e,
-                        ))
-                        .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM)),
-                )
-                .child(
-                    el().w_full()
-                        .h(6.0)
-                        .radius(3.0)
-                        .fill(ca(p.tint, 0.10))
-                        .border(1.0, ca(p.tint, 0.14))
-                        .child(
-                            el().w(196.0 * xp_fraction)
-                                .h(6.0)
-                                .radius(3.0)
-                                .fill(c(p.primary)),
-                        ),
-                )
-                .child(label(format!("Dewpoint v{} - {}", BUILD_VERSION, if simulator { "simulator" } else if live { "live" } else { "local preview" }), 10.5, 400.0, DIM)),
-        )
+                    .child(shortcut("Switch pages", "Ctrl 1-8", p))
+            })
+            .child(plain_panel(p).padding(10.0).gap(7.0)
+                .child(row().center_y().gap(8.0)
+                    .child(el().size(8.0, 8.0).radius(4.0).fill(c(if connected { p.primary } else { DIM })))
+                    .child(label(device_title, 13.0, 600.0, TEXT).grow(1.0).truncate()))
+                .child(label(device_detail, 11.0, 400.0, DIM).wrap()))
+            .child(col().gap(8.0).px(1.0).py(5.0)
+                .child(row().justify_between()
+                    .child(label(format!("LV {} - {}", snap.level.level, snap.level.title), 11.0, 600.0, 0xffd36e))
+                    .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM)))
+                .child(el().w_full().h(6.0).radius(3.0).fill(ca(p.tint, 0.10)).border(1.0, ca(p.tint, 0.14))
+                    .child(el().w(196.0 * xp_fraction).h(6.0).radius(3.0).fill(c(p.primary))))
+                .child(label(format!("Dewpoint v{} - {}", BUILD_VERSION, if simulator { "simulator" } else if live { "live" } else { "local preview" }), 10.5, 400.0, DIM)));
+    }
+    sidebar
 }
 fn shortcut(title: &str, key: &str, p: Palette) -> El {
     row()
@@ -1874,14 +1884,31 @@ fn unported(s: &State, p: Palette) -> El {
 }
 // Shared shell measurements, in Rune logical points. Keep the width computation and
 // shell geometry in lockstep so pages cannot expand the header/window via intrinsic width.
+fn is_narrow_window(window_width: f32) -> bool { window_width < 820.0 }
+fn sidebar_width(window_width: f32) -> f32 { if is_narrow_window(window_width) { 72.0 } else { 220.0 } }
 fn content_width(window_width: f32) -> f32 {
-    (window_width - 12.0 - 26.0 - 38.0 - 220.0).max(1.0)
+    let narrow = is_narrow_window(window_width);
+    (window_width - 12.0 - if narrow { 12.0 } else { 26.0 } - if narrow { 10.0 } else { 38.0 } - sidebar_width(window_width)).max(1.0)
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = s.experience.palette(Palette { arrangement: layout_editor::arrangement(&s.experience,s.page), glass: s.glass, ..THEMES[s.theme] },&s.bridge.snapshot());
+    let window_width = cx.window_size().0;
+    let narrow = is_narrow_window(window_width);
+    let default_gap = if narrow { 10.0 } else { 38.0 };
+    let gutter = if narrow && s.experience.setting("spacing") == 0 {
+        default_gap
+    } else {
+        s.experience.gutter()
+    };
+    let p = s.experience.palette(
+        Palette {
+            arrangement: layout_editor::arrangement(&s.experience, s.page),
+            glass: s.glass,
+            ..THEMES[s.theme]
+        },
+        &s.bridge.snapshot(),
+    );
     cx.zoom(s.experience.zoom());
-    let gutter = s.experience.gutter();
-    let width = content_width(cx.window_size().0) + 38.0 - gutter;
+    let width = content_width(window_width) + default_gap - gutter;
     // Shell: 12pt top/bottom inset, 72pt header and 8pt inter-row gap.
     // Supply the actual logical viewport, not the physical monitor size.
     let page_size = (width, (cx.window_size().1 - 104.0).max(1.0));
@@ -1899,9 +1926,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .h_full()
                 .padding(12.0)
-                .pr(26.0)
+                .pr(if narrow { 12.0 } else { 26.0 })
                 .gap(gutter)
-                .child(side(s, p, cx.window_size().1))
+                .child(side(s, p, cx.window_size().1, window_width))
                 .child(
                     col()
                         .key("main-content")
@@ -1968,6 +1995,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.can_simulator_device_control(),
                                 s.live_device_control_key(&snapshot).as_ref(),
                                 &s.lantern_editor,
+                                width,
                                 s.bridge.pending_device().map(|(_, action)| action),
                             )
                         } else if s.page == 4 {
@@ -1984,10 +2012,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 &s.experience,
                                 s.can_curve_persist(),
                                 s.can_curve_persist(),
+                                width,
                             )
                         } else if s.page == 5 {
                             let achievements = read_views::achievements(&snapshot, s.achievement_filter);
-                            bound_pages::achievements::view(p, &achievements)
+                            bound_pages::achievements::view(p, &achievements, width)
                         } else if s.page == 6 {
                             let settings = settings_view_model::SettingsView::from_snapshot(&snapshot);
                             bound_pages::settings::view(
@@ -2081,7 +2110,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if result_visible {
-        if let Some(content) = overlays::session_result(p, &snapshot, if s.experience.summary.is_some(){s.experience.reveal}else{1.}) {
+        if let Some(content) = overlays::session_result(
+            p,
+            &snapshot,
+            if s.experience.summary.is_some(){s.experience.reveal}else{1.},
+            (window_width - 32.0).clamp(360.0, 648.0),
+            (cx.window_size().1 - 32.0).clamp(240.0, 900.0),
+        ) {
             root = root.child(
                 el().key("session-result-modal")
                     .absolute(0.0, 0.0)
@@ -2463,7 +2498,7 @@ fn main() {
             include_bytes!("../assets/phosphor/Phosphor-Fill.ttf"),
         ],
         families: ("Inter", "JetBrains Mono"),
-        min_size: Some((1080.0, 700.0)),
+        min_size: Some(main_window_spec::MIN_SIZE),
         on_key: Some(on_key),
         setup: Some(|s, wake| { s.bridge.install_wake(wake.clone()); s.start_updater(wake.clone()); s.start_ai(wake); }),
         poll: Some(|s, now, tx| {
@@ -2763,6 +2798,28 @@ mod tests {
         rt.update(|s, tx| { s.poll_action_feedback(8.0, tx); });
         rt.frame(8.0);
         assert!(rt.state.action_feedback.visible().is_none());
+    }
+    #[test]
+    fn daily_dismiss_and_show_do_not_flash_action_toasts() {
+        let mut snap = dewpoint_core::snapshot::Snapshot::default();
+        snap.daily.id = "daily-toast".into();
+        snap.daily.date = "2026-12-26".into();
+        snap.daily.title = "Long Haul".into();
+        snap.daily.completed = true;
+        snap.daily.goal = 1.0;
+        snap.daily.progress = 1.0;
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(0);
+        let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("daily-Dismiss").expect("dismiss action");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.update(|s, tx| { s.poll_action_feedback(0.1, tx); });
+        rt.frame(0.1);
+        assert!(rt.state.action_feedback.visible().is_none(), "dismiss must not toast");
+        assert!(rt.state.quiet_action.is_none());
     }
     #[test]
     fn error_popup_is_clear_fits_minimum_window_and_dismisses_without_action() {
@@ -3121,7 +3178,7 @@ mod tests {
     #[test]
     fn default_and_minimum_viewports_keep_all_pages_inside_window() {
         let pages = ["dashboard", "curves", "profiles", "lantern", "history", "achievements", "settings", "appearance"];
-        for (size, scale) in [((1180., 760.), 1.0), ((1280., 800.), 1.0), ((1440., 900.), 1.25), ((1720., 900.), 1.0), ((3440., 1440.), 1.0)] {
+        for (size, scale) in [((720., 520.), 1.0), ((1180., 760.), 1.0), ((1280., 800.), 1.0), ((1440., 900.), 1.25), ((1720., 900.), 1.0), ((3440., 1440.), 1.0)] {
             for fixture in ["disconnected", "carta", "peak"] {
                 for (page, name) in pages.iter().enumerate() {
                     // Actual laid-out Rune tree, not merely mount/key existence.
@@ -3156,8 +3213,12 @@ mod tests {
                             assert!(e.visible[2] + 1. >= e.rect[2] && e.visible[3] + 1. >= e.rect[3] && e.rect[1]+e.rect[3] <= size.1+1., "clipped control: {contextual} {:?} {:?}", e.key, e.rect);
                         }
                     }
-                    let footer = elements.iter().find(|e| e.text.as_deref().is_some_and(|v| v.starts_with(&format!("Dewpoint v{}", BUILD_VERSION)))).expect("sidebar footer");
-                    assert!(footer.rect[1] + footer.rect[3] <= size.1 + 1., "sidebar footer cropped: {contextual} {:?}", footer.rect);
+                    if size.0 >= 820.0 {
+                        let footer = elements.iter().find(|e| e.text.as_deref().is_some_and(|v| v.starts_with(&format!("Dewpoint v{}", BUILD_VERSION)))).expect("sidebar footer");
+                        assert!(footer.rect[1] + footer.rect[3] <= size.1 + 1., "sidebar footer cropped: {contextual} {:?}", footer.rect);
+                    } else {
+                        assert!(elements.iter().any(|e| e.key.as_deref() == Some("sidebar")));
+                    }
                 }
             }
         }

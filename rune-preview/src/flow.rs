@@ -1,12 +1,10 @@
 use crate::{MUTED, Palette, State, TEXT, c, ca, label};
-use dewpoint_core::scoring::SessionKind;
 use dewpoint_core::session::SessionRecord;
 use dewpoint_core::snapshot::{ConnStatus, SessionSummary, Snapshot};
-use rune::{El, TextEdit, TextStyle, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, col, row, text_input};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-pub const COACH_WARM_MS: u64 = 0;
 pub const COACH_STYLES: [&str; 2] = ["Calm", "Playful"];
 pub const CHALLENGES: [&str; 4] = [
     "Steady temperature",
@@ -15,7 +13,6 @@ pub const CHALLENGES: [&str; 4] = [
     "Profile explorer",
 ];
 pub const TIMELINE_FILTERS: [&str; 6] = ["All", "Heating", "Charging", "Link", "Care", "Firmware"];
-const ISO_DAY: i64 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoachCue {
@@ -252,6 +249,7 @@ pub fn palette(mut p: Palette, x: &crate::experience::Experience, snap: &Snapsho
     }
 }
 
+#[cfg(test)]
 pub fn cap_limit(x: Option<&crate::experience::Experience>) -> usize {
     if x.is_some_and(|x| x.setting("a11y_large") == 1) {
         34
@@ -402,10 +400,6 @@ fn heat_up_seconds(r: &SessionRecord) -> Option<f64> {
     Some(first.t.max(0.0))
 }
 pub fn records(rows: &[SessionSummary], selected: Option<&SessionRecord>) -> Records {
-    let best = rows
-        .iter()
-        .filter(|r| r.grade != "-" && r.total.is_finite())
-        .max_by(|a, b| a.total.total_cmp(&b.total));
     let steadiest = rows
         .iter()
         .filter(|r| r.stability_f > 0.)
@@ -603,9 +597,6 @@ pub fn journal_entry(x: &crate::experience::Experience, id: &str) -> JournalEntr
 pub fn journal_note(x: &crate::experience::Experience, id: &str) -> String {
     journal_entry(x, id).note
 }
-pub fn journal_tags(x: &crate::experience::Experience, id: &str) -> Vec<String> {
-    journal_entry(x, id).tags
-}
 pub fn save_journal_entry(
     x: &mut crate::experience::Experience,
     id: String,
@@ -621,18 +612,7 @@ pub fn save_journal_entry(
     });
     x.save(live);
 }
-pub fn save_journal(
-    x: &mut crate::experience::Experience,
-    id: String,
-    note: String,
-    tags: Vec<String>,
-    live: bool,
-) {
-    let mut entry = journal_entry(x, &id);
-    entry.note = note;
-    entry.tags = tags;
-    save_journal_entry(x, id, entry, live);
-}
+#[cfg(test)]
 pub fn cycle_journal_field(
     x: &mut crate::experience::Experience,
     id: String,
@@ -1396,10 +1376,6 @@ pub fn diagnostic_snapshot(
     serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn update_history_line(s: &crate::updater::Updater) -> String {
-    let label = s.history_label();
-    format!("{}  {}", chrono::Local::now().format("%H:%M:%S"), label)
-}
 pub fn update_steps(label: &str) -> Vec<String> {
     let current = label.to_ascii_lowercase();
     [
@@ -1570,6 +1546,7 @@ pub fn workspace_lines(rows: &[SessionSummary]) -> Vec<String> {
     );
     out
 }
+#[cfg(test)]
 pub fn filter_history_rows<'a>(
     rows: &'a [SessionSummary],
     device_label: &str,
@@ -2805,7 +2782,7 @@ pub fn remember_conversation(
             .map(|p| format!("profile:{}|{}", p.slot, p.name))
     });
     if let Some(topic) = topic {
-        if x.conversation.as_ref().is_none_or(|(t, at)| t != &topic) {
+        if x.conversation.as_ref().is_none_or(|(t, _)| t != &topic) {
             x.conversation = Some((topic, now));
         }
     }
@@ -2824,6 +2801,7 @@ pub fn conversation_hint(x: &crate::experience::Experience, now: Instant) -> Opt
             .as_secs()
     ))
 }
+#[cfg(test)]
 pub fn resolve_followup(
     x: &crate::experience::Experience,
     now: Instant,
@@ -2883,7 +2861,6 @@ pub fn device_voice_profile(
         dewpoint_core::fields::DeviceFamily::Peak => "Peak Pro",
         dewpoint_core::fields::DeviceFamily::Proxy => "Proxy",
         dewpoint_core::fields::DeviceFamily::Carta => "CARTA",
-        _ => "Puffco",
     };
     let carta = snap.device_family() == dewpoint_core::fields::DeviceFamily::Carta;
     let wake = voice_prefs.map_or_else(
@@ -3375,10 +3352,10 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                         let preview = share_preview(record, &s.experience, &opts);
                         s.experience.share_ready = Some(share_signature(record, &opts));
                         s.experience.note = format!(
-                            "Share preview: {} x {} · {} · {} warning(s).",
+                            "Share preview: {} x {} · {} graph samples · {} warning(s).",
                             preview.width,
                             preview.height,
-                            preview.lines.len(),
+                            preview.graph_samples,
                             preview.warnings.len()
                         );
                         drop(snap);
@@ -3693,20 +3670,26 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                     .gap(6.)
                     .center_y()
                     .child(
-                        line(format!(
-                            "{} · {} · {}{}",
-                            c.name,
-                            c.goal,
-                            c.progress,
-                            if claimed {
-                                " · cosmetic earned"
-                            } else if c.earned {
-                                " · ready to claim"
-                            } else {
-                                ""
-                            }
-                        ))
-                        .grow(1.),
+                        label(
+                            format!(
+                                "{} · {} · {}{}",
+                                c.name,
+                                c.goal,
+                                c.progress,
+                                if claimed {
+                                    " · cosmetic earned"
+                                } else if c.earned {
+                                    " · ready to claim"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            11.5,
+                            500.,
+                            MUTED,
+                        )
+                        .grow(1.)
+                        .wrap(),
                     )
                     .child(if claimed {
                         label("★", 12., 600., p.primary)
@@ -3808,7 +3791,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             card = card.child(line(l));
         }
         let checklist = chamber_checklist(x);
-        let mut checks = row().gap(5.).wrap();
+        let mut checks = row().gap(5.).flex_wrap();
         for (i, name) in ["ISO wipe", "Swab chamber", "Dry fully"].iter().enumerate() {
             checks = checks.child(
                 crate::experience::chip(
@@ -4270,7 +4253,7 @@ mod tests {
                 .is_none()
         );
         let mut playful = Coach::default();
-        let mut s2 = device_snapshot();
+        let s2 = device_snapshot();
         let cue = playful
             .observe(&s2, now, true, false, false, false, true)
             .unwrap();
@@ -4858,7 +4841,7 @@ mod tests {
         pref(&mut x, "length", json!(1));
         pref(&mut x, "speaker", json!(3));
         let mut prefs = dewpoint_voice::VoicePrefs::default();
-        let mut peak = device_snapshot();
+        let peak = device_snapshot();
         let a = device_voice_profile(&x, &peak, Some(&prefs));
         assert_eq!(a.voice, "Friendly");
         assert_eq!(a.humor, "On");

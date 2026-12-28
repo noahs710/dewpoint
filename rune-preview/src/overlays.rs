@@ -298,7 +298,9 @@ fn result_button(
         .hover(ca(color, 0.25))
         .on_press(move |state: &mut crate::State| state.result_choose(&id, choice))
 }
-pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
+pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_height:f32) -> Option<El> {
+    let max_width = max_width.clamp(360.0, 648.0);
+    let metric_w = ((max_width - 48.0 - 12.0) / 2.0).max(220.0);
     let result = s.last_result.as_ref()?;
     let grade = result.grade();
     let grade_color = match grade {
@@ -317,6 +319,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
     };
     let mut heading = col()
         .grow(1.0)
+        .min_w(0.0)
         .gap(5.0)
         .child(label(
             if grade == "-" {
@@ -328,20 +331,24 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
             600.0,
             grade_color,
         ))
-        .child(label(result.display_title(), 23.0, 700.0, TEXT))
-        .child(label(
-            format!(
-                "{} · {} · {:.1} pts · +{} XP",
-                crate::read_views::date_label(&result.started_at),
-                kind,
-                result.total()*reveal,
-                result.xp()
-            ),
-            12.5,
-            400.0,
-            MUTED,
-        ));
-    let mut tags = row().gap(5.0);
+        .child(label(result.display_title(), 23.0, 700.0, TEXT).min_w(0.0).wrap_anywhere())
+        .child(
+            label(
+                format!(
+                    "{} · {} · {:.1} pts · +{} XP",
+                    crate::read_views::date_label(&result.started_at),
+                    kind,
+                    result.total()*reveal,
+                    result.xp()
+                ),
+                12.5,
+                400.0,
+                MUTED,
+            )
+            .min_w(0.0)
+            .wrap(),
+        );
+    let mut tags = row().gap(5.0).flex_wrap();
     for tag in result.tags() {
         tags = tags.child(pill(tag.clone(), p.primary));
     }
@@ -353,10 +360,11 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
         .border(3.0, ca(grade_color, 0.95))
         .center()
         .child(mono(grade, 38.0, grade_color).dim((0.3+0.7*reveal) as f32));
-    let mut modal = sheet_panel().w(648.0).padding(24.0).gap(14.0).child(
+    let mut modal = sheet_panel().w(max_width).max_h(max_height).scroll(ScrollSpec::default()).padding(24.0).gap(14.0).child(
         row()
             .gap(11.0)
             .center_y()
+            .flex_wrap()
             .child(badge)
             .child(heading)
             .child(result_button(
@@ -379,7 +387,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
                 0.0
             };
             col()
-                .w(294.0)
+                .w(metric_w)
                 .gap(12.0)
                 .child(
                     row()
@@ -395,7 +403,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
                         .radius(3.0)
                         .fill(ca(0xffffff, 0.10))
                         .child(
-                            el().w(294.0 * fraction)
+                            el().w(metric_w * fraction)
                                 .h(6.0)
                                 .radius(3.0)
                                 .fill(ca(color, 1.0)),
@@ -407,6 +415,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
             row()
                 .gap(12.0)
                 .w_full()
+                .flex_wrap()
                 .child(
                     col()
                         .gap(20.0)
@@ -425,6 +434,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
             row()
                 .gap(12.0)
                 .w_full()
+                .flex_wrap()
                 .child(
                     col()
                         .gap(20.0)
@@ -448,45 +458,59 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
                 )
         };
         if v2 {
-            modal = modal.child(label(
-                format!(
-                    "{:.0}°F avg · {:.1}°F pull dip · {:.0}% consistency",
-                    score.metrics.avg_temp_f,
-                    score.metrics.pull_f,
-                    if dewpoint_core::scoring::CONSISTENCY_MAX > 0.0 {
-                        score.consistency / dewpoint_core::scoring::CONSISTENCY_MAX * 100.0
-                    } else {
-                        0.0
-                    }
-                ),
-                11.5,
-                400.0,
-                MUTED,
-            ));
+            modal = modal.child(
+                label(
+                    format!(
+                        "{:.0}°F avg · {:.1}°F pull dip · {:.0}% consistency",
+                        score.metrics.avg_temp_f,
+                        score.metrics.pull_f,
+                        if dewpoint_core::scoring::CONSISTENCY_MAX > 0.0 {
+                            score.consistency / dewpoint_core::scoring::CONSISTENCY_MAX * 100.0
+                        } else {
+                            0.0
+                        }
+                    ),
+                    11.5,
+                    400.0,
+                    MUTED,
+                )
+                .min_w(0.0)
+                .wrap(),
+            );
         }
         modal = modal
             .child(el().h(8.0))
-            .child(label(
-                crate::experience::comparison(&s.sessions, result),
-                11.5,
-                500.0,
-                p.secondary,
-            ))
+            .child(
+                label(
+                    crate::experience::comparison(&s.sessions, result),
+                    11.5,
+                    500.0,
+                    p.secondary,
+                )
+                .min_w(0.0)
+                .wrap(),
+            )
             .child(metrics);
         if let Some(draw) = score.draw_estimate {
-            modal = modal.child(label(
-                format!(
-                    "Draw estimate: {} detected events · {:.0}% consistency",
-                    draw.events, draw.consistency_pct
-                ),
-                11.5,
-                400.0,
-                MUTED,
-            ));
+            modal = modal.child(
+                label(
+                    format!(
+                        "Draw estimate: {} detected events · {:.0}% consistency",
+                        draw.events, draw.consistency_pct
+                    ),
+                    11.5,
+                    400.0,
+                    MUTED,
+                )
+                .min_w(0.0)
+                .wrap(),
+            );
         }
-        modal = modal
-            .child(el().h(5.0))
-            .child(label(score.summary.clone(), 12.5, 400.0, MUTED));
+        modal = modal.child(el().h(5.0)).child(
+            label(score.summary.clone(), 12.5, 400.0, MUTED)
+                .min_w(0.0)
+                .wrap(),
+        );
     }
     if !s.celebrations.is_empty() {
         let mut list = col().gap(6.0).child(label("UNLOCKED", 11.5, 600.0, MUTED));
@@ -499,9 +523,10 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
                     .child(
                         col()
                             .grow(1.0)
+                            .min_w(0.0)
                             .gap(2.0)
-                            .child(label(a.name.clone(), 13.5, 600.0, TEXT))
-                            .child(label(a.description.clone(), 12.0, 400.0, MUTED)),
+                            .child(label(a.name.clone(), 13.5, 600.0, TEXT).min_w(0.0).wrap_anywhere())
+                            .child(label(a.description.clone(), 12.0, 400.0, MUTED).min_w(0.0).wrap()),
                     ),
             );
         }
@@ -512,6 +537,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
             row()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(result_button(
                     "Nice",
                     p.primary,
@@ -532,4 +558,183 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
                 )),
         ),
     )
+}
+
+#[cfg(test)]
+mod result_modal_tests {
+    use super::*;
+    use dewpoint_core::snapshot::Snapshot;
+    use rune::{ElementInfo, Env, Runtime};
+
+    fn render_result(state: &crate::State, cx: &mut rune::Cx<crate::State>) -> El {
+        let snap = state.bridge.snapshot();
+        let (w, h) = cx.window_size();
+        let content = session_result(
+            crate::palette::THEMES[0],
+            &snap,
+            1.0,
+            w,
+            h,
+        )
+        .expect("scored result modal")
+            .key("result-test-sheet");
+        col().key("result-test-viewport").size(w, h).center().child(content)
+    }
+
+    fn under(elements: &[ElementInfo], mut idx: usize, ancestor: usize) -> bool {
+        while let Some(parent) = elements[idx].parent {
+            if parent == ancestor {
+                return true;
+            }
+            idx = parent;
+        }
+        false
+    }
+
+    fn find_text<'a>(elements: &'a [ElementInfo], ancestor: usize, text: &str) -> &'a ElementInfo {
+        elements
+            .iter()
+            .enumerate()
+            .find(|(i, e)| under(elements, *i, ancestor) && e.text.as_deref() == Some(text))
+            .unwrap_or_else(|| panic!("missing text {text:?}"))
+            .1
+    }
+
+    #[test]
+    fn session_result_fits_and_keeps_metrics_and_buttons_reachable() {
+        let fixture = crate::scored_result_fixture::scored_result_fixture(Snapshot::default());
+        let v2_metrics = [
+            "Consistency",
+            "Cloud pull",
+            "Stability",
+            "Extraction",
+            "Completion",
+            "Smoothness",
+        ];
+        for size in [(720.0, 520.0), (360.0, 240.0)] {
+            for version in [1u32, 2] {
+                let mut snap = fixture.clone();
+                if let Some(score) = snap.last_result.as_mut().and_then(|r| r.score.as_mut()) {
+                    score.scoring_version = version;
+                }
+                let state = crate::State::from_preview_snapshot(snap);
+                let mut rt = Runtime::new(state, render_result, size, Env::new(true, 1.0));
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let sheet_idx = elements
+                    .iter()
+                    .position(|e| e.key.as_deref() == Some("result-test-sheet"))
+                    .expect("result sheet");
+                let sheet = &elements[sheet_idx];
+                assert_eq!(
+                    sheet.scroll_axes,
+                    [false, true],
+                    "v{version} {size:?}: result sheet scrolls vertically"
+                );
+                assert!(sheet.clips, "v{version} {size:?}: result sheet clips its scroll viewport");
+                assert!(
+                    sheet.rect[0] >= 0.0
+                        && sheet.rect[0] + sheet.rect[2] <= size.0 + 1.0
+                        && sheet.rect[1] >= 0.0
+                        && sheet.rect[1] + sheet.rect[3] <= size.1 + 1.0,
+                    "v{version} {size:?}: sheet overflows passed max size: {:?}",
+                    sheet.rect
+                );
+                let content_left = sheet.rect[0] + 24.0;
+                let content_right = sheet.rect[0] + sheet.rect[2] - 24.0;
+                for (i, e) in elements.iter().enumerate() {
+                    if !under(&elements, i, sheet_idx) {
+                        continue;
+                    }
+                    assert!(
+                        e.rect.into_iter().all(f32::is_finite),
+                        "v{version} {size:?}: nonfinite element {:?}",
+                        e.key
+                    );
+                    if e.rect[2] > 0.0 {
+                        assert!(
+                            e.rect[0] >= content_left - 1.0
+                                && e.rect[0] + e.rect[2] <= content_right + 1.0,
+                            "v{version} {size:?}: horizontal overflow {:?} text={:?} rect={:?} content=[{content_left}, {content_right}]",
+                            e.key,
+                            e.text,
+                            e.rect
+                        );
+                    }
+                    if let Some(text_size) = e.text_size {
+                        assert!(
+                            text_size[0] <= e.rect[2] + 1.0,
+                            "v{version} {size:?}: text overflows its box {:?} {:?} text_size={:?} rect={:?}",
+                            e.key,
+                            e.text,
+                            text_size,
+                            e.rect
+                        );
+                    }
+                }
+                let metric_names: &[&str] = if version == 2 {
+                    &v2_metrics
+                } else {
+                    &["Stability", "Extraction", "Smoothness", "Precision", "Completion"]
+                };
+                for name in metric_names {
+                    let e = find_text(&elements, sheet_idx, name);
+                    assert!(
+                        e.rect[2] > 0.0 && e.rect[3] > 0.0 && !e.text_cut,
+                        "v{version} {size:?}: metric {name} unreadable: {:?}",
+                        e.rect
+                    );
+                }
+                for key in ["result-Close", "result-Nice", "result-Sessions", "result-Curves"] {
+                    let e = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("v{version} {size:?}: missing button {key}"));
+                    assert_eq!(e.role, "button", "v{version} {size:?}: {key} role");
+                    assert!(
+                        e.label.is_some() && e.focusable,
+                        "v{version} {size:?}: {key} not accessible"
+                    );
+                    assert!(
+                        e.rect[2] > 0.0 && e.rect[3] > 0.0,
+                        "v{version} {size:?}: {key} not laid out"
+                    );
+                }
+                let close = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("result-Close"))
+                    .unwrap();
+                assert!(
+                    close.visible[2] > 0.0 && close.visible[3] > 0.0,
+                    "v{version} {size:?}: close button clipped at top: rect={:?} visible={:?}",
+                    close.rect,
+                    close.visible
+                );
+                // Bottom actions are reachable by scrolling the result sheet itself.
+                let sheet_rect = sheet.rect;
+                drop(elements);
+                rt.update(|_, tx| tx.scroll_to_bottom_instant("result-test-sheet"));
+                rt.frame(0.0);
+                let elements = rt.elements();
+                for key in ["result-Nice", "result-Sessions", "result-Curves"] {
+                    let e = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap();
+                    assert!(
+                        e.visible[2] + 1.0 >= e.rect[2]
+                            && e.visible[3] + 1.0 >= e.rect[3]
+                            && e.rect[1] >= sheet_rect[1] - 1.0
+                            && e.rect[1] + e.rect[3] <= sheet_rect[1] + sheet_rect[3] + 1.0,
+                        "v{version} {size:?}: {key} not reachable after scroll: rect={:?} visible={:?} sheet={:?}",
+                        e.rect,
+                        e.visible,
+                        sheet_rect
+                    );
+                }
+                rt.try_click("result-Nice")
+                    .unwrap_or_else(|e| panic!("v{version} {size:?}: Nice not clickable: {e}"));
+            }
+        }
+    }
 }
