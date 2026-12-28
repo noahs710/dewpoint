@@ -1837,7 +1837,7 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
         grid = grid.child(line);
     }
     let half = (width - 12.) * 0.5;
-    col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).gap(12.)
+    col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.).gap(12.)
         .child(intro)
         .child(appearance_controls::atmosphere(p, &s.experience, width))
         .child(row().w_full().gap(12.)

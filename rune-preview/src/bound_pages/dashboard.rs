@@ -1249,8 +1249,8 @@ fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView, width: f3
         features = features.child(landing_feature(3, crate::NAV[3].3, "Lantern & mood lights", if family == DeviceFamily::Proxy { "Fifteen ambient effects from candle flicker to aurora on the Proxy's compact RGB LED, plus palettes, scenes and shows." } else { "Fifteen ambient effects from candle flicker to aurora, plus palettes, scenes and shows." }, 0xff92cb, "LANTERN"));
     }
     let mut content = col().key("dashboard-disconnected").w_full().grow(1.0)
-        .scroll(ScrollSpec::default()).gap(12.0)
-        .child(panel(p).w_full().radius(24.0).padding(24.0).child(row().w_full().gap(26.0).child(details).child(steps)))
+        .scroll(ScrollSpec::default()).py(4.0).gap(12.0)
+        .child(panel(p).key("dashboard-pairing-card").w_full().radius(24.0).padding(24.0).child(row().w_full().gap(26.0).child(details).child(steps)))
         .child(label("WHAT YOU GET", 11.0, 600.0, MUTED))
         .child(features);
     if model.daily.completed || model.daily.dismissed {
@@ -1305,7 +1305,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> E
     let dial = panel(p).grow(1.).gap(12.).padding(16.)
         .child(row().center_y().child(pill(status, p.secondary)))
         .child(gauge(p,temperature,temperature,subtitle,None,true,false));
-    col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default())
+    col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.)
         .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)))
         .child(daily_card(p, model, width))
 }
@@ -1331,6 +1331,7 @@ pub fn view(
         .w_full()
         .grow(1.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .gap(10.0)
         .child(
             row()
@@ -1349,6 +1350,27 @@ mod interaction_tests {
     use super::*;
     use crate::{State, core_bridge::ActionOutcome, view};
     use rune::Runtime;
+
+    #[test]
+    fn pairing_card_hover_stays_inside_the_scroll_viewport_edges() {
+        let mut state = State::default();
+        state.page(0);
+        let mut rt = Runtime::new(state, crate::view, (1180., 760.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let get = |rt: &Runtime<State>, key: &str| rt.elements().into_iter()
+            .find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let scroller = get(&rt, "dashboard-page");
+        let card = get(&rt, "dashboard-pairing-card");
+        assert!(card.rect[1] >= scroller.rect[1] + 3.9, "top hover clearance: {:?} / {:?}", card.rect, scroller.rect);
+        let (x, y) = rt.find("dashboard-pairing-card").expect("pairing card");
+        rt.pointer_move(x, y);
+        rt.frame(0.2);
+        let card = get(&rt, "dashboard-pairing-card");
+        assert!(card.scale > 1., "the shared hover scale remains active: {card:?}");
+        assert!(card.rect[1] >= scroller.rect[1] && card.rect[1] + card.rect[3] <= scroller.rect[1] + scroller.rect[3],
+            "hovered card must stay within its scroll clip: {:?} / {:?}", card.rect, scroller.rect);
+    }
+
     #[test]
     fn daily_badges_and_wrapped_copy_stay_inside_card_at_narrow_width_and_dpi() {
         let mut snap=Snapshot::default();

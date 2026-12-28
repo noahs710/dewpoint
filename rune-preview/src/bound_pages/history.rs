@@ -604,6 +604,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
         .w_full()
         .gap(12.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .child(
             row()
                 .w_full()

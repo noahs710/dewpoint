@@ -954,6 +954,7 @@ pub fn view(
         .w_full()
         .grow(1.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .gap(12.0)
         .child(
             row()

@@ -255,6 +255,7 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
         .w_full()
         .gap(12.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .child(
             row()
                 .w_full()

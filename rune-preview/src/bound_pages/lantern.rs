@@ -1570,6 +1570,7 @@ pub fn view(
         .w_full()
         .gap(12.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .child(hero(p, snap, model, simulator_enabled, live_key, pending))
         .child(
             row()

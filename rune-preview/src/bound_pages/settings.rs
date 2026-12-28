@@ -673,7 +673,8 @@ pub fn view(
         .grow(1.0)
         .min_h(0.0)
         .gap(12.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .py(4.0);
     let page=page.child(crate::experience::settings(p,state,snap));
     let voice=voice.key("section-voice");
     let api=api.key("section-api");

@@ -68,6 +68,7 @@ pub fn panel(p: Palette) -> El {
         .hover_border(ca(mix(pearl, p.primary, 0.15), 0.30 + 0.42 * l))
         .hover_brightness(1.045)
         .hover_scale(1.0035)
+        .paint_order(1)
         .hover_motion(hover_enter, hover_exit)
         .hover_motion_within(hover_enter, hover_exit)
         .radius(24.)
@@ -144,6 +145,7 @@ pub fn lens(node: El, p: Palette) -> El {
         .hover_border(ca(pearl, 0.32 + 0.42 * l))
         .hover_brightness(1.05)
         .hover_scale(1.012)
+        .paint_order(1)
         .hover_motion(hover_enter, hover_exit)
         .hover_motion_within(hover_enter, hover_exit);
     if p.glass.sigma() > 0. {
@@ -299,4 +301,44 @@ mod hud_glass_tests {
         assert!(native_hud_leaf(requested.with_drag(true,0.,100.),0,(458.,76.),22.,0.35).is_none());
     }
 
+}
+
+#[cfg(test)]
+mod hover_paint_tests {
+    use super::*;
+    use rune::{Color, Cx, Env, Runtime, el};
+
+    fn card_order(rt: &Runtime<()>, key: &str) -> usize {
+        let rect = rt.elements().into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect;
+        rt.instances().iter().rposition(|instance| {
+            instance.rect.iter().zip(rect).all(|(a, b)| (*a - b).abs() < 0.02)
+        }).unwrap_or_else(|| panic!("missing paint for {key}: {rect:?}"))
+    }
+
+    #[test]
+    fn hovered_glass_card_paints_over_later_sibling() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
+            col().size(180., 100.)
+                .child(panel(p).key("hover-card").absolute(10., 10.).size(100., 80.)
+                    .fill(Color::WHITE).hover_scale(1.1)
+                    .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT))
+                .child(el().key("later-content").absolute(105., 10.).size(60., 80.).fill(Color::BLACK))
+        }
+
+        let mut rt = Runtime::new((), view, (180., 100.), Env::new(true, 1.));
+        rt.frame(0.);
+        let (x, y) = rt.find("hover-card").expect("card hit target");
+        rt.pointer_move(x, y);
+        rt.frame(0.);
+
+        let card = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hover-card")).unwrap();
+        assert!(card.scale > 1., "hover scale is active: {card:?}");
+        assert!(card.rect[0] + card.rect[2] > 105., "hovered card overlaps later content: {:?}", card.rect);
+        assert!(card_order(&rt, "hover-card") > card_order(&rt, "later-content"),
+            "hovered glass card must paint over later sibling content");
+    }
 }
