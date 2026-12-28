@@ -456,13 +456,25 @@ fn score_cluster(p: Palette, sc: &LiveScore, large: bool) -> El {
 }
 fn score_bars(p: Palette, sc: &LiveScore) -> El {
     let mut block = col().w(104.).gap(0.);
-    let rows = [
-        ("ST", "Stability", sc.stability, 30., p.secondary),
-        ("PR", "Precision", sc.precision, 30., p.primary),
-        ("IN", "In range", sc.extraction, 15., PINK),
-        ("CO", "Completion", sc.completion, 15., p.iris),
-        ("SM", "Smoothness", sc.smoothness, 10., GOLD),
-    ];
+    let v2 = sc.scoring_version >= 2;
+    let rows: &[(&str, &str, f64, f64, u32)] = if v2 {
+        &[
+            ("CN", if sc.draw_estimate.is_some() { "Consistency (draw estimate)" } else { "Thermal consistency" }, sc.consistency, 45., p.primary),
+            ("PL", "Cloud pull (under-target dip)", sc.pull, 25., 0x67e4ae),
+            ("ST", "Stability", sc.stability, 5., p.secondary),
+            ("IN", "In range", sc.extraction, 10., PINK),
+            ("CO", "Completion", sc.completion, 10., p.iris),
+            ("SM", "Smoothness", sc.smoothness, 5., GOLD),
+        ]
+    } else {
+        &[
+            ("ST", "Stability", sc.stability, 30., p.secondary),
+            ("PR", "Precision", sc.precision, 30., p.primary),
+            ("IN", "In range", sc.extraction, 15., PINK),
+            ("CO", "Completion", sc.completion, 15., p.iris),
+            ("SM", "Smoothness", sc.smoothness, 10., GOLD),
+        ]
+    };
     let append = |name: &str, detail: &str, val: f64, max: f64, c: u32| {
         let f = valid(val).map(|v| (v / max).clamp(0., 1.) as f32);
         row()
@@ -481,17 +493,19 @@ fn score_bars(p: Palette, sc: &LiveScore) -> El {
             .child(label(name, 8.5, 500., DIM).w(17.))
             .child(track(f, c, 3.))
     };
-    for (name, detail, val, max, c) in rows {
+    for &(name, detail, val, max, c) in rows {
         block = block.child(append(name, detail, val, max, c));
     }
-    if let Some(draw) = sc.draw_estimate {
-        block = block.child(append(
-            "DR",
-            "Estimated draw consistency",
-            draw.consistency_pct,
-            100.,
-            p.secondary,
-        ));
+    if !v2 {
+        if let Some(draw) = sc.draw_estimate {
+            block = block.child(append(
+                "DR",
+                "Estimated draw consistency",
+                draw.consistency_pct,
+                100.,
+                p.secondary,
+            ));
+        }
     }
     block
 }
@@ -720,6 +734,7 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout, gate: Option<&HudCo
     row
 }
 fn full(
+    prefs: Option<&crate::experience::Experience>,
     p: Palette,
     d: &HudModel<'_>,
     layout: HudLayout,
@@ -762,27 +777,24 @@ fn full(
     if let Some(b) = d.battery_label() {
         header = header.child(capsule(b, if d.charging { p.primary } else { MUTED }, 20.));
     }
-    let mut main = row()
-        .w_full()
-        .center_y()
-        .gap(14.)
-        .child(temperature(p, d, 34., 14.));
-    if d.score.is_none() || width >= 600. {
-        if let Some(t) = d.target_f {
-            main = main.child(
-                col()
-                    .gap(2.)
-                    .child(label("SETPOINT", 9., 500., DIM))
-                    .child(mono(format!("{t:.0}\u{00b0}F"), 13., p.secondary)),
-            );
-        }
+    let option=|name:&str| prefs.map_or(0,|x|x.setting(name));
+    let temperature=temperature(p,d,match option("temp"){1=>26.,2=>38.,_=>34.},14.);
+    let mut score=row().gap(8.).center_y();
+    if let Some(sc)=d.score.filter(|_| option("hide")==0){
+        if layout.score_bars && option("bars")==0 { score=score.child(score_bars(p,sc)); }
+        score=score.child(score_cluster(p,sc,option("score")!=1).scale(if option("score")==2 {1.08}else{1.}));
     }
-    main = main.child(el().grow(1.));
-    if let Some(sc) = d.score {
-        if layout.score_bars {
-            main = main.child(score_bars(p, sc));
+    let mut main=row().w_full().center_y().gap(14.);
+    if option("order")==1{
+        main=main.child(score).child(el().grow(1.)).child(temperature);
+    }else{
+        main=main.child(temperature);
+        if d.score.is_none() || width>=600. {
+            if let Some(t)=d.target_f{
+                main=main.child(col().gap(2.).child(label("SETPOINT",9.,500.,DIM)).child(mono(format!("{t:.0}°F"),13.,p.secondary)));
+            }
         }
-        main = main.child(score_cluster(p, sc, true));
+        main=main.child(el().grow(1.)).child(score);
     }
     // Exact original horizontal/vertical inner padding and source row heights; font shaping
     // differences can still alter intrinsic height, so native capture remains the promotion gate.
@@ -983,6 +995,14 @@ pub fn view_with_hud_glass(
     glass: crate::glass_surface_candidate::HudGlass, expansion:Option<(f32,f32)>,
     observer:Option<&crate::display_observer::DisplayObserver>,
 ) -> El {
+    configured(None,p,s,temp,size,now,gate,subtitle,glass,expansion,observer)
+}
+pub fn configured(prefs:Option<&crate::experience::Experience>,
+    p: Palette, s:&Snapshot, temp:&DisplayTemperatureState, size:(f32,f32),
+    now:Instant, gate:Option<&HudControls>, subtitle:Option<&HudSubtitle>,
+    glass: crate::glass_surface_candidate::HudGlass, expansion:Option<(f32,f32)>,
+    observer:Option<&crate::display_observer::DisplayObserver>,
+) -> El {
     let (w, h) = size;
     let (base_h, reserve) = subtitle
         .and(expansion)
@@ -1016,7 +1036,12 @@ pub fn view_with_hud_glass(
             .child(label("Offline, please connect", 24., 700., DIM))
     } else {
         match layout.tier {
-            HudTier::Full => full(p, &d, layout, w, base_h, gate),
+            HudTier::Full if prefs.is_some_and(|x|x.setting("adaptive")==1) && !s.live.heating && !d.hot => {
+                if let Some(summary)=prefs.and_then(|x|x.summary.as_ref()){
+                    col().w_full().h_full().center().child(label("SESSION COMPLETE",11.,600.,p.primary)).child(label(summary,18.,600.,TEXT))
+                }else{compact(p,&d,layout,w,base_h,gate)}
+            }
+            HudTier::Full => full(prefs,p, &d, layout, w, base_h, gate),
             HudTier::Compact => compact(p, &d, layout, w, base_h, gate),
             HudTier::Tiny => tiny(p, &d, layout, w, base_h, gate),
             HudTier::Micro => micro(p, &d, w, base_h),
@@ -1146,7 +1171,7 @@ fn subtitle_layer(
         // and let the user scroll back through the preceding transcript.
         .child(col().key("hud-subtitle-viewport").w_full().grow(1.).min_h(0.)
             .scroll(rune::ScrollSpec::stick_bottom())
-            .child(text(raw).font(TextStyle::new(12.5,600.).lh(17.).tracking(0.05))
+            .child(text(raw).reveal_graphemes(0.08).font(TextStyle::new(12.5,600.).lh(17.).tracking(0.05))
                 .color(c(body_color)).key("hud-subtitle-text")
                 .w_full().wrap_anywhere().min_w(0.))))
 }
@@ -1426,6 +1451,63 @@ mod tests {
         let mica_alpha=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("hud-card")).unwrap().fill.a;
         assert!((clear_alpha-0.14).abs()<0.01 && (mica_alpha-0.64).abs()<0.01 &&
             mica_alpha>clear_alpha+0.25, "unexpected presented alpha: clear={clear_alpha}, mica={mica_alpha}");
+    }
+
+    #[test]
+    fn adaptive_hud_yields_to_active_telemetry(){
+        fn view(active:&bool,cx:&mut rune::Cx<bool>)->El{
+            let mut s=physical_fixture();
+            s.session.active=*active;
+            s.live.target_f=500.;
+            let mut x=crate::experience::Experience::default();
+            x.prefs=serde_json::json!({"":{"adaptive":1}});
+            x.summary=Some("98.4 points".into());
+            configured(Some(&x),THEMES[0],&s,&Default::default(),cx.window_size(),Instant::now(),None,None,crate::glass_surface_candidate::HudGlass::CLEAR,None,None)
+        }
+        for active in [false,true]{
+            let mut rt=rune::Runtime::new(active,view,(640.,240.),rune::Env::new(true,1.));
+            rt.frame(0.);
+            let elements=rt.elements();
+            assert_eq!(elements.iter().any(|e|e.text.as_deref()==Some("SESSION COMPLETE")),!active);
+            assert_eq!(elements.iter().any(|e|e.text.as_deref()==Some("SETPOINT")),active);
+        }
+    }
+    #[test]
+    fn live_score_v2_breakdown_fits_full_hud_at_minimum_score_height() {
+        use crate::glass_surface_candidate::HudGlass;
+        const WIDTH: f32 = 480.;
+        const HEIGHT: f32 = 200.;
+        fn view(_: &(), cx: &mut rune::Cx<()>) -> El {
+            let mut s = physical_fixture();
+            s.session.active = true;
+            s.settings.live_scoring = true;
+            s.live_score = Some(LiveScore {
+                total: 96.6,
+                grade: "S+".into(),
+                xp: 97,
+                consistency: 45.,
+                pull: 21.6,
+                stability: 5.,
+                extraction: 10.,
+                completion: 10.,
+                smoothness: 5.,
+                scoring_version: 2,
+                ..Default::default()
+            });
+            view_with_hud_glass(THEMES[0], &s, &Default::default(), cx.window_size(),
+                Instant::now(), None, None, HudGlass::CLEAR, None, None)
+        }
+        let mut rt = rune::Runtime::new((), view, (WIDTH, HEIGHT), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let elements = rt.elements();
+        let tele = elements.iter().find(|e| e.key.as_deref() == Some("hud-telemetry")).expect("telemetry");
+        let bottom = tele.rect[1] + tele.rect[3];
+        for tag in ["CN", "PL", "ST", "IN", "CO", "SM"] {
+            let row = elements.iter().find(|e| e.text.as_deref() == Some(tag)).unwrap_or_else(|| panic!("missing score bar {tag}"));
+            assert!(row.rect[0] >= tele.rect[0], "bar {tag} outside left: {:?} vs {:?}", row.rect, tele.rect);
+            assert!(row.rect[0] + row.rect[2] <= tele.rect[0] + tele.rect[2] + 0.5, "bar {tag} outside right: {:?} vs {:?}", row.rect, tele.rect);
+            assert!(row.rect[1] >= tele.rect[1] && row.rect[1] + row.rect[3] <= bottom + 0.5, "bar {tag} clipped: {:?} vs {:?}", row.rect, tele.rect);
+        }
     }
 
     #[cfg(all(target_os="windows",feature="native-hud-material"))]

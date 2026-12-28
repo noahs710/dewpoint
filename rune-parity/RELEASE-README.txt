@@ -58,8 +58,7 @@ VOICE, HUD AND DEVICE FAMILY
   "sesh" are supported. Device commands require the exact wake in the same
   utterance. Stop and idle slot selection use the scoped device controls.
   Fresh installs default to Direct start: a clear exact wake plus a bounded Start
-  request (for example "Puffco, start dab" or "Hey Puffco, please begin a new
-  session now") starts the guarded active profile without a countdown or second
+  request (for example "Puffco, start dab", "Puffco start", or "Puffco, heat it up") starts the guarded active profile without a countdown or second
   phrase. Confirm is available as an optional setting that requires "confirm
   start" within the displayed window. After an admitted start, an eight-second
   one-use grace permits "wait stop" without repeating the wake. Corrected,

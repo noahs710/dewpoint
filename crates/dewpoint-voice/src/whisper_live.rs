@@ -36,7 +36,38 @@ fn estimate_utterance_start(now: std::time::Instant, remaining_pcm: usize, captu
 const MAX_FRAMES: usize = 8 * RATE / FRAME;
 const MAX_PACKET: usize = RATE;
 
-pub(crate) type Decoder = dyn Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send;
+#[derive(Default)]
+struct CaptionPreview {
+    job: Option<std::thread::JoinHandle<Option<String>>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    next: usize,
+}
+impl CaptionPreview {
+    fn update(&mut self, samples:&[i16], decoder:&std::sync::Arc<Decoder>, wake:impl FnOnce()->String)->Option<String>{
+        let mut line=None;
+        if self.job.as_ref().is_some_and(|j|j.is_finished()){
+            line=self.job.take()?.join().ok().flatten();
+        }
+        if self.job.is_none() && samples.len()>=self.next.max(RATE*8/5){
+            self.next=samples.len()+RATE*3/2;
+            let pcm=samples.to_vec();
+            let stop=self.cancel.clone();
+            let decode=decoder.clone();
+            let hint=wake();
+            self.job=std::thread::Builder::new().name("caption-preview".into()).spawn(move||{
+                decode(&pcm,RATE as u32,&hint,&||stop.load(std::sync::atomic::Ordering::Acquire)).ok()
+            }).ok();
+        }
+        line
+    }
+}
+impl Drop for CaptionPreview {
+    fn drop(&mut self){
+        self.cancel.store(true,std::sync::atomic::Ordering::Release);
+        if let Some(job)=self.job.take(){let _=job.join();}
+    }
+}
+pub(crate) type Decoder = dyn Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum LocalIntent {
@@ -77,6 +108,33 @@ fn direct_tokens(text: &str) -> Option<Vec<DirectToken>> {
 /// only one complete ordinary request qualifies. Hesitations, interrogatives,
 /// negations, quoted/annotated text, numbers, durations, repeated starts and
 /// arbitrary extra words remain review-only proposals.
+fn direct_tail_ok(tokens: &[DirectToken], core_start: usize, core_end: usize) -> bool {
+    if core_end <= core_start || core_end > tokens.len() { return false; }
+    if !tokens[core_start..core_end - 1].iter().all(|token| token.punctuation == DirectPunctuation::None) {
+        return false;
+    }
+    let last_core = &tokens[core_end - 1];
+    let mut i = core_end;
+    if i == tokens.len() {
+        return matches!(last_core.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation);
+    }
+    if !matches!(last_core.punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+    if tokens[i].word == "now" {
+        if i + 1 == tokens.len() {
+            return matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation);
+        }
+        if !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+        i += 1;
+    }
+    match &tokens[i..] {
+        [courtesy] if matches!(courtesy.word.as_str(), "please" | "thanks")
+            && matches!(courtesy.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation) => true,
+        [thank, you] if thank.word == "thank" && thank.punctuation == DirectPunctuation::None && you.word == "you"
+            && matches!(you.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation) => true,
+        _ => false,
+    }
+}
+
 pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
     const LEADING_ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "please"];
     let Some(tokens) = direct_tokens(text) else { return false; };
@@ -111,50 +169,49 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
         if !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
         i += 1;
     }
-    if i >= tokens.len() || !matches!(tokens[i].word.as_str(), "start" | "begin")
-        || tokens[i].punctuation != DirectPunctuation::None {
-        return false;
-    }
-    i += 1;
-    if i < tokens.len() && matches!(tokens[i].word.as_str(), "a" | "the" | "my") {
-        if tokens[i].punctuation != DirectPunctuation::None { return false; }
-        i += 1;
-    }
-    if i < tokens.len() && matches!(tokens[i].word.as_str(), "new" | "fresh") {
-        if tokens[i].punctuation != DirectPunctuation::None { return false; }
-        i += 1;
-    }
-    if i >= tokens.len() { return false; }
-    let object_start = i;
-    match tokens[i].word.as_str() {
-        "dab" => {
-            i += 1;
-            if i < tokens.len() && tokens[i].word == "session" { i += 1; }
+    let body_start = i;
+    if body_start >= tokens.len() { return false; }
+    // Existing ordinary session request: start/begin [a|the|my] [new|fresh] dab[ session]|sesh|session.
+    let mut core_end = None;
+    if matches!(tokens[body_start].word.as_str(), "start" | "begin")
+        && tokens[body_start].punctuation == DirectPunctuation::None
+    {
+        let mut j = body_start + 1;
+        let mut prefix_ok = true;
+        if j < tokens.len() && matches!(tokens[j].word.as_str(), "a" | "the" | "my") {
+            if tokens[j].punctuation == DirectPunctuation::None { j += 1; }
+            else { prefix_ok = false; }
         }
-        "sesh" | "session" => i += 1,
-        _ => return false,
-    }
-    let object_last = i - 1;
-    if object_last > object_start && tokens[object_start].punctuation != DirectPunctuation::None { return false; }
-    if i == tokens.len() {
-        return matches!(tokens[object_last].punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation);
-    }
-    if !matches!(tokens[object_last].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
-    let mut rest = &tokens[i..];
-    if rest.first().is_some_and(|token| token.word == "now") {
-        if rest.len() == 1 {
-            return matches!(rest[0].punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation);
+        if prefix_ok && j < tokens.len() && matches!(tokens[j].word.as_str(), "new" | "fresh") {
+            if tokens[j].punctuation == DirectPunctuation::None { j += 1; }
+            else { prefix_ok = false; }
         }
-        if !matches!(rest[0].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
-        rest = &rest[1..];
+        if prefix_ok && j < tokens.len() {
+            let object_end = match tokens[j].word.as_str() {
+                "dab" => {
+                    let mut end = j + 1;
+                    if end < tokens.len() && tokens[end].word == "session" { end += 1; }
+                    Some(end)
+                }
+                "sesh" | "session" => Some(j + 1),
+                _ => None,
+            };
+            if let Some(end) = object_end {
+                core_end = Some(end);
+            }
+        }
     }
-    match rest {
-        [courtesy] if matches!(courtesy.word.as_str(), "please" | "thanks")
-            && matches!(courtesy.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation) => true,
-        [thank, you] if thank.word == "thank" && thank.punctuation == DirectPunctuation::None && you.word == "you"
-            && matches!(you.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation) => true,
-        _ => false,
-    }
+    if core_end.is_some_and(|end| direct_tail_ok(&tokens, body_start, end)) { return true; }
+    // Explicitly bounded heating synonyms, not open-ended natural language.
+    const SHORT_START: &[&[&str]] = &[
+        &["start"], &["start", "heating"], &["heat", "up"], &["heat", "it", "up"], &["start", "it", "up"],
+    ];
+    SHORT_START.iter().any(|pattern| {
+        let end = body_start + pattern.len();
+        end <= tokens.len()
+            && pattern.iter().enumerate().all(|(offset, word)| tokens[body_start + offset].word == *word)
+            && direct_tail_ok(&tokens, body_start, end)
+    })
 }
 
 /// Deliberately separate from the flexible command parser. Only the exact
@@ -271,6 +328,21 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
 /// (including split or wrong-family) built-in wake may be stripped as a plain
 /// command. Review proposals and persistence/device actions always require
 /// the exact same-utterance wake, even while an earlier one is armed.
+pub fn practice(text:&str,wake:&str)->String{
+    let prefs=VoicePrefs{wake_word:wake.into(),..Default::default()};
+    match local_intent(text,&prefs){
+        LocalIntent::Ui(command)|LocalIntent::PhysicalReview(command)=>{
+            if command==VoiceCommand::StartSession && !exact_direct_start_phrase(text,wake){
+                return format!("Start unclear. Try: {wake}, start a dab.");
+            }
+            format!("Recognized {command:?}. Nothing executed.")
+        },
+        LocalIntent::NoWake=>format!("Missing wake phrase. Say {wake} first."),
+        LocalIntent::WakeOnly=>"Wake recognized. Add a command.".into(),
+        LocalIntent::ReviewDecision(_)=>"Review response recognized. Nothing executed.".into(),
+        _=>format!("Unrecognized. Try: {wake}, battery."),
+    }
+}
 pub(crate) fn local_followup_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     if crate::parser::starts_with_builtin_wake(text) { return LocalIntent::Unsupported; }
     match local_intent(&format!("{} {text}", prefs.wake_word), prefs) {
@@ -402,7 +474,7 @@ impl Segmenter {
 #[cfg(windows)]
 pub(crate) struct WhisperLive {
     pub endpoint: String,
-    pub decoder: Box<Decoder>,
+    pub decoder: std::sync::Arc<Decoder>,
 }
 #[cfg(windows)]
 impl crate::engine::Backend for WhisperLive {
@@ -437,6 +509,7 @@ impl crate::engine::Backend for WhisperLive {
         let mut capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
         let mut utterance_started_at = None;
         let mut segmenter = Segmenter::new();
+        let mut preview=CaptionPreview::default();
         let mut pending = Vec::with_capacity(MAX_PACKET + FRAME);
         let mut packet = Vec::with_capacity(MAX_PACKET);
         let mut last_packet = std::time::Instant::now();
@@ -476,6 +549,8 @@ impl crate::engine::Backend for WhisperLive {
                     Some(Segment::Utterance(samples)) => { utterance = Some(samples); break; }
                     Some(Segment::TooLong) => {
                         utterance_started_at = None;
+                        preview=CaptionPreview::default();
+                        inner.on_partial("");
                         inner.local_notice(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
                     }
                     None if !was_active && !segmenter.speech.is_empty() => {
@@ -490,7 +565,12 @@ impl crate::engine::Backend for WhisperLive {
                 inner.input_warning(capture.warning(last_signal.elapsed() >= std::time::Duration::from_secs(2)));
                 last_warning = std::time::Instant::now();
             }
-            let Some(samples) = utterance else { continue; };
+            let Some(samples) = utterance else {
+                if segmenter.quiet==0 { if let Some(text)=preview.update(&segmenter.speech,&self.decoder,||inner.prefs().wake_word){if inner.local_current(epoch){inner.on_partial(&text);}} }
+                continue;
+            };
+            preview=CaptionPreview::default();
+            inner.on_partial("");
             // An unprovable onset is never passed as a fresh confirmation.
             let Some(started_at) = utterance_started_at.take() else {
                 inner.local_notice(epoch, "Cannot establish utterance capture timing; audio discarded.");
@@ -542,6 +622,24 @@ impl crate::engine::Backend for WhisperLive {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn caption_preview_is_bounded_and_cancelled_before_final_decode(){
+        let mut preview=CaptionPreview::default();
+        let (send,recv)=std::sync::mpsc::channel();
+        let decoder:std::sync::Arc<Decoder>=std::sync::Arc::new(move|pcm,_,wake,cancel|{
+            send.send((pcm.len(),wake.to_string())).unwrap();
+            while !cancel(){std::thread::yield_now();}
+            Ok("Puffco start".into())
+        });
+        let audio=vec![0;RATE*2];
+        assert!(preview.update(&audio[..RATE],&decoder,||panic!()).is_none());
+        assert!(preview.update(&audio,&decoder,||"puffco".into()).is_none());
+        assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),(RATE*2,"puffco".into()));
+        assert!(preview.update(&audio,&decoder,||panic!()).is_none());
+        drop(preview);
+        assert!(recv.try_recv().is_err());
+    }
+
     fn active() -> [i16; FRAME] {
         std::array::from_fn(|i| if i % 2 == 0 { 2000 } else { -2000 })
     }
@@ -599,12 +697,20 @@ mod tests {
             "Puffco, start a dab thanks.", "Puffco, start a dab thank you.",
             "Puffco, start a dab now.", "Puffco, start a new dab session now please.",
             "Puffco start a fresh sesh.", "Puffco, start my new session.",
+            "Puffco start", "Puffco, start.", "Puffco start!", "Puffco start now.",
+            "Hey Puffco start.", "Puffco, start, please.", "Puffco, please start heating.",
+            "Puffco start heating now please.", "Puffco, heat up.", "Puffco, heat it up, thanks.",
+            "Puffco start it up now.",
         ] {
             assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{exact}");
             assert_eq!(start_evidence(exact, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral, "{exact}");
         }
         for uncertain in [
-            "Puffco start dev", "Puffco start dab start sesh", "Puffco start", "Puffco start dab for 60 seconds",
+            "Puffco begin", "Puffco heat", "Puffco warm up", "Puffco start it", "Puffco start up",
+            "Puffco start heating for 30 seconds", "Puffco start heating at 500 degrees",
+            "Puffco start the blue profile", "Puffco starting a dab", "Puffco start heating stop",
+            "Puffco start now stop", "Puffco start and stop", "Puffco heat it up and stop.",
+            "Puffco start dev", "Puffco start dab start sesh", "Puffco start dab for 60 seconds",
             "Puffco start a dab at five fifty", "Puffco start a dab at five fifty for two minutes",
             "Puffco start a dab now at 550", "Puffco start a dab for...", "start dab", "Carta start dab",
             "Puffcoo start dab", "Puffco don't start dab", "Puffco should I start dab", "Puffco can you start a dab",

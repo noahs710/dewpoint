@@ -581,7 +581,16 @@ impl State {
                     self.voice_open_primary();
                     format!("Opened {label}.")
                 }
-                VoiceRoute::ReadStatus(query) => voice_status_summary(query,&self.bridge.snapshot(),now_ms()),
+                VoiceRoute::ReadStatus(query) => {
+                    let answer=voice_status_summary(query,&self.bridge.snapshot(),now_ms());
+                    #[cfg(windows)]
+                    if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature) {
+                        if let Some(text)=crate::experience::spoken(self.experience.setting("voice"),&answer){
+                            dewpoint_rune_preview::speak(text);
+                        }
+                    }
+                    answer
+                },
                 VoiceRoute::OpenHud => {
                     if !self.hud_lifecycle.wants_open() {
                         self.toggle_hud(tx);
@@ -1012,9 +1021,17 @@ impl State {
                     self.refresh();
                     self.action_note.clone().unwrap_or(message)
                 }
-                Err(e)=>format!("{label} not applied: {e}"),
+                Err(e)=>{
+                    let message=format!("{label} not applied: {e}");
+                    self.show_action_blocked(message.clone());
+                    message
+                }
             },
-            Err(e)=>format!("{label} not applied: {}",e.reason()),
+            Err(e)=>{
+                let message=format!("{label} not applied: {}",e.reason());
+                self.show_control_denied(&e);
+                message
+            }
         }
     }
     fn apply_voice_lighting(&mut self,review:&LocalVoiceReview,s:&dewpoint_core::snapshot::Snapshot,now:Instant,label:&'static str)->String{
@@ -1040,9 +1057,17 @@ impl State {
                     self.refresh();
                     self.action_note.clone().unwrap_or(message)
                 }
-                Err(e)=>format!("{label} not applied: {e}"),
+                Err(e)=>{
+                    let message=format!("{label} not applied: {e}");
+                    self.show_action_blocked(message.clone());
+                    message
+                }
             },
-            Err(e)=>format!("{label} not applied: {e}"),
+            Err(e)=>{
+                let message=format!("{label} not applied: {e}");
+                self.show_action_blocked(e);
+                message
+            }
         }
     }
     /// A typed review is independent from ordinary voice events. The only
@@ -1255,10 +1280,10 @@ fn voice_next_step(
 fn voice_examples(wake_label: &str, mode: VoiceStartMode) -> String {
     match mode {
         VoiceStartMode::Direct => format!(
-            "Try \"{wake_label} start\" to heat the active profile (safety checks apply), \"{wake_label} mute\", or \"{wake_label} stop\"."
+            "Try \"{wake_label}, start a dab\" or \"{wake_label} start\" to heat the active profile (safety checks apply), \"{wake_label} mute\", or \"{wake_label} stop\"."
         ),
         VoiceStartMode::Confirm => format!(
-            "Try \"{wake_label} start\", then \"{wake_label} confirm start\". One-sentence UI commands: \"{wake_label} mute\" or \"{wake_label} open settings\"."
+            "Try \"{wake_label}, start a dab\" (or \"{wake_label} start\"), then \"{wake_label} confirm start\". One-sentence UI commands: \"{wake_label} mute\" or \"{wake_label} open settings\"."
         ),
     }
 }
@@ -1833,12 +1858,14 @@ impl State {
                 Err(e) => {
                     let message = format!("Timed dab was not started: {e}");
                     self.action_note = Some(message.clone());
+                    self.show_action_blocked(e.to_string());
                     message
                 }
             },
             Err(denied) => {
                 let message = format!("Timed dab not allowed now: {denied:?}");
                 self.action_note = Some(message.clone());
+                self.show_control_denied(&denied);
                 message
             }
         }
@@ -2578,11 +2605,14 @@ mod tests {
         let worker = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Off), true, true);
         assert!(worker.0.contains("capture is not confirmed") && worker.1 == Attention, "{worker:?}");
         let direct = voice_examples("Puffco", VoiceStartMode::Direct);
-        assert!(direct.contains("\"Puffco start\"") && direct.contains("\"Puffco mute\"") && direct.contains("\"Puffco stop\""), "{direct}");
+        assert!(direct.contains("\"Puffco, start a dab\"") && direct.contains("\"Puffco start\"") && direct.contains("\"Puffco mute\"") && direct.contains("\"Puffco stop\""), "{direct}");
         let confirm = voice_examples("Puffco", VoiceStartMode::Confirm);
-        assert!(confirm.contains("\"Puffco start\"") && confirm.contains("\"Puffco confirm start\"") && !confirm.contains("mute\" /"), "{confirm}");
+        assert!(confirm.contains("\"Puffco, start a dab\"") && confirm.contains("\"Puffco start\"") && confirm.contains("\"Puffco confirm start\"") && !confirm.contains("mute\" /"), "{confirm}");
         let custom = voice_examples("hello deck", VoiceStartMode::Direct);
         assert!(custom.contains("\"hello deck start\"") && custom.contains("\"hello deck stop\""), "{custom}");
+        for (wake, phrase) in [("Puffco", "Puffco, start a dab"), ("Puffco", "Puffco start"), ("hello deck", "hello deck, start a dab"), ("hello deck", "hello deck start")] {
+            assert!(dewpoint_voice::exact_direct_start_phrase(phrase, wake), "UI example not admitted as exact Direct Start: {phrase}");
+        }
         assert!(wake_editor_status("", false, false).0.contains("Type 1–4 English words"));
         assert!(wake_editor_status("   ", false, false).0.contains("Save phrase"));
         assert!(wake_editor_status("puffco", false, false).0.contains("cannot be saved"));

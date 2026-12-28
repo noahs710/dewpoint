@@ -674,6 +674,13 @@ pub fn view(
         .min_h(0.0)
         .gap(12.0)
         .scroll(ScrollSpec::default());
+    let page=page.child(crate::experience::settings(p,state,snap));
+    let voice=voice.key("section-voice");
+    let api=api.key("section-api");
+    let safety=safety.key("section-safety");
+    let bluetooth=bluetooth.key("section-bluetooth");
+    let startup=startup.key("section-startup");
+    let storage=storage.key("section-storage");
     if width < 1000.0 {
         // At smaller sizes show the same cards top to bottom; no horizontal scrolling.
         page.child(device)

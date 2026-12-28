@@ -63,6 +63,10 @@ pub fn run_owned(app: rune::App<State>) {
                 Some(TrayIntent::OpenPrimary {
                     activation_token: None,
                 }) => events.open(),
+                Some(TrayIntent::Page(page)) => {
+                    events.update(move |state, _| state.page(page));
+                    events.open();
+                }
                 Some(TrayIntent::ToggleHud) => events.update(|state, tx| state.toggle_hud(tx)),
                 Some(TrayIntent::GracefulQuit) => events.update(|state, tx| {
                     state.tray_lifecycle.quit();

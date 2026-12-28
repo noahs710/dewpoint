@@ -32,6 +32,7 @@ pub struct SessionMetrics {
     pub stable_pct: f64,
     pub extraction_pct: f64,
     pub completion_pct: f64,
+    pub pull_f: f64,
     pub samples: u32,
 }
 
@@ -43,10 +44,14 @@ pub struct ScoreBreakdown {
     pub grade: String,
     pub xp: u32,
     pub stability: f64,
+    /// Legacy pre-v2 precision component, retained only so old records stay readable.
     pub precision: f64,
     pub extraction: f64,
     pub completion: f64,
     pub smoothness: f64,
+    pub consistency: f64,
+    pub pull: f64,
+    pub scoring_version: u32,
     pub tags: Vec<String>,
     pub summary: String,
     pub metrics: SessionMetrics,
@@ -66,8 +71,16 @@ pub struct LiveScore {
     pub extraction: f64,
     pub completion: f64,
     pub smoothness: f64,
+    #[serde(default)]
+    pub consistency: f64,
+    #[serde(default)]
+    pub pull: f64,
+    #[serde(default)]
+    pub scoring_version: u32,
     pub stability_f: f64,
     pub mean_abs_error_f: f64,
+    #[serde(default)]
+    pub pull_f: f64,
     pub extraction_pct: f64,
     pub elapsed_s: f64,
     pub planned_s: f64,
@@ -103,8 +116,12 @@ pub fn live_with_draw(trace: &[TracePoint], planned_s: f64, elapsed_s: f64, kind
         extraction: breakdown.extraction,
         completion: breakdown.completion,
         smoothness: breakdown.smoothness,
+        consistency: breakdown.consistency,
+        pull: breakdown.pull,
+        scoring_version: breakdown.scoring_version,
         stability_f: breakdown.metrics.stability_f,
         mean_abs_error_f: breakdown.metrics.mean_abs_error_f,
+        pull_f: breakdown.metrics.pull_f,
         extraction_pct: breakdown.metrics.extraction_pct,
         elapsed_s: elapsed_s.clamp(0.0, planned),
         planned_s: planned,
@@ -113,7 +130,22 @@ pub fn live_with_draw(trace: &[TracePoint], planned_s: f64, elapsed_s: f64, kind
 }
 
 pub const EXTRACTION_LOW_F: f64 = 430.0;
-pub const EXTRACTION_HIGH_F: f64 = 560.0;
+pub const EXTRACTION_HIGH_F: f64 = 590.0;
+
+pub const SCORING_VERSION: u32 = 2;
+pub const CONSISTENCY_MAX: f64 = 45.0;
+pub const PULL_MAX: f64 = 25.0;
+pub const STABILITY_MAX: f64 = 5.0;
+pub const EXTRACTION_MAX: f64 = 10.0;
+pub const COMPLETION_MAX: f64 = 10.0;
+pub const SMOOTHNESS_MAX: f64 = 5.0;
+
+const CONSISTENCY_SPREAD_F: f64 = 26.0;
+const DRAW_CONSISTENCY_FLOOR: f64 = 0.35;
+const PULL_CURVE_F: f64 = 8.0;
+const COMPLETION_FLOOR: f64 = 0.35;
+const OVERSHOOT_SMOOTH_F: f64 = 40.0;
+const JITTER_SMOOTH_F: f64 = 22.0;
 
 pub fn grade_for(score: f64) -> &'static str {
     if score >= 95.0 {
@@ -211,6 +243,14 @@ fn metrics_for_sorted(sorted: &[TracePoint], planned_duration_s: f64) -> Session
     let avg_actual = mean(&actuals);
     let avg_target = mean(&steady.iter().map(|p| p.target_f).collect::<Vec<_>>());
     let mae = mean(&errors);
+    // Under-target cooling only counts as pull while the chamber is warm enough to make vapor.
+    let pull_f = mean(
+        &steady
+            .iter()
+            .filter(|p| p.actual_f >= EXTRACTION_LOW_F)
+            .map(|p| (p.target_f - p.actual_f).max(0.0))
+            .collect::<Vec<_>>(),
+    );
     let offsets: Vec<_> = steady.iter().map(|p| p.actual_f - p.target_f).collect();
     let stability = stddev(&offsets, mean(&offsets));
     let overshoot = steady
@@ -253,6 +293,7 @@ fn metrics_for_sorted(sorted: &[TracePoint], planned_duration_s: f64) -> Session
         stable_pct,
         extraction_pct,
         completion_pct,
+        pull_f,
         samples: sorted.len() as u32,
     }
 }
@@ -282,21 +323,40 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
             extraction: 0.0,
             completion: 0.0,
             smoothness: 0.0,
+            consistency: 0.0,
+            pull: 0.0,
+            scoring_version: SCORING_VERSION,
             tags: Vec::new(),
             summary: "No telemetry was captured for this session.".into(),
             metrics: m,
         };
     }
 
-    // Stability: 30 pts, decays with temperature spread (std dev in degrees F).
-    let stability = round1((30.0 * (-m.stability_f / 18.0).exp()).clamp(0.0, 30.0));
-    // Precision: 30 pts, decays with mean absolute tracking error.
-    let precision = round1((30.0 * (-m.mean_abs_error_f / 22.0).exp()).clamp(0.0, 30.0));
-    // Extraction: 15 pts scaled by time spent in the vaporization band.
-    let extraction = round1((15.0 * (m.extraction_pct.clamp(0.0, 100.0) / 100.0)).clamp(0.0, 15.0));
-    // Completion: 15 pts for finishing the planned session.
-    let completion = round1((15.0 * (m.completion_pct.clamp(0.0, 100.0) / 100.0)).clamp(0.0, 15.0));
-    // Smoothness: 10 pts, penalize overshoot and zig-zag jitter.
+    // Stability: a small guard for temperature spread (std dev in degrees F).
+    let consistency_shape = (-(m.stability_f / CONSISTENCY_SPREAD_F).powi(2)).exp();
+    let stability = round1((STABILITY_MAX * consistency_shape).clamp(0.0, STABILITY_MAX));
+    // Cloud pull: under-target cooling is the pull signal. Reward harder pulls up to a cap;
+    // overshoot above target earns nothing here and is still handled by smoothness.
+    let pull = round1((PULL_MAX * (1.0 - (-m.pull_f / PULL_CURVE_F).exp())).clamp(0.0, PULL_MAX));
+    // Consistency is the main score. Prefer measured draw consistency; without power data,
+    // use temperature tracking consistency. A steady 2-8 F spread should still score well
+    // instead of collapsing, and a noisy draw estimate keeps a small baseline.
+    let temp_consistency = consistency_shape;
+    let draw_consistency = draw
+        .map(|d| if d.consistency_pct.is_finite() {
+            DRAW_CONSISTENCY_FLOOR
+                + (1.0 - DRAW_CONSISTENCY_FLOOR) * (d.consistency_pct / 100.0).clamp(0.0, 1.0)
+        } else { 0.0 })
+        .unwrap_or(temp_consistency);
+    let consistency = round1((CONSISTENCY_MAX * draw_consistency).clamp(0.0, CONSISTENCY_MAX));
+    // Extraction: scaled by time spent in the vaporization band.
+    let extraction = round1((EXTRACTION_MAX * (m.extraction_pct.clamp(0.0, 100.0) / 100.0)).clamp(0.0, EXTRACTION_MAX));
+    // Completion: rewards finishing the plan without crushing short real sessions.
+    let completion_ratio = m.completion_pct.clamp(0.0, 100.0) / 100.0;
+    let completion = round1((COMPLETION_MAX
+        * (COMPLETION_FLOOR + (1.0 - COMPLETION_FLOOR) * completion_ratio.sqrt()))
+        .clamp(0.0, COMPLETION_MAX));
+    // Smoothness: small penalty for overshoot and zig-zag jitter.
     let mut jitter = 0.0;
     let mut jitter_n = 0.0;
     let start_idx = meaningful_start(&pts);
@@ -311,10 +371,9 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
     }
     let jitter = if jitter_n > 0.0 { jitter / jitter_n } else { 0.0 };
     let overshoot_pen = (m.overshoot_f - 4.0).max(0.0);
-    let smoothness = round1((10.0 * (-(overshoot_pen / 22.0 + jitter / 12.0)).exp()).clamp(0.0, 10.0));
+    let smoothness = round1((SMOOTHNESS_MAX * (-(overshoot_pen / OVERSHOOT_SMOOTH_F + jitter / JITTER_SMOOTH_F)).exp()).clamp(0.0, SMOOTHNESS_MAX));
 
-    let thermal = stability + precision + extraction + completion + smoothness;
-    let total = round1(draw.map_or(thermal, |d| 0.6 * thermal + 0.4 * d.consistency_pct).clamp(0.0, 100.0));
+    let total = round1((consistency + pull + stability + extraction + completion + smoothness).clamp(0.0, 100.0));
     let grade = grade_for(total).to_string();
     let xp = total.round() as u32;
 
@@ -357,17 +416,18 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
     if m.stability_f <= 6.0 && m.samples >= 5 {
         push("Steady Hand");
     }
-    if m.mean_abs_error_f <= 8.0 && m.samples >= 5 {
-        push("Precision Artist");
+    if m.pull_f >= 12.0 && m.samples >= 5 {
+        push("Big Pull");
     }
     if m.completion_pct >= 98.0 {
         push("Full Extraction");
     }
     tags.truncate(5);
 
+    let consistency_pct = if CONSISTENCY_MAX > 0.0 { consistency / CONSISTENCY_MAX * 100.0 } else { 0.0 };
     let summary = format!(
-        "{} · held {:.0}°F on average with {:.1}°F tracking error, {:.0}% of the session in the vapor band.",
-        grade_title(&grade), m.avg_temp_f, m.mean_abs_error_f, m.extraction_pct
+        "{} · held {:.0}°F on average with {:.1}°F pull dip and {:.0}% consistency, {:.0}% of the session in the vapor band.",
+        grade_title(&grade), m.avg_temp_f, m.pull_f, consistency_pct, m.extraction_pct
     );
 
     ScoreBreakdown {
@@ -376,10 +436,13 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
         grade,
         xp,
         stability,
-        precision,
+        precision: 0.0,
         extraction,
         completion,
         smoothness,
+        consistency,
+        pull,
+        scoring_version: SCORING_VERSION,
         tags,
         summary,
         metrics: m,
@@ -496,15 +559,85 @@ mod tests {
     }
 
     #[test]
-    fn perfect_session_gets_s_plus() {
-        let trace = flat_trace(45.0, 490.0, |t| if t < 3.0 { 470.0 + t * 6.6 } else { 490.0 });
+    fn consistent_pull_gets_s_plus_and_flat_no_pull_is_b() {
+        let trace = flat_trace(45.0, 500.0, |_| 465.0);
         let s = score_session(&trace, 45.0, SessionKind::Profile);
         assert_eq!(s.grade, "S+", "{s:?}");
         assert!(s.total >= 95.0);
+        assert_eq!(s.scoring_version, SCORING_VERSION);
+        assert_eq!(s.precision, 0.0);
+        assert_eq!(s.consistency, 45.0);
+        assert!(s.metrics.pull_f >= 34.9 && s.metrics.pull_f <= 35.1);
+        assert!(s.pull >= 24.6 && s.pull <= 24.8, "pull {}", s.pull);
         assert!(s.metrics.stability_f < 1.0);
         assert!(s.tags.iter().any(|t| t == "Steady Hand"));
+        assert!(s.tags.iter().any(|t| t == "Big Pull"));
         assert!(s.tags.iter().any(|t| t == "Full Extraction"));
+        assert!(s.summary.contains("35.0°F pull dip") && s.summary.contains("100% consistency"), "{}", s.summary);
         assert_eq!(s.xp, s.total.round() as u32);
+
+        let flat = score_session(&flat_trace(45.0, 490.0, |_| 490.0), 45.0, SessionKind::Profile);
+        assert_eq!(flat.total, 75.0, "{flat:?}");
+        assert_eq!(flat.grade, "B");
+        assert_eq!(flat.pull, 0.0);
+        assert_eq!(flat.consistency, 45.0);
+        assert_eq!(flat.stability, 5.0);
+        assert_eq!(flat.smoothness, 5.0);
+    }
+
+    #[test]
+    fn harder_consistent_pull_improves_score_and_overshoot_earns_no_pull() {
+        let calm = score_session(&flat_trace(40.0, 500.0, |_| 500.0), 40.0, SessionKind::Profile);
+        let moderate = score_session(&flat_trace(40.0, 500.0, |_| 490.0), 40.0, SessionKind::Profile);
+        let strong = score_session(&flat_trace(40.0, 500.0, |_| 470.0), 40.0, SessionKind::Profile);
+        assert_eq!(calm.pull, 0.0);
+        assert!(moderate.pull > calm.pull && strong.pull > moderate.pull);
+        assert!(moderate.total > calm.total + 10.0, "{} vs {}", moderate.total, calm.total);
+        assert!(strong.total > moderate.total + 4.0, "{} vs {}", strong.total, moderate.total);
+        assert_eq!(moderate.grade, "S");
+        assert_eq!(strong.grade, "S+");
+        assert_eq!(calm.grade, "B");
+
+        let over = score_session(&flat_trace(40.0, 500.0, |_| 540.0), 40.0, SessionKind::Profile);
+        assert_eq!(over.pull, 0.0, "{over:?}");
+        assert_eq!(over.metrics.pull_f, 0.0);
+        assert!(over.total < moderate.total);
+
+        let cold = score_session(&flat_trace(40.0, 500.0, |_| 400.0), 40.0, SessionKind::Profile);
+        assert_eq!(cold.pull, 0.0, "below-band cooling is not vapor pull");
+        assert_eq!(cold.metrics.pull_f, 0.0);
+    }
+
+    #[test]
+    fn consistency_is_the_main_score_and_draw_rhythm_dominates() {
+        assert_eq!(SCORING_VERSION, 2);
+        assert_eq!(CONSISTENCY_MAX + PULL_MAX + STABILITY_MAX + EXTRACTION_MAX + COMPLETION_MAX + SMOOTHNESS_MAX, 100.0);
+        assert!(CONSISTENCY_MAX > PULL_MAX && PULL_MAX > EXTRACTION_MAX);
+        let trace = flat_trace(40.0, 500.0, |_| 470.0);
+        let hi = score_with_draw(&trace, 40.0, SessionKind::Profile, Some(DrawEstimate { events: 3, consistency_pct: 95.0 }));
+        let lo = score_with_draw(&trace, 40.0, SessionKind::Profile, Some(DrawEstimate { events: 3, consistency_pct: 45.0 }));
+        assert_eq!(hi.consistency, 43.5);
+        assert_eq!(lo.consistency, 28.9);
+        assert!((hi.total - lo.total - 14.6).abs() < 0.11, "{} vs {}", hi.total, lo.total);
+        assert!(hi.total > lo.total + 10.0);
+        assert_eq!(hi.pull, lo.pull);
+        let thermal = score_session(&trace, 40.0, SessionKind::Profile);
+        assert_eq!(thermal.consistency, 45.0, "steady cooling fallback");
+        assert!(thermal.total > lo.total + 10.0);
+        let very_low = score_with_draw(&trace, 40.0, SessionKind::Profile, Some(DrawEstimate { events: 1, consistency_pct: 0.0 }));
+        assert_eq!(very_low.consistency, 15.7, "noisy draw keeps a small baseline");
+    }
+
+    #[test]
+    fn inconsistent_tracking_loses_consistency_more_than_steady_pull() {
+        let steady = score_session(&flat_trace(40.0, 500.0, |_| 480.0), 40.0, SessionKind::Profile);
+        let wobble = score_session(&flat_trace(40.0, 500.0, |t| if t as i64 % 2 == 0 { 460.0 } else { 500.0 }), 40.0, SessionKind::Profile);
+        assert_eq!(steady.consistency, 45.0);
+        assert!(wobble.metrics.stability_f > 15.0, "spread {}", wobble.metrics.stability_f);
+        let expected = (45.0 * (-(wobble.metrics.stability_f / 26.0).powi(2)).exp() * 10.0).round() / 10.0;
+        assert_eq!(wobble.consistency, expected);
+        assert!(wobble.consistency < 30.0, "{}", wobble.consistency);
+        assert!(wobble.total < steady.total - 20.0, "{} vs {}", wobble.total, steady.total);
     }
 
     #[test]
@@ -513,7 +646,7 @@ mod tests {
         let s = score_session(&trace, 60.0, SessionKind::Profile);
         assert!(s.total < 72.0, "{s:?}");
         assert!(matches!(s.grade.as_str(), "C" | "D"));
-        assert!(s.completion < 5.0);
+        assert!(s.completion >= 5.0 && s.completion < 7.0, "completion {}", s.completion);
     }
 
     #[test]
@@ -523,10 +656,10 @@ mod tests {
             TracePoint { t: i as f64, target_f, actual_f: target_f }
         }).collect();
         let score = score_session(&trace, 30., SessionKind::Curve);
-        assert_eq!(score.stability, 30.);
-        assert_eq!(score.smoothness, 10.);
-        assert_eq!(score.total, 100.);
-        assert_eq!(live_score(&trace, 30., 10., SessionKind::Curve).unwrap().completion, 5.);
+        assert_eq!(score.stability, 5.);
+        assert_eq!(score.smoothness, 5.);
+        assert_eq!(score.total, 75.);
+        assert_eq!(live_score(&trace, 30., 10., SessionKind::Curve).unwrap().completion, 7.3);
     }
 
     #[test]
@@ -538,7 +671,7 @@ mod tests {
         assert_eq!(grade_for(72.0), "B");
         assert_eq!(grade_for(60.0), "C");
         assert_eq!(grade_for(59.9), "D");
-        let trace = flat_trace(50.0, 500.0, |_| 500.0);
+        let trace = flat_trace(50.0, 500.0, |_| 465.0);
         let c = score_session(&trace, 50.0, SessionKind::Curve);
         assert!(c.tags.iter().any(|t| t == "Curve Wizard"));
         let p = score_session(&trace, 50.0, SessionKind::Profile);
@@ -547,23 +680,23 @@ mod tests {
 
     #[test]
     fn live_score_projects_and_grows_with_completion() {
-        // Short partial trace of a perfect 40 s session stopped at 10 s.
-        let mut partial = flat_trace(10.0, 490.0, |t| if t < 3.0 { 470.0 + t * 6.6 } else { 490.0 });
+        // Short partial trace of a steady 40 s session stopped at 10 s.
+        let mut partial = flat_trace(10.0, 490.0, |_| 488.0);
         let early = live_score(&partial, 40.0, 10.0, SessionKind::Profile).expect("live score");
         assert!(early.total > 55.0 && early.total < 95.0, "early {}", early.total);
-        assert!(early.completion < 15.0, "early completion {}", early.completion);
+        assert!(early.completion < 10.0, "early completion {}", early.completion);
         // Extend the trace to 30 s of the same plan: completion (and total) must climb.
         let mut mid: Vec<TracePoint> = partial.clone();
         let mut t = 11.0;
         while t <= 30.0 {
-            mid.push(TracePoint { t, target_f: 490.0, actual_f: 490.0 });
+            mid.push(TracePoint { t, target_f: 490.0, actual_f: 488.0 });
             t += 1.0;
         }
         let later = live_score(&mid, 40.0, 30.0, SessionKind::Profile).expect("live score");
-        assert!(later.total > early.total + 5.0, "later {} vs early {}", later.total, early.total);
+        assert!(later.total > early.total + 2.0, "later {} vs early {}", later.total, early.total);
         assert!(later.completion > early.completion, "completion should grow");
         assert_eq!(later.samples, mid.len() as u32);
-        assert!(later.grade == "S+" || later.grade == "S" || later.grade == "A");
+        assert!(matches!(later.grade.as_str(), "S+" | "S" | "A" | "B"));
         // Too little data or elapsed time yields None.
         assert!(live_score(&[], 40.0, 5.0, SessionKind::Profile).is_none());
         assert!(live_score(&partial, 40.0, 0.1, SessionKind::Profile).is_none());
@@ -576,7 +709,8 @@ mod tests {
         let sloppy = flat_trace(10.0, 540.0, |t| 540.0 + (t * 2.1).sin() * 45.0 + t * 1.5);
         let ls = live_score(&sloppy, 30.0, 10.0, SessionKind::Profile).unwrap();
         assert!(ls.total < 70.0, "sloppy live {}", ls.total);
-        assert!(ls.stability < 20.0, "stability {}", ls.stability);
+        assert!(ls.stability < 2.5, "stability {}", ls.stability);
+        assert!(ls.consistency < 25.0, "consistency {}", ls.consistency);
     }
 
     #[test]
@@ -606,12 +740,15 @@ mod tests {
 
     fn assert_breakdown_sane(s: &ScoreBreakdown) {
         assert!(s.total.is_finite() && (0.0..=100.0).contains(&s.total), "{s:?}");
-        assert!(s.stability.is_finite() && (0.0..=30.0).contains(&s.stability), "{s:?}");
-        assert!(s.precision.is_finite() && (0.0..=30.0).contains(&s.precision), "{s:?}");
-        assert!(s.extraction.is_finite() && (0.0..=15.0).contains(&s.extraction), "{s:?}");
-        assert!(s.completion.is_finite() && (0.0..=15.0).contains(&s.completion), "{s:?}");
-        assert!(s.smoothness.is_finite() && (0.0..=10.0).contains(&s.smoothness), "{s:?}");
-        let sum = s.stability + s.precision + s.extraction + s.completion + s.smoothness;
+        assert!(s.consistency.is_finite() && (0.0..=CONSISTENCY_MAX).contains(&s.consistency), "{s:?}");
+        assert!(s.pull.is_finite() && (0.0..=PULL_MAX).contains(&s.pull), "{s:?}");
+        assert!(s.stability.is_finite() && (0.0..=STABILITY_MAX).contains(&s.stability), "{s:?}");
+        assert!(s.precision.is_finite() && s.precision == 0.0, "{s:?}");
+        assert!(s.extraction.is_finite() && (0.0..=EXTRACTION_MAX).contains(&s.extraction), "{s:?}");
+        assert!(s.completion.is_finite() && (0.0..=COMPLETION_MAX).contains(&s.completion), "{s:?}");
+        assert!(s.smoothness.is_finite() && (0.0..=SMOOTHNESS_MAX).contains(&s.smoothness), "{s:?}");
+        assert_eq!(s.scoring_version, SCORING_VERSION);
+        let sum = s.consistency + s.pull + s.stability + s.extraction + s.completion + s.smoothness;
         assert!((sum - s.total).abs() < 1e-9, "components {sum} vs total {}", s.total);
         assert_eq!(s.grade, grade_for(s.total), "{s:?}");
         assert_eq!(s.xp, s.total.round() as u32, "{s:?}");
@@ -629,6 +766,7 @@ mod tests {
             ("start", m.start_temp_f),
             ("end", m.end_temp_f),
             ("mae", m.mean_abs_error_f),
+            ("pull", m.pull_f),
             ("stability", m.stability_f),
             ("overshoot", m.overshoot_f),
             ("stable", m.stable_pct),
@@ -715,10 +853,10 @@ mod tests {
         assert_eq!(score_session(&shuffled, 15.0, SessionKind::Profile), base);
 
         let full = score_session(&sorted, 0.0, SessionKind::Profile);
-        assert_eq!(full.completion, 15.0);
-        assert_eq!(score_session(&sorted, f64::NAN, SessionKind::Profile).completion, 15.0);
+        assert_eq!(full.completion, 10.0);
+        assert_eq!(score_session(&sorted, f64::NAN, SessionKind::Profile).completion, 10.0);
         let huge = score_session(&sorted, 1.0e12, SessionKind::Profile);
-        assert_eq!(huge.completion, 0.0);
+        assert_eq!(huge.completion, 3.5);
         assert_breakdown_sane(&huge);
     }
 
@@ -780,7 +918,9 @@ mod tests {
         let s = score_session(&preheat, 20.0, SessionKind::Profile);
         assert_breakdown_sane(&s);
         assert_eq!(s.metrics.start_temp_f, 100.0);
-        assert!(s.precision < 2.0, "precision {}", s.precision);
+        assert_eq!(s.precision, 0.0);
+        assert!(s.consistency < 10.0, "consistency {}", s.consistency);
+        assert_eq!(s.pull, 0.0);
         let c = score_session(&climb, 20.0, SessionKind::Profile);
         assert_breakdown_sane(&c);
         assert_eq!(c.metrics.start_temp_f, 470.5);
@@ -791,7 +931,7 @@ mod tests {
         let steady = flat_trace(40.0, 490.0, |_| 490.0);
         let base = score_session(&steady, 40.0, SessionKind::Profile);
         assert_breakdown_sane(&base);
-        assert_eq!(base.smoothness, 10.0);
+        assert_eq!(base.smoothness, 5.0);
         assert_eq!(base.metrics.overshoot_f, 0.0);
 
         let mut over = steady.clone();
@@ -822,7 +962,7 @@ mod tests {
         let sparse = score_session(&alt(4.0), 40.0, SessionKind::Profile);
         assert_breakdown_sane(&sparse);
         assert_eq!(sparse.metrics.overshoot_f, 0.0);
-        assert_eq!(sparse.smoothness, 10.0, "{sparse:?}");
+        assert_eq!(sparse.smoothness, 5.0, "{sparse:?}");
         let dense = score_session(&alt(1.0), 40.0, SessionKind::Profile);
         assert!(dense.smoothness < 1.0, "dense smoothness {}", dense.smoothness);
     }
@@ -831,7 +971,7 @@ mod tests {
     fn tag_thresholds_and_truncation_priority() {
         let has = |s: &ScoreBreakdown, t: &str| s.tags.iter().any(|x| x == t);
 
-        let busy = flat_trace(90.0, 545.0, |_| 545.0);
+        let busy = flat_trace(90.0, 560.0, |_| 525.0);
         let s = score_session(&busy, 90.0, SessionKind::Curve);
         assert_breakdown_sane(&s);
         assert_eq!(s.tags.len(), 5, "{:?}", s.tags);
@@ -847,9 +987,13 @@ mod tests {
 
         let few: Vec<TracePoint> = (0..3).map(|i| TracePoint { t: i as f64, target_f: 500.0, actual_f: 500.0 }).collect();
         let few_s = score_session(&few, 3.0, SessionKind::Profile);
-        assert!(!has(&few_s, "Steady Hand") && !has(&few_s, "Precision Artist"), "{:?}", few_s.tags);
+        assert!(!has(&few_s, "Steady Hand") && !has(&few_s, "Big Pull"), "{:?}", few_s.tags);
         let many = score_session(&flat_trace(10.0, 500.0, |_| 500.0), 10.0, SessionKind::Profile);
-        assert!(has(&many, "Steady Hand") && has(&many, "Precision Artist"));
+        assert!(has(&many, "Steady Hand") && !has(&many, "Big Pull"));
+        let pulled = score_session(&flat_trace(10.0, 500.0, |_| 485.0), 10.0, SessionKind::Profile);
+        assert!(has(&pulled, "Big Pull"), "{:?}", pulled.tags);
+        let barely = score_session(&flat_trace(10.0, 500.0, |_| 490.0), 10.0, SessionKind::Profile);
+        assert!(!has(&barely, "Big Pull"), "{:?}", barely.tags);
 
         let almost = score_session(&flat_trace(49.0, 500.0, |_| 500.0), 50.0, SessionKind::Profile);
         assert_eq!(almost.metrics.completion_pct, 98.0);
@@ -936,8 +1080,8 @@ mod tests {
             prev_total = ls.total;
             prev_completion = ls.completion;
         }
-        assert_eq!(prev_total, 100.0);
-        assert_eq!(prev_completion, 15.0);
+        assert_eq!(prev_total, 75.0);
+        assert_eq!(prev_completion, 10.0);
 
         let ls = live_score(&trace, f64::NAN, 999.0, SessionKind::Profile).unwrap();
         assert_eq!(ls.planned_s, 1.0);
@@ -965,12 +1109,17 @@ mod tests {
         assert_eq!(m.completion_pct, 100.0);
         assert_eq!(m.samples, 21);
         let s = score_session(&trace, 20.0, SessionKind::Profile);
-        assert_eq!(s.extraction, 7.5);
+        assert_eq!(s.extraction, 5.0);
         let edge = [
             TracePoint { t: 0.0, target_f: 430.0, actual_f: 430.0 },
-            TracePoint { t: 10.0, target_f: 560.0, actual_f: 560.0 },
+            TracePoint { t: 10.0, target_f: 590.0, actual_f: 590.0 },
         ];
         assert!((compute_metrics(&edge, 10.0).extraction_pct - 100.0).abs() < 1e-9);
+        let high_temp = [
+            TracePoint { t: 0.0, target_f: 575.0, actual_f: 568.0 },
+            TracePoint { t: 10.0, target_f: 575.0, actual_f: 569.0 },
+        ];
+        assert!((compute_metrics(&high_temp, 10.0).extraction_pct - 100.0).abs() < 1e-9);
         let outside = [
             TracePoint { t: 0.0, target_f: 400.0, actual_f: 400.0 },
             TracePoint { t: 10.0, target_f: 400.0, actual_f: 400.0 },
@@ -978,5 +1127,28 @@ mod tests {
         assert_eq!(compute_metrics(&outside, 10.0).extraction_pct, 0.0);
         let instant = [TracePoint { t: 5.0, target_f: 450.0, actual_f: 450.0 }; 4];
         assert_eq!(compute_metrics(&instant, 10.0).extraction_pct, 0.0);
+    }
+
+    #[test]
+    fn score_spread_stays_fun_and_rewards_style_variety() {
+        let flat = score_session(&flat_trace(60.0, 500.0, |_| 499.5), 60.0, SessionKind::Profile);
+        let soft = score_session(&flat_trace(60.0, 500.0, |_| 495.0), 60.0, SessionKind::Profile);
+        let medium = score_session(&flat_trace(60.0, 500.0, |_| 488.0), 60.0, SessionKind::Profile);
+        let hard = score_session(&flat_trace(60.0, 500.0, |_| 482.0), 60.0, SessionKind::Profile);
+        let rough = score_session(&flat_trace(90.0, 500.0, |t| if t as i64 % 2 == 0 { 460.0 } else { 500.0 }), 90.0, SessionKind::Profile);
+        let short_hot = score_session(&flat_trace(20.0, 575.0, |_| 568.0), 75.0, SessionKind::Profile);
+        assert_eq!(flat.grade, "B", "{flat:?}");
+        assert!(flat.total >= 72.0, "a clean no-pull session is still a B");
+        assert_eq!(soft.grade, "A", "{soft:?}");
+        assert_eq!(medium.grade, "S", "{medium:?}");
+        assert_eq!(hard.grade, "S+", "{hard:?}");
+        assert!(matches!(rough.grade.as_str(), "B" | "C"), "{rough:?}");
+        assert!(rough.total >= 60.0 && rough.total < 75.0, "{rough:?}");
+        assert_eq!(short_hot.grade, "A", "{short_hot:?}");
+        assert_eq!(short_hot.extraction, 10.0, "high-temp sessions stay in the vapor band");
+        assert!(hard.total - rough.total >= 20.0);
+        let scores = [flat.total, soft.total, medium.total, hard.total];
+        assert!(scores.windows(2).all(|w| w[1] > w[0]), "{scores:?}");
+        assert!(scores[3] - scores[0] >= 15.0, "scores vary with pull: {scores:?}");
     }
 }

@@ -424,8 +424,44 @@ impl Store {
         Self { path, data, dirty: false, load_warning }
     }
 
+    pub fn request_history_recovery(path: &Path) -> std::io::Result<()> {
+        let archive = path.with_extension("history.json");
+        let data: StoreData = serde_json::from_slice(&std::fs::read(archive)?)?;
+        if data.sessions.is_empty() {
+            return Err(std::io::Error::other("No session backup yet"));
+        }
+        std::fs::OpenOptions::new().create_new(true).write(true).open(path.with_extension("recover"))?;
+        Ok(())
+    }
+
+    fn recover_history(&mut self) {
+        let marker = self.path.with_extension("recover");
+        if self.load_warning.is_some() || !marker.is_file() { return; }
+        let recovered = (|| -> Result<(), String> {
+            let bytes = std::fs::read(self.path.with_extension("history.json")).map_err(|e| e.to_string())?;
+            let data: StoreData = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let mut ids: std::collections::HashSet<_> = self.data.sessions.iter().map(|r| r.id.clone()).collect();
+            self.data.sessions.extend(data.sessions.into_iter().filter(|r| !r.id.is_empty() && ids.insert(r.id.clone())));
+            write_atomic(&self.path, &self.data).map_err(|e| e.to_string())?;
+            std::fs::remove_file(marker).map_err(|e| e.to_string())
+        })();
+        if let Err(e) = recovered {
+            self.load_warning = Some(StoreLoadWarning {message: format!("Session recovery failed: {e}"), write_blocked: true});
+        }
+    }
+
+    fn archive_history(&self) -> Result<(), CoreError> {
+        if self.path.with_extension("recover").exists() { return Ok(()); }
+        let Ok(bytes) = std::fs::read(&self.path) else { return Ok(()) };
+        let Ok(old) = serde_json::from_slice::<StoreData>(&bytes) else { return Ok(()) };
+        if old.sessions.is_empty() || old.sessions.iter().map(|r| &r.id).eq(self.data.sessions.iter().map(|r| &r.id)) { return Ok(()); }
+        write_atomic(&self.path.with_extension("history.json"), &StoreData {sessions: old.sessions, ..Default::default()})
+    }
+
     pub fn load_default() -> Self {
-        Self::load(default_store_path())
+        let mut store = Self::load(default_store_path());
+        store.recover_history();
+        store
     }
 
     pub fn load_in_memory() -> Self {
@@ -457,6 +493,7 @@ impl Store {
             self.dirty = false;
             return Ok(());
         }
+        self.archive_history()?;
         write_atomic(&self.path, &self.data)?;
         self.dirty = false;
         Ok(())
@@ -651,6 +688,25 @@ mod tests {
         assert_eq!(std::fs::read(&second).unwrap(), b"second malformed file");
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn recovery_merges_only_missing_sessions() {
+        let path = temp_path("session-recovery");
+        let mut store = Store::load(&path);
+        store.data.sessions.push(crate::session::SessionRecord::new("old","a","b"));
+        store.save().unwrap();
+        store.data.sessions.clear();
+        store.save().unwrap();
+        Store::request_history_recovery(&path).unwrap();
+        store.data.sessions.push(crate::session::SessionRecord::new("new","c","d"));
+        store.save().unwrap();
+        let mut next = Store::load(&path);
+        next.recover_history();
+        assert_eq!(Store::load(&path).data.sessions.len(), 2);
+        assert!(!path.with_extension("recover").exists());
+        let _ = std::fs::remove_file(path.with_extension("history.json"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

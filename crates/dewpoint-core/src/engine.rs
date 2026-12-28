@@ -368,17 +368,18 @@ fn history_record_is_finite(record: &SessionRecord) -> bool {
     { return false; }
     let Some(score) = score else { return true; };
     let ScoreBreakdown { draw_estimate, total, grade: _, xp: _, stability, precision,
-        extraction, completion, smoothness, tags: _, summary: _, metrics } = score;
-    if ![total, stability, precision, extraction, completion, smoothness]
+        extraction, completion, smoothness, consistency, pull, scoring_version: _,
+        tags: _, summary: _, metrics } = score;
+    if ![total, stability, precision, extraction, completion, smoothness, consistency, pull]
         .into_iter().all(|v| v.is_finite())
         || draw_estimate.as_ref().is_some_and(|DrawEstimate { events: _, consistency_pct }| !consistency_pct.is_finite())
     { return false; }
     let SessionMetrics { duration_s, planned_duration_s, avg_temp_f, min_temp_f, max_temp_f,
         avg_target_f, start_temp_f, end_temp_f, mean_abs_error_f, stability_f, overshoot_f,
-        stable_pct, extraction_pct, completion_pct, samples: _ } = metrics;
+        stable_pct, extraction_pct, completion_pct, pull_f, samples: _ } = metrics;
     [duration_s, planned_duration_s, avg_temp_f, min_temp_f, max_temp_f, avg_target_f,
         start_temp_f, end_temp_f, mean_abs_error_f, stability_f, overshoot_f, stable_pct,
-        extraction_pct, completion_pct].into_iter().all(|v| v.is_finite())
+        extraction_pct, completion_pct, pull_f].into_iter().all(|v| v.is_finite())
 }
 
 fn history_fingerprint(record: &SessionRecord) -> Result<HistoryFingerprint, CoreError> {

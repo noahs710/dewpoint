@@ -673,17 +673,21 @@ mod tests {
         let start = NaiveDate::from_ymd_opt(2026, 5, 1).unwrap();
         let steady_day = date_with_index(start, 3);
         let steady_date = fmt_date(steady_day);
-        let calm = flat(steady_day, 12, SessionKind::Profile, 40.0, 450.0);
+        let calm = traced(steady_day, 12, SessionKind::Profile, 40.0, 40.0, 500.0, |_| 450.0);
         let info = evaluate_for(&[calm.clone()], &steady_date, &[]);
         assert_eq!(info.id, "steady_hands");
         assert_eq!(info.icon, "WAVE_SINE");
         assert_eq!(info.progress, 1.0);
         assert!(info.completed);
-        // Low grade even when the temperature is perfectly flat: target far from actual.
-        let sloppy = traced(steady_day, 13, SessionKind::Profile, 40.0, 40.0, 540.0, |_| 450.0);
-        assert!(sloppy.score.as_ref().unwrap().metrics.stability_f <= 8.0);
-        assert!(!matches!(sloppy.grade(), "S+" | "S" | "A"), "grade {}", sloppy.grade());
-        assert_eq!(evaluate_for(&[sloppy], &steady_date, &[]).progress, 0.0);
+        // A steady pull above the vapor band is rewarded; flat cooling below it is not an A.
+        let pulled = traced(steady_day, 13, SessionKind::Profile, 40.0, 40.0, 540.0, |_| 450.0);
+        assert!(pulled.score.as_ref().unwrap().metrics.stability_f <= 8.0);
+        assert!(grade_at_least_a(&pulled.grade()), "grade {}", pulled.grade());
+        assert_eq!(evaluate_for(&[pulled], &steady_date, &[]).progress, 1.0);
+        let cold = flat(steady_day, 14, SessionKind::Profile, 40.0, 400.0);
+        assert!(cold.score.as_ref().unwrap().metrics.stability_f <= 8.0);
+        assert!(!grade_at_least_a(&cold.grade()), "grade {}", cold.grade());
+        assert_eq!(evaluate_for(&[cold], &steady_date, &[]).progress, 0.0);
         // Oscillating hot profile: decent grade not guaranteed; use wildly swinging trace.
         let wild = traced(steady_day, 14, SessionKind::Profile, 40.0, 40.0, 490.0, |t| {
             if (t as i64) % 2 == 0 { 460.0 } else { 520.0 }
@@ -973,7 +977,7 @@ mod tests {
 
         let hot_day = date_with_index(start, 5);
         let hot_date = fmt_date(hot_day);
-        let hot_partial = traced(hot_day, 10, SessionKind::Profile, 100.0, 40.0, 520.0, |_| 520.0);
+        let hot_partial = traced(hot_day, 10, SessionKind::Profile, 100.0, 40.0, 520.0, |_| 500.0);
         let sc = hot_partial.score.as_ref().unwrap();
         assert!(sc.metrics.avg_temp_f >= 500.0 && grade_at_least_b(&sc.grade), "{:?} {}", sc.metrics, sc.grade);
         assert!(sc.metrics.completion_pct < 90.0);

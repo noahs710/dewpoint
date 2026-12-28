@@ -1,6 +1,6 @@
 //! Signed GitHub Release updates through Rune's native updater service.
 use crate::{BUILD_VERSION, State};
-use rune::El;
+use rune::{El, Icon, LoopSpec, row};
 use rune_update::{
     config::UpdaterConfig,
     feed::GitHubReleasesFeed,
@@ -152,27 +152,118 @@ pub(crate) fn start(waker: rune::Waker) -> Option<Updater> {
     Some(Updater { service: UpdaterService::start(&config, make, None, None, Some(quit), Some(waker)), blocked })
 }
 
+const UPDATE_DOWNLOAD: Icon = Icon {
+    name: "dewpoint-update-download",
+    view: 16.0,
+    body: r#"<path d="M8 2.5V10.5M4.75 7.25L8 10.5L11.25 7.25M2.5 13.5H13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+const UPDATE_REFRESH: Icon = Icon {
+    name: "dewpoint-update-refresh",
+    view: 16.0,
+    body: r#"<path d="M13 8a5 5 0 1 1-1.46-3.54M13 2.75V5.5H10.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+const UPDATE_ALERT: Icon = Icon {
+    name: "dewpoint-update-alert",
+    view: 16.0,
+    body: r#"<path d="M8 2.25L14 13H2L8 2.25Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6.25V9.5M8 11.25V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum UpdateMotion {
+    Still,
+    Spin,
+    Pulse,
+}
+
+fn update_action(
+    icon: &'static Icon,
+    title: &str,
+    help: &str,
+    color: u32,
+    active: bool,
+    enabled: bool,
+    motion: UpdateMotion,
+) -> El {
+    let mut glyph = rune::icon(icon, 15.0).color(crate::c(color)).a11y_hidden();
+    glyph = match motion {
+        UpdateMotion::Spin => glyph.looping(LoopSpec::rotation(1.05).essential(true)),
+        UpdateMotion::Pulse => glyph.looping(LoopSpec::opacity(1.7, 0.0, 0.62, 1.0).essential(true)),
+        UpdateMotion::Still => glyph,
+    };
+    let mut node = row().key("topbar-update")
+        .role("button")
+        .label(help.to_owned())
+        .help(help.to_owned())
+        .focusable(enabled)
+        .aria_disabled(!enabled)
+        .disabled(!enabled)
+        .no_window_drag()
+        .h(30.0)
+        .min_w(32.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(9.0)
+        .fill(crate::ca(color, if active { 0.22 } else { 0.06 }))
+        .border(1.0, crate::ca(color, if active { 0.55 } else { 0.13 }))
+        .child(glyph)
+        .child(crate::label(title, 11.0, 600.0, color));
+    if active && enabled {
+        node = node.linear_gradient(std::f32::consts::FRAC_PI_2, [
+            (0.0, crate::ca(0xffffff, 0.13)),
+            (0.45, crate::ca(0xffffff, 0.02)),
+            (1.0, crate::ca(0x000000, 0.10)),
+        ]);
+    }
+    crate::interactive_feedback(node, color, enabled)
+}
+
+fn download_label(progress: Option<rune_update::service::Progress>) -> String {
+    use rune_update::platform::StageStep;
+    match progress {
+        Some(p) => match p.step {
+            StageStep::Downloading { .. } => p.fraction()
+                .map(|f| format!("{}%", (f * 100.).floor() as u32))
+                .unwrap_or_else(|| "Loading".into()),
+            StageStep::Verifying => "Verifying".into(),
+            StageStep::Patching => "Patching".into(),
+            StageStep::Unpacking => "Unpacking".into(),
+        },
+        None => "Loading".into(),
+    }
+}
+
+#[test]
+fn download_progress_handles_unknown_size_and_verification() {
+    use rune_update::{platform::StageStep, service::Progress};
+    let make = |total| Progress { step: StageStep::Downloading { delta: false }, downloaded: 25, total };
+    assert_eq!(download_label(Some(make(100))), "25%");
+    assert_eq!(download_label(Some(make(0))), "Loading");
+    assert_eq!(download_label(Some(Progress { step: StageStep::Verifying, ..make(100) })), "Verifying");
+}
 pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
     let Some(updater) = &s.updater else {
-        return crate::topbar_action("topbar-update", "\u{E895}", "Preview", "Updates unavailable in preview builds", crate::MUTED, false, false);
+        return update_action(&UPDATE_REFRESH, "Preview", "Updates unavailable in preview builds", crate::MUTED, false, false, UpdateMotion::Still);
     };
     if let Some(reason) = updater.blocked.lock().ok().and_then(|r| r.clone()) {
-        let help = format!("{reason}. Use Setup to retain files, or restart from a clean extracted release.");
-        return crate::topbar_action("topbar-update", "\u{E895}", "Updates blocked",
-            "Update directory is not a complete dedicated release. Click for details.", 0xffbd71, true, true)
-            .on_press(move |s: &mut State| s.action_note = Some(help.clone()));
+        let details = format!("{reason}. Use Setup to retain files, or restart from a clean extracted release.");
+        return update_action(&UPDATE_ALERT, "Updates blocked",
+            "Update directory is not a complete dedicated release. Click for details.", 0xffbd71, true, true, UpdateMotion::Pulse)
+            .on_press(move |s: &mut State| s.action_note = Some(details.clone()));
     }
     let snapshot = updater.service.snapshot();
-    let (title, help, color, active, enabled) = match snapshot.state {
-        rune_update::machine::View::Ready(_) => ("Update", "Install verified update and restart", p.primary, true, true),
-        rune_update::machine::View::DownloadRequired(_) => ("Update", "Download available update", p.primary, true, true),
-        rune_update::machine::View::Installing(_) => ("Updating", "Applying update and restarting", p.secondary, true, false),
-        rune_update::machine::View::Checking | rune_update::machine::View::Downloading(_) => ("Checking", "Checking for updates", p.secondary, true, false),
-        rune_update::machine::View::Error(_) => ("Retry", "Update check failed; try again", 0xffbd71, true, true),
-        rune_update::machine::View::Disabled => ("Updates off", "The updater is unavailable for this installation", crate::MUTED, false, false),
-        _ => ("Updates", "Check for updates", crate::MUTED, false, true),
+    let progress = download_label(snapshot.progress);
+    let (icon, title, help, color, active, enabled, motion) = match snapshot.state {
+        rune_update::machine::View::Ready(_) => (&UPDATE_DOWNLOAD, "Update", "Install verified update and restart".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
+        rune_update::machine::View::DownloadRequired(_) => (&UPDATE_DOWNLOAD, "Update", "Download available update".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
+        rune_update::machine::View::Installing(_) => (&UPDATE_REFRESH, "Updating", "Applying update and restarting".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
+        rune_update::machine::View::Checking => (&UPDATE_REFRESH, "Checking", "Checking for updates".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
+        rune_update::machine::View::Downloading(_) => (&UPDATE_DOWNLOAD, progress.as_str(), "Preparing update".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
+        rune_update::machine::View::Error(_) => (&UPDATE_REFRESH, "Retry", "Update check failed; try again".to_owned(), 0xffbd71, true, true, UpdateMotion::Pulse),
+        rune_update::machine::View::Disabled => (&UPDATE_REFRESH, "Updates off", "The updater is unavailable for this installation".to_owned(), crate::MUTED, false, false, UpdateMotion::Still),
+        _ => (&UPDATE_REFRESH, "Updates", "Check for updates".to_owned(), crate::MUTED, false, true, UpdateMotion::Still),
     };
-    crate::topbar_action("topbar-update", "\u{E895}", title, help, color, active, enabled)
+    update_action(icon, title, &help, color, active, enabled, motion)
         .on_press(|s: &mut State| {
             if let Some(updater) = &s.updater {
                 let snapshot = updater.service.snapshot();

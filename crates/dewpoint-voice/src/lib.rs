@@ -59,7 +59,7 @@ pub mod sapi;
 
 pub use engine::{VoiceEngine,VoiceStopReceipt};
 #[cfg(any(windows, test))]
-pub use whisper_live::exact_direct_start_phrase;
+pub use whisper_live::{exact_direct_start_phrase,practice};
 pub use parser::{
     parse_command, parse_number_words, parse_wake_phrase, wake_word, WakePhrase, WakeWord,
     DEFAULT_TIME_STEP, DEFAULT_WAKE_WORD, WAKE_WORDS,

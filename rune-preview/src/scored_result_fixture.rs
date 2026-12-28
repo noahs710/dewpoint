@@ -2,7 +2,7 @@
 //! Numbers reproduce the existing visual reference's layout and are not measured telemetry.
 use dewpoint_core::{
     achievements::{ACHIEVEMENTS, AchievementView},
-    scoring::{ScoreBreakdown, SessionMetrics},
+    scoring::{DrawEstimate, ScoreBreakdown, SessionMetrics},
     session::SessionRecord,
     snapshot::Snapshot,
 };
@@ -16,7 +16,7 @@ pub fn scored_result_fixture(mut s: Snapshot) -> Snapshot {
     record.profile_name = "Synthetic result fixture".into();
     record.planned_duration_s = 15.0;
     record.target_temp_f = 500.0;
-    record.score=Some(ScoreBreakdown{total:98.4,grade:"S+".into(),xp:98,stability:29.2,precision:29.5,extraction:15.0,completion:15.0,smoothness:9.7,tags:["Perfect Session","Quick Rip","Steady Hand","Precision Artist","Full Extraction"].iter().map(|x|x.to_string()).collect(),summary:"Synthetic scored fixture — representative score layout only; no physical device or recorded session.".into(),metrics:SessionMetrics{duration_s:15.0,planned_duration_s:15.0,avg_temp_f:500.0,mean_abs_error_f:0.4,extraction_pct:100.0,completion_pct:100.0,..Default::default()},..Default::default()});
+    record.score=Some(ScoreBreakdown{total:98.4,grade:"S+".into(),xp:98,stability:4.8,precision:0.0,extraction:9.9,completion:10.0,smoothness:5.0,consistency:44.2,pull:24.5,scoring_version:2,tags:["Perfect Session","Quick Rip","Steady Hand","Big Pull","Full Extraction"].iter().map(|x|x.to_string()).collect(),summary:"Synthetic scored fixture — representative score layout only; no physical device or recorded session.".into(),metrics:SessionMetrics{duration_s:15.0,planned_duration_s:15.0,avg_temp_f:500.0,mean_abs_error_f:12.0,pull_f:78.2,stability_f:1.0,extraction_pct:99.0,completion_pct:100.0,..Default::default()},draw_estimate:Some(DrawEstimate{events:2,consistency_pct:98.2}),..Default::default()});
     s.celebrations = ACHIEVEMENTS
         .iter()
         .filter(|d| matches!(d.id, "quick_rip" | "s_plus"))

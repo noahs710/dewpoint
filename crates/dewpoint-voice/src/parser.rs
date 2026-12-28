@@ -694,7 +694,7 @@ fn parse_read_status(s: &[String]) -> Option<VoiceCommand> {
     let text = s.join(" ");
     let query = match text.as_str() {
         "battery" | "battery status" | "battery level" | "check battery" | "check the battery" | "show battery" | "show battery level" | "show my battery" | "whats the battery" | "whats my battery" | "whats my battery level" | "what is my battery level" | "what is the battery level" | "how much battery is left" | "how much battery do i have" | "how much charge is left" | "how much battery left" | "how charged is it" | "hows my battery" | "how much juice do i have left" | "how much charge do i have" | "how much battery have i got" | "is my battery low" => VoiceStatusQuery::Battery,
-        "current temperature" | "current temp" | "check temperature" | "check the temperature" | "whats the temp" | "whats the temperature" | "what is the temperature" | "what is the current temperature" | "whats my temperature" | "show current temperature" | "show temperature" | "how hot is it" | "how hot is my device" | "how hot is the chamber" | "hows the temperature" | "whats the chamber temperature" | "whats my current temp" | "is the chamber hot" | "how hot am i running" => VoiceStatusQuery::Temperature,
+        "how about my temperature" | "what about my temperature" | "temperature" | "current temperature" | "current temp" | "check temperature" | "check the temperature" | "whats the temp" | "whats the temperature" | "what is the temperature" | "what is the current temperature" | "whats my temperature" | "show current temperature" | "show temperature" | "how hot is it" | "how hot is my device" | "how hot is the chamber" | "hows the temperature" | "whats the chamber temperature" | "whats my current temp" | "is the chamber hot" | "how hot am i running" => VoiceStatusQuery::Temperature,
         "session status" | "check session" | "check my session" | "show session status" | "how much time is left" | "how much time left" | "time remaining" | "session time left" | "whats the session status" | "is my session running" | "is my sesh running" | "is the session running" | "is it heating" | "am i still heating" | "how much longer on my sesh" | "how much longer is my session" | "is my dab done" | "hows my sesh going" | "is the session done" => VoiceStatusQuery::Session,
         "device status" | "connection status" | "check device" | "check connection" | "show device status" | "is my device connected" | "is the device connected" | "am i connected" | "what device am i connected to" | "which device is connected" | "whats connected" | "which device am i using" | "which device am i connected to" | "whats my connected device" | "hows the connection" | "is it still connected" => VoiceStatusQuery::Device,
         "active profile" | "current profile" | "selected profile" | "check active profile" | "show current profile" | "show active profile" | "what profile am i on" | "what profile is active" | "which profile is active" | "whats my profile" | "whats my active profile" | "what slot am i on" | "which slot is selected" | "which profile am i using" | "whats my current profile" | "which preset am i on" | "what active profile do i have" => VoiceStatusQuery::Profile,
@@ -1789,7 +1789,9 @@ fn parse_start_timed(s: &[String]) -> Option<VoiceCommand> {
     let bare_verb = any(s, &["start", "begin", "launch"])
         && s.iter().all(|t| matches!(t.as_str(), "start" | "begin" | "launch" | "the" | "a" | "an" | "my" | "it" | "now" | "this" | "fresh"));
     let heat_up = any(s, &["up"]) && any(s, &["heat", "dab", "heating", "warmup"]);
-    if verb_and_object || bare_verb || heat_up {
+    let start_it_up = s.iter().any(|t| t == "it") && s.iter().all(|t| matches!(t.as_str(), "start" | "it" | "up" | "now"))
+        && s.iter().any(|t| t == "start") && s.iter().any(|t| t == "up");
+    if verb_and_object || bare_verb || heat_up || start_it_up {
         Some(VoiceCommand::StartSession)
     } else {
         None
@@ -2778,7 +2780,7 @@ mod tests {
         assert_eq!(parse_command("start a dab for 5 minutes"), Some(StartDabTimed { duration_s: 300 }));
         assert_eq!(crate::clamp_dab_duration(300), 120);
         // Plain start commands are unchanged and never carry a duration.
-        assert_parse(&["start", "start a dab", "start session", "start heating"], StartSession);
+        assert_parse(&["start", "start a dab", "start session", "start heating", "heat it up", "heat up", "start it up", "start it up now"], StartSession);
         assert_none(&[
             "start a dab for",
             "start a dab for long",

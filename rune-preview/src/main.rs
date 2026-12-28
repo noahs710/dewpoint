@@ -20,6 +20,7 @@ mod display_observer;
 mod engine_session;
 mod frontend_wake;
 mod glass_surface_candidate;
+mod experience;
 mod updater;
 #[cfg(test)]
 mod history_actions;
@@ -117,6 +118,7 @@ const NAV: [(&str, &str, &str, &str); 8] = [
 ];
 #[derive(Debug)]
 struct State {
+    experience: experience::Experience,
     page: usize,
     theme: usize,
     glass: glass_surface_candidate::Glass,
@@ -177,8 +179,43 @@ struct State {
     last_tracked_id: Option<core_bridge::ActionId>,
     action_feedback: action_feedback::Feedback,
     action_note: Option<String>,
+    error_popup: Option<ErrorPopup>,
     result_overlay: result_overlay_model::ResultOverlay,
     result_dismiss_pending: Option<(core_bridge::ActionId, String)>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorPopupKind {
+    News,
+    Device,
+    Blocked,
+}
+impl ErrorPopupKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::News => "What’s new",
+            Self::Device => "Device error",
+            Self::Blocked => "Action blocked",
+        }
+    }
+    fn accent(self) -> u32 {
+        match self {
+            Self::News => 0x79ebdd,
+            Self::Device => 0xff6b7d,
+            Self::Blocked => 0xffbd71,
+        }
+    }
+    fn guidance(self) -> &'static str {
+        match self {
+            Self::News => "Explore the latest changes in Settings.",
+            Self::Device => "The device did not complete this request. Read the message above before trying again.",
+            Self::Blocked => "Dewpoint stopped this request before it was sent to the device.",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ErrorPopup {
+    kind: ErrorPopupKind,
+    message: String,
 }
 impl Default for State {
     fn default() -> Self {
@@ -268,6 +305,8 @@ impl State {
             last_tracked_id: None,
             action_feedback: Default::default(),
             action_note: None,
+            error_popup: None,
+            experience: Default::default(),
             result_overlay: Default::default(),
             result_dismiss_pending: None,
         }
@@ -283,6 +322,39 @@ impl State {
         self.last_tracked = None;
         self.refresh();
         Ok(id)
+    }
+    fn show_error_popup(&mut self, kind: ErrorPopupKind, message: impl Into<String>) {
+        let message = message.into();
+        let message = message.trim();
+        if message.is_empty() {
+            return;
+        }
+        self.action_feedback.dismiss();
+        self.error_popup = Some(ErrorPopup { kind, message: message.to_owned() });
+    }
+    fn show_device_error(&mut self, message: impl Into<String>) {
+        let mut message=message.into();
+        if message.to_ascii_lowercase().contains("chamber") {
+            message.push_str(" Let the device cool completely. Check that the chamber is seated and the contacts are clean and dry. If the fault persists, stop use and check the manufacturer's guidance.");
+        }
+        self.show_error_popup(ErrorPopupKind::Device, message);
+    }
+    fn show_action_blocked(&mut self, message: impl Into<String>) {
+        self.show_error_popup(ErrorPopupKind::Blocked, message);
+    }
+    fn show_control_denied(&mut self, denied: &crate::control_intents::Denied) {
+        if matches!(denied, crate::control_intents::Denied::Unchanged) {
+            return;
+        }
+        if denied.device_issue() {
+            self.show_device_error(denied.reason());
+        } else {
+            self.show_action_blocked(denied.reason());
+        }
+    }
+    fn dismiss_error_popup(&mut self) {
+        self.error_popup = None;
+        self.action_feedback.dismiss();
     }
     fn can_curve_persist(&self) -> bool {
         // Save/Delete are local Store operations, not physical-device commands.
@@ -474,9 +546,16 @@ impl State {
                     self.setpoint_draft = None;
                     self.refresh();
                 }
-                Err(e) => self.action_note = Some(e.to_string()),
+                Err(e) => {
+                    let message = e.to_string();
+                    self.action_note = Some(message.clone());
+                    self.show_action_blocked(message);
+                }
             },
-            Err(e) => self.action_note = Some(e.reason()),
+            Err(e) => {
+                self.action_note = Some(e.reason());
+                self.show_control_denied(&e);
+            }
         }
     }
     pub(crate) fn edit_physical_target(
@@ -591,16 +670,18 @@ impl State {
     }
     fn refresh(&mut self) -> bool {
         let update_changed = self.updater.as_mut().is_some_and(|updater| {
-            let changed = updater.service.poll();
+            let revision = updater.service.progress_revision();
+            let changed = updater.service.poll() || revision != updater.service.progress_revision();
             self.update_handoff |= updater.service.take_handoff_quit();
             changed
         });
         let (ai_changed,ai_caption)=if let Some(ai)=&mut self.ai {
-            if self.page!=6 || !self.live_launch || self.bridge.is_closed() {
+            if (self.page!=6 && !self.experience.ptt) || !self.live_launch || self.bridge.is_closed() {
                 ai.cancel_recording();
                 ai.discard_hud_caption();
             }
             let changed=ai.poll();
+            if !ai.capture_pending(){self.experience.ptt=false;}
             if changed || self.ai_status.is_none() {
                 self.ai_install_progress=ai.install_progress();
                 self.ai_status=Some(ai.status());
@@ -710,6 +791,9 @@ impl State {
                 }
             }
             if self.physical_pending.remove(&item.result.id) {
+                if let Err(error) = &item.result.outcome {
+                    self.show_device_error(error.clone());
+                }
                 self.action_note=Some(match &item.result.outcome {
                     Ok(core_bridge::ActionOutcome::EngineAccepted)=>"Physical control accepted by core; observed telemetry remains authoritative.".into(),
                     Err(e)=>format!("Physical control not confirmed: {e}"),
@@ -886,6 +970,12 @@ impl State {
 fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     use navigation_model::{Key, Modifiers, Outcome, Overlay};
     use rune::Key as R;
+    if s.error_popup.is_some() {
+        if matches!(&event.key, R::Escape) {
+            s.dismiss_error_popup();
+        }
+        return true;
+    }
     s.navigation.page = s.page;
     if s.navigation.overlay == Overlay::None
         && !tx.text_focused()
@@ -1716,7 +1806,7 @@ fn content_width(window_width: f32) -> f32 {
     (window_width - 12.0 - 26.0 - 38.0 - 220.0).max(1.0)
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = Palette { glass: s.glass, ..THEMES[s.theme] };
+    let p = s.experience.palette(Palette { glass: s.glass, ..THEMES[s.theme] },&s.bridge.snapshot());
     let width = content_width(cx.window_size().0);
     // Shell: 12pt top/bottom inset, 72pt header and 8pt inter-row gap.
     // Supply the actual logical viewport, not the physical monitor size.
@@ -1729,7 +1819,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         base_root.gradient(c(p.base), c(p.bottom))
     };
     let mut root = base_root
-        .child(background::wallpaper(p))
+        .child(experience::ambient(p,s,&snapshot))
         .child(
             row()
                 .w_full()
@@ -1816,6 +1906,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             bound_pages::history::view(
                                 p,
                                 &history,
+                                &snapshot.sessions,
                                 s.can_curve_persist(),
                                 s.can_curve_persist(),
                             )
@@ -1836,7 +1927,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .key("settings-page")
                         } else {
                             unported(s, p)
-                        }),
+                        }.mount_whole().transition(rune::Transition::none())),
                 ),
         );
     use navigation_model::Overlay;
@@ -1915,7 +2006,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if result_visible {
-        if let Some(content) = overlays::session_result(p, &snapshot) {
+        if let Some(content) = overlays::session_result(p, &snapshot, if s.experience.summary.is_some(){s.experience.reveal}else{1.}) {
             root = root.child(
                 el().key("session-result-modal")
                     .absolute(0.0, 0.0)
@@ -2009,8 +2100,90 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    if let Some(notice) = s.action_feedback.visible() {
-        use action_feedback::Kind;
+    if let Some(popup) = &s.error_popup {
+        let accent = popup.kind.accent();
+        root = root.child(
+            el().key("error-popup-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .fill(ca(0, 0.68))
+                .child(
+                    col()
+                        .modal(true, |s: &mut State| s.dismiss_error_popup())
+                        .child(
+                            panel(p)
+                                .key("error-popup")
+                                .w(440.0)
+                                .padding(20.0)
+                                .gap(12.0)
+                                .radius(18.0)
+                                .fill(ca(p.base, 0.96))
+                                .border(1.0, ca(accent, 0.55))
+                                .shadow(18.0, 32.0, ca(0, 0.45))
+                                .child(
+                                    row()
+                                        .center_y()
+                                        .gap(12.0)
+                                        .child(
+                                            el().size(36.0, 36.0)
+                                                .radius(12.0)
+                                                .center()
+                                                .fill(ca(accent, 0.18))
+                                                .border(1.0, ca(accent, 0.45))
+                                                .child(label("!", 18.0, 700.0, accent)),
+                                        )
+                                        .child(
+                                            label(popup.kind.title(), 18.0, 600.0, TEXT)
+                                                .key("error-popup-title")
+                                                .grow(1.0)
+                                                .min_w(0.0),
+                                        ),
+                                )
+                                .child(
+                                    label(&popup.message, 13.0, 500.0, TEXT)
+                                        .key("error-popup-message")
+                                        .wrap_anywhere()
+                                        .min_w(0.0),
+                                )
+                                .child(
+                                    label(popup.kind.guidance(), 11.5, 400.0, MUTED)
+                                        .key("error-popup-guidance")
+                                        .wrap_anywhere()
+                                        .min_w(0.0),
+                                )
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .center_y()
+                                        .child(el().grow(1.0))
+                                        .child(
+                                            interactive_feedback(
+                                                el().key("error-popup-dismiss")
+                                                    .label("Dismiss error popup")
+                                                    .role("button")
+                                                    .focusable(true)
+                                                    .h(34.0)
+                                                    .px(16.0)
+                                                    .radius(10.0)
+                                                    .center()
+                                                    .fill(ca(p.primary, 0.22))
+                                                    .border(1.0, ca(p.primary, 0.42))
+                                                    .on_press(|s: &mut State| s.dismiss_error_popup())
+                                                    .child(label("Dismiss", 12.0, 600.0, TEXT)),
+                                                p.primary,
+                                                true,
+                                            ),
+                                        ),
+                                ),
+                        ),
+                ),
+        );
+    }
+    if s.error_popup.is_none() {
+        if let Some(notice) = s.action_feedback.visible() {
+            use action_feedback::Kind;
         let accent = match notice.kind {
             Kind::Confirmed => 0x6ee7a0,
             Kind::Denied => 0xff6b7d,
@@ -2036,6 +2209,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(label("×", 15.0, 600.0, MUTED))
                     .on_press(|s: &mut State| s.action_feedback.dismiss())))
             .child(label(message, 11.5, 400.0, TEXT).wrap_anywhere().min_w(0.0)));
+        }
     }
     if s.native_alpha_preview {
         if s.bridge.owned_mode().is_none() {
@@ -2127,8 +2301,9 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
     );
     let now = std::time::Instant::now();
     let subtitle = s.hud_subtitle.current(now);
-    hud_view::view_with_hud_glass(
-        Palette { glass: s.glass, ..THEMES[s.theme] },
+    hud_view::configured(
+        Some(&s.experience),
+        s.experience.palette(Palette { glass: s.glass, ..THEMES[s.theme] },&snapshot),
         &snapshot,
         &s.bridge.temperature_display(),
         cx.window_size(),
@@ -2221,7 +2396,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+            s.poll_experience(tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),
@@ -2434,6 +2609,7 @@ fn main() {
                 state.hud_glass_file = Some(hud_path);
                 state.hud_lifecycle.configure_geometry_file(path.with_file_name("hud-geometry.json"));
                 state.glass_file = Some(path);
+                state.load_experience();
             }
             state.page(0);
             state.native_alpha_preview = true;
@@ -2499,6 +2675,48 @@ mod tests {
         rt.update(|s, tx| { s.poll_action_feedback(8.0, tx); });
         rt.frame(8.0);
         assert!(rt.state.action_feedback.visible().is_none());
+    }
+    #[test]
+    fn error_popup_is_clear_fits_minimum_window_and_dismisses_without_action() {
+        fn state_with_popup() -> State {
+            let mut state = State::default();
+            state.show_control_denied(&control_intents::Denied::ChamberUnavailable);
+            state
+        }
+        let mut rt = rune::App::new(AppSpec {
+            on_key: Some(on_key),
+            ..AppSpec::new("Error popup test", (1080., 700.), state_with_popup, view)
+        })
+        .headless_runtime((1080., 700.), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert_eq!(rt.state.error_popup.as_ref().unwrap().kind, ErrorPopupKind::Device);
+        let elements = rt.elements();
+        for key in ["error-popup", "error-popup-title", "error-popup-message", "error-popup-guidance", "error-popup-dismiss"] {
+            assert!(elements.iter().any(|e| e.key.as_deref() == Some(key)), "missing {key}");
+        }
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("Device error")));
+        let message = elements.iter().find(|e| e.key.as_deref() == Some("error-popup-message")).unwrap();
+        assert!(message.text.as_deref().unwrap().starts_with("Check the chamber connection. Let the device cool completely."));
+        let popup = elements.iter().find(|e| e.key.as_deref() == Some("error-popup")).unwrap();
+        assert!(popup.rect[0] >= 0.0 && popup.rect[0] + popup.rect[2] <= 1081.0);
+        assert!(popup.rect[1] >= 0.0 && popup.rect[1] + popup.rect[3] <= 701.0);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        let (x, y) = rt.find("error-popup-dismiss").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.error_popup.is_none());
+        assert!(rt.find("error-popup").is_none());
+
+        rt.update(|s, _| s.show_control_denied(&control_intents::Denied::DurationOutsideBounds));
+        rt.frame(0.0);
+        assert_eq!(rt.state.error_popup.as_ref().unwrap().kind, ErrorPopupKind::Blocked);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Action blocked")));
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: Default::default() });
+        rt.frame(0.0);
+        assert!(rt.state.error_popup.is_none());
+        assert!(rt.find("error-popup").is_none());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
     }
     #[test]
     fn scoped_bridge_admits_only_explicit_owned_live_then_core_rejects_wrong_host() {
@@ -3693,6 +3911,25 @@ mod tests {
 mod glass_checks {
     use super::*;
     use rune::Runtime;
+
+    #[test]
+    fn navigation_paints_card_blur_on_first_frame() {
+        let mut rt = Runtime::new(State::default(), view, (1180., 780.), rune::Env::new(true, 1.));
+        let cards = |rt: &Runtime<State>| rt.instances().iter()
+            .filter(|q| q.kind() == Some(rune::render::Kind::BackdropBlur) && q.rect[0] > 210. && q.rect[1] > 80.)
+            .map(|q| (q.rect, q.params)).collect::<Vec<_>>();
+        rt.frame(0.);
+        for key in ["nav-dashboard", "nav-profiles", "nav-settings", "nav-appearance"] {
+            let (x, y) = rt.find(key).expect(key);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            let first = cards(&rt);
+            for _ in 0..40 { rt.frame(0.016); }
+            assert!(!first.is_empty(), "{key}");
+            assert_eq!(first, cards(&rt), "{key}");
+        }
+    }
 
     #[test]
     fn liquid_material_choices_drive_actual_runtime_and_survive_navigation() {

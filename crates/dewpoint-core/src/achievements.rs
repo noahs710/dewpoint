@@ -275,7 +275,7 @@ pub const ACHIEVEMENTS: &[AchievementDef] = &[
     AchievementDef { id: "steady_hand", name: "Steady Hand", description: "Hold chamber temperature within a 6°F spread for a whole session.", icon: "WAVE_SINE", tier: Tier::Silver, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "terp_purist", name: "Terp Purist", description: "Complete a session that never exceeds 470°F.", icon: "LEAF", tier: Tier::Silver, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "cloud_chaser", name: "Cloud Chaser", description: "Average 520°F or hotter across a completed session.", icon: "CLOUD", tier: Tier::Silver, category: Category::Skill, goal: 1.0 },
-    AchievementDef { id: "full_extraction", name: "Full Extraction", description: "Keep 90% of a session inside the 430-560°F vapor band.", icon: "GAUGE", tier: Tier::Gold, category: Category::Skill, goal: 1.0 },
+    AchievementDef { id: "full_extraction", name: "Full Extraction", description: "Keep 90% of a session inside the 430-590°F vapor band.", icon: "GAUGE", tier: Tier::Gold, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "temp_storm", name: "Temp Storm", description: "Push the chamber to 570°F or higher.", icon: "THERMOMETER_HOT", tier: Tier::Gold, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "alchemist", name: "Alchemist", description: "Earn 1000 lifetime XP.", icon: "FLASK", tier: Tier::Gold, category: Category::Skill, goal: 1000.0 },
     AchievementDef { id: "curve_curious", name: "Curve Curious", description: "Run a heat curve session to completion.", icon: "CHART_LINE", tier: Tier::Bronze, category: Category::Curves, goal: 1.0 },
@@ -483,15 +483,16 @@ mod tests {
 
     #[test]
     fn first_dab_and_curve_unlocks() {
-        let mut r = rec(1, 12, 40.0, 490.0, 490.0, SessionKind::Curve);
+        let mut r = rec(1, 12, 40.0, 500.0, 465.0, SessionKind::Curve);
         r.finalize();
+        assert_eq!(r.grade(), "S+", "{:?}", r.score);
         let mut unlocked = BTreeMap::new();
         let fresh = check_unlocks(&[r], 0, &Counters::default(), &mut unlocked, "2026-12-26T00:00:00Z");
         let ids: Vec<&str> = fresh.iter().map(|(i, _)| i.as_str()).collect();
         for want in ["first_dab", "curve_curious", "s_plus", "s_rank", "steady_hand", "full_extraction", "curve_wizard"] {
             assert!(ids.contains(&want), "missing {want} in {ids:?}");
         }
-        let more = check_unlocks(&[rec(1, 12, 40.0, 490.0, 490.0, SessionKind::Curve)], 0, &Counters::default(), &mut unlocked, "2026-12-26T00:00:00Z");
+        let more = check_unlocks(&[rec(1, 12, 40.0, 500.0, 465.0, SessionKind::Curve)], 0, &Counters::default(), &mut unlocked, "2026-12-26T00:00:00Z");
         assert!(more.is_empty());
     }
 

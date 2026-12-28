@@ -554,11 +554,74 @@ async fn ensure_bonded(p: &Peripheral, chars: &[Characteristic]) -> Result<(), C
     ))
 }
 
+/// Hold a Windows GATT session with MaintainConnection set for the lifetime of the link.
+/// btleplug opens its own session but leaves MaintainConnection false, so Windows may idle the
+/// BLE link down between operations (or after its own idle window) and force a reconnect.
+#[cfg(windows)]
+struct GattKeepAlive {
+    device: windows::Devices::Bluetooth::BluetoothLEDevice,
+    session: windows::Devices::Bluetooth::GenericAttributeProfile::GattSession,
+}
+
+#[cfg(windows)]
+impl GattKeepAlive {
+    async fn open(address: u64) -> Result<Self, String> {
+        use windows::Devices::Bluetooth::{GenericAttributeProfile::GattSession, BluetoothLEDevice};
+        let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
+            .map_err(|e| e.to_string())?
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = device.BluetoothDeviceId().map_err(|e| e.to_string())?;
+        let session = GattSession::FromDeviceIdAsync(&id)
+            .map_err(|e| e.to_string())?
+            .await
+            .map_err(|e| e.to_string())?;
+        session.SetMaintainConnection(true).map_err(|e| e.to_string())?;
+        Ok(Self { device, session })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GattKeepAlive {
+    fn drop(&mut self) {
+        let _ = self.session.SetMaintainConnection(false);
+        let _ = self.session.Close();
+        let _ = self.device.Close();
+    }
+}
+
+#[cfg(not(windows))]
+struct GattKeepAlive;
+
+#[cfg(windows)]
+async fn open_gatt_keepalive(address: u64) -> Option<GattKeepAlive> {
+    match tokio::time::timeout(Duration::from_secs(3), GattKeepAlive::open(address)).await {
+        Ok(Ok(keep_alive)) => {
+            tracing::debug!("Windows GATT session keep-alive enabled");
+            Some(keep_alive)
+        }
+        Ok(Err(error)) => {
+            tracing::warn!("Windows GATT session keep-alive unavailable: {error}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("Windows GATT session keep-alive timed out");
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+async fn open_gatt_keepalive(_address: u64) -> Option<GattKeepAlive> {
+    None
+}
+
 pub struct BleLink {
     peripheral: Peripheral,
     cmd_char: Characteristic,
     write_without_response: bool,
     rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
+    keep_alive: StdMutex<Option<GattKeepAlive>>,
 }
 
 impl std::fmt::Debug for BleLink {
@@ -584,6 +647,9 @@ impl Link for BleLink {
     }
 
     async fn disconnect(&self) {
+        if let Ok(mut keep_alive) = self.keep_alive.lock() {
+            keep_alive.take();
+        }
         let _ = self.peripheral.disconnect().await;
     }
 }
@@ -670,6 +736,8 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         tracing::warn!("subscribing to event characteristic failed: {e}");
     }
 
+    let keep_alive = open_gatt_keepalive(u64::from(p.address())).await;
+
     let (tx, rx) = mpsc::channel::<Vec<u8>>(128);
     let reply_uuid = crate::protocol::uuid(CHAR_REPLY);
     let event_uuid = crate::protocol::uuid(CHAR_EVENT);
@@ -701,7 +769,13 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
     });
 
     let write_without_response = cmd_char.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
-    let link = BleLink { peripheral: p, cmd_char, write_without_response, rx: AsyncMutex::new(rx) };
+    let link = BleLink {
+        peripheral: p,
+        cmd_char,
+        write_without_response,
+        rx: AsyncMutex::new(rx),
+        keep_alive: StdMutex::new(keep_alive),
+    };
     Ok((std::sync::Arc::new(link), Vec::new()))
 }
 

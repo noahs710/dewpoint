@@ -84,6 +84,31 @@ impl Denied {
             Self::ChangedDevice | Self::NotConnected | Self::UnverifiedDevice => "Check the device connection.",
         }.into()
     }
+    pub fn device_issue(&self) -> bool {
+        matches!(
+            self,
+            Self::NotConnected
+                | Self::UnverifiedDevice
+                | Self::ChangedDevice
+                | Self::StaleTelemetry
+                | Self::NotIdle
+                | Self::NotHeating
+                | Self::UnverifiedSession
+                | Self::ChangedSession
+                | Self::ChangedSessionControls
+                | Self::MissingSlot
+                | Self::ChangedSlot
+                | Self::InvalidProfile
+                | Self::ChangedProfile
+                | Self::BatteryUnknown
+                | Self::BatteryLow
+                | Self::ChamberUnavailable
+                | Self::ChamberTooHot
+                | Self::HeaterUnavailable
+                | Self::InvalidThermalLimit
+                | Self::TemperatureOutsideBounds
+        )
+    }
 }
 /// The exact observed identity for a future actor-owned check. The current
 /// physical scope candidate uses the same four key fields (id/serial/family/epoch).

@@ -298,7 +298,7 @@ fn result_button(
         .hover(ca(color, 0.25))
         .on_press(move |state: &mut crate::State| state.result_choose(&id, choice))
 }
-pub fn session_result(p: Palette, s: &Snapshot) -> Option<El> {
+pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
     let result = s.last_result.as_ref()?;
     let grade = result.grade();
     let grade_color = match grade {
@@ -334,7 +334,7 @@ pub fn session_result(p: Palette, s: &Snapshot) -> Option<El> {
                 "{} · {} · {:.1} pts · +{} XP",
                 crate::read_views::date_label(&result.started_at),
                 kind,
-                result.total(),
+                result.total()*reveal,
                 result.xp()
             ),
             12.5,
@@ -352,7 +352,7 @@ pub fn session_result(p: Palette, s: &Snapshot) -> Option<El> {
         .fill(ca(grade_color, 0.10))
         .border(3.0, ca(grade_color, 0.95))
         .center()
-        .child(mono(grade, 38.0, grade_color));
+        .child(mono(grade, 38.0, grade_color).dim((0.3+0.7*reveal) as f32));
     let mut modal = sheet_panel().w(648.0).padding(24.0).gap(14.0).child(
         row()
             .gap(11.0)
@@ -402,30 +402,68 @@ pub fn session_result(p: Palette, s: &Snapshot) -> Option<El> {
                         ),
                 )
         };
-        let metrics = row()
-            .gap(12.0)
-            .w_full()
-            .child(
-                col()
-                    .gap(20.0)
-                    .child(metric("Stability", score.stability, 30.0, p.secondary))
-                    .child(metric("Extraction", score.extraction, 15.0, p.primary))
-                    .child(metric("Smoothness", score.smoothness, 10.0, 0xf6ca6f)),
-            )
-            .child(
-                col()
-                    .gap(20.0)
-                    .child(metric("Precision", score.precision, 30.0, 0x67e4ae))
-                    .child(metric("Completion", score.completion, 15.0, p.iris))
-                    .child(mono(
-                        format!(
-                            "{:.0}°F avg · {:.1}°F error",
-                            score.metrics.avg_temp_f, score.metrics.mean_abs_error_f
-                        ),
-                        11.0,
-                        MUTED,
-                    )),
-            );
+        let v2 = score.scoring_version >= 2;
+        let metrics = if v2 {
+            row()
+                .gap(12.0)
+                .w_full()
+                .child(
+                    col()
+                        .gap(20.0)
+                        .child(metric("Consistency", score.consistency, 45.0, p.primary))
+                        .child(metric("Cloud pull", score.pull, 25.0, p.secondary))
+                        .child(metric("Stability", score.stability, 5.0, 0x7ddf9f)),
+                )
+                .child(
+                    col()
+                        .gap(20.0)
+                        .child(metric("Extraction", score.extraction, 10.0, 0xff8dc7))
+                        .child(metric("Completion", score.completion, 10.0, p.iris))
+                        .child(metric("Smoothness", score.smoothness, 5.0, 0xf6ca6f)),
+                )
+        } else {
+            row()
+                .gap(12.0)
+                .w_full()
+                .child(
+                    col()
+                        .gap(20.0)
+                        .child(metric("Stability", score.stability, 30.0, p.secondary))
+                        .child(metric("Extraction", score.extraction, 15.0, p.primary))
+                        .child(metric("Smoothness", score.smoothness, 10.0, 0xf6ca6f)),
+                )
+                .child(
+                    col()
+                        .gap(20.0)
+                        .child(metric("Precision", score.precision, 30.0, 0x67e4ae))
+                        .child(metric("Completion", score.completion, 15.0, p.iris))
+                        .child(mono(
+                            format!(
+                                "{:.0}°F avg · {:.1}°F error",
+                                score.metrics.avg_temp_f, score.metrics.mean_abs_error_f
+                            ),
+                            11.0,
+                            MUTED,
+                        )),
+                )
+        };
+        if v2 {
+            modal = modal.child(label(
+                format!(
+                    "{:.0}°F avg · {:.1}°F pull dip · {:.0}% consistency",
+                    score.metrics.avg_temp_f,
+                    score.metrics.pull_f,
+                    if dewpoint_core::scoring::CONSISTENCY_MAX > 0.0 {
+                        score.consistency / dewpoint_core::scoring::CONSISTENCY_MAX * 100.0
+                    } else {
+                        0.0
+                    }
+                ),
+                11.5,
+                400.0,
+                MUTED,
+            ));
+        }
         modal = modal.child(el().h(8.0)).child(metrics);
         if let Some(draw) = score.draw_estimate {
             modal = modal.child(label(
@@ -446,7 +484,7 @@ pub fn session_result(p: Palette, s: &Snapshot) -> Option<El> {
         let mut list = col().gap(6.0).child(label("UNLOCKED", 11.5, 600.0, MUTED));
         for a in &s.celebrations {
             list = list.child(
-                row()
+                row().dim((2.*reveal-1.).max(0.) as f32)
                     .gap(8.0)
                     .center_y()
                     .child(tile("★", p.primary, 28.0))

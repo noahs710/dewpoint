@@ -401,19 +401,42 @@ fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
         .child(track)
 }
 fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
-    let labels = [
-        ("Stability", sc.stability, 30., p.secondary),
-        ("Precision", sc.precision, 30., p.primary),
-        ("In range", sc.extraction, 15., 0xff8dc7),
-        ("Completion", sc.completion, 15., p.iris),
-        ("Smoothness", sc.smoothness, 10., 0xffd36e),
-    ];
-    let weight = if sc.draw_estimate.is_some() { 0.6 } else { 1.0 };
+    let v2 = sc.scoring_version >= 2;
+    let labels: Vec<(&str, f64, f64, u32)> = if v2 {
+        vec![
+            ("Consistency", sc.consistency, 45., p.primary),
+            ("Cloud pull", sc.pull, 25., p.secondary),
+            ("Stability", sc.stability, 5., 0x7ddf9f),
+            ("In range", sc.extraction, 10., 0xff8dc7),
+            ("Completion", sc.completion, 10., p.iris),
+            ("Smoothness", sc.smoothness, 5., 0xffd36e),
+        ]
+    } else {
+        vec![
+            ("Stability", sc.stability, 30., p.secondary),
+            ("Precision", sc.precision, 30., p.primary),
+            ("In range", sc.extraction, 15., 0xff8dc7),
+            ("Completion", sc.completion, 15., p.iris),
+            ("Smoothness", sc.smoothness, 10., 0xffd36e),
+        ]
+    };
+    let weight = if !v2 && sc.draw_estimate.is_some() { 0.6 } else { 1.0 };
     let mut list = col().grow(1.0).gap(4.0);
     for (name, score, max, accent) in labels {
         list = list.child(score_bar(name, score, max, weight, accent));
     }
-    if let Some(d) = sc.draw_estimate {
+    if v2 {
+        list = list.child(label(
+            if sc.draw_estimate.is_some() {
+                "Draw estimate drives consistency"
+            } else {
+                "Thermal consistency • no draw estimate"
+            },
+            11.0,
+            400.0,
+            MUTED,
+        ));
+    } else if let Some(d) = sc.draw_estimate {
         list = list.child(score_bar(
             "Draw consistency (est.)",
             d.consistency_pct,
@@ -430,6 +453,24 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         ));
     }
     let m = sc.metrics;
+    let signal_line = if v2 {
+        format!(
+            "{}°F pull dip • {}°F spread",
+            scalar(m.pull_f, 1),
+            scalar(m.stability_f, 1)
+        )
+    } else {
+        format!(
+            "{}°F tracking error • {}°F spread",
+            scalar(m.mean_abs_error_f, 1),
+            scalar(m.stability_f, 1)
+        )
+    };
+    let draw_note = if sc.draw_estimate.is_some() {
+        if v2 { "Draw estimate drives consistency" } else { "Draw estimate available in score" }
+    } else {
+        "Draw estimate unavailable"
+    };
     col()
         .w_full()
         .gap(8.0)
@@ -447,25 +488,8 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
                         11.0,
                         TEXT,
                     ))
-                    .child(mono(
-                        format!(
-                            "{}°F tracking error • {}°F spread",
-                            scalar(m.mean_abs_error_f, 1),
-                            scalar(m.stability_f, 1)
-                        ),
-                        10.5,
-                        MUTED,
-                    ))
-                    .child(label(
-                        if sc.draw_estimate.is_some() {
-                            "Draw estimate available in score"
-                        } else {
-                            "Draw estimate unavailable"
-                        },
-                        11.0,
-                        400.0,
-                        DIM,
-                    )),
+                    .child(mono(signal_line, 10.5, MUTED))
+                    .child(label(draw_note, 11.0, 400.0, DIM)),
             ),
         )
         .child(label(&sc.summary, 12.0, 400.0, MUTED))
@@ -481,7 +505,7 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
                 .child(metric("SAMPLES", m.samples.to_string())),
         )
 }
-fn detail(p: Palette, model: &HistoryView<'_>) -> El {
+fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::SessionSummary],owned_storage:bool) -> El {
     let mut d = panel(p).grow(1.25).padding(18.0).radius(24.0).gap(8.0);
     match &model.detail {
         SelectedDetail::NoSelection => {
@@ -522,6 +546,16 @@ fn detail(p: Palette, model: &HistoryView<'_>) -> El {
                     record.planned_duration_s,
                     grade_color(p, &summary.grade),
                 ));
+            if record.score.is_some(){
+                let id=record.id.clone();
+                d=d.child(label(crate::experience::comparison(rows,record),12.,500.,MUTED).w_full().wrap())
+                    .child(crate::experience::chip(p,"Save report card").key("save-report").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
+                        if !s.can_curve_persist(){return}
+                        if let Some(r)=s.selected_session_detail.as_ref().filter(|r|r.id==id){
+                            s.action_note=Some(crate::experience::export(r).unwrap_or_else(|e|format!("Report failed: {e}")));
+                        }
+                    }));
+            }
             if let Some(score) = score {
                 d.child(score_details(p, score))
             } else {
@@ -535,11 +569,11 @@ fn detail(p: Palette, model: &HistoryView<'_>) -> El {
         }
     }
 }
-pub fn view(p: Palette, model: &HistoryView<'_>, can_delete: bool, owned_storage: bool) -> El {
+pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot::SessionSummary], can_delete: bool, owned_storage: bool) -> El {
     let s = model.stats;
     let f = model.filter;
     let mut page = col()
-        .key("history-page")
+        .key("history-page").child(label(crate::experience::recap(rows,chrono::Utc::now()),12.,550.,p.primary).w_full().wrap())
         .grow(1.0)
         .w_full()
         .gap(12.0)
@@ -704,6 +738,6 @@ pub fn view(p: Palette, model: &HistoryView<'_>, can_delete: bool, owned_storage
     if model.truncated {
         list = list.child(label("Showing first 80 matching records", 11.0, 400.0, DIM));
     }
-    page = page.child(row().w_full().gap(12.0).child(list).child(detail(p, model)));
+    page = page.child(row().w_full().gap(12.0).child(list).child(detail(p, model,rows,owned_storage)));
     page
 }

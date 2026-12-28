@@ -362,12 +362,14 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows",
 ]
 
 [[package]]
 name = "dewpoint-rune-preview"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
+ "chrono",
  "dewpoint-ai",
  "dewpoint-api",
  "dewpoint-core",
@@ -377,6 +379,7 @@ dependencies = [
  "rune-update",
  "serde_json",
  "tokio",
+ "windows",
 ]
 
 [[package]]

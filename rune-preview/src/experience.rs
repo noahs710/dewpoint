@@ -1,0 +1,761 @@
+use crate::{MUTED, Palette, State, TEXT, c, ca, label, panel};
+use dewpoint_core::snapshot::Snapshot;
+use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Debug)]
+pub struct Experience {
+    pub prefs: Value,
+    key: String,
+    pub search: Option<TextEdit>,
+    pub accent: Option<TextEdit>,
+    pub note: String,
+    pub ptt: bool,
+    held: bool,
+    shortcut_key: u64,
+    wait_release: bool,
+    device_changed: bool,
+    expanded: bool,
+    writable: bool,
+    connected: Option<Instant>,
+    start_charge: Option<f64>,
+    drops: Vec<String>,
+    result: Option<(String, Instant)>,
+    pub reveal: f64,
+    pub summary: Option<String>,
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+fn path() -> std::path::PathBuf {
+    dewpoint_core::store::data_dir().join("experience.json")
+}
+
+impl Experience {
+    fn profile(&self) -> &Value {
+        &self.prefs[&self.key]
+    }
+    pub fn setting(&self, name: &str) -> u64 {
+        self.profile()[name].as_u64().unwrap_or_default()
+    }
+    fn save(&mut self, live: bool) {
+        if !live || !self.writable {
+            return;
+        }
+        let file = path();
+        let tmp = file.with_extension("tmp");
+        if let Err(e) = fs::create_dir_all(file.parent().unwrap())
+            .and_then(|_| fs::write(&tmp, self.prefs.to_string()))
+            .and_then(|_| fs::rename(tmp, file))
+        {
+            self.note = format!("Could not save preferences: {e}");
+        }
+    }
+    fn cycle(&mut self, field: &str, count: u64, live: bool) {
+        let next = (self.setting(field) % count + 1) % count;
+        self.prefs[&self.key][field] = json!(next);
+        self.save(live);
+    }
+    pub fn palette(&self, mut p: Palette, snap: &Snapshot) -> Palette {
+        if self.setting("reward") == 1 && snap.achievements.iter().any(|a| a.unlocked_at.is_some())
+        {
+            p.primary = 0xffdb87;
+            p.secondary = 0x79ebdd;
+            p.tint = 0xffce73;
+            p.blooms = [0x813f19, 0x2c8171, 0x744e80];
+        }
+        if let Some(accent) = self.profile()["accent"].as_u64().filter(|v| *v <= 0xffffff) {
+            p.primary = accent as u32;
+        }
+        p
+    }
+    fn observe(&mut self, s: &Snapshot, now: Instant) -> bool {
+        let key = s
+            .device
+            .as_ref()
+            .filter(|d| !d.serial.trim().is_empty() && !d.is_demo)
+            .map(|d| format!("device:{}", d.serial))
+            .unwrap_or_else(|| "default".into());
+        let mut changed = self.key != key;
+        if changed {
+            if self.connected.take().is_some() {
+                self.drops.insert(
+                    0,
+                    format!(
+                        "{} · {}",
+                        chrono::Local::now().format("%H:%M"),
+                        s.connection.detail
+                    ),
+                );
+                self.drops.truncate(5);
+            }
+            self.device_changed = true;
+            self.key = key;
+            self.accent = None;
+            self.start_charge = None;
+            if self.key != "default" {
+                self.connected = Some(now);
+            }
+        }
+        if self.connected.is_some()
+            && !s.live.stale
+            && s.live.updated_ms > 0
+            && (0.0..=100.).contains(&s.live.battery_pct)
+        {
+            self.start_charge.get_or_insert(s.live.battery_pct);
+        }
+        if let Some(r) = &s.last_result {
+            if self.result.as_ref().map(|x| &x.0) != Some(&r.id) {
+                self.result = Some((r.id.clone(), now));
+                self.summary = Some(format!(
+                    "{}  ·  {:.1} points  ·  +{} XP",
+                    r.grade(),
+                    r.total(),
+                    r.xp()
+                ));
+                changed = true;
+            }
+        } else {
+            self.result = None;
+        }
+        if let Some((_, at)) = &self.result {
+            let age = now.duration_since(*at).as_secs_f64();
+            let t = (age / 0.65).min(1.);
+            changed |= self.reveal != t;
+            self.reveal = t;
+            if age >= 6. {
+                changed |= self.summary.take().is_some();
+            }
+        } else {
+            changed |= self.summary.take().is_some();
+        }
+        changed
+    }
+    fn health(&self, s: &Snapshot) -> String {
+        let Some(d) = &s.device else {
+            return format!("{:?} · {}", s.connection.status, s.connection.detail);
+        };
+        let secs = self.connected.map_or(0, |at| at.elapsed().as_secs());
+        let signal = s
+            .scan
+            .devices
+            .iter()
+            .find(|r| Some(&r.id) == s.connection.device_id.as_ref())
+            .and_then(|r| r.rssi)
+            .map(|v| format!(" · last scan {v} dBm"))
+            .unwrap_or_default();
+        let battery = if s.live.stale
+            || s.live.updated_ms == 0
+            || !(0.0..=100.).contains(&s.live.battery_pct)
+        {
+            "Battery unavailable · check connection".into()
+        } else {
+            let b = s.live.battery_pct;
+            format!(
+                "Battery {b:.0}% ({:+.0} since connect){}",
+                b - self.start_charge.unwrap_or(b),
+                if b <= 20. { " · Charge soon" } else { "" }
+            )
+        };
+        format!(
+            "{} · FW {} · {:?} · connected {}m {}s{signal}\n{battery}",
+            d.name,
+            d.fw,
+            d.chamber,
+            secs / 60,
+            secs % 60
+        )
+    }
+}
+
+impl State {
+    pub fn load_experience(&mut self) {
+        let x = &mut self.experience;
+        match fs::read(path()) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v)
+                    if v.is_object()
+                        && v.as_object()
+                            .unwrap()
+                            .iter()
+                            .all(|(k, v)| k == "version" || v.is_object()) =>
+                {
+                    x.prefs = v
+                }
+                _ => {
+                    x.note = "Invalid experience preferences".into();
+                    return;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                x.note = e.to_string();
+                return;
+            }
+        }
+        x.writable = true;
+        x.key = "default".into();
+        let show = x.prefs["version"].as_str() != Some(VERSION);
+        x.prefs["version"] = json!(VERSION);
+        x.save(true);
+        if show {
+            self.show_error_popup(crate::ErrorPopupKind::News,format!("Dewpoint {VERSION} · New session scoring, voice practice and device health. Open Settings to customize your HUD and spoken replies."));
+        }
+    }
+    pub fn poll_experience(&mut self, tx: &mut Tx) -> bool {
+        let snap = self.bridge.snapshot();
+        let x = &mut self.experience;
+        let mut changed = x.observe(&snap, Instant::now());
+        if x.summary.is_some() {
+            tx.wake_after(Duration::from_millis(if x.reveal < 1. { 32 } else { 250 }));
+        }
+        if self.page == 6 && x.connected.is_some() {
+            tx.wake_after(Duration::from_secs(1));
+        }
+        let key = x.setting("key");
+        let enabled = self.live_launch && (1..=3).contains(&key);
+        let held = enabled && shortcut(key);
+        if enabled {
+            tx.wake_after(Duration::from_millis(50));
+        }
+        if x.shortcut_key != key || x.device_changed {
+            x.shortcut_key = key;
+            x.wait_release = held;
+            x.held = false;
+            if x.ptt {
+                if let Some(ai) = &mut self.ai {
+                    ai.cancel_recording();
+                }
+            }
+            x.device_changed = false;
+        }
+        if x.wait_release {
+            x.wait_release = held;
+            return changed;
+        }
+        if x.held != held {
+            x.held = held;
+            changed = true;
+            crate::ai_controls::push_to_talk(self, held, enabled);
+        }
+        changed
+    }
+}
+
+use dewpoint_rune_preview::shortcut;
+
+pub fn chip(p: Palette, title: impl Into<String>) -> El {
+    let name = title.into();
+    crate::interactive_feedback(
+        el().role("button")
+            .label(name.clone())
+            .focusable(true)
+            .h(30.)
+            .px(10.)
+            .radius(9.)
+            .center()
+            .fill(ca(p.primary, 0.12))
+            .child(label(name, 11., 600., TEXT)),
+        p.primary,
+        true,
+    )
+}
+fn choice(
+    p: Palette,
+    x: &Experience,
+    field: &'static str,
+    title: &str,
+    options: &'static [&str],
+) -> El {
+    let i = x.setting(field) as usize % options.len();
+    chip(p, format!("{title}: {}", options[i]))
+        .key(format!("experience-{field}"))
+        .on_press(move |s: &mut State| {
+            s.experience
+                .cycle(field, options.len() as u64, s.live_launch);
+        })
+}
+fn line(value: impl Into<String>) -> El {
+    label(value, 12., 450., MUTED).w_full().wrap()
+}
+pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
+    let x = &s.experience;
+    let mut card = panel(p).w_full().padding(14.).gap(8.).key("experience");
+    let empty = TextEdit::new("");
+    let search = x.search.as_ref().unwrap_or(&empty);
+    card = card.child(
+        text_input(search, TextStyle::new(13., 500.))
+            .key("settings-search")
+            .label("Find a setting")
+            .single_line()
+            .max_len(60)
+            .w_full()
+            .h(34.)
+            .px(10.)
+            .radius(9.)
+            .fill(ca(p.base, 0.5))
+            .color(c(TEXT))
+            .placeholder("Find a setting…", c(MUTED))
+            .on_edit_opt(|s: &mut State| {
+                Some(s.experience.search.get_or_insert_with(|| TextEdit::new("")))
+            }),
+    );
+    let q = search.text.trim().to_lowercase();
+    if !q.is_empty() {
+        let mut found = false;
+        for (title, words, id) in [
+            (
+                "Voice and AI",
+                "microphone whisper wake model speech",
+                "section-voice",
+            ),
+            ("Bluetooth", "connection devices scan", "section-bluetooth"),
+            ("Storage", "history export data", "section-storage"),
+            ("Startup", "windows launch", "section-startup"),
+            ("Safety", "temperature cutoff", "section-safety"),
+            ("API", "rest server", "section-api"),
+            (
+                "Device",
+                "firmware chamber battery",
+                "settings-device-information",
+            ),
+            (
+                "Personalization",
+                "accent hud color shortcuts practice backup health",
+                "personalization",
+            ),
+        ] {
+            if format!("{} {words}", title.to_lowercase()).contains(&q) {
+                found = true;
+                card = card.child(chip(p, title).key(format!("search-{id}")).on_press(
+                    move |s: &mut State, tx: &mut Tx| {
+                        if id == "personalization" {
+                            s.experience.expanded = true;
+                        }
+                        tx.scroll_center_in_instant("settings-page", id)
+                    },
+                ));
+            }
+        }
+        if !found {
+            card = card.child(line("No matching section"));
+        }
+    }
+    card = card.child(
+        chip(
+            p,
+            if x.expanded {
+                "Hide device health and personalization"
+            } else {
+                "Device health and personalization"
+            },
+        )
+        .key("experience-expand")
+        .on_press(|s: &mut State| s.experience.expanded = !s.experience.expanded),
+    );
+    if !x.expanded {
+        return card;
+    }
+    card = card
+        .child(label("DEVICE HEALTH", 11., 700., p.primary).key("personalization"))
+        .child(line(x.health(snap)));
+    for entry in &x.drops {
+        card = card.child(line(entry));
+    }
+    card=card.child(line(if x.key.starts_with("device:"){"Saved for this device"}else{"Default preferences · connect a device for its own settings"}))
+        .child(row().gap(6.).child(choice(p,x,"adaptive","HUD",&["Standard","Adaptive"])).child(choice(p,x,"ambient","Ambient",&["Off","On"])).child(choice(p,x,"voice","Spoken status",&["Off","Minimal","Friendly","Professional","Playful"])))
+        .child(row().gap(6.).child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
+            .child(chip(p,"Recover sessions on restart").disabled(!s.live_launch).on_press(|s:&mut State|{
+                if s.live_launch{s.experience.note=match dewpoint_core::store::Store::request_history_recovery(&dewpoint_core::store::default_store_path()){
+                    Ok(())=>"Recovery queued. Restart to merge missing backed-up sessions.".into(),Err(e)=>format!("Cannot queue recovery: {e}")
+                }}
+            })))
+        .child(line("Hold the shortcut anywhere to transcribe locally (8 s max). Stop live voice first. No commands run. Results appear in Voice and AI. Recovery merges the previous session list without replacing current records."));
+    if !x.note.is_empty() {
+        card = card.child(line(&x.note));
+    }
+    let initial = TextEdit::new(format!("{:06X}", p.primary));
+    let edit = x.accent.as_ref().unwrap_or(&initial);
+    let mut colors = row()
+        .center_y()
+        .gap(7.)
+        .child(label("Accent #", 12., 500., TEXT))
+        .child(
+            text_input(edit, TextStyle::new(12., 500.))
+                .key("custom-accent")
+                .label("Hex accent")
+                .single_line()
+                .max_len(6)
+                .w(90.)
+                .h(30.)
+                .px(8.)
+                .radius(8.)
+                .fill(ca(p.base, 0.6))
+                .color(c(TEXT))
+                .on_edit_opt(move |s: &mut State| {
+                    Some(
+                        s.experience
+                            .accent
+                            .get_or_insert_with(|| TextEdit::new(format!("{:06X}", p.primary))),
+                    )
+                }),
+        );
+    if let Some(color) = u32::from_str_radix(&edit.text, 16)
+        .ok()
+        .filter(|_| edit.text.len() == 6)
+    {
+        colors = colors
+            .child(el().size(22., 22.).radius(11.).fill(c(color)))
+            .child(chip(p, "Apply").on_press(move |s: &mut State| {
+                let x = &mut s.experience;
+                x.prefs[&x.key]["accent"] = json!(color);
+                x.save(s.live_launch);
+            }));
+    }
+    colors = colors.child(chip(p, "Reset").on_press(|s: &mut State| {
+        let x = &mut s.experience;
+        x.accent = None;
+        x.prefs[&x.key]["accent"] = Value::Null;
+        x.save(s.live_launch);
+    }));
+    if snap.achievements.iter().any(|a| a.unlocked_at.is_some()) {
+        colors = colors.child(choice(p, x, "reward", "Earned style", &["Off", "Solar"]));
+    } else {
+        colors = colors.child(line("Solar unlocks with your first badge").w(220.));
+    }
+    card.child(colors).child(widget_editor(p, x))
+}
+fn widget_editor(p: Palette, x: &Experience) -> El {
+    let mut area=col().gap(6.).child(line("Full HUD · drag across each track to resize. Swap the temperature and score positions using Order."));
+    for (field, title) in [("temp", "Temperature"), ("score", "Score")] {
+        let size = x.setting(field).min(2);
+        let width = [0.67, 0.34, 1.0][size as usize];
+        area = area.child(
+            row()
+                .gap(8.)
+                .center_y()
+                .child(label(title, 11., 500., TEXT).w(100.))
+                .child(
+                    el().w(180.)
+                        .h(22.)
+                        .radius(9.)
+                        .fill(ca(p.tint, 0.12))
+                        .key(format!("widget-{field}"))
+                        .label(title)
+                        .child(
+                            el().w(180. * width)
+                                .h(22.)
+                                .radius(9.)
+                                .fill(ca(p.primary, 0.55)),
+                        )
+                        .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+                            if !d.cancelled() && d.w > 0. {
+                                let value = if d.x < d.w / 3. {
+                                    1
+                                } else if d.x > d.w * 0.67 {
+                                    2
+                                } else {
+                                    0
+                                };
+                                let x = &mut s.experience;
+                                x.prefs[&x.key][field] = json!(value);
+                                if d.phase == rune::Phase::Up {
+                                    x.save(s.live_launch);
+                                }
+                                tx.instant();
+                            }
+                        }),
+                )
+                .child(choice(p, x, field, "Size", &["Medium", "Small", "Large"])),
+        );
+    }
+    area.child(
+        row()
+            .gap(8.)
+            .child(choice(
+                p,
+                x,
+                "order",
+                "Order",
+                &["Temp first", "Score first"],
+            ))
+            .child(choice(p, x, "hide", "Score", &["Visible", "Hidden"]))
+            .child(choice(p, x, "bars", "Breakdown", &["Visible", "Hidden"])),
+    )
+}
+
+pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
+    let wallpaper = crate::background::wallpaper(p);
+    if s.experience.setting("ambient") != 1 {
+        return wallpaper;
+    }
+    let hot = snap.live.heating && !snap.live.stale;
+    el().absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .child(wallpaper)
+        .child(
+            el().absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .gradient(
+                    ca(if hot { 0xff7438 } else { p.primary }, 0.18),
+                    ca(p.secondary, 0.03),
+                )
+                .looping(rune::LoopSpec::opacity(
+                    if hot { 3. } else { 8. },
+                    0.,
+                    0.2,
+                    1.,
+                )),
+        )
+}
+pub fn spoken(style: u64, answer: &str) -> Option<String> {
+    let prefix = match style {
+        1 => "",
+        2 => "Here you go. ",
+        3 => "Device report. ",
+        4 => "Quick check! ",
+        _ => return None,
+    };
+    if ![
+        "Battery: ",
+        "Current temperature: ",
+        "No device connected.",
+        "Device readings are stale.",
+        "Current device readings are unavailable.",
+        "No CARTA connected.",
+    ]
+    .iter()
+    .any(|s| answer.starts_with(s))
+    {
+        return None;
+    }
+    Some(format!("{prefix}{answer}"))
+}
+use dewpoint_core::{session::SessionRecord, snapshot::SessionSummary};
+pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> String {
+    let mut names = std::collections::BTreeMap::new();
+    let mut n = 0;
+    let mut spread = 0.;
+    let mut best = 0_f64;
+    for r in rows {
+        if r.grade == "-"
+            || !chrono::DateTime::parse_from_rfc3339(&r.started_at)
+                .is_ok_and(|d| d <= now && d > now - chrono::Duration::days(7))
+        {
+            continue;
+        }
+        *names.entry(&r.title).or_insert(0usize) += 1;
+        best = best.max(r.total);
+        spread += r.stability_f;
+        n += 1;
+    }
+    match names.into_iter().max_by_key(|x| x.1) {
+        Some((name, _)) => format!(
+            "Last 7 days · {n} scored · Best {best:.1} · Average spread {:.1}°F · Favorite: {name}",
+            spread / n as f64
+        ),
+        None => "Last 7 days · No scored sessions yet".into(),
+    }
+}
+pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
+    let mut n = 0;
+    let mut sum = 0.;
+    let mut best = 0_f64;
+    for x in rows.iter().filter(|x| x.id != r.id && x.grade != "-") {
+        n += 1;
+        sum += x.total;
+        best = best.max(x.total);
+    }
+    if n == 0 {
+        return "First scored session".into();
+    }
+    format!(
+        "Other sessions · Best {best:.1} ({:+.1}) · Average {:.1} ({:+.1})",
+        r.total() - best,
+        sum / n as f64,
+        r.total() - sum / n as f64
+    )
+}
+fn report(r: &SessionRecord) -> String {
+    let escape = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let end = r.trace.iter().map(|p| p.t).fold(1., f64::max);
+    let points = |target: bool| {
+        r.trace
+            .iter()
+            .map(|p| {
+                let v = if target { p.target_f } else { p.actual_f };
+                format!("{:.1},{:.1}", p.t / end * 800., 250. - v / 650. * 250.)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let tags = r
+        .tags()
+        .iter()
+        .map(|t| format!("<span>{}</span>", escape(t)))
+        .collect::<String>();
+    format!(
+        r##"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Dewpoint session</title>
+<style>body{{background:#09111d;color:#eef6ff;font:16px system-ui;margin:6vw auto;max-width:860px}}main{{padding:5%;border:1px solid #36516a;border-radius:26px;background:linear-gradient(145deg,#19354a,#111526)}}b{{color:#79ebdd;font-size:3em}}span{{display:inline-block;background:#31465d;padding:7px 14px;margin:4px;border-radius:20px}}svg{{background:#0a1525;border-radius:16px;margin:22px 0;width:100%}}</style>
+<main>DEWPOINT &nbsp; / &nbsp; {}<h1>{}</h1><b>{} · {:.1}</b> &nbsp; +{} XP
+<svg viewBox="0 0 800 250" role="img" aria-label="Temperature over time" fill="none" stroke-width="3"><polyline points="{}" stroke="#ffcf83" stroke-dasharray="7 6"/><polyline points="{}" stroke="#79ebdd"/></svg>
+0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p></main>"##,
+        escape(&r.started_at),
+        escape(&r.display_title()),
+        escape(&r.grade()),
+        r.total(),
+        r.xp(),
+        points(true),
+        points(false)
+    )
+}
+pub fn export(r: &SessionRecord) -> std::io::Result<String> {
+    use std::io::Write;
+    let dir = dewpoint_core::store::data_dir().join("reports");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!(
+        "session-{}.html",
+        chrono::Utc::now().timestamp_millis()
+    ));
+    fs::File::create_new(&path)?.write_all(report(r).as_bytes())?;
+    Ok(format!("Saved {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recap_report_and_result_timing() {
+        let mut s = crate::scored_result_fixture::scored_result_fixture(Snapshot::default());
+        let r = s.last_result.as_mut().unwrap();
+        let now = chrono::Utc::now();
+        r.started_at = now.to_rfc3339();
+        r.trace.push(dewpoint_core::scoring::TracePoint {
+            t: 1.,
+            target_f: 500.,
+            actual_f: 480.,
+        });
+        r.score.as_mut().unwrap().tags.push("<script>&".into());
+        let html = report(r);
+        assert!(html.contains("&lt;script&gt;&amp;") && !html.contains("<script>"));
+        assert!(html.contains("800.0,65.4") && html.contains("98.4"));
+        let mut other = SessionSummary::from(&*r);
+        other.id = "other".into();
+        other.total = 78.4;
+        other.started_at = (now - chrono::Duration::days(8)).to_rfc3339();
+        let rows = [SessionSummary::from(&*r), other];
+        assert!(recap(&rows, now).contains("1 scored · Best 98.4"));
+        assert!(comparison(&rows, r).contains("+20.0"));
+        let t = Instant::now();
+        let mut x = Experience::default();
+        x.observe(&s, t);
+        assert_eq!(x.reveal, 0.);
+        x.observe(&s, t + Duration::from_millis(325));
+        assert_eq!(x.reveal, 0.5);
+        x.observe(&s, t + Duration::from_secs(7));
+        assert!(x.summary.is_none() && x.reveal == 1.);
+    }
+    #[test]
+    fn practice_status_and_personalization() {
+        assert!(
+            dewpoint_voice::practice("Puffco start a dab", "puffco").contains("Nothing executed")
+        );
+        assert!(dewpoint_voice::practice("start a dab", "puffco").contains("Missing wake"));
+        for i in 1..=4 {
+            assert!(spoken(i, "Battery: 42%.").unwrap().contains("42%"));
+        }
+        assert!(spoken(0, "Battery: 42%.").is_none());
+        assert!(spoken(2, "Start session").is_none());
+        let mut x = Experience::default();
+        x.key = "device:A".into();
+        x.cycle("voice", 5, false);
+        x.prefs["device:A"]["accent"] = json!(0x123456);
+        assert_eq!(
+            x.palette(crate::THEMES[0], &Snapshot::default()).primary,
+            0x123456
+        );
+        x.key = "device:B".into();
+        assert_eq!(x.setting("voice"), 0);
+        x.key = "device:A".into();
+        assert_eq!(x.setting("voice"), 1);
+    }
+    #[test]
+    fn diagnostics_and_earned_palette_follow_the_device() {
+        use dewpoint_core::snapshot::{ConnStatus, DeviceInfo};
+        let mut x = Experience::default();
+        let mut s = Snapshot::default();
+        s.device = Some(DeviceInfo {
+            serial: "sample".into(),
+            fw: "test-fw".into(),
+            ..Default::default()
+        });
+        s.connection.status = ConnStatus::Connected;
+        s.live.updated_ms = 1;
+        s.live.stale = false;
+        s.live.battery_pct = 55.;
+        x.observe(&s, Instant::now());
+        s.live.battery_pct = 18.;
+        let message = x.health(&s);
+        assert!(
+            message.contains("-37")
+                && message.contains("test-fw")
+                && message.contains("Charge soon")
+        );
+        x.cycle("reward", 2, false);
+        assert_eq!(
+            x.palette(crate::THEMES[0], &s).primary,
+            crate::THEMES[0].primary
+        );
+        s.achievements =
+            crate::scored_result_fixture::scored_result_fixture(Snapshot::default()).celebrations;
+        s.achievements[0].unlocked_at = Some("now".into());
+        assert_eq!(x.palette(crate::THEMES[0], &s).primary, 0xffdb87);
+        s.device = None;
+        s.connection.detail = "link lost".into();
+        x.observe(&s, Instant::now());
+        assert!(x.drops[0].contains("link lost"));
+        assert_eq!(x.setting("reward"), 0);
+    }
+    #[test]
+    fn search_opens_matching_personalization() {
+        let mut state = State::default();
+        state.page(6);
+        state.experience.search = Some(TextEdit::new("accent"));
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1080., 700.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let (x, y) = rt.find("search-personalization").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(rt.state.experience.expanded);
+        assert!(rt.find("custom-accent").is_some());
+        assert!(rt.find("search-section-voice").is_none());
+    }
+    #[test]
+    fn open_personalization_and_change_hud() {
+        let mut state = State::default();
+        state.page(6);
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        for name in ["experience-expand", "experience-adaptive"] {
+            let (x, y) = rt.find(name).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        }
+        assert_eq!(rt.state.experience.setting("adaptive"), 1);
+        assert!(rt.find("widget-temp").is_some());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+}

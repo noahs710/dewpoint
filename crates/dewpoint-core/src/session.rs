@@ -110,12 +110,12 @@ mod tests {
     fn finalize_scores_and_roundtrips() {
         let mut rec = SessionRecord::new("abc", "2026-12-26T10:00:00Z", "2026-12-26T10:00:45Z");
         rec.planned_duration_s = 45.0;
-        rec.target_temp_f = 490.0;
+        rec.target_temp_f = 500.0;
         for i in 0..=45 {
-            rec.trace.push(TracePoint { t: i as f64, target_f: 490.0, actual_f: 490.0 });
+            rec.trace.push(TracePoint { t: i as f64, target_f: 500.0, actual_f: 465.0 });
         }
         rec.finalize();
-        assert_eq!(rec.grade(), "S+");
+        assert_eq!(rec.grade(), "S+", "{:?}", rec.score);
         assert!(rec.xp() >= 95);
         let json = serde_json::to_string(&rec).unwrap();
         let back: SessionRecord = serde_json::from_str(&json).unwrap();
@@ -234,6 +234,12 @@ mod tests {
         let score: ScoreBreakdown = serde_json::from_str(old_score_json).unwrap();
         assert_eq!((score.total, score.grade.as_str(), score.xp), (88.5, "A", 89));
         assert!(score.tags.is_empty());
+        assert_eq!((score.scoring_version, score.consistency, score.pull), (0, 0.0, 0.0));
+        let legacy_v1 = r#"{"total":88.5,"grade":"A","xp":89,"stability":28.0,"precision":27.5,"extraction":13.0,"completion":12.0,"smoothness":8.0,"metrics":{}}"#;
+        let legacy: ScoreBreakdown = serde_json::from_str(legacy_v1).unwrap();
+        assert_eq!(legacy.scoring_version, 0);
+        assert_eq!((legacy.stability, legacy.precision, legacy.extraction, legacy.completion, legacy.smoothness), (28.0, 27.5, 13.0, 12.0, 8.0));
+        assert_eq!((legacy.consistency, legacy.pull, legacy.metrics.pull_f), (0.0, 0.0, 0.0));
         let metrics: crate::scoring::SessionMetrics = serde_json::from_str("{}").unwrap();
         assert_eq!(metrics, crate::scoring::SessionMetrics::default());
 

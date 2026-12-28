@@ -1204,6 +1204,7 @@ pub fn primary_close_policy(
 pub enum TrayIntent {
     OpenPrimary { activation_token: Option<String> },
     ToggleHud,
+    Page(usize),
     GracefulQuit,
     HostVisibility(bool),
 }
@@ -1217,6 +1218,8 @@ pub fn tray_spec(icon: TrayIcon) -> TraySpec {
         .menu(vec![
             TrayItem::action("open", "Open Dewpoint"),
             TrayItem::action("hud", "Toggle HUD"),
+            TrayItem::action("history", "Session history"),
+            TrayItem::action("settings", "Settings and device health"),
             TrayItem::Separator,
             TrayItem::action("quit", "Quit Dewpoint"),
         ])
@@ -1231,6 +1234,8 @@ pub fn tray_event_intent(event: TrayEvent) -> Option<TrayIntent> {
         TrayEvent::Menu(id) if id == "open" => Some(TrayIntent::OpenPrimary {
             activation_token: None,
         }),
+        TrayEvent::Menu(id) if id == "settings" => Some(TrayIntent::Page(6)),
+        TrayEvent::Menu(id) if id == "history" => Some(TrayIntent::Page(4)),
         TrayEvent::Menu(id) if id == "hud" => Some(TrayIntent::ToggleHud),
         TrayEvent::Menu(id) if id == "quit" => Some(TrayIntent::GracefulQuit),
         TrayEvent::HostChanged(shown) => Some(TrayIntent::HostVisibility(shown)),
@@ -1422,6 +1427,7 @@ mod tests {
     #[test]
     #[cfg(feature = "native-tray")]
     fn tray_intents_do_not_register_global_hooks() {
+        for (name,page) in [("history",4),("settings",6)] {assert_eq!(tray_event_intent(TrayEvent::Menu(name.into())),Some(TrayIntent::Page(page)));}
         assert_eq!(
             tray_event_intent(TrayEvent::Menu("hud".into())),
             Some(TrayIntent::ToggleHud)

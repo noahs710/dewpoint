@@ -140,3 +140,34 @@ pub fn native_focus_observed(handle:&rune::WindowHandle)->bool {
 }
 #[cfg(not(windows))]
 pub fn native_focus_observed(_handle:&rune::WindowHandle)->bool { false }
+
+#[cfg(windows)]
+pub fn shortcut(key:u64)->bool{
+    if !(1..=3).contains(&key){return false;}
+    #[link(name="user32")]
+    unsafe extern "system" { fn GetAsyncKeyState(key:i32)->i16; }
+    unsafe{ GetAsyncKeyState(0x11)<0 && GetAsyncKeyState(0x10)<0 && GetAsyncKeyState(0x76+key as i32)<0 }
+}
+#[cfg(not(windows))]
+pub fn shortcut(_:u64)->bool{false}
+
+#[cfg(windows)]
+pub fn speak(text:String){
+    use std::sync::atomic::{AtomicBool,Ordering};
+    use windows::Win32::{Media::Speech::{ISpVoice,SpVoice,SPF_IS_NOT_XML},System::Com::*};
+    static SPEAKING:AtomicBool=AtomicBool::new(false);
+    if SPEAKING.swap(true,Ordering::AcqRel){return;}
+    std::thread::spawn(move||{
+        unsafe{
+            if CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_ok(){
+                let voice:windows::core::Result<ISpVoice>=CoCreateInstance(&SpVoice,None,CLSCTX_INPROC_SERVER);
+                if let Ok(voice)=voice{
+                    let text=windows::core::HSTRING::from(text);
+                    let _=voice.Speak(&text,SPF_IS_NOT_XML.0 as u32,None);
+                }
+                CoUninitialize();
+            }
+        }
+        SPEAKING.store(false,Ordering::Release);
+    });
+}

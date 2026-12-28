@@ -5,6 +5,20 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-27
+
+- Added voice practice, opt-in spoken status, read-only follow-ups, a hold-to-record shortcut and partial Whisper captions for longer speech.
+- Added weekly recaps, score comparisons, animated results, offline report cards, Solar rewards and adaptive HUD customization.
+- Added device diagnostics, per-device preferences, searchable Settings, tray navigation, update progress and version news.
+- History keeps one previous session list locally, including recently deleted sessions. Recovery merges missing sessions at restart. See [the patch checklist](docs/next-patch.md) for live acceptance checks.
+
+- Rework session scoring (v2): under-target cooling while the chamber is in the vapor band now earns Cloud Pull points instead of being treated as tracking error, Consistency is the main 45-point component (estimated draw rhythm when available, thermal tracking consistency otherwise), and harder consistent pulls raise the score. Overshoot above target earns no pull and still lowers Smoothness; erratic pulls lose Consistency. New 100-point weights: Consistency 45, Cloud Pull 25, Stability 5, Extraction 10, Completion 10, Smoothness 5. Calibrated against 12 recorded legacy sessions: the final curves keep steady flat sessions at B, soft pulls at A, steady 12-18°F pulls at S/S+, and rough sessions around C instead of D, while the vapor band extends to 430-590°F so high-temperature sessions keep Extraction points. The same historical traces score 62-84 (3 A, 6 B, 3 C, no D) instead of mid-40s to low-50s. Legacy pre-v2 records remain readable and keep their stored breakdown and grades.
+- Update session history, the result card and the live HUD score bars for the v2 breakdown, replacing the old Precision metric and "tracking error" wording on new records while preserving legacy display for older records.
+- Hold a Windows GATT session keep-alive for the lifetime of each BLE link, released on explicit disconnect, to reduce idle disconnects. Long-session Bluetooth stability and live microphone timing still need hardware validation.
+- Make the top-bar updater control more dynamic: dedicated download, refresh and alert icons, a continuous spinner while checking, downloading or installing, a pulse when an update is ready or retryable, and stronger active styling.
+- Show failed device-control requests in a clear popup instead of only a transient status toast. Device-reported or device-state failures are labeled "Device error"; requests stopped before reaching the device are labeled "Action blocked". Dismiss with the button, Escape, or clicking outside; no action is retried or changed.
+- Fix Direct Start rejecting the in-app example "Puffco start". Direct Start now accepts a bounded exact wake plus "start", "start heating", "heat up", "heat it up" or "start it up" (with optional now and courtesy), alongside the existing dab/session phrases; voice settings show the exact matching examples. Negation, questions, numeric/timed requests, partial/fuzzy matches and mixed Start/Stop remain rejected or Stop-first.
+
 ## [1.0.3] - 2026-12-27
 
 - Correct malformed HUD temperature/battery/trend symbols and reserve caption height for wrapped transcripts and replies without redundant top padding.

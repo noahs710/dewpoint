@@ -82,6 +82,7 @@ pub(crate) struct Inner {
     prefs: Mutex<VoicePrefs>,
     wake_armed_until: Mutex<Option<Instant>>,
     local_stop_grace_until: Mutex<Option<Instant>>,
+    status_until: Mutex<Option<Instant>>,
     // Local inference may complete after a fast mute/unmute or A→B→A
     // preference change. A monotonic epoch and a short publication gate
     // prevent its capture from being interpreted under the newer policy.
@@ -123,6 +124,7 @@ impl Inner {
             prefs: Mutex::new(VoicePrefs::default()),
             wake_armed_until: Mutex::new(None),
             local_stop_grace_until: Mutex::new(None),
+            status_until: Mutex::new(None),
             local_transcription: false,
             local_epoch: AtomicU64::new(0),
             local_publication: Mutex::new(()),
@@ -211,7 +213,13 @@ impl Inner {
         let prior_grace = self.local_stop_grace_until.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|deadline| *deadline > now);
         let followup_stop = prior_grace.is_some() && matches!(addressed, LocalIntent::NoWake) && is_stop_followup(text);
         let armed = self.armed_remaining(now).is_some();
-        let intent = if followup_stop {
+        let status_window = self.status_until.lock().unwrap_or_else(|e| e.into_inner()).take().is_some_and(|end| now < end);
+        let intent = if status_window && !followup_stop && matches!(addressed, LocalIntent::NoWake) {
+            match local_followup_intent(text, &prefs) {
+                query @ LocalIntent::Ui(VoiceCommand::ReadStatus(_)) => query,
+                _ => LocalIntent::NoWake,
+            }
+        } else if followup_stop {
             self.disarm();
             LocalIntent::PhysicalReview(VoiceCommand::StopSession)
         } else if matches!(addressed, LocalIntent::WakeOnly) {
@@ -226,6 +234,9 @@ impl Inner {
                 local_followup_intent(text, &prefs)
             } else { addressed }
         };
+        if !status_window && matches!(intent, LocalIntent::Ui(VoiceCommand::ReadStatus(_))) {
+            *self.status_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + Duration::from_secs(5));
+        }
         let mut status = self.lock_status();
         status.last_phrase = Some(if oversized {
             let mut bounded = text.chars().take(LIMIT).collect::<String>();
@@ -347,6 +358,7 @@ impl Inner {
 
     fn clear_stop_grace(&self) {
         *self.local_stop_grace_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.status_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn disarm(&self) {
@@ -861,12 +873,12 @@ impl VoiceEngine {
     #[cfg(windows)]
     pub fn start_local_transcriber(
         endpoint: String, prefs: VoicePrefs,
-        decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + 'static,
+        decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
     ) -> Result<VoiceEngine, String> {
         if endpoint.trim().is_empty() { return Err("Choose an exact microphone endpoint before starting local voice.".into()); }
         let inner = Arc::new(Inner::new_local(prefs));
         Ok(Self::spawn_worker(inner, move || Box::new(OwnedMicrophoneBackend {
-            backend: Box::new(crate::whisper_live::WhisperLive { endpoint, decoder: Box::new(decoder) }),
+            backend: Box::new(crate::whisper_live::WhisperLive { endpoint, decoder: Arc::new(decoder) }),
             lease: None,
         })))
     }
@@ -874,7 +886,7 @@ impl VoiceEngine {
     #[cfg(not(windows))]
     pub fn start_local_transcriber(
         _endpoint: String, _prefs: VoicePrefs,
-        _decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + 'static,
+        _decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
     ) -> Result<VoiceEngine, String> {
         Err("Local voice capture is available on Windows only.".into())
     }
@@ -1184,6 +1196,28 @@ mod tests {
         prefs.wake_word = "carta".into(); inner.set_prefs(prefs);
         inner.on_local_result_at(inner.local_epoch(), "stop", t + Duration::from_secs(1));
         assert!(reviews.try_recv().is_err());
+    }
+
+    #[test]
+    fn status_window_is_short_read_only_and_single_use() {
+        let inner = Inner::new_local(VoicePrefs { wake_word:"puffco".into(), ..Default::default() });
+        inner.set_listening("Local test","Listening");
+        let mut rx = inner.events.subscribe();
+        let mut physical = inner.reviews.subscribe();
+        let t = Instant::now();
+        let say = |text,sec| inner.on_local_result_at(inner.local_epoch(),text,t+Duration::from_secs(sec));
+        say("Puffco battery",0);
+        say("How about my temperature?",1);
+        assert!(matches!(rx.try_recv().unwrap().command, VoiceCommand::ReadStatus(_)));
+        assert!(matches!(rx.try_recv().unwrap().command, VoiceCommand::ReadStatus(_)));
+        say("battery",2);
+        assert!(rx.try_recv().is_err());
+        say("Puffco battery",3);
+        say("start a dab",4);
+        assert!(physical.try_recv().is_err());
+        say("Puffco battery",5);
+        say("battery",11);
+        assert_eq!(rx.len(),2);
     }
 
     #[test]

@@ -923,8 +923,30 @@ fn mib(bytes: u64) -> String {
 
 /// Admission is intentionally false for preview, simulator, muted recognizers,
 /// unknown releases, pending control, and default microphone (not explicitly chosen).
+pub(crate) fn push_to_talk(s:&mut State,held:bool,enabled:bool){
+    if !held {
+        if s.experience.ptt {
+            if let Some(ai)=&mut s.ai {
+                if enabled {ai.finish_recording_now();} else {ai.cancel_recording();}
+            }
+        }
+        return;
+    }
+    let Some(endpoint)=available_endpoint(s) else{
+        s.experience.note="Shortcut unavailable. Stop live voice and select a microphone first.".into();
+        return
+    };
+    if let Some(ai)=s.ai_service().filter(|ai|!ai.busy()&&ai.speech_ready()){
+        ai.request_recording(endpoint);
+        s.experience.ptt=ai.capture_pending();
+    }else{s.experience.note="Install local speech and finish pending AI jobs first.".into();}
+}
 fn recording_endpoint(s: &State) -> Option<String> {
-    if !s.can_live_services() || s.page != 6 || s.bridge.service_pending() || s.service_ui.control_pending() { return None; }
+    if s.page!=6 {return None;}
+    available_endpoint(s)
+}
+fn available_endpoint(s:&State)->Option<String>{
+    if !s.can_live_services() || s.bridge.service_pending() || s.service_ui.control_pending() { return None; }
     let host = s.service_ui.status.as_ref()?;
     if host.closing || !matches!(host.voice, crate::service_lifecycle::Phase::Off) || host.voice_status.is_some() { return None; }
     let snapshot = s.bridge.snapshot();
@@ -951,7 +973,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         .child(copy("OPTIONAL LOCAL AI COMPONENTS", 11., 600., MUTED))
         .child(copy(format!("{state_text} | {} cached components | {} total on disk", status.ok_count, mib(status.installed_bytes)), 11., 450., TEXT))
         .child(copy(format!("Selected tier + vision remaining: {} (full selected bundle: {})", mib(status.missing_bytes), mib(status.download_bytes_total)), 11., 400., MUTED))
-        .child(copy("Whisper and SmolVLM run locally. Installing or enabling components does not start capture. Use Enable voice for live Whisper or the separate Windows fallback; Record/Finish and file transcription are explicit review tools. Vision uses only the image you choose.", 11., 400., MUTED));
+        .child(copy("Whisper and SmolVLM run locally. Installing or enabling components does not start capture. Use Enable voice for live Whisper; Record/Finish and file transcription are explicit review tools. Vision uses only the image you choose.", 11., 400., MUTED));
     if s.local_whisper_voice_owned() {
         return card.child(copy("Local Whisper voice owns the selected speech model. Stop the microphone and verify release before changing, removing or running separate AI components.", 11.5, 550., MUTED).role("status").key("local-ai-live-voice-lock"));
     }
@@ -1066,12 +1088,17 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                             }
                         });
                     }))
-                .child(button(p, "ai-record-voice", "Record locally (up to 8 seconds)", endpoint.is_some())
+                .child(button(p, "ai-record-voice", "Practice voice · record up to 8 seconds", endpoint.is_some())
                     .on_press(|state: &mut State| {
                         let Some(endpoint) = recording_endpoint(state) else { return; };
                         if let Some(ai) = state.ai_service() { ai.request_recording(endpoint); }
                     }))
                 .child(copy(if endpoint.is_some() { "Click Record, speak, then Finish recording now to transcribe sooner. Cancel or leave Settings to discard." } else { "To record with AI: select a microphone in Voice Control, then Stop microphone. Muting alone does not release the recognizer." }, 11., 400., MUTED));
+        }
+        if let Some(text)=&service.speech_review {
+            let wake=speech_review_wake(s);
+            let feedback=dewpoint_voice::practice(text,&wake);
+            card=card.child(copy(format!("Practice only · {feedback}"),12.,500.,TEXT).key("practice-result"));
         }
         if service.speech_ready() && speech_review_admitted(s) {
             if let Some((text,intent)) = service.speech_review.as_ref().and_then(|text| {
