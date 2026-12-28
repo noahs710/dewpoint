@@ -427,15 +427,15 @@ impl PuffcoDevice {
         Ok(())
     }
 
-    async fn verify_profile_number(&self, slot: u8, leaf: &str, value: f64) -> Result<(), CoreError> {
+    pub(crate) async fn verify_profile_number(&self, slot: u8, leaf: &str, value: f64) -> Result<f64, CoreError> {
         let kind = profile_kind(leaf, self.family).ok_or_else(|| CoreError::Protocol("profile field missing".into()))?;
         let raw = codec::encode(kind, self.family, &Value::F(value))?;
-        let expected = codec::decode(kind, self.family, &raw)?.as_f64();
+        let expected = codec::decode_profile_leaf(leaf, self.family, &raw)?.as_f64();
         let observed = self.read_leaf(slot, leaf).await?.as_f64();
-        if !matches!((expected, observed), (Some(a), Some(b)) if a.is_finite() && b.is_finite() && (a-b).abs() < 0.00001) {
-            return Err(CoreError::Protocol(format!("profile {leaf} readback mismatch")));
+        match (expected, observed) {
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && (a - b).abs() < 0.00001 => Ok(b),
+            _ => Err(CoreError::Protocol(format!("profile {leaf} readback mismatch"))),
         }
-        Ok(())
     }
 
     async fn write_profile_color_raw(&self, path: &str, raw: &[u8]) -> Result<(), CoreError> {
