@@ -439,6 +439,7 @@ type LayerOrderDeps = [[u32; 4]; LAYER_ORDER_DEP_CAP];
         | (u8::from(tree.has_paint_order) << 2)
         | (u8::from(tree.has_above) << 3)
         | (u8::from(tree.has_portal) << 4)
+        | (u8::from(tree.has_hover_scale) << 5)
 }
 
 /// Propagates `virtual_mount` down newly mounting virtual subtrees using `SlotTopo`.
@@ -593,6 +594,8 @@ fn node_is_overlay_place(n: &Node) -> bool {
 fn layer_order_node_same(old: &Node, new: &Node) -> bool {
     new.parent() == old.parent()
         && new.vis.paint_order == old.vis.paint_order
+        && new.vis.cold.get().is_some_and(|c| c.hover_scale.is_some())
+            == old.vis.cold.get().is_some_and(|c| c.hover_scale.is_some())
         && new.vis_flags.raise() == old.vis_flags.raise()
         && node_sticky_place(new) == node_sticky_place(old)
         && node_is_overlay_place(new) == node_is_overlay_place(old)

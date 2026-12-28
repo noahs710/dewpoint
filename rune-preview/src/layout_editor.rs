@@ -456,7 +456,12 @@ mod tests {
             rt.frame(time);
         };
         let initial = rt.state.experience.prefs.clone();
+        assert!(rt.find("layout-editor").is_none());
+        assert!(rt.find("layout-save").is_none());
+        assert!(rt.find("layout-atmosphere-slider").is_none());
+        assert!(rt.find("dashboard-hide-0").is_none());
         click(&mut rt, "edit-layout");
+        assert!(rt.find("layout-editor").is_some());
         let (dx, dy) = rt.find("layout-divider").unwrap();
         rt.pointer_down(dx, dy);
         rt.pointer_move(dx + 20., dy);

@@ -172,27 +172,35 @@ fn show_action(
         (false, false) => "Run simulator show",
     };
     if !enabled {
-        return action(title)
-            .key(format!(
-                "lantern-show-{}-{id}",
-                if stop { "stop" } else { "run" }
-            ))
-            .role("button")
-            .label(title)
-            .aria_disabled(true)
-            .disabled(true);
+        return el().key(format!(
+            "lantern-show-{}-{id}",
+            if stop { "stop" } else { "run" }
+        ))
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .radius(9.0)
+        .center()
+        .fill(ca(TEXT, 0.035))
+        .border(1.0, ca(TEXT, 0.10))
+        .role("button")
+        .label(title)
+        .aria_disabled(true)
+        .disabled(true)
+        .child(label(title, 11.5, 600.0, DIM));
     }
     let id = id.to_owned();
     el().key(format!(
         "lantern-show-{}-{id}",
         if stop { "stop" } else { "run" }
     ))
-    .h(30.0)
-    .px(8.0)
-    .radius(8.0)
+    .w_full()
+    .h(32.0)
+    .px(10.0)
+    .radius(9.0)
     .center()
-    .fill(ca(p.secondary, 0.12))
-    .border(1.0, ca(p.secondary, 0.4))
+    .fill(ca(p.secondary, 0.14))
+    .border(1.0, ca(p.secondary, 0.42))
     .role("button")
     .label(title)
     .focusable(true)
@@ -221,7 +229,7 @@ fn show_action(
             Err(e) => s.action_note = Some(format!("Simulator show action unavailable: {e:?}")),
         }
     })
-    .child(label(title, 11.0, 600.0, TEXT))
+    .child(label(title, 11.5, 600.0, TEXT))
 }
 fn section(p: Palette, title: &str, status: impl Into<String>) -> El {
     row()
@@ -877,9 +885,9 @@ fn studio_button(
 ) -> El {
     let node = el()
         .key(key.into())
-        .h(28.0)
-        .px(6.0)
-        .radius(7.0)
+        .h(30.0)
+        .px(8.0)
+        .radius(8.0)
         .center()
         .role("button")
         .label(title)
@@ -887,7 +895,7 @@ fn studio_button(
         .disabled(!enabled)
         .fill(ca(TEXT, 0.035))
         .border(1.0, ca(p.secondary, if enabled { 0.36 } else { 0.06 }))
-        .child(label(title, 11.0, 600.0, if enabled { TEXT } else { DIM }));
+        .child(label(title, 11.5, 600.0, if enabled { TEXT } else { DIM }));
     if enabled {
         node.focusable(true)
             .with_feedback(p.secondary, true)
@@ -1232,110 +1240,199 @@ fn schedule_edit(
     let auto = s.led.auto_session_led;
     let auto_key = key.cloned();
     col()
-        .gap(5.0)
-        .child(row().gap(4.0).child(toggle_state(
-            local(
-                if d.enabled { "Schedule: On" } else { "Schedule: Off" },
-                "schedule-toggle",
-                |d| d.enabled = !d.enabled,
-                d.clone(),
-            ),
-            p,
-            d.enabled,
-        )))
+        .w_full()
+        .gap(8.0)
         .child(
             row()
-                .gap(4.0)
-                .child(label("Start", 11.0, 500.0, TEXT))
-                .child(local(
-                    "-15m",
-                    "schedule-start-minus",
-                    |d| shift(&mut d.start_hm, -15),
-                    d.clone(),
-                ))
-                .child(local(
-                    "+15m",
-                    "schedule-start-plus",
-                    |d| shift(&mut d.start_hm, 15),
-                    d.clone(),
-                )),
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    toggle_state(
+                        local(
+                            if d.enabled { "Schedule: On" } else { "Schedule: Off" },
+                            "schedule-toggle",
+                            |d| d.enabled = !d.enabled,
+                            d.clone(),
+                        ),
+                        p,
+                        d.enabled,
+                    )
+                    .grow(1.0)
+                    .min_w(148.0),
+                )
+                .child(
+                    toggle_state(
+                        studio_button(
+                            p,
+                            "schedule-auto",
+                            if auto { "Session glow: On" } else { "Session glow: Off" },
+                            on && auto_key.is_some(),
+                            move |s| {
+                                if let Some(k) = &auto_key {
+                                    s.request_lantern_studio(
+                                        k,
+                                        Intent::AutoSession { before: auto, on: !auto },
+                                    );
+                                }
+                            },
+                        ),
+                        p,
+                        auto,
+                    )
+                    .grow(1.0)
+                    .min_w(148.0),
+                ),
         )
         .child(
             row()
-                .gap(4.0)
-                .child(label("End", 11.0, 500.0, TEXT))
-                .child(local(
-                    "-15m",
-                    "schedule-end-minus",
-                    |d| shift(&mut d.end_hm, -15),
-                    d.clone(),
-                ))
-                .child(local(
-                    "+15m",
-                    "schedule-end-plus",
-                    |d| shift(&mut d.end_hm, 15),
-                    d.clone(),
-                )),
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(148.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(6.0)
+                                .child(label("Start", 11.5, 600.0, MUTED))
+                                .child(mono(d.start_hm.clone(), 13.0, TEXT).grow(1.0)),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    local(
+                                        "-15m",
+                                        "schedule-start-minus",
+                                        |d| shift(&mut d.start_hm, -15),
+                                        d.clone(),
+                                    )
+                                    .grow(1.0),
+                                )
+                                .child(
+                                    local(
+                                        "+15m",
+                                        "schedule-start-plus",
+                                        |d| shift(&mut d.start_hm, 15),
+                                        d.clone(),
+                                    )
+                                    .grow(1.0),
+                                ),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(148.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(6.0)
+                                .child(label("End", 11.5, 600.0, MUTED))
+                                .child(mono(d.end_hm.clone(), 13.0, TEXT).grow(1.0)),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    local(
+                                        "-15m",
+                                        "schedule-end-minus",
+                                        |d| shift(&mut d.end_hm, -15),
+                                        d.clone(),
+                                    )
+                                    .grow(1.0),
+                                )
+                                .child(
+                                    local(
+                                        "+15m",
+                                        "schedule-end-plus",
+                                        |d| shift(&mut d.end_hm, 15),
+                                        d.clone(),
+                                    )
+                                    .grow(1.0),
+                                ),
+                        ),
+                ),
         )
-        .child(studio_button(
-            p,
-            "schedule-use-effect",
-            "Use current effect/color/tuning",
-            on,
-            move |s| {
-                if !s.lantern_editor.locked() && s.lantern_model.schedule() == &expected {
-                    s.lantern_model.edit_schedule(|d| {
-                        d.kind = effect;
-                        d.color = color;
-                        d.params = params.clone();
-                    });
-                }
-            },
-        ))
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    studio_button(
+                        p,
+                        "schedule-use-effect",
+                        "Use current effect",
+                        on,
+                        move |s| {
+                            if !s.lantern_editor.locked() && s.lantern_model.schedule() == &expected {
+                                s.lantern_model.edit_schedule(|d| {
+                                    d.kind = effect;
+                                    d.color = color;
+                                    d.params = params.clone();
+                                });
+                            }
+                        },
+                    )
+                    .w_full(),
+                )
+                .child(
+                    label(
+                        "Copies the effect, color and tuning currently previewed above.",
+                        10.5,
+                        400.0,
+                        DIM,
+                    )
+                    .w_full()
+                    .wrap(),
+                ),
+        )
         .child(
             row()
-                .gap(4.0)
-                .child(studio_button(
-                    p,
-                    "schedule-save",
-                    "Save schedule",
-                    save,
-                    move |s| {
-                        if let Some(k) = &scope {
-                            s.request_lantern_studio(k, Intent::Schedule(expected_save.clone()));
-                        }
-                    },
-                ))
-                .child(studio_button(
-                    p,
-                    "schedule-revert",
-                    "Revert",
-                    on && m.schedule_dirty(),
-                    |s| {
-                        if !s.lantern_editor.locked() {
-                            s.lantern_model.revert_schedule();
-                        }
-                    },
-                )),
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    studio_button(
+                        p,
+                        "schedule-save",
+                        "Save schedule",
+                        save,
+                        move |s| {
+                            if let Some(k) = &scope {
+                                s.request_lantern_studio(k, Intent::Schedule(expected_save.clone()));
+                            }
+                        },
+                    )
+                    .grow(1.0)
+                    .min_w(140.0),
+                )
+                .child(
+                    studio_button(
+                        p,
+                        "schedule-revert",
+                        "Revert",
+                        on && m.schedule_dirty(),
+                        |s| {
+                            if !s.lantern_editor.locked() {
+                                s.lantern_model.revert_schedule();
+                            }
+                        },
+                    )
+                    .grow(1.0)
+                    .min_w(120.0),
+                ),
         )
-        .child(toggle_state(
-            studio_button(
-                p,
-                "schedule-auto",
-                if auto { "Disable session lighting" } else { "Enable session lighting" },
-                on && auto_key.is_some(),
-                move |s| {
-                    if let Some(k) = &auto_key {
-                        s.request_lantern_studio(
-                            k,
-                            Intent::AutoSession { before: auto, on: !auto },
-                        );
-                    }
-                },
-            ),
-            p,
-            auto,
-        ))
 }
 
 fn shows(
@@ -1345,32 +1442,50 @@ fn shows(
     simulator_enabled: bool,
     live_key: Option<&ControlKey>,
     editor: &StudioEditor,
+    width: f32,
 ) -> El {
     let key = studio::render_key(s, simulator_enabled, live_key);
+    let shows = vm::shows(s);
+    let columns = if width >= 1400.0 {
+        3
+    } else if width >= 760.0 {
+        2
+    } else {
+        1
+    };
     let mut list = col().key("saved-shows-list").gap(8.0).w_full();
-    for show in vm::shows(s) {
-        let current = vm::active_output(s).and_then(|a| a.show_id) == Some(show.id.as_str());
-        let total: f64 = show.steps.iter().map(|step| step.hold_s).sum();
-        let on = !editor.locked() && m.show().is_none();
-        let displayed = show.clone();
-        let copy = show.clone();
-        let del = show.clone();
-        let confirm = show.clone();
-        let scope = key.clone();
-        let is_confirm = editor.delete_confirm.as_ref() == Some(show);
-        list = list.child(
-            col()
+    for chunk in shows.chunks(columns) {
+        let mut line = row().w_full().min_w(0.0).gap(8.0);
+        for show in chunk {
+            let current = vm::active_output(s).and_then(|a| a.show_id) == Some(show.id.as_str());
+            let total: f64 = show.steps.iter().map(|step| step.hold_s).sum();
+            let on = !editor.locked() && m.show().is_none();
+            let displayed = show.clone();
+            let copy = show.clone();
+            let del = show.clone();
+            let confirm = show.clone();
+            let scope = key.clone();
+            let is_confirm = editor.delete_confirm.as_ref() == Some(show);
+            let card = col()
                 .key(format!("saved-show-card-{}", show.id))
-                .radius(9.0)
-                .padding(8.0)
-                .gap(4.0)
+                .min_w(0.0)
+                .radius(10.0)
+                .padding(10.0)
+                .gap(7.0)
                 .fill(ca(TEXT, 0.035))
+                .border(1.0, ca(TEXT, if current { 0.16 } else { 0.07 }))
                 .child(
                     row()
+                        .w_full()
+                        .min_w(0.0)
                         .center_y()
                         .gap(7.0)
-                        .child(label(show.name.as_str(), 12.0, 600.0, TEXT))
-                        .child(el().grow(1.0))
+                        .child(
+                            label(show.name.as_str(), 12.5, 650.0, TEXT)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
                         .child(pill(
                             if current {
                                 "ACTIVE"
@@ -1384,10 +1499,10 @@ fn shows(
                 )
                 .child(label(
                     format!(
-                        "{} steps / {:.1} s{}",
+                        "{} steps · {:.1} s{}",
                         show.steps.len(),
                         total,
-                        if show.loop_forever { " / loops" } else { "" }
+                        if show.loop_forever { " · loops" } else { "" }
                     ),
                     11.0,
                     400.0,
@@ -1402,72 +1517,87 @@ fn shows(
                 ))
                 .child(
                     row()
-                        .gap(4.0)
-                        .child(studio_button(
-                            p,
-                            format!("show-edit-{}", show.id),
-                            "Edit",
-                            on && !show.builtin,
-                            move |s| {
-                                let snap = s.bridge.snapshot();
-                                if !s.lantern_editor.locked()
-                                    && s.lantern_model.show().is_none()
-                                    && snap.led.shows.iter().any(|x| x == &displayed)
-                                    && s.lantern_model.edit_show_from(&snap, &displayed.id).is_ok()
-                                {
-                                    s.lantern_editor.reset_show(&s.lantern_model);
-                                }
-                            },
-                        ))
-                        .child(studio_button(
-                            p,
-                            format!("show-copy-{}", show.id),
-                            "Copy",
-                            on,
-                            move |s| {
-                                let snap = s.bridge.snapshot();
-                                if !s.lantern_editor.locked()
-                                    && s.lantern_model.show().is_none()
-                                    && snap.led.shows.iter().any(|x| x == &copy)
-                                    && s.lantern_model.copy_show(&snap, &copy.id).is_ok()
-                                {
-                                    s.lantern_editor.reset_show(&s.lantern_model);
-                                }
-                            },
-                        ))
-                        .child(studio_button(
-                            p,
-                            format!("show-delete-{}", show.id),
-                            if is_confirm {
-                                "Confirm delete"
-                            } else {
-                                "Delete"
-                            },
-                            on && !show.builtin && scope.is_some(),
-                            move |s| {
-                                if s.lantern_editor.locked() || s.lantern_model.show().is_some() {
-                                    return;
-                                }
-                                let snap = s.bridge.snapshot();
-                                if !snap.led.shows.iter().any(|x| x == &del) {
-                                    return;
-                                }
-                                if is_confirm {
-                                    if let Some(k) = &scope {
-                                        s.request_lantern_studio(
-                                            k,
-                                            Intent::Delete(confirm.clone()),
-                                        );
+                        .w_full()
+                        .gap(6.0)
+                        .child(
+                            studio_button(
+                                p,
+                                format!("show-edit-{}", show.id),
+                                "Edit",
+                                on && !show.builtin,
+                                move |s| {
+                                    let snap = s.bridge.snapshot();
+                                    if !s.lantern_editor.locked()
+                                        && s.lantern_model.show().is_none()
+                                        && snap.led.shows.iter().any(|x| x == &displayed)
+                                        && s.lantern_model.edit_show_from(&snap, &displayed.id).is_ok()
+                                    {
+                                        s.lantern_editor.reset_show(&s.lantern_model);
                                     }
+                                },
+                            )
+                            .grow(1.0),
+                        )
+                        .child(
+                            studio_button(
+                                p,
+                                format!("show-copy-{}", show.id),
+                                "Copy",
+                                on,
+                                move |s| {
+                                    let snap = s.bridge.snapshot();
+                                    if !s.lantern_editor.locked()
+                                        && s.lantern_model.show().is_none()
+                                        && snap.led.shows.iter().any(|x| x == &copy)
+                                        && s.lantern_model.copy_show(&snap, &copy.id).is_ok()
+                                    {
+                                        s.lantern_editor.reset_show(&s.lantern_model);
+                                    }
+                                },
+                            )
+                            .grow(1.0),
+                        )
+                        .child(
+                            studio_button(
+                                p,
+                                format!("show-delete-{}", show.id),
+                                if is_confirm {
+                                    "Confirm delete"
                                 } else {
-                                    s.lantern_editor.delete_confirm = Some(del.clone());
-                                }
-                            },
-                        )),
-                ),
-        );
+                                    "Delete"
+                                },
+                                on && !show.builtin && scope.is_some(),
+                                move |s| {
+                                    if s.lantern_editor.locked() || s.lantern_model.show().is_some() {
+                                        return;
+                                    }
+                                    let snap = s.bridge.snapshot();
+                                    if !snap.led.shows.iter().any(|x| x == &del) {
+                                        return;
+                                    }
+                                    if is_confirm {
+                                        if let Some(k) = &scope {
+                                            s.request_lantern_studio(
+                                                k,
+                                                Intent::Delete(confirm.clone()),
+                                            );
+                                        }
+                                    } else {
+                                        s.lantern_editor.delete_confirm = Some(del.clone());
+                                    }
+                                },
+                            )
+                            .grow(1.0),
+                        ),
+                );
+            line = line.child(card.grow(1.0).min_w(0.0));
+        }
+        for _ in chunk.len()..columns {
+            line = line.child(el().grow(1.0).min_w(0.0));
+        }
+        list = list.child(line);
     }
-    if vm::shows(s).is_empty() {
+    if shows.is_empty() {
         list = list.child(label("No saved shows", 12.0, 400.0, DIM));
     }
     let mut body = panel(p)
@@ -1475,48 +1605,61 @@ fn shows(
         .padding(14.0)
         .gap(10.0)
         .w_full()
-        .child(section(
-            p,
-            "Light shows",
-            format!("{} SAVED", vm::shows(s).len()),
-        ))
+        .child(section(p, "Light shows", format!("{} SAVED", shows.len())))
+        .child(
+            studio_button(
+                p,
+                "show-new",
+                "New light show",
+                !editor.locked() && m.show().is_none(),
+                |s| {
+                    if !s.lantern_editor.locked() && s.lantern_model.show().is_none() {
+                        s.lantern_model.new_show();
+                        s.lantern_editor.reset_show(&s.lantern_model);
+                    }
+                },
+            )
+            .w_full(),
+        )
         .child(list);
     if let Some(draft) = m.show() {
         body = body
             .child(editor_controls(p, s, m, editor, key.as_ref(), draft).key("show-editor-draft"));
     }
-    body.child(studio_button(
-        p,
-        "show-new",
-        "New light show",
-        !editor.locked() && m.show().is_none(),
-        |s| {
-            if !s.lantern_editor.locked() && s.lantern_model.show().is_none() {
-                s.lantern_model.new_show();
-                s.lantern_editor.reset_show(&s.lantern_model);
-            }
-        },
-    ))
-    .child(studio_button(
-        p,
-        "studio-review",
-        "Reviewed catalogue; discard uncertain draft",
-        editor.unverified,
-        |s| {
-            if s.lantern_editor.unverified {
-                s.lantern_editor.unverified = false;
-                s.lantern_model.discard_show();
-                s.lantern_model.revert_schedule();
-                s.lantern_editor.reset_show(&s.lantern_model);
-            }
-        },
-    ))
-    .child(label(
-        editor.note.as_deref().unwrap_or("No pending show changes"),
-        10.0,
-        400.0,
-        DIM,
-    ))
+    if let Some(note) = editor.note.as_deref() {
+        body = body.child(label(note, 10.5, 400.0, DIM).w_full().wrap());
+    }
+    if editor.unverified {
+        body = body
+            .child(
+                studio_button(
+                    p,
+                    "studio-review",
+                    "Restore lighting controls",
+                    true,
+                    |s| {
+                        if s.lantern_editor.unverified {
+                            s.lantern_editor.unverified = false;
+                            s.lantern_model.discard_show();
+                            s.lantern_model.revert_schedule();
+                            s.lantern_editor.reset_show(&s.lantern_model);
+                        }
+                    },
+                )
+                .w_full(),
+            )
+            .child(
+                label(
+                    "A lighting change was not confirmed. Restore the controls to refresh and try again.",
+                    10.5,
+                    400.0,
+                    DIM,
+                )
+                .w_full()
+                .wrap(),
+            );
+    }
+    body
 }
 fn schedule(
     p: Palette,
@@ -1536,39 +1679,49 @@ fn schedule(
     panel(p)
         .key("lantern-schedule-panel")
         .padding(14.0)
-        .gap(8.0)
+        .gap(10.0)
         .w_full()
         .child(section(p, "Automation", state))
-        .child(label(
-            format!("{} to {} local time", staged.start_hm, staged.end_hm),
-            13.0,
-            500.0,
-            TEXT,
-        ))
-        .child(label(
-            format!("Effect: {}", staged.kind.name()),
-            12.0,
-            400.0,
-            MUTED,
-        ))
-        .child(label(
-            if s.led.auto_session_led {
-                "Session lighting preference: on"
-            } else {
-                "Session lighting preference: off"
-            },
-            11.0,
-            400.0,
-            DIM,
-        ))
-        .child(label(
-            "Schedule preference is not an assertion of current output.",
-            11.0,
-            400.0,
-            DIM,
-        ))
+        .child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(
+                    label(
+                        format!("{} to {} local time", staged.start_hm, staged.end_hm),
+                        13.0,
+                        550.0,
+                        TEXT,
+                    )
+                    .wrap(),
+                )
+                .child(
+                    label(
+                        format!("Uses {} · local clock", staged.kind.name()),
+                        11.5,
+                        400.0,
+                        MUTED,
+                    )
+                    .wrap(),
+                ),
+        )
         .child(schedule_edit(p, s, m, editor, key))
+        .child(
+            label(
+                if m.schedule_dirty() {
+                    "Unsaved changes stay local until you save the schedule."
+                } else {
+                    "Saving changes the schedule setting; it does not start a light show."
+                },
+                10.5,
+                400.0,
+                DIM,
+            )
+            .w_full()
+            .wrap(),
+        )
 }
+
 pub fn view(
     p: Palette,
     snap: &Snapshot,
@@ -1581,38 +1734,50 @@ pub fn view(
 ) -> El {
     let simulator_enabled =
         simulator_enabled && connected(snap) && snap.device.as_ref().is_some_and(|d| d.is_demo);
-    let left = col()
+    let scenes_effects = col()
         .min_w(0.0)
         .gap(12.0)
         .child(scene_card(p, snap))
-        .child(effects(p, model))
-        .child(color_card(p, model, simulator_enabled, live_key));
-    let right = col()
-        .min_w(0.0)
-        .gap(12.0)
-        .child(tuning(p, snap, model, simulator_enabled, live_key))
-        .child(shows(p, snap, model, simulator_enabled, live_key, editor))
-        .child(schedule(
-            p,
-            snap,
-            model,
-            editor,
-            studio::render_key(snap, simulator_enabled, live_key).as_ref(),
-        ));
+        .child(effects(p, model));
+    let tuning_card = tuning(p, snap, model, simulator_enabled, live_key);
+    let color = color_card(p, model, simulator_enabled, live_key);
+    let key = studio::render_key(snap, simulator_enabled, live_key);
+    let schedule_card = schedule(p, snap, model, editor, key.as_ref());
+    let shows_card = shows(p, snap, model, simulator_enabled, live_key, editor, width);
     let body = if width < 900.0 {
         col()
             .w_full()
             .min_w(0.0)
             .gap(12.0)
-            .child(left.w_full())
-            .child(right.w_full())
+            .child(scenes_effects.w_full())
+            .child(tuning_card.w_full())
+            .child(color.w_full())
+            .child(shows_card.w_full())
+            .child(schedule_card.w_full())
     } else {
-        row()
+        let right = col()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(tuning_card)
+            .child(color)
+            .child(schedule_card);
+        col()
             .w_full()
             .min_w(0.0)
             .gap(12.0)
-            .child(left.grow([1.6, 1.0, 2.0][p.arrangement.min(2)]))
-            .child(right.grow(1.0))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(12.0)
+                    .child(
+                        scenes_effects
+                            .grow([1.6, 1.0, 2.0][p.arrangement.min(2)])
+                            .min_w(0.0),
+                    )
+                    .child(right.grow(1.0).min_w(0.0)),
+            )
+            .child(shows_card.w_full())
     };
     col()
         .key("lantern-page")
@@ -1928,5 +2093,224 @@ mod pointer_tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::State;
+    use rune::Runtime;
+
+    fn rect(els: &[rune::ElementInfo], key: &str) -> [f32; 4] {
+        els.iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    }
+
+    fn contains(outer: [f32; 4], inner: [f32; 4], tol: f32) -> bool {
+        inner[0] >= outer[0] - tol
+            && inner[0] + inner[2] <= outer[0] + outer[2] + tol
+            && inner[1] >= outer[1] - tol
+            && inner[1] + inner[3] <= outer[1] + outer[3] + tol
+    }
+
+    #[test]
+    fn lantern_lower_half_balances_and_does_not_overflow_across_widths() {
+        for (size, scale) in [
+            ((720.0, 520.0), 1.0),
+            ((720.0, 520.0), 1.25),
+            ((1280.0, 980.0), 1.0),
+            ((1280.0, 980.0), 1.25),
+            ((1920.0, 1080.0), 1.0),
+        ] {
+            let mut state = State::from_preview_snapshot(Snapshot::default());
+            state.page(3);
+            let mut rt = Runtime::new(state, crate::view, size, rune::Env::new(true, scale));
+            rt.frame(0.0);
+            let els = rt.elements();
+            let context = format!("{size:?} scale {scale}");
+            let page = rect(&els, "lantern-page");
+            let shows = rect(&els, "saved-shows-panel");
+            let schedule = rect(&els, "lantern-schedule-panel");
+            let tuning = rect(&els, "lantern-tuning-panel");
+            assert_eq!(els.iter().filter(|e| e.key.as_deref() == Some("lantern-page")).count(), 1, "{context}");
+            for key in [
+                "saved-shows-panel",
+                "saved-shows-list",
+                "lantern-schedule-panel",
+                "lantern-tuning-panel",
+                "show-new",
+                "schedule-toggle",
+                "schedule-auto",
+                "schedule-start-minus",
+                "schedule-start-plus",
+                "schedule-end-minus",
+                "schedule-end-plus",
+                "schedule-use-effect",
+                "schedule-save",
+                "schedule-revert",
+            ] {
+                let r = rect(&els, key);
+                assert!(
+                    r[2] > 0.0 && r[3] > 0.0,
+                    "{key} has no layout at {context}: {r:?}"
+                );
+                assert!(
+                    r[0] >= page[0] - 1.0 && r[0] + r[2] <= page[0] + page[2] + 1.0,
+                    "{key} overflows the page horizontally at {context}: {r:?} vs page {page:?}"
+                );
+            }
+            // Automation controls stay inside their panel and start/end align.
+            for key in [
+                "schedule-toggle",
+                "schedule-auto",
+                "schedule-start-minus",
+                "schedule-start-plus",
+                "schedule-end-minus",
+                "schedule-end-plus",
+                "schedule-use-effect",
+                "schedule-save",
+                "schedule-revert",
+            ] {
+                assert!(
+                    contains(schedule, rect(&els, key), 1.0),
+                    "{key} leaves the automation panel at {context}: {:?} vs {schedule:?}",
+                    rect(&els, key)
+                );
+            }
+            let start_minus = rect(&els, "schedule-start-minus");
+            let end_minus = rect(&els, "schedule-end-minus");
+            assert!(
+                (start_minus[1] - end_minus[1]).abs() <= 1.5,
+                "start/end controls align at {context}: {start_minus:?} {end_minus:?}"
+            );
+            assert!(
+                (start_minus[2] - end_minus[2]).abs() <= 1.5,
+                "start/end buttons match width at {context}: {start_minus:?} {end_minus:?}"
+            );
+            let save = rect(&els, "schedule-save");
+            let revert = rect(&els, "schedule-revert");
+            assert!(
+                (save[1] - revert[1]).abs() <= 1.5 && (save[3] - revert[3]).abs() <= 1.5,
+                "save/revert align at {context}: {save:?} {revert:?}"
+            );
+
+            let cards: Vec<&rune::ElementInfo> = els
+                .iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("saved-show-card-"))
+                })
+                .collect();
+            assert!(!cards.is_empty(), "built-in shows render at {context}");
+            let wide = size.0 >= 1280.0;
+            if wide {
+                assert!(
+                    shows[2] >= page[2] * 0.85,
+                    "light shows use the full lower width at {context}: {shows:?} vs {page:?}"
+                );
+                assert!(
+                    shows[1] >= tuning[1] + tuning[3] - 1.0,
+                    "light shows sit below the balanced upper row at {context}"
+                );
+                assert!(
+                    cards[0].rect[1] >= shows[1] && cards[0].rect[1] <= shows[1] + shows[3],
+                    "show cards live in the shows panel at {context}"
+                );
+                assert!(
+                    cards.len() >= 2
+                        && (cards[0].rect[1] - cards[1].rect[1]).abs() <= 1.5
+                        && cards[1].rect[0] > cards[0].rect[0] + cards[0].rect[2] * 0.5,
+                    "wide shows arrange in aligned columns at {context}"
+                );
+                assert!(
+                    (cards[0].rect[2] - cards[1].rect[2]).abs() <= 2.0,
+                    "show grid columns match width at {context}: {:?} {:?}",
+                    cards[0].rect,
+                    cards[1].rect
+                );
+                // Upper columns are balanced: scenes+effects on the left and tuning/color/automation on the right.
+                assert!(
+                    (schedule[0] - tuning[0]).abs() <= 1.5,
+                    "automation stays in the right column at {context}"
+                );
+                assert!(
+                    schedule[0] > page[0] + page[2] * 0.5,
+                    "automation sits right of the scenes/effects column at {context}"
+                );
+            } else {
+                assert!(
+                    (shows[2] - schedule[2]).abs() <= 2.0,
+                    "narrow shows and automation share full width at {context}: {shows:?} {schedule:?}"
+                );
+                assert!(
+                    shows[1] <= schedule[1],
+                    "narrow order keeps shows before automation at {context}"
+                );
+            }
+            for card in &cards {
+                let id = card
+                    .key
+                    .as_deref()
+                    .unwrap()
+                    .trim_start_matches("saved-show-card-");
+                let inside = |key: &str| contains(card.rect, rect(&els, key), 1.0);
+                assert!(
+                    inside(&format!("show-edit-{id}"))
+                        && inside(&format!("show-copy-{id}"))
+                        && inside(&format!("show-delete-{id}")),
+                    "card actions stay inside {id} at {context}"
+                );
+                let edit = rect(&els, &format!("show-edit-{id}"));
+                let copy = rect(&els, &format!("show-copy-{id}"));
+                let delete = rect(&els, &format!("show-delete-{id}"));
+                assert!(
+                    edit[0] + edit[2] + 4.0 <= copy[0] && copy[0] + copy[2] + 4.0 <= delete[0],
+                    "show card actions have spacing at {context}: {edit:?} {copy:?} {delete:?}"
+                );
+                assert!(
+                    (edit[1] - copy[1]).abs() <= 1.5 && (copy[1] - delete[1]).abs() <= 1.5,
+                    "show card actions align at {context}"
+                );
+            }
+            assert!(
+                els.iter().all(|e| !e.text.as_deref().is_some_and(|t| t.contains("Reviewed catalogue"))),
+                "permanent developer recovery label is gone at {context}"
+            );
+            assert!(
+                els.iter().all(|e| e.key.as_deref() != Some("studio-review")),
+                "recovery action only appears after an unconfirmed change at {context}"
+            );
+        }
+    }
+
+    #[test]
+    fn lantern_recovery_action_only_shows_when_unverified() {
+        let mut state = State::from_preview_snapshot(Snapshot::default());
+        state.page(3);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 2400.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("studio-review").is_none());
+        rt.update(|s, _| s.lantern_editor.unverified = true);
+        rt.frame(0.1);
+        assert!(rt.find("studio-review").is_some());
+        let text = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(text.contains("Restore lighting controls"), "{text}");
+        assert!(!text.contains("Reviewed catalogue"), "{text}");
+        let (x, y) = rt.find("studio-review").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.2);
+        assert!(!rt.state.lantern_editor.unverified);
+        assert!(rt.find("studio-review").is_none());
     }
 }

@@ -4,8 +4,9 @@ Reference: https://liquidglassdesign.com (six-part glass anatomy: translucent fi
 
 ## Shared surfaces (`glass_surface_candidate.rs`)
 
-- `panel(p)`: tinted base fill + multi-stop angled linear gradient (rim sheen, smoke interior, subtle theme bloom bounce), directional border linear gradient (pearl specular top-left to accent bottom-right), three inset shadows (top specular line, inner dark depth, bottom refraction bounce) and two outer shadows (contact + ambient). Hover: brighter rim, 1.045 brightness, 1.0035 scale, 0.16 s / 0.26 s eased motion, `hover_motion_within` for child controls. Backdrop blur uses saturate 1.34 + contrast 1.018 only when `sigma > 0` (glass levels 0/12/26 keep exact sigma, no blur delay).
-- `lens(node, p)`: active lens surface with stronger top-left pearl rim, primary/secondary gradient depth, specular and refraction inset shadows, contact shadow, crisp hover border/brightness/scale. Backdrop saturate 1.42 + contrast 1.02 at `sigma * 0.55`.
+- `panel(p)`: tinted base fill + multi-stop angled linear gradient (rim sheen, smoke interior, subtle theme bloom bounce), directional border linear gradient (pearl specular top-left to accent bottom-right) and three inset shadows (top specular line, inner dark depth, bottom refraction bounce). No outer contact or ambient shadow, so adjacent cards leave a clean gap instead of a dark band. Hover: brighter rim, 1.025 brightness, 1.0015 scale, 0.16 s / 0.26 s eased motion, `hover_motion_within` for child controls. Backdrop blur uses saturate 1.34 + contrast 1.018 only when `sigma > 0` (glass levels 0/12/26 keep exact sigma, no blur delay).
+- `lens(node, p)`: active lens surface with stronger top-left pearl rim, primary/secondary gradient depth, specular and refraction inset shadows, contact shadow, restrained hover border/brightness/scale (1.03 brightness, 1.005 scale). Backdrop saturate 1.42 + contrast 1.02 at `sigma * 0.55`.
+- Hovered panels with `paint_order > 0` lift their subtree into its own top paint pass while `hover_scale` is active, so a hovered card covers later column subtrees; the lift releases when the pointer leaves.
 
 ## Palette helpers (`palette.rs`)
 

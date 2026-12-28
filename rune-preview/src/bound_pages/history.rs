@@ -618,40 +618,58 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .child(pill("Read-only session history", p.secondary))
-                .child(el().grow(1.0))
+                .child(el().grow(1.0).min_w(8.0))
                 .child(
-                    el().key("history-export")
-                        .h(30.)
-                        .px(10.)
-                        .center()
-                        .radius(8.)
-                        .fill(ca(p.tint, 0.16))
-                        .role("button")
-                        .disabled(!owned_storage)
-                        .focusable(owned_storage)
-                        .with_feedback(p.primary, owned_storage)
-                        .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
-                            s.request_history_export(tx)
-                        })
-                        .child(label("Export", 11.5, 600., MUTED)),
-                )
-                .child(
-                    el().key("history-delete-selected")
-                        .h(30.)
-                        .px(10.)
-                        .center()
-                        .radius(8.)
-                        .fill(ca(p.tint, 0.16))
-                        .role("button")
-                        .disabled(!can_delete || model.selected_id.is_none())
-                        .focusable(can_delete && model.selected_id.is_some())
-                        .with_feedback(0xff6b7d, can_delete && model.selected_id.is_some())
-                        .on_press(|s: &mut crate::State| s.request_history_confirmation(false))
-                        .child(label("Delete selected", 11.5, 600., MUTED)),
-                )
-                .child(mono("Snapshot", 11.0, DIM)),
+                    row()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(
+                            el().key("history-export")
+                                .h(32.)
+                                .px(12.)
+                                .center()
+                                .radius(9.)
+                                .fill(ca(p.tint, 0.16))
+                                .border(1.0, ca(p.tint, 0.12))
+                                .role("button")
+                                .disabled(!owned_storage)
+                                .focusable(owned_storage)
+                                .with_feedback(p.primary, owned_storage)
+                                .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
+                                    s.request_history_export(tx)
+                                })
+                                .child(label("Export", 11.5, 600., MUTED)),
+                        )
+                        .child(
+                            el().key("history-delete-selected")
+                                .h(32.)
+                                .px(12.)
+                                .center()
+                                .radius(9.)
+                                .fill(ca(p.tint, 0.16))
+                                .border(1.0, ca(p.tint, 0.12))
+                                .role("button")
+                                .disabled(!can_delete || model.selected_id.is_none())
+                                .focusable(can_delete && model.selected_id.is_some())
+                                .with_feedback(0xff6b7d, can_delete && model.selected_id.is_some())
+                                .on_press(|s: &mut crate::State| s.request_history_confirmation(false))
+                                .child(label("Delete selected", 11.5, 600., MUTED)),
+                        )
+                        .child(
+                            el().h(32.)
+                                .px(4.)
+                                .center_y()
+                                .key("history-snapshot")
+                                .child(mono("Snapshot", 11.0, DIM)),
+                        ),
+                ),
         )
         .child(
             row()
@@ -793,4 +811,114 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
         page = page.child(row().w_full().min_w(0.0).gap(12.0).child(list.grow(1.0)).child(detail));
     }
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::State;
+    use rune::{Cx, Env, Runtime};
+
+    fn find_rect(els: &[rune::ElementInfo], key: &str) -> [f32; 4] {
+        els.iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    }
+
+    #[test]
+    fn history_action_row_spaces_aligns_and_wraps_cleanly() {
+        for (size, scale) in [
+            ((720.0, 520.0), 1.0),
+            ((1280.0, 980.0), 1.0),
+            ((720.0, 520.0), 1.25),
+            ((1440.0, 900.0), 1.0),
+        ] {
+            let mut state = State::default();
+            state.page(4);
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, scale));
+            rt.frame(0.0);
+            let els = rt.elements();
+            let context = format!("{size:?} scale {scale}");
+            let page = find_rect(&els, "history-page");
+            let export = find_rect(&els, "history-export");
+            let delete = find_rect(&els, "history-delete-selected");
+            let snapshot = find_rect(&els, "history-snapshot");
+            for (name, r) in [
+                ("export", export),
+                ("delete", delete),
+                ("snapshot", snapshot),
+            ] {
+                assert!(
+                    r[0] >= page[0] - 1.0 && r[0] + r[2] <= page[0] + page[2] + 1.0,
+                    "{name} overflows history at {context}: {r:?} vs {page:?}"
+                );
+            }
+            assert!(
+                export[0] + export[2] + 6.0 <= delete[0],
+                "export/delete spacing at {context}: {export:?} {delete:?}"
+            );
+            assert!(
+                delete[0] + delete[2] + 6.0 <= snapshot[0],
+                "delete/snapshot spacing at {context}: {delete:?} {snapshot:?}"
+            );
+            assert!(
+                (export[1] + export[3] / 2.0 - delete[1] - delete[3] / 2.0).abs() <= 1.5
+                    && (snapshot[1] + snapshot[3] / 2.0 - delete[1] - delete[3] / 2.0).abs() <= 1.5,
+                "action centers align at {context}: {export:?} {delete:?} {snapshot:?}"
+            );
+            assert!(export[3] >= 30.0 && delete[3] >= 30.0, "actions have a comfortable hit height at {context}");
+        }
+
+        fn narrow_view(state: &State, _: &mut Cx<State>) -> El {
+            let snap = state.bridge.snapshot();
+            let model = crate::read_views::history(
+                &snap,
+                state.history_filter,
+                state.selected_session.as_deref(),
+                state.selected_session_detail.as_ref(),
+            );
+            crate::bound_pages::history::view(
+                crate::palette::THEMES[0],
+                &model,
+                &snap.sessions,
+                &state.experience,
+                false,
+                false,
+                360.0,
+            )
+        }
+        let mut state = State::default();
+        state.page(4);
+        let mut rt = Runtime::new(state, narrow_view, (360.0, 500.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let els = rt.elements();
+        let export = find_rect(&els, "history-export");
+        let delete = find_rect(&els, "history-delete-selected");
+        let snapshot = find_rect(&els, "history-snapshot");
+        let pill = els
+            .iter()
+            .find(|e| !e.exiting && e.text.as_deref() == Some("Read-only session history"))
+            .expect("history pill")
+            .rect;
+        for (name, r) in [
+            ("export", export),
+            ("delete", delete),
+            ("snapshot", snapshot),
+        ] {
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= 361.0,
+                "narrow {name} overflows: {r:?}"
+            );
+        }
+        assert!(
+            export[0] + export[2] + 6.0 <= delete[0]
+                && delete[0] + delete[2] + 6.0 <= snapshot[0],
+            "narrow actions keep spacing: {export:?} {delete:?} {snapshot:?}"
+        );
+        assert!(
+            export[1] >= pill[1] + pill[3] - 1.0,
+            "narrow actions wrap below the status pill: pill {pill:?} export {export:?}"
+        );
+    }
 }

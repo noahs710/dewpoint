@@ -758,6 +758,15 @@ impl RuntimeCore {
                         scene_access::is_exiting_phase_at(scene, p, tree.node(p).id)
                     })
             },
+            |i| {
+                let node = tree.node(i);
+                node.vis.paint_order > 0
+                    && node.vis.cold.get().is_some_and(|c| c.hover_scale.is_some())
+                    && scene
+                        .store()
+                        .target(node.id, P_HOVER_SCALE)
+                        .is_some_and(|scale| (scale - 1.0).abs() > 1e-6)
+            },
         );
     }
 }

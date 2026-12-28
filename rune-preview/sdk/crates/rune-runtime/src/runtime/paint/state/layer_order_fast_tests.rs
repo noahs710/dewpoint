@@ -298,7 +298,7 @@ fn update_layer_paint_order_reuses_scratch_and_matches_reference() {
     let mut paint = PaintState::new();
     let zero_rank = |_: usize| (0i32, 0u16);
     let run = |p: &mut PaintState, t: &TreeState| {
-        p.update_layer_paint_order(t, None, &[], |_| false, |_| false, |i| t.node(i).geom_flags.is_exiting());
+        p.update_layer_paint_order(t, None, &[], |_| false, |_| false, |i| t.node(i).geom_flags.is_exiting(), |_| false);
     };
     let snap = |p: &PaintState| [
         (p.order_lifted.as_ptr(), p.order_lifted.capacity()),
@@ -373,4 +373,25 @@ fn update_layer_paint_order_reuses_scratch_and_matches_reference() {
         run(&mut paint, &t);
         assert_eq!(paint.layer_paint_order(), ref_paint.as_slice(), "seed={seed}");
     }
+}
+
+#[test]
+fn hover_lifted_subtree_paints_after_later_column_subtree() {
+    let mut tree = build_tree(&[None, Some(0), Some(1), Some(0), Some(3)], &[]);
+    tree.has_hover_scale = true;
+    tree.has_paint_order = true;
+    let mut paint = PaintState::new();
+    paint.update_layer_paint_order(&tree, None, &[], |_| false, |_| false, |_| false, |_| false);
+    let base: Vec<u32> = tree.walk_nodes().map(|(i, _)| i as u32).collect();
+    assert!(paint.layer_paint_order().is_empty(), "base storage preorder is the identity fast path");
+    paint.update_layer_paint_order(&tree, None, &[], |_| false, |_| false, |_| false, |i| i == 2);
+    let order = paint.layer_paint_order().to_vec();
+    assert!(!order.is_empty());
+    let pos = |slot: usize| order.iter().position(|&s| s == slot as u32).unwrap();
+    assert!(pos(2) > pos(4), "hover-lifted card subtree paints after the later column subtree: {order:?}");
+    assert!(paint.is_lifted_anchor(2));
+    paint.update_layer_paint_order(&tree, None, &[], |_| false, |_| false, |_| false, |_| false);
+    assert!(paint.layer_paint_order().is_empty(), "release returns to storage preorder");
+    assert_eq!(base, vec![0, 1, 2, 3, 4]);
+    assert!(!paint.is_lifted_anchor(2));
 }

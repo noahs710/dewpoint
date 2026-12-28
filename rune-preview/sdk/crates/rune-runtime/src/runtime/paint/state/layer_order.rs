@@ -87,6 +87,7 @@ impl PaintState {
         is_launched: impl Fn(NodeId) -> bool,
         sticky_of: impl Fn(usize) -> bool,
         exiting: impl Fn(usize) -> bool,
+        is_hover_lifted: impl Fn(usize) -> bool,
     ) {
         self.update_layer_paint_order_dyn(
             tree,
@@ -95,6 +96,7 @@ impl PaintState {
             &is_launched,
             &sticky_of,
             &exiting,
+            &is_hover_lifted,
         );
     }
 
@@ -107,6 +109,7 @@ impl PaintState {
         is_launched: &dyn Fn(NodeId) -> bool,
         sticky_of: &dyn Fn(usize) -> bool,
         exiting: &dyn Fn(usize) -> bool,
+        is_hover_lifted: &dyn Fn(usize) -> bool,
     ) {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
         let n = tree.slot_cap();
@@ -197,6 +200,7 @@ impl PaintState {
             );
         }
         self.order_lifted.clear();
+        self.lifted_anchors.clear();
         self.order_lifted.extend(
             flying
                 .iter()
@@ -207,9 +211,18 @@ impl PaintState {
         if tree.has_raise {
             self.order_lifted.extend(tree.walk_nodes().filter(|(_, nd)| nd.vis_flags.raise()).map(|(i, _)| i as u32));
         }
+        if tree.has_hover_scale {
+            for (i, _) in tree.walk_nodes().filter(|&(i, _)| is_hover_lifted(i)) {
+                self.order_lifted.push(i as u32);
+                self.lifted_anchors.push(i as u32);
+            }
+            if self.lifted_anchors.len() > 1 {
+                rune_core::sort::sort_u32(&mut self.lifted_anchors);
+                self.lifted_anchors.dedup();
+            }
+        }
         rune_core::sort::sort_u32(&mut self.order_lifted);
         self.order_lifted.dedup();
-        self.lifted_anchors.clear();
         self.order_lifted_pos.clear();
         if !self.order_lifted.is_empty() || tree.has_above || tree.has_portal {
             self.order_lifted_pos.resize(n, 0);

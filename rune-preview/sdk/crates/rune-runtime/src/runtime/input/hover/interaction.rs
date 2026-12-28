@@ -397,6 +397,7 @@ impl RuntimeCore {
             held
         });
         let mut unseen: Option<Vec<bool>> = None;
+        let mut hover_lift_changed = false;
         for f in flips.drain(..) {
             if !f.changed {
                 let target = f.on as u8 as f32;
@@ -415,6 +416,9 @@ impl RuntimeCore {
             }
             if held && !f.now && (f.on || !self.hand_carries(f.i)) { continue; }
             if f.on { track_active_id(&mut active_tracks, f.id); }
+            if matches!(f.kind, FlipKind::HoverScale | FlipKind::GroupScale) {
+                hover_lift_changed = true;
+            }
             let (prop, rest) = (f.kind.prop(), f.kind.rest());
             if self.scene_ready_from_rest_at(f.i, f.id, prop, rest, f.target) {
                 if f.kind == FlipKind::Hover && unseen.get_or_insert_with(|| self.drew_nothing()).get(f.i).copied().unwrap_or(false) {
@@ -443,6 +447,9 @@ impl RuntimeCore {
         // to emit hovered / hover_within / link transitions.
         self.pointer.hover_dirty = !from_build && was_held && !held;
         self.pointer.last_interaction = Some(self.interaction_stamp_with_top(top_cached));
+        if hover_lift_changed && self.tree.has_paint_order {
+            self.update_layer_paint_order();
+        }
         changed
     }
 }

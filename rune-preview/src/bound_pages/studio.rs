@@ -90,10 +90,13 @@ impl StudioEditor {
                 m.discard_show();
                 self.reset_show(m);
             }
-            "Lighting preference/catalogue change confirmed by exact readback.".into()
+            "Lighting change confirmed by the device.".into()
         } else {
             self.unverified = true;
-            match &item.result.outcome {Err(e)=>format!("Lighting change not confirmed: {e}. Review current catalogue before retry."),_=>"Lighting change accepted but exact readback unavailable; review catalogue before retry.".into()}
+            match &item.result.outcome {
+                Err(e) => format!("Lighting change was not confirmed: {e}. Restore the controls before trying again."),
+                _ => "Lighting change was accepted, but the device state could not be confirmed. Restore the controls before trying again.".into(),
+            }
         };
         self.note = Some(note.clone());
         Some(note)
@@ -198,7 +201,7 @@ impl State {
                 id,
                 expected: receipt,
             });
-            self.lantern_editor.note = Some("Requested; awaiting canonical readback.".into());
+            self.lantern_editor.note = Some("Sending the change and waiting for the device…".into());
             self.action_note = None;
             self.last_action = None;
             self.last_tracked = None;

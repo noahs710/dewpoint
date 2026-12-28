@@ -159,6 +159,7 @@ impl RuntimeCore {
             let mut carried = std::mem::take(&mut self.pointer.hover_hold.carried.flips);
             let mut active_tracks = std::mem::take(&mut self.pointer.hover_hold.active_tracks);
             let pointer_away = !self.pointer.hovers() && !self.kbd.focus.keyboard();
+            let mut hover_lift_changed = false;
             for f in carried.drain(..) {
                 let Some(i) = self.tree.slot_of_id(f.id) else {
                     continue;
@@ -233,6 +234,9 @@ impl RuntimeCore {
                 }
                 let (prop, rest) = (f.kind.prop(), f.kind.rest());
                 if self.scene_ready_from_rest_at(i, f.id, prop, rest, target) {
+                    if matches!(f.kind, FlipKind::HoverScale | FlipKind::GroupScale) {
+                        hover_lift_changed = true;
+                    }
                     if f.snap_unseen {
                         self.scene_set_at(i, f.id, prop, target);
                     } else {
@@ -242,6 +246,9 @@ impl RuntimeCore {
             }
             self.pointer.hover_hold.active_tracks = active_tracks;
             self.pointer.hover_hold.carried.flips = carried;
+            if hover_lift_changed && self.tree.has_paint_order {
+                self.update_layer_paint_order();
+            }
         }
         self.seed_mounted_group_motion();
         self.land_carried_press();

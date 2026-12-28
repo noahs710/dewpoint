@@ -65,9 +65,9 @@ pub fn panel(p: Palette) -> El {
     let hover_enter = rune::Curve::tween(0.16, rune::Easing::EASE_OUT);
     let hover_exit = rune::Curve::tween(0.26, rune::Easing::EASE_IN_OUT);
     let surface = col()
-        .hover_border(ca(mix(pearl, p.primary, 0.15), 0.30 + 0.42 * l))
-        .hover_brightness(1.045)
-        .hover_scale(1.0035)
+        .hover_border(ca(mix(pearl, p.primary, 0.15), 0.24 + 0.32 * l))
+        .hover_brightness(1.025)
+        .hover_scale(1.0015)
         .paint_order(1)
         .hover_motion(hover_enter, hover_exit)
         .hover_motion_within(hover_enter, hover_exit)
@@ -99,9 +99,7 @@ pub fn panel(p: Palette) -> El {
         )
         .box_shadow(inset_shadow(0., 1.2, 1.4, ca(pearl, 0.10 + 0.28 * l)))
         .box_shadow(inset_shadow(0., 2., 6., ca(0x030512, 0.08 + 0.06 * l)))
-        .box_shadow(inset_shadow(0., -1.2, 2.6, ca(p.primary, 0.05 + 0.10 * l)))
-        .shadow(2., 6., ca(0x02040c, 0.15 + 0.05 * l))
-        .shadow(11., 30., ca(0x02040c, 0.18 + 0.06 * l));
+        .box_shadow(inset_shadow(0., -1.2, 2.6, ca(p.primary, 0.05 + 0.10 * l)));
     if g.sigma() > 0. {
         surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.34).contrast(1.018))
     } else {
@@ -142,9 +140,9 @@ pub fn lens(node: El, p: Palette) -> El {
         .box_shadow(inset_shadow(0., 2.5, 7., ca(0x030512, 0.08 + 0.05 * l)))
         .box_shadow(inset_shadow(-0.8, -1.4, 3., ca(p.primary, 0.10 + 0.14 * l)))
         .shadow(2., 7., ca(0x030615, 0.20 + 0.06 * l))
-        .hover_border(ca(pearl, 0.32 + 0.42 * l))
-        .hover_brightness(1.05)
-        .hover_scale(1.012)
+        .hover_border(ca(pearl, 0.28 + 0.34 * l))
+        .hover_brightness(1.03)
+        .hover_scale(1.005)
         .paint_order(1)
         .hover_motion(hover_enter, hover_exit)
         .hover_motion_within(hover_enter, hover_exit);
@@ -306,7 +304,7 @@ mod hud_glass_tests {
 #[cfg(test)]
 mod hover_paint_tests {
     use super::*;
-    use rune::{Color, Cx, Env, Runtime, el};
+    use rune::{Color, Cx, Env, Runtime, el, row};
 
     fn card_order(rt: &Runtime<()>, key: &str) -> usize {
         let rect = rt.elements().into_iter()
@@ -314,8 +312,63 @@ mod hover_paint_tests {
             .unwrap_or_else(|| panic!("missing {key}"))
             .rect;
         rt.instances().iter().rposition(|instance| {
-            instance.rect.iter().zip(rect).all(|(a, b)| (*a - b).abs() < 0.02)
+            instance.rect.iter().zip(rect).all(|(a, b)| (*a - b).abs() < 0.5)
         }).unwrap_or_else(|| panic!("missing paint for {key}: {rect:?}"))
+    }
+
+    #[test]
+    fn hovered_glass_card_paints_over_later_column_subtree() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
+            row().size(400., 140.)
+                .child(col().key("left-column").size(200., 140.).padding(12.)
+                    .child(panel(p).key("hover-card").size(176., 116.)
+                        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)))
+                .child(col().key("right-column").size(200., 140.).padding(12.)
+                    .child(el().key("later-content").size(176., 116.).fill(Color::BLACK)))
+        }
+
+        let mut rt = Runtime::new((), view, (400., 140.), Env::new(true, 1.));
+        rt.frame(0.);
+        let baseline_card = card_order(&rt, "hover-card");
+        let baseline_later = card_order(&rt, "later-content");
+        assert!(baseline_card < baseline_later,
+            "unhovered left column paints before later column subtree");
+        let (x, y) = rt.find("hover-card").expect("card hit target");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        let card = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hover-card")).unwrap();
+        assert!(card.scale > 1., "hover scale is active: {card:?}");
+        assert!(card_order(&rt, "hover-card") > card_order(&rt, "later-content"),
+            "hovered glass card must paint over a later column subtree");
+        rt.pointer_move(2., 2.);
+        rt.frame(0.4);
+        rt.frame(0.8);
+        assert!(card_order(&rt, "hover-card") < card_order(&rt, "later-content"),
+            "lift is released after pointer leave");
+    }
+
+    #[test]
+    fn shared_glass_panel_has_no_outer_shadow_and_restrained_hover() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
+            col().size(260., 160.).padding(12.)
+                .child(panel(p).key("glass-card").grow(1.).w_full())
+        }
+        let mut rt = Runtime::new((), view, (260., 160.), Env::new(true, 1.));
+        rt.frame(0.);
+        let pose = rt.presented_pose("glass-card").expect("glass card pose");
+        assert!(!pose.shadows().is_empty(), "inset glass layers remain");
+        assert!(pose.shadows().iter().all(|shadow| shadow.inset),
+            "shared panel draws no outer contact or ambient shadow: {:?}", pose.shadows());
+        let (x, y) = rt.find("glass-card").expect("glass card hit target");
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        let card = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("glass-card")).unwrap();
+        assert!(card.scale > 1.0001 && card.scale < 1.002,
+            "panel hover uses a restrained 1.0015 scale: {}", card.scale);
     }
 
     #[test]
