@@ -8,13 +8,13 @@ use rune_update::{
     platform::Platform,
     service::{MakePlatform, QuitDecision, UpdaterService},
     store::FileUpdateStore,
-    transport::UreqTransport,
     trust::{SignatureMode, TrustPolicy},
     windows::{WindowsOptions, WindowsPlatform},
 };
 use std::{collections::BTreeSet, fs::File, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 #[path = "update_root_policy.rs"]
 mod update_root_policy;
+mod download;
 
 // Ed25519 verifying key for signed latest.json manifests (hex 9480a26e0a36853b7e713201ff8263d8a0807151d8d4984530b07c5982476fbe).
 const RELEASE_PUBLIC_KEY: [u8; 32] = [
@@ -142,8 +142,9 @@ pub(crate) fn start(waker: rune::Waker) -> Option<Updater> {
     config.auto_install_on_ready = e2e;
     config.install_on_quit = false;
     config.user_agent = Some(format!("dewpoint/{BUILD_VERSION}"));
-    let feed = Arc::new(GitHubReleasesFeed::latest_download("noahs710", "dewpoint"));
-    let transport = Arc::new(UreqTransport::new());
+    let source = Arc::new(download::ReleaseSource::new(
+        GitHubReleasesFeed::latest_download("noahs710", "dewpoint"), data,
+    ));
     let factory_exe: PathBuf = exe.clone();
     let factory_config = config.clone();
     let blocked = Arc::new(Mutex::new(None));
@@ -155,7 +156,7 @@ pub(crate) fn start(waker: rune::Waker) -> Option<Updater> {
             return None;
         }
         WindowsPlatform::build(
-            &factory_exe, factory_config, feed, transport, Some(store), None,
+            &factory_exe, factory_config, source.clone(), source, Some(store), None,
             WindowsOptions { preferred_targets: vec!["windows-x86_64".into()], force_owned: true, ..Default::default() },
         ).map(|platform| platform as Arc<dyn Platform>)
     });
