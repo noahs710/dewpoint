@@ -44,7 +44,11 @@ pub fn run_owned(app: rune::App<State>) {
     let held = tray.clone();
     let handle = app.handle();
     let mut attempted = false;
-    app.on_ready(move |_| {
+    app.on_ready(move |window| {
+        // Refresh the authoritative native primary handle on every ready
+        // lifetime, including recreation. The tray host itself is created once.
+        let window = window.clone();
+        handle.update(move |state,_|state.primary_voice_window.bind(window));
         if attempted {
             return;
         }
@@ -95,7 +99,11 @@ pub fn run_owned(app: rune::App<State>) {
 }
 #[cfg(not(feature = "native-tray"))]
 pub fn run_owned(app: rune::App<State>) {
-    app.run();
+    let handle=app.handle();
+    app.on_ready(move |window| {
+        let window=window.clone();
+        handle.update(move |state,_|state.primary_voice_window.bind(window));
+    }).run();
 }
 #[cfg(test)]
 mod tests {

@@ -63,7 +63,9 @@ impl ActionTracker {
     }
     pub fn profile(&mut self, id: ActionId, token: SaveToken, op: &Op) -> Result<(), TrackError> {
         match op {
-            Op::SaveProfile { profile } => self.insert(
+            Op::SaveProfileIfCurrent { profile, expected } if profile.slot != expected.slot =>
+                Err(TrackError::WrongOperation),
+            Op::SaveProfile { profile } | Op::SaveProfileIfCurrent { profile, .. } => self.insert(
                 id,
                 Pending::Profile {
                     token,
@@ -143,6 +145,35 @@ mod tests {
         let (token, op) = vm.request_save(&s).unwrap();
         (s, vm, token, op)
     }
+    #[test]
+    fn conditional_live_profile_save_tracks_exact_slot_readback() {
+        use dewpoint_core::snapshot::{ConnStatus, DeviceInfo};
+        let mut s = Snapshot::default();
+        s.connection.status = ConnStatus::Connected;
+        s.connection.device_id = Some("test-fixture".into());
+        s.device = Some(DeviceInfo { serial: "test-fixture".into(), ..Default::default() });
+        s.live.temp_display_epoch = Some(1);
+        let mut model = ProfileViewModel::default();
+        model.sync(&s);
+        model.edit_fields(0, |p| p.name = "Saved draft".into()).unwrap();
+        let (token, op) = model.request_live_save(&s, 0).unwrap();
+        let mut tracker = ActionTracker::default();
+        let id = ActionId(8);
+        let wrong = Op::SaveProfileIfCurrent {
+            profile: s.profiles[0].clone(),
+            expected: s.profiles[1].clone(),
+        };
+        assert_eq!(tracker.profile(id, token, &wrong), Err(TrackError::WrongOperation));
+        tracker.profile(id, token, &op).unwrap();
+        s.profiles[0].name = "Saved draft".into();
+        let result = ActionResult { id, outcome: Ok(ActionOutcome::EngineAccepted) };
+        assert_eq!(
+            tracker.finish(&result, Some(&s), &s, &mut model, &mut CurveViewModel::default()),
+            Finished::Profile(ProfileReceipt::Confirmed)
+        );
+        assert_eq!(model.draft(0), Some(&s.profiles[0]));
+    }
+
     #[test]
     fn preview_receipt_never_accepts_invented_save() {
         let (s, mut vm, t, op) = draft();

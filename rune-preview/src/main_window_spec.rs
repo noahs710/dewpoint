@@ -6,6 +6,59 @@ use rune::{
     App, CloseResponse, Color, El, ResizeEdge, TextStyle, Tx, WindowOptions, col, el, row, text,
 };
 
+/// Primary native handle captured from the owned app's on_ready callback.
+/// This does not retain a typed AppHandle<State> or create a State cycle.
+#[derive(Default)]
+pub(crate) struct PrimaryVoiceWindow {
+    handle: Option<rune::WindowHandle>,
+}
+impl std::fmt::Debug for PrimaryVoiceWindow {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("PrimaryVoiceWindow").field("bound",&self.handle.is_some()).finish()
+    }
+}
+impl PrimaryVoiceWindow {
+    pub(crate) fn bind(&mut self, handle:rune::WindowHandle) { self.handle=Some(handle); }
+    pub(crate) fn visible(&self)->bool { self.handle.as_ref().is_some_and(voice_surface_is_visible) }
+    pub(crate) fn focused(&self)->bool {
+        self.handle.as_ref().is_some_and(|handle| {
+            voice_surface_is_visible(handle) && dewpoint_rune_preview::native_focus_observed(handle)
+        })
+    }
+    /// Explicit navigation only. Unlike Tx::focus_window, WindowHandle::open
+    /// restores/recreates a tray-hidden or minimized primary and requests
+    /// activation. This is a request, not proof that the OS granted focus.
+    pub(crate) fn request_open(&self)->bool {
+        let Some(handle)=self.handle.as_ref().filter(|h|!h.is_closed()) else {return false;};
+        handle.open();
+        true
+    }
+}
+fn sdk_surface_ready(ready:bool, closed:bool, concealed:bool, minimized:Option<bool>)->bool {
+    ready && !closed && !concealed && minimized==Some(false)
+}
+/// Occlusion by another application's window does not use focus as a proxy
+/// for visibility. No actual native window or unverifiable state fails closed.
+pub(crate) fn voice_surface_is_visible(handle:&rune::WindowHandle)->bool {
+    sdk_surface_ready(handle.is_ready(),handle.is_closed(),handle.is_concealed(),handle.is_minimized())
+        && dewpoint_rune_preview::native_visibility_observed(handle)
+}
+
+#[cfg(test)]
+#[test]
+fn voice_surface_requires_ready_unconcealed_shown_non_minimized_observation() {
+    assert!(sdk_surface_ready(true,false,false,Some(false)));
+    assert!(!sdk_surface_ready(false,false,false,Some(false)));
+    assert!(!sdk_surface_ready(true,true,false,Some(false)));
+    assert!(!sdk_surface_ready(true,false,true,Some(false)));
+    assert!(!sdk_surface_ready(true,false,false,Some(true)));
+    assert!(!sdk_surface_ready(true,false,false,None));
+    let unknown=rune::WindowHandle::new("never-created-test");
+    assert!(!voice_surface_is_visible(&unknown));
+    let primary=PrimaryVoiceWindow::default();
+    assert!(!primary.visible() && !primary.focused());
+    assert!(!primary.request_open());
+}
 pub const TITLE: &str = "Dewpoint - Control Deck";
 pub const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
 pub const MIN_SIZE: (f32, f32) = (1080.0, 700.0);

@@ -121,6 +121,16 @@ impl PuffcoDevice {
             return Err(CoreError::Protocol(format!("invalid {key} numeric read length")));
         }
         codec::decode(def.kind, self.family, &raw)
+            .map_err(|error| register_decode_error(error, key))
+    }
+
+    /// Read the actual secondary thermal register. Toad/Proxy's documented
+    /// i32::MIN scalar is an unavailable sentinel, not a temperature. It is not
+    /// substituted with the primary chamber sensor, an old sample, or zero.
+    pub async fn read_heater_raw_temperature(&self) -> Result<Option<f64>, CoreError> {
+        let def = self.def("heater_raw")?;
+        let raw = self.client.read(def.path, 64).await?;
+        decode_heater_raw_temperature(self.family, def.kind, &raw)
     }
 
     pub async fn read_f(&self, key: &str) -> Result<f64, CoreError> {
@@ -190,6 +200,7 @@ impl PuffcoDevice {
     async fn read_leaf(&self, slot: u8, leaf: &str) -> Result<Value, CoreError> {
         let raw = self.client.read(&profile_path(slot, leaf), if leaf == "name" { 120 } else { 48 }).await?;
         codec::decode_profile_leaf(leaf, self.family, &raw)
+            .map_err(|error| register_decode_error(error, &format!("profile slot {} {leaf}", slot + 1)))
     }
 
     pub async fn write_leaf_raw(&self, slot: u8, leaf: &str, raw: &[u8]) -> Result<(), CoreError> {
@@ -274,16 +285,61 @@ impl PuffcoDevice {
     /// Canonical readback: the required heat fields may not be replaced by defaults.
     /// Optional firmware-dependent boost/intensity and lighting display retain the
     /// tolerant ordinary read behavior; unknown lighting is marked explicitly.
+    /// Every leaf is read exactly once, with no duplicate BLE round trips.
     pub async fn read_profile_verified(&self, slot: u8) -> Result<Profile, CoreError> {
-        let mut p = self.read_profile(slot).await?;
+        self.read_profile_verified_requiring(slot, &[]).await
+    }
+
+    /// Canonical readback plus exact finite decoding of the named optional heat
+    /// leaves (e.g. intn for Start, btmp/btim for Boost) in the same single pass.
+    pub(crate) async fn read_profile_verified_requiring(
+        &self, slot: u8, exact_numeric: &[&str],
+    ) -> Result<Profile, CoreError> {
+        if slot as usize >= SLOT_COUNT {
+            return Err(CoreError::Invalid(format!("slot {slot} out of range")));
+        }
+        let fallback = Profile::default_slot(slot);
         let name = self.read_leaf(slot, "name").await?;
-        p.name = name.as_str().filter(|s| !s.trim().is_empty())
+        let name = name.as_str().filter(|s| !s.trim().is_empty())
             .ok_or_else(|| CoreError::Protocol("profile name readback invalid".into()))?.to_string();
         let numeric = |v: Value| v.as_f64().filter(|n| n.is_finite())
             .ok_or_else(|| CoreError::Protocol("profile numeric readback invalid".into()));
-        p.temp_f = numeric(self.read_leaf(slot, "temp").await?)?;
-        p.duration_s = numeric(self.read_leaf(slot, "time").await?)?;
-        Ok(p)
+        let temp_f = numeric(self.read_leaf(slot, "temp").await?)?;
+        let duration_s = numeric(self.read_leaf(slot, "time").await?)?;
+        let (lighting_format, display_color) = match self.read_leaf_raw(slot, "colr").await {
+            Ok(raw) => self.profile_color_format(&raw),
+            Err(_) => (ProfileLightingFormat::Unknown, None),
+        };
+        let color = display_color.unwrap_or(SLOT_COLORS[slot as usize]);
+        let optional = |leaf: &'static str, default: f64| {
+            let exact = exact_numeric.contains(&leaf);
+            let this = self;
+            async move {
+                match this.read_leaf(slot, leaf).await {
+                    Ok(v) => match v.as_f64() {
+                        Some(n) if !exact || n.is_finite() => Ok(n),
+                        _ if exact => Err(CoreError::Protocol(
+                            format!("profile slot {} {leaf}: profile numeric readback invalid", slot + 1),
+                        )),
+                        _ => Ok(default),
+                    },
+                    Err(e) if exact => Err(e),
+                    Err(_) => Ok(default),
+                }
+            }
+        };
+        Ok(Profile {
+            slot,
+            name,
+            temp_f,
+            duration_s,
+            color,
+            lighting: ProfileLighting::Legacy,
+            lighting_format,
+            boost_temp_f: optional("btmp", fallback.boost_temp_f).await?,
+            boost_time_s: optional("btim", fallback.boost_time_s).await?,
+            intensity: optional("intn", fallback.intensity).await?,
+        })
     }
 
     pub async fn read_profiles(&self) -> Vec<Profile> {
@@ -300,8 +356,32 @@ impl PuffcoDevice {
     }
 
     pub async fn write_profile(&self, p: &Profile) -> Result<(), CoreError> {
-        p.validate()?;
         let slot = p.slot;
+        let preserve_xl = if p.intensity == PEAK_XL_INTENSITY && self.family == Family::Peak {
+            // Validate all ordinary flash fields first. The draft itself is not
+            // evidence of an existing XL setting or compatible chamber.
+            p.validate_selection(self.family)?;
+            let chamber = self.read_chamber_type().await.unwrap_or(ChamberType::Unknown);
+            // Verify the current exact scalar before any unrelated flash write.
+            let raw = self.read_leaf_raw(slot, "intn").await?;
+            let existing = codec::read_f32(&raw).filter(|_| raw.len() == 4)
+                .ok_or_else(|| CoreError::Protocol("Existing Peak intensity could not be verified".into()))? as f64;
+            if !self.family.supports_profile_intensity(existing) {
+                return Err(CoreError::Protocol("Existing Peak intensity outside supported levels".into()));
+            }
+            let mut previous = Profile::default_slot(slot);
+            previous.intensity = existing;
+            p.validate_save(self.family, chamber, Some(&previous))?;
+            // Unchanged value is preserved even with a verified 3DXL chamber;
+            // authoring a new XL always requires fresh chamber verification.
+            existing == PEAK_XL_INTENSITY
+        } else {
+            p.validate()?;
+            false
+        };
+        if p.intensity == PEAK_XL_INTENSITY && self.read_state().await? != OpState::Idle {
+            return Err(CoreError::Invalid("Device became busy while verifying Peak XL profile; nothing was written.".into()));
+        }
         // Lighting preflight and verified write precede all heat writes. A failed
         // mood assignment never silently publishes unrelated heat changes.
         self.write_profile_lighting(p).await?;
@@ -311,16 +391,31 @@ impl PuffcoDevice {
         // Only vapor leaves this family exposes are written; readable leaves must be
         // acknowledged and verified. Hidden leaves (Proxy boost) stay untouched on flash.
         let caps = self.profile_caps();
-        let mut optional = vec![("intn", caps.quantize_intensity(p.intensity))];
+        let mut optional = Vec::new();
+        if !preserve_xl {
+            optional.push(("intn", caps.quantize_intensity(p.intensity)));
+        }
         if caps.boost {
             optional.push(("btmp", p.boost_temp_f));
             optional.push(("btim", p.boost_time_s));
         }
         for (leaf, value) in optional {
-            if self.read_leaf(slot, leaf).await.is_ok() {
+            if leaf == "intn" && p.intensity == PEAK_XL_INTENSITY {
+                if self.read_chamber_type().await? != ChamberType::Xl {
+                    return Err(CoreError::Invalid("3DXL chamber could not be confirmed before writing XL intensity.".into()));
+                }
+                self.write_leaf_f(slot, leaf, value).await?;
+                self.verify_profile_number(slot, leaf, value).await?;
+                continue;
+            }
+            let readable = self.read_leaf(slot, leaf).await;
+            if readable.is_ok() {
                 self.write_leaf_f(slot, leaf, value).await?;
                 self.verify_profile_number(slot, leaf, value).await?;
             }
+        }
+        if preserve_xl {
+            self.verify_profile_number(slot, "intn", PEAK_XL_INTENSITY).await?;
         }
         // Required fields are verified against their wire-quantized expected values.
         if self.read_leaf(slot, "name").await?.as_str() != Some(p.name.as_str()) {
@@ -743,9 +838,58 @@ impl PuffcoDevice {
     }
 }
 
+fn decode_heater_raw_temperature(
+    family: Family, kind: Kind, raw: &[u8],
+) -> Result<Option<f64>, CoreError> {
+    if raw.len() != 4 {
+        return Err(CoreError::Protocol("invalid heater_raw numeric read length".into()));
+    }
+    if family == Family::Proxy && raw == i32::MIN.to_le_bytes().as_slice() {
+        return Ok(None);
+    }
+    let value = codec::decode(kind, family, raw)
+        .map_err(|error| register_decode_error(error, "heater_raw"))?
+        .as_f64().filter(|value| value.is_finite())
+        .ok_or_else(|| CoreError::Protocol("heater_raw: bad temp".into()))?;
+    Ok(Some(value))
+}
+
+/// Keep non-decode transport/rejection errors unchanged. A failed numeric
+/// decode must identify its source so strict control admission never reports
+/// an ambiguous “bad temp” that could mean chamber, heater, or profile.
+fn register_decode_error(error: CoreError, register: &str) -> CoreError {
+    match error {
+        CoreError::Protocol(message) => CoreError::Protocol(format!("{register}: {message}")),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_proxy_sentinel_is_distinct_from_bad_thermal_data() {
+        let proxy = |raw: &[u8]| decode_heater_raw_temperature(Family::Proxy, Kind::TempF, raw);
+        let sentinel = i32::MIN.to_le_bytes();
+        assert_eq!(proxy(&sentinel).unwrap(), None);
+        assert!(proxy(&sentinel[..3]).is_err());
+        assert!(proxy(&(i32::MIN + 1).to_le_bytes()).is_err());
+        assert!(proxy(&[0, 0, 0, 128, 0]).is_err());
+        assert_eq!(proxy(&252i32.to_le_bytes()).unwrap(), Some(codec::c_to_f(25.2)));
+        assert!(decode_heater_raw_temperature(Family::Peak, Kind::TempF, &sentinel).is_err());
+    }
+
+    #[test]
+    fn register_decode_diagnostics_preserve_protocol_and_transport_errors() {
+        for key in ["user_temp", "heater_raw", "profile slot 1 temp"] {
+            let error = register_decode_error(CoreError::Protocol("bad temp".into()), key);
+            assert!(matches!(error, CoreError::Protocol(_)));
+            assert_eq!(crate::engine::friendly_error(&error), format!("protocol: {key}: bad temp"));
+        }
+        assert!(matches!(register_decode_error(CoreError::Timeout, "heater_raw"), CoreError::Timeout));
+        assert!(matches!(register_decode_error(CoreError::Lorax(2), "heater_raw"), CoreError::Lorax(2)));
+    }
 
     #[tokio::test]
     async fn proxy_overrides_are_typed_cumulative_independent_and_readback_verified() {
@@ -777,6 +921,117 @@ mod tests {
         assert_eq!(dev.read_f("temp_override").await.unwrap(), 2.5);
         assert_eq!(dev.read_f("time_override").await.unwrap(), 0.0);
         assert_eq!(dev.read_state().await.unwrap(), OpState::Idle);
+        dev.client.shutdown().await;
+    }
+
+    struct XlProfileFixtureLink {
+        inner: Arc<dyn Link>,
+        chamber: std::sync::atomic::AtomicU8,
+        intensity_writes: std::sync::atomic::AtomicUsize,
+        reply: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+    #[async_trait::async_trait]
+    impl Link for XlProfileFixtureLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            use std::sync::atomic::Ordering::Relaxed;
+            if packet.get(2) == Some(&OP_READ_SHORT)
+                && packet.get(7..) == Some(b"/p/htr/chmt".as_slice()) {
+                *self.reply.lock().unwrap() = Some(vec![packet[0],packet[1],0,self.chamber.load(Relaxed)]);
+                return Ok(());
+            }
+            if packet.get(2) == Some(&OP_WRITE_SHORT)
+                && packet.get(6..).is_some_and(|body| body.windows(5).any(|w| w == b"intn\0")) {
+                self.intensity_writes.fetch_add(1,Relaxed);
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> {
+            if let Some(reply) = self.reply.lock().unwrap().take() { return Ok(reply); }
+            self.inner.recv().await
+        }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn peak_xl_profile_save_preserves_existing_leaf_and_rejects_new_on_other_chamber() {
+        use std::sync::atomic::{AtomicU8,AtomicUsize,Ordering::Relaxed};
+        let link = Arc::new(XlProfileFixtureLink {
+            inner: crate::virtual_dev::virtual_link(Family::Peak,"XL profile fixture"),
+            chamber: AtomicU8::new(2), intensity_writes: AtomicUsize::new(0),
+            reply: std::sync::Mutex::default(),
+        });
+        let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+        let mut xl = dev.read_profile_verified(0).await.unwrap();
+        xl.intensity = PEAK_XL_INTENSITY;
+        dev.write_profile(&xl).await.unwrap();
+        assert_eq!(link.intensity_writes.load(Relaxed),1);
+        assert_eq!(dev.read_leaf_raw(0,"intn").await.unwrap(),1.5f32.to_le_bytes());
+
+        // Chamber changes to ordinary 3D. Unrelated edit must preserve exact
+        // existing intensity bytes without issuing another intn write.
+        link.chamber.store(3,Relaxed);
+        xl.name = "Saved XL profile".into();
+        dev.write_profile(&xl).await.unwrap();
+        assert_eq!(link.intensity_writes.load(Relaxed),1);
+        assert_eq!(dev.read_profile_verified(0).await.unwrap().intensity,PEAK_XL_INTENSITY);
+        assert_eq!(dev.read_profile_verified(0).await.unwrap().name,"Saved XL profile");
+
+        let before = dev.read_profile_verified(1).await.unwrap();
+        let mut new = before.clone();
+        new.name = "Reject this".into();
+        new.intensity = PEAK_XL_INTENSITY;
+        assert!(dev.write_profile(&new).await.is_err());
+        assert_eq!(dev.read_profile_verified(1).await.unwrap(),before);
+        assert_eq!(link.intensity_writes.load(Relaxed),1);
+        assert_eq!(dev.read_state().await.unwrap(),OpState::Idle);
+        dev.client.shutdown().await;
+    }
+
+    struct ProfileReadCountingLink {
+        inner: Arc<dyn Link>,
+        profile_reads: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl Link for ProfileReadCountingLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            if packet.get(2) == Some(&OP_READ_SHORT)
+                && packet.get(7..).is_some_and(|path| path.starts_with(b"/u/app/hc/0/"))
+            {
+                self.profile_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn verified_profile_read_single_pass_and_exact_leaf_gate() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let link = Arc::new(ProfileReadCountingLink {
+            inner: crate::virtual_dev::virtual_link(Family::Peak, "Profile read fixture"),
+            profile_reads: AtomicUsize::new(0),
+        });
+        let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+        let baseline = dev.read_profile(0).await.unwrap();
+        link.profile_reads.store(0, SeqCst);
+        let verified = dev.read_profile_verified(0).await.unwrap();
+        assert_eq!(link.profile_reads.load(SeqCst), 7, "one device read per profile leaf");
+        assert_eq!(verified, baseline);
+        link.profile_reads.store(0, SeqCst);
+        let exact = dev.read_profile_verified_requiring(0, &["intn"]).await.unwrap();
+        assert_eq!(link.profile_reads.load(SeqCst), 7, "exact heat leaf shares the single pass");
+        assert_eq!(exact, baseline);
+
+        // Malformed optional heat leaf: tolerant read keeps fallback, Start's
+        // exact requirement rejects without a second device round trip.
+        dev.write_raw("/u/app/hc/0/intn", &[1, 2]).await.unwrap();
+        let tolerant = dev.read_profile_verified(0).await.unwrap();
+        assert_eq!(tolerant.intensity, Profile::default_slot(0).intensity);
+        assert!(dev.read_profile_verified_requiring(0, &["intn"]).await.is_err());
+
+        dev.write_raw("/u/app/hc/0/temp", &[1, 2]).await.unwrap();
+        assert!(dev.read_profile_verified(0).await.is_err());
         dev.client.shutdown().await;
     }
 

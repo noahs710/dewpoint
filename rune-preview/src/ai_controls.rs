@@ -17,6 +17,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JobKind {
     InstallFeature(Feature),
+    VoiceAutoSetup { ticket: u64, model: SpeechModel },
     InstallSpeechModel(SpeechModel),
     SelectSpeechModel(SpeechModel),
     InstallVisionModel(VisionModel),
@@ -40,6 +41,7 @@ impl JobKind {
             Self::Ask => "Running local assistant (no microphone or live screen capture).",
             Self::Transcribe => "Transcribing selected WAV locally (no microphone or command execution).",
             Self::RecordSpeech => "Recording selected microphone for up to 8 seconds, then transcribing locally. Cancel discards it.",
+            Self::VoiceAutoSetup { .. } => "Preparing the local Whisper speech provider.",
             Self::InstallFeature(Feature::Speech) => "Preparing AI speech components.",
             Self::InstallFeature(Feature::Vision) => "Preparing AI vision components.",
             Self::InstallSpeechModel(_) => "Preparing selected speech quality tier.",
@@ -220,8 +222,11 @@ pub(crate) struct AiService {
     selected_image: Option<std::path::PathBuf>,
     hud_caption: Option<HudCaptionEvent>,
     speech_review: Option<String>,
+    finish_recording: Option<Arc<AtomicBool>>,
     hud_caption_allowed: bool,
     waker: Option<rune::Waker>,
+    voice_setup_seq: u64,
+    voice_setup_result: Option<(u64, Result<SpeechModel,String>)>,
 }
 impl std::fmt::Debug for AiService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -250,8 +255,11 @@ impl AiService {
             selected_image: None,
             hud_caption:None,
             speech_review:None,
+            finish_recording:None,
             hud_caption_allowed:false,
             waker,
+            voice_setup_seq: 0,
+            voice_setup_result: None,
         }
     }
     pub(crate) fn status(&self) -> Status {
@@ -259,6 +267,61 @@ impl AiService {
     }
     pub(crate) fn install_progress(&self) -> Option<InstallProgress> {
         self.progress.clone()
+    }
+    /// Only the explicit live-provider start consumes this selected tier.
+    /// Nothing in status/install/enable automatically invokes a recognizer.
+    pub(crate) fn local_whisper_model(&self) -> Option<SpeechModel> {
+        (!self.busy() && !self.confirm_uninstall && self.status.feature_available(Feature::Speech))
+            .then_some(self.status.speech_model)
+    }
+    /// Called only by an explicit, currently permitted Enable voice action.
+    /// This worker prepares speech files/preferences, not microphone capture.
+    pub(crate) fn request_voice_auto_setup(&mut self) -> Result<u64,String> {
+        self.request_voice_auto_setup_with(setup_voice)
+    }
+    fn request_voice_auto_setup_with(
+        &mut self,
+        backend: impl FnOnce(&std::path::Path, SpeechModel, &Arc<Mutex<JobUpdates>>, &AtomicBool, &Option<rune::Waker>) -> Completion + Send + 'static,
+    ) -> Result<u64,String> {
+        if self.busy() || self.confirm_uninstall {
+            return Err("Wait for the current local AI request to finish.".into());
+        }
+        let ticket = self.voice_setup_seq.checked_add(1).ok_or("Local voice request counter exhausted.")?;
+        self.voice_setup_seq = ticket;
+        self.voice_setup_result = None;
+        let dir = self.status.dir.clone();
+        let model = self.status.speech_model;
+        self.spawn_job(JobKind::VoiceAutoSetup { ticket, model },
+            move |updates,cancel,waker| backend(&dir,model,updates,cancel,waker));
+        if self.running.is_none() {
+            return Err(self.notice.as_ref().map(|n|n.text.clone()).unwrap_or_else(||"Could not start local Whisper setup.".into()));
+        }
+        Ok(ticket)
+    }
+    /// The caller owns the exact Enable request; no old ticket may trigger it.
+    pub(crate) fn take_voice_auto_setup_result(&mut self, ticket:u64) -> Option<Result<SpeechModel,String>> {
+        if self.voice_setup_result.as_ref().is_some_and(|(id,_)| *id == ticket) {
+            self.voice_setup_result.take().map(|(_,result)|result.and_then(|model| {
+                if self.confirm_uninstall || self.busy() || self.status.speech_model!=model || !self.status.feature_available(Feature::Speech) {
+                    Err("Local Whisper readiness changed after setup; retry Enable voice.".into())
+                } else { Ok(model) }
+            }))
+        } else { None }
+    }
+    pub(crate) fn cancel_voice_auto_setup(&mut self, ticket:u64) {
+        if let Some(job)=&self.running {
+            if matches!(job.kind,JobKind::VoiceAutoSetup { ticket:id,.. } if id == ticket) {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some((id,result))=&mut self.voice_setup_result {
+            if *id==ticket { *result=Err("Local Whisper setup cancelled.".into()); }
+        }
+    }
+    pub(crate) fn voice_auto_setup_progress(&self,ticket:u64)->Option<InstallProgress> {
+        self.running.as_ref().and_then(|job| if matches!(job.kind,JobKind::VoiceAutoSetup { ticket:id,.. } if id==ticket) {
+            self.install_progress()
+        } else { None })
     }
     fn busy(&self) -> bool {
         self.running.is_some()
@@ -270,7 +333,7 @@ impl AiService {
     }
     pub(crate) fn cancel_install(&self) {
         if let Some(job) = &self.running {
-            if matches!(job.kind, JobKind::InstallFeature(_) | JobKind::InstallSpeechModel(_) | JobKind::InstallVisionModel(_) | JobKind::InstallVisionBackend(_)) {
+            if matches!(job.kind, JobKind::InstallFeature(_) | JobKind::InstallSpeechModel(_) | JobKind::InstallVisionModel(_) | JobKind::InstallVisionBackend(_) | JobKind::VoiceAutoSetup { .. }) {
                 // Independent cancellation flag, no other memory is published through it.
                 job.cancel.store(true, Ordering::Relaxed);
             }
@@ -327,10 +390,37 @@ impl AiService {
         });
     }
     fn request_recording(&mut self, endpoint: String) {
-        self.request_speech_with(JobKind::RecordSpeech, move |dir, cancel| {
-            let pcm = dewpoint_voice::capture_owner::record_owned_pcm(&endpoint, std::time::Duration::from_secs(8), &|| cancel.load(Ordering::Relaxed))?;
-            dewpoint_ai::speech::transcribe_pcm_cancellable_in(dir, &pcm.samples, pcm.sample_rate, &|| cancel.load(Ordering::Relaxed))
-        });
+        self.request_recording_checked_with(
+            move |dir, finish, cancel| {
+                let pcm = dewpoint_voice::capture_owner::record_owned_pcm_until(
+                    &endpoint, std::time::Duration::from_secs(8),
+                    &|| finish.load(Ordering::Relaxed), &|| cancel.load(Ordering::Relaxed),
+                )?;
+                dewpoint_ai::speech::transcribe_pcm_cancellable_in(
+                    dir, &pcm.samples, pcm.sample_rate, &|| cancel.load(Ordering::Relaxed),
+                )
+            }, dewpoint_ai::status_in,
+        );
+    }
+    fn request_recording_checked_with(
+        &mut self,
+        backend: impl FnOnce(&std::path::Path, &AtomicBool, &AtomicBool) -> Result<String, String> + Send + 'static,
+        check_status: impl FnOnce(&std::path::Path) -> Status + Send + 'static,
+    ) {
+        if self.busy() || self.confirm_uninstall || !self.speech_ready() { return; }
+        let finish = Arc::new(AtomicBool::new(false));
+        let worker_finish = finish.clone();
+        self.request_speech_checked_with(JobKind::RecordSpeech,
+            move |dir, cancel| backend(dir, &worker_finish, cancel), check_status);
+        if self.capture_pending() { self.finish_recording = Some(finish); }
+    }
+    fn finish_recording_now(&mut self) {
+        if self.capture_pending() && !self.cancelling() {
+            if let Some(finish) = &self.finish_recording { finish.store(true, Ordering::Relaxed); }
+        }
+    }
+    fn finishing_recording(&self) -> bool {
+        self.finish_recording.as_ref().is_some_and(|finish| finish.load(Ordering::Relaxed))
     }
     fn request_speech_with(
         &mut self, kind: JobKind,
@@ -393,7 +483,7 @@ impl AiService {
         !self.busy() && !self.confirm_uninstall && self.speech_ready()
             && self.status.feature_available(Feature::Vision)
             && self.selected_image.is_some()
-            && self.speech_review.as_ref().is_some_and(|text| !text.trim().is_empty() && text.chars().count() <= 240)
+            && self.speech_review.as_ref().is_some_and(|text| dewpoint_ai::vision::validate_prompt(text).is_ok())
     }
     fn request_transcript_image(&mut self) {
         self.request_transcript_image_with(
@@ -460,8 +550,7 @@ impl AiService {
         + 'static,
         check_status: impl FnOnce(&std::path::Path) -> Status + Send + 'static,
     ) {
-        let prompt = self.prompt.text.trim().chars().take(500).collect::<String>();
-        self.request_ask_prompt_with(prompt, backend, check_status);
+        self.request_ask_prompt_with(self.prompt.text.clone(), backend, check_status);
     }
     fn request_ask_prompt_with(
         &mut self,
@@ -470,9 +559,16 @@ impl AiService {
             -> Result<dewpoint_ai::AiResult, String> + Send + 'static,
         check_status: impl FnOnce(&std::path::Path) -> Status + Send + 'static,
     ) {
-        if self.busy() || !self.status.feature_available(Feature::Vision) || self.confirm_uninstall || prompt.trim().is_empty() {
+        if self.busy() || !self.status.feature_available(Feature::Vision) || self.confirm_uninstall {
             return;
         }
+        let prompt = match dewpoint_ai::vision::validate_prompt(&prompt) {
+            Ok(text) => text.to_owned(),
+            Err(error) => {
+                self.notice = Some(Notice::failure(error));
+                return;
+            }
+        };
         let dir = self.status.dir.clone();
         let image_only = self.selected_image.is_some();
         self.selected_image = None;
@@ -557,6 +653,7 @@ impl AiService {
         let dir = self.status.dir.clone();
         self.spawn_job(kind, move |updates, cancel, waker| {
             let notice = match kind {
+                JobKind::VoiceAutoSetup { .. } => Notice::failure("Voice setup requires an explicit Enable voice request."),
                 JobKind::InstallFeature(feature) => install(&dir, Some(feature), None, None, None, updates, cancel, waker),
                 JobKind::InstallSpeechModel(model) => install(&dir, Some(Feature::Speech), Some(model), None, None, updates, cancel, waker),
                 JobKind::SelectSpeechModel(model) => match dewpoint_ai::store::set_speech_model_in(&dir, model) {
@@ -610,6 +707,8 @@ impl AiService {
         if self.busy() {
             return;
         }
+        // Other AI jobs cannot allow an older unconsumed setup success to start capture.
+        if let Some((_,result))=&mut self.voice_setup_result { *result=Err("Local Whisper setup was superseded by another AI request.".into()); }
         self.confirm_uninstall = false;
         self.progress = None;
         self.notice = None;
@@ -657,6 +756,18 @@ impl AiService {
         if let Some(mut completion) = completion {
             let kind=job.kind;
             let cancelled=job.cancel.load(Ordering::Relaxed);
+            if let JobKind::VoiceAutoSetup { ticket, model }=kind {
+                let result=if cancelled {
+                    completion.notice=Notice::success("Local Whisper setup cancelled. Verified files already placed are kept; microphone was not started.");
+                    Err("Local Whisper setup cancelled.".into())
+                } else if completion.notice.failed {
+                    Err(completion.notice.text.clone())
+                } else if completion.status.speech_model!=model || !completion.status.feature_available(Feature::Speech) {
+                    completion.notice=Notice::failure("Selected Whisper model is not ready and enabled.");
+                    Err(completion.notice.text.clone())
+                } else { Ok(model) };
+                self.voice_setup_result=Some((ticket,result));
+            }
             if kind==JobKind::Ask && cancelled {
                 completion.reply=None;
                 completion.notice=Notice::success("Local assistant request cancelled.");
@@ -685,6 +796,7 @@ impl AiService {
             }
             // Worker has completed disk activity; only wake may remain.
             self.running = None;
+            self.finish_recording = None;
             self.progress = None;
             self.status = completion.status;
             self.notice = Some(completion.notice);
@@ -706,6 +818,47 @@ impl Drop for AiService {
     }
 }
 
+/// Only the selected speech tier and runtime are prepared. Existing Vision
+/// preference/model and all other AI settings remain intact.
+fn setup_voice(
+    dir:&std::path::Path, model:SpeechModel,
+    updates:&Arc<Mutex<JobUpdates>>, cancel:&AtomicBool, waker:&Option<rune::Waker>,
+)->Completion {
+    let cancelled=|| cancel.load(Ordering::Relaxed);
+    let result=(|| -> Result<(),String> {
+        if cancelled() { return Err("Local Whisper setup cancelled.".into()); }
+        let current=dewpoint_ai::status_in(dir);
+        if current.speech_model!=model { return Err("Selected speech tier changed; retry Enable voice.".into()); }
+        if !current.feature_ready(Feature::Speech) {
+            let mut progress=|p:&InstallProgress| {
+                lock_updates(updates).progress=Some(p.clone());
+                if let Some(wake)=waker { wake(); }
+            };
+            dewpoint_ai::store::install_speech_model_in(dir,model,&mut progress,&cancelled)
+                .map_err(|e|format!("Cannot prepare selected Whisper speech model: {e}"))?;
+        }
+        if cancelled() { return Err("Local Whisper setup cancelled.".into()); }
+        // Start checks exact installed content and retains file guards. Do not
+        // hash every model twice for the same explicit Enable request.
+        let current=dewpoint_ai::status_in(dir);
+        if current.speech_model!=model || !current.feature_ready(Feature::Speech) {
+            return Err("Selected Whisper tier changed or is incomplete; retry Enable voice.".into());
+        }
+        if !current.feature_available(Feature::Speech) {
+            dewpoint_ai::store::set_feature_enabled_in(dir,Feature::Speech,true)?;
+        }
+        if cancelled() { return Err("Local Whisper setup cancelled.".into()); }
+        Ok(())
+    })();
+    let status=dewpoint_ai::status_in(dir);
+    let notice=match result {
+        Ok(()) if status.speech_model==model && status.feature_available(Feature::Speech) =>
+            Notice::success(format!("{} ready. Speech provider prepared; verifies installed content before microphone start.",model.label())),
+        Ok(())=>Notice::failure("Selected Whisper model was not enabled and ready after setup."),
+        Err(err)=>Notice::failure(err),
+    };
+    Completion { notice,status,reply:None,transcript:None }
+}
 fn install(
     dir: &std::path::Path,
     feature: Option<Feature>,
@@ -798,7 +951,21 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         .child(copy("OPTIONAL LOCAL AI COMPONENTS", 11., 600., MUTED))
         .child(copy(format!("{state_text} | {} cached components | {} total on disk", status.ok_count, mib(status.installed_bytes)), 11., 450., TEXT))
         .child(copy(format!("Selected tier + vision remaining: {} (full selected bundle: {})", mib(status.missing_bytes), mib(status.download_bytes_total)), 11., 400., MUTED))
-        .child(copy("Whisper and SmolVLM components stay on this PC. Installing files does not start voice or screen capture. The local text assistant can use installed components; microphone and screen access are not connected to it.", 11., 400., MUTED));
+        .child(copy("Whisper and SmolVLM run locally. Installing or enabling components does not start capture. Use Enable voice for live Whisper or the separate Windows fallback; Record/Finish and file transcription are explicit review tools. Vision uses only the image you choose.", 11., 400., MUTED));
+    if s.local_whisper_voice_owned() {
+        return card.child(copy("Local Whisper voice owns the selected speech model. Stop the microphone and verify release before changing, removing or running separate AI components.", 11.5, 550., MUTED).role("status").key("local-ai-live-voice-lock"));
+    }
+    if let Some(notice) = &service.notice {
+        card = card.child(
+            copy(
+                &notice.text,
+                11.,
+                450.,
+                if notice.failed { 0xffbd71 } else { TEXT },
+            )
+            .role("status"),
+        );
+    }
     if let Some(job) = &service.running {
         if let Some(progress) = &service.progress {
             card = card.child(
@@ -819,7 +986,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         } else {
             card = card.child(copy(job.kind.pending_label(), 11., 450., TEXT).role("status"));
         }
-        if matches!(job.kind, JobKind::InstallFeature(_) | JobKind::InstallSpeechModel(_) | JobKind::InstallVisionModel(_) | JobKind::InstallVisionBackend(_)) {
+        if matches!(job.kind, JobKind::InstallFeature(_) | JobKind::InstallSpeechModel(_) | JobKind::InstallVisionModel(_) | JobKind::InstallVisionBackend(_) | JobKind::VoiceAutoSetup { .. }) {
             let cancelling = service.cancelling();
             card = card.child(
                 button(
@@ -835,6 +1002,13 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 .on_press(|s: &mut State| s.request_ai_cancel()),
             );
         } else if matches!(job.kind, JobKind::Ask | JobKind::Transcribe | JobKind::RecordSpeech) {
+            if job.kind == JobKind::RecordSpeech && service.finish_recording.is_some() {
+                let finishing = service.finishing_recording();
+                card = card.child(button(p, "ai-record-finish", if finishing {"Transcribing..."} else {"Finish recording now"},
+                    !finishing && !service.cancelling()).on_press(|s:&mut State| {
+                        if let Some(ai) = s.ai_service() { ai.finish_recording_now(); }
+                    }));
+            }
             card = card.child(
                 button(p, "ai-ask-cancel", "Cancel request", !service.cancelling()).on_press(
                     |s: &mut State| {
@@ -868,6 +1042,64 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         ));
         card = card.child(buttons);
         card = card.child(copy(format!("AI mode: {mode}"), 12., 600., TEXT));
+        if !service.speech_ready() {
+            card = card.child(copy("To use local AI, install the speech components and enable Speech. Then Record and review the transcript. Vision is optional.",11.,500.,MUTED));
+        }
+
+        if service.speech_ready() {
+            let endpoint = recording_endpoint(s);
+            card = card.child(copy("LOCAL VOICE TRANSCRIPTION", 11., 600., MUTED))
+                .child(copy("The selected Whisper tier runs locally. Transcribe a PCM16 WAV (mono/stereo, up to 60 seconds), or explicitly record the selected microphone. No physical commands are dispatched.", 11., 400., MUTED))
+                .child(button(p, "ai-transcribe-wav", "Transcribe WAV locally", true)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        if !s.ai_service().is_some_and(|ai| !ai.busy() && !ai.confirm_uninstall && ai.speech_ready()) { return; }
+                        let mut options = rune::FileDialogOptions::new().filter("PCM WAV", &["wav"]).add_to_recent(false);
+                        options.title = "Choose a WAV to transcribe locally".into();
+                        tx.open_file(options, |state: &mut State, result, _| {
+                            if let Some(ai) = state.ai_service() {
+                                if ai.busy() || ai.confirm_uninstall || !ai.speech_ready() { return; }
+                                match result {
+                                    Ok(Some(path)) => ai.request_transcribe(path),
+                                    Ok(None) => {},
+                                    Err(error) => ai.notice = Some(Notice::failure(format!("WAV picker failed: {error}"))),
+                                }
+                            }
+                        });
+                    }))
+                .child(button(p, "ai-record-voice", "Record locally (up to 8 seconds)", endpoint.is_some())
+                    .on_press(|state: &mut State| {
+                        let Some(endpoint) = recording_endpoint(state) else { return; };
+                        if let Some(ai) = state.ai_service() { ai.request_recording(endpoint); }
+                    }))
+                .child(copy(if endpoint.is_some() { "Click Record, speak, then Finish recording now to transcribe sooner. Cancel or leave Settings to discard." } else { "To record with AI: select a microphone in Voice Control, then Stop microphone. Muting alone does not release the recognizer." }, 11., 400., MUTED));
+        }
+        if service.speech_ready() && speech_review_admitted(s) {
+            if let Some((text,intent)) = service.speech_review.as_ref().and_then(|text| {
+                Some((text, SpeechUiIntent::parse(text, &speech_review_wake(s))?))
+            }) {
+                card = card.child(copy(format!("Unverified recording: {text}"),12.,400.,TEXT).role("status"))
+                    .child(copy(format!("Recognized UI request (not applied): {}",intent.description()),11.,500.,MUTED))
+                    .child(button(p,"ai-speech-apply-ui","Apply recognized UI command",true).on_press(move |state:&mut State,tx:&mut Tx| {
+                        if !speech_review_admitted(state) { return; }
+                        let wake=speech_review_wake(state);
+                        let Some(ai)=state.ai_service().filter(|ai| !ai.busy() && ai.speech_ready()) else { return; };
+                        // Recompute exact intent with current wake preferences and consume once.
+                        if ai.speech_review.as_deref().and_then(|text| SpeechUiIntent::parse(text,&wake)) != Some(intent) { return; }
+                        ai.speech_review=None;
+                        let feedback=intent.apply(state,tx);
+                        if let Some(ai)=state.ai_service() { ai.notice=Some(Notice::success(feedback)); }
+                    }))
+                    .child(button(p,"ai-speech-dismiss-ui","Dismiss",true).on_press(|state:&mut State| {
+                        if let Some(ai)=state.ai_service() { ai.speech_review=None; }
+                    }));
+            } else if let Some(text) = &service.speech_review {
+                card = card.child(copy(format!("Unverified recording: {text}"),12.,400.,TEXT).role("status"))
+                    .child(copy("No supported UI-only command was recognized. Try 'open HUD', 'open Settings', or 'move HUD top left'. Device control is never dispatched from AI transcripts.",11.,400.,MUTED))
+                    .child(button(p,"ai-speech-dismiss-ui","Dismiss",true).on_press(|state:&mut State| {
+                        if let Some(ai)=state.ai_service() { ai.speech_review=None; }
+                    }));
+            }
+        }
         for feature in [Feature::Speech, Feature::Vision] {
             let ready = status.feature_ready(feature);
             let requested = status.feature_enabled(feature);
@@ -876,8 +1108,8 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             let model = match feature { Feature::Speech => status.speech_model.label(), Feature::Vision => status.vision_model.label() };
             card = card.child(copy(format!("{}: {} | {} download / {} installed", feature.label(), if available { "Enabled for explicit requests" } else if requested { "Enabled preference; components unavailable" } else if ready { "Installed, off" } else { "Not installed" }, mib(status.feature_download_bytes(feature)), mib(status.feature_disk_bytes(feature))), 11., 550., TEXT));
             card = card.child(copy(model, 11., 450., MUTED));
-            if !ready && requested {
-                card = card.child(button(p, install_key, "Repair selected components", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_feature(feature); }));
+            if !ready {
+                card = card.child(button(p, install_key, if requested { "Repair selected components" } else { "Install selected components" }, true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_feature(feature); }));
             }
             let eligible = requested || (ready && (feature == Feature::Speech || status.feature_available(Feature::Speech)));
             card = card.child(button(p, toggle_key, if requested { "Turn off" } else { "Enable for local requests" }, eligible).checked(requested)
@@ -940,54 +1172,6 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             }
         }
         card = card.child(copy("Speech-only does not load or download vision. Vision needs enabled speech. Turning speech off also turns vision off. Enabling either preference does not start capture or inference.", 11., 400., MUTED));
-        if service.speech_ready() {
-            let endpoint = recording_endpoint(s);
-            card = card.child(copy("LOCAL VOICE TRANSCRIPTION", 11., 600., MUTED))
-                .child(copy("The selected Whisper tier runs locally. Transcribe a PCM16 WAV (mono/stereo, up to 60 seconds), or explicitly record the selected microphone. No physical commands are dispatched.", 11., 400., MUTED))
-                .child(button(p, "ai-transcribe-wav", "Transcribe WAV locally", true)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        if !s.ai_service().is_some_and(|ai| !ai.busy() && !ai.confirm_uninstall && ai.speech_ready()) { return; }
-                        let mut options = rune::FileDialogOptions::new().filter("PCM WAV", &["wav"]).add_to_recent(false);
-                        options.title = "Choose a WAV to transcribe locally".into();
-                        tx.open_file(options, |state: &mut State, result, _| {
-                            if let Some(ai) = state.ai_service() {
-                                if ai.busy() || ai.confirm_uninstall || !ai.speech_ready() { return; }
-                                match result {
-                                    Ok(Some(path)) => ai.request_transcribe(path),
-                                    Ok(None) => {},
-                                    Err(error) => ai.notice = Some(Notice::failure(format!("WAV picker failed: {error}"))),
-                                }
-                            }
-                        });
-                    }))
-                .child(button(p, "ai-record-voice", "Record locally (8 seconds)", endpoint.is_some())
-                    .on_press(|state: &mut State| {
-                        let Some(endpoint) = recording_endpoint(state) else { return; };
-                        if let Some(ai) = state.ai_service() { ai.request_recording(endpoint); }
-                    }))
-                .child(copy(if endpoint.is_some() { "Recording starts only by clicking Record. Cancel or leave Settings to discard the recording." } else { "Select a specific microphone and fully stop Windows voice recognition before recording locally." }, 11., 400., MUTED));
-        }
-        if service.speech_ready() && speech_review_admitted(s) {
-            if let Some((text,intent)) = service.speech_review.as_ref().and_then(|text| {
-                Some((text, SpeechUiIntent::parse(text, &speech_review_wake(s))?))
-            }) {
-                card = card.child(copy(format!("Unverified recording: {text}"),12.,400.,TEXT).role("status"))
-                    .child(copy(format!("Recognized UI request (not applied): {}",intent.description()),11.,500.,MUTED))
-                    .child(button(p,"ai-speech-apply-ui","Apply recognized UI command",true).on_press(move |state:&mut State,tx:&mut Tx| {
-                        if !speech_review_admitted(state) { return; }
-                        let wake=speech_review_wake(state);
-                        let Some(ai)=state.ai_service().filter(|ai| !ai.busy() && ai.speech_ready()) else { return; };
-                        // Recompute exact intent with current wake preferences and consume once.
-                        if ai.speech_review.as_deref().and_then(|text| SpeechUiIntent::parse(text,&wake)) != Some(intent) { return; }
-                        ai.speech_review=None;
-                        let feedback=intent.apply(state,tx);
-                        if let Some(ai)=state.ai_service() { ai.notice=Some(Notice::success(feedback)); }
-                    }))
-                    .child(button(p,"ai-speech-dismiss-ui","Dismiss",true).on_press(|state:&mut State| {
-                        if let Some(ai)=state.ai_service() { ai.speech_review=None; }
-                    }));
-            }
-        }
         if status.enabled {
             card = card
                 .child(copy(
@@ -1020,7 +1204,11 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         }
                     });
                 }))
-                .child(button(p, "ai-ask", "Ask locally", !service.prompt.text.trim().is_empty())
+                .child(copy(
+                    format!("{} / {} prompt characters. Longer prompts must be shortened; no partial prompt is sent.", service.prompt.text.trim().chars().count(), dewpoint_ai::vision::MAX_PROMPT_CHARS),
+                    11., 400., if service.prompt.text.trim().chars().count() > dewpoint_ai::vision::MAX_PROMPT_CHARS { 0xffbd71 } else { MUTED },
+                ).key("ai-prompt-budget"))
+                .child(button(p, "ai-ask", "Ask locally", dewpoint_ai::vision::validate_prompt(&service.prompt.text).is_ok())
                     .on_press(|s: &mut State| if let Some(ai) = s.ai_service() { ai.request_ask(); }));
             if let Some(image) = &service.selected_image {
                 card = card.child(copy(format!("Selected image: {}", image.file_name().and_then(|f| f.to_str()).unwrap_or("image")), 11., 450., TEXT))
@@ -1029,7 +1217,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             if speech_review_admitted(s) {
                 if let Some(text) = service.speech_review.as_ref() {
                     card = card.child(copy(format!("Recorded question (unverified): {text}"), 11., 450., TEXT).role("status"))
-                        .child(copy(if text.chars().count() > 240 {
+                        .child(copy(if text.trim().chars().count() > dewpoint_ai::vision::MAX_PROMPT_CHARS {
                             "The recording exceeds the 240-character image question limit. Record a shorter question; no partial transcript will be sent."
                         } else if service.selected_image.is_none() {
                             "Choose a local image to ask this recorded question."
@@ -1075,17 +1263,6 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             }
         }
     }
-    if let Some(notice) = &service.notice {
-        card = card.child(
-            copy(
-                &notice.text,
-                11.,
-                450.,
-                if notice.failed { 0xffbd71 } else { TEXT },
-            )
-            .role("status"),
-        );
-    }
     card
 }
 
@@ -1121,6 +1298,159 @@ mod tests {
             ok_count: 0,
         }
     }
+    impl AiService {
+        /// Pure UI integration fixture: setup succeeded for a synthetic Tiny
+        /// model snapshot. No file, worker or microphone activity is invoked.
+        pub(crate) fn voice_setup_fixture() -> (Self,u64) {
+            let mut service=Self::new(fixture(InstallState::Installed),None);
+            service.voice_setup_seq=1;
+            service.voice_setup_result=Some((1,Ok(SpeechModel::TinyFast)));
+            (service,1)
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires DEWPOINT_TEST_WHISPER_DIR pointing to an isolated disposable copy of verified Tiny speech assets"]
+    fn actual_voice_auto_setup_reuses_copied_tiny_fixture_without_download() {
+        use dewpoint_ai::store::{load_config_in,save_config_in};
+        let path=std::env::var_os("DEWPOINT_TEST_WHISPER_DIR").expect("isolated copied fixture");
+        let dir=std::fs::canonicalize(PathBuf::from(path)).expect("existing isolated fixture");
+        if let Some(local)=std::env::var_os("LOCALAPPDATA") {
+            let installed=PathBuf::from(local).join("Dewpoint").join("ai");
+            if let Ok(installed)=std::fs::canonicalize(installed) {
+                assert!(!dir.starts_with(installed),"never use the actual installed AI data");
+            }
+        }
+        // The copied assets must already be ready before any preference write;
+        // this test is not a network installer.
+        let initial=dewpoint_ai::status_in(&dir);
+        assert_eq!(initial.speech_model,SpeechModel::TinyFast);
+        assert!(initial.feature_ready(Feature::Speech));
+        let mut config=load_config_in(&dir);
+        config.speech_enabled=false;
+        config.vision_enabled=false;
+        save_config_in(&dir,&config).expect("disable speech in disposable fixture");
+        let disabled=dewpoint_ai::status_in(&dir);
+        assert!(!disabled.feature_available(Feature::Speech));
+        assert!(disabled.feature_ready(Feature::Speech));
+        let updates=Arc::new(Mutex::new(JobUpdates::default()));
+        let result=setup_voice(&dir,SpeechModel::TinyFast,&updates,&AtomicBool::new(false),&None);
+        assert!(!result.notice.failed,"{}",result.notice.text);
+        assert_eq!(result.status.speech_model,SpeechModel::TinyFast);
+        assert!(result.status.feature_available(Feature::Speech));
+        assert!(!result.status.vision_enabled);
+        assert!(lock_updates(&updates).progress.is_none(),"already-ready assets must not enter installer/download");
+        let stored=load_config_in(&dir);
+        assert!(stored.speech_enabled);
+        assert!(!stored.vision_enabled);
+        assert_eq!(stored.speech_model,SpeechModel::TinyFast);
+    }
+
+    fn auto_setup_done(status:Status)->Completion {
+        Completion { notice:Notice::success("fixture setup"),status,reply:None,transcript:None }
+    }
+    #[test]
+    fn auto_setup_preserves_selected_speech_tier_and_returns_exact_one_shot_receipt() {
+        let mut original=fixture(InstallState::NotInstalled);
+        original.speech_model=SpeechModel::BaseBalanced;
+        let mut service=AiService::new(original,None);
+        let (release,wait)=mpsc::channel();
+        let (entered,started)=mpsc::channel();
+        let ticket=service.request_voice_auto_setup_with(move |dir,model,updates,_,_|{
+            assert_eq!(dir,std::path::Path::new("synthetic-ai-fixture-never-opened"));
+            assert_eq!(model,SpeechModel::BaseBalanced);
+            lock_updates(updates).progress=Some(InstallProgress {
+                component_index:1,component_count:2,component_id:"fixture",label:"fixture",
+                phase:dewpoint_ai::InstallPhase::Downloading,component_done:3,component_total:10,overall_done:3,overall_total:20
+            });
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            let mut result=fixture(InstallState::Partial);
+            result.speech_model=model;
+            result.speech_enabled=true;
+            result.vision_enabled=false;
+            result.components=dewpoint_ai::catalog::all_components().map(|c|dewpoint_ai::store::ComponentStatus { id:c.id,label:c.label,ok:false,detail:"fixture".into(),download_bytes:c.size }).collect();
+            for c in &mut result.components {
+                c.ok=model.required_ids().contains(&c.id);
+            }
+            auto_setup_done(result)
+        }).unwrap();
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(service.poll());
+        assert_eq!(service.voice_auto_setup_progress(ticket).unwrap().percent(),15);
+        assert!(service.voice_auto_setup_progress(ticket+1).is_none());
+        assert!(service.take_voice_auto_setup_result(ticket).is_none());
+        assert!(service.request_voice_auto_setup_with(|_,_,_,_,_|panic!("concurrent setup admitted")).is_err());
+        service.cancel_voice_auto_setup(ticket+1);
+        release.send(()).unwrap();
+        complete(&mut service);
+        assert!(!service.status.feature_available(Feature::Vision));
+        assert_eq!(service.take_voice_auto_setup_result(ticket+1),None);
+        assert_eq!(service.take_voice_auto_setup_result(ticket),Some(Ok(SpeechModel::BaseBalanced)));
+        assert_eq!(service.take_voice_auto_setup_result(ticket),None);
+        assert!(!service.capture_pending());
+    }
+
+    #[test]
+    fn cancelled_or_superseded_setup_never_returns_success() {
+        let mut service=AiService::new(fixture(InstallState::Installed),None);
+        let (release,wait)=mpsc::channel();
+        let ticket=service.request_voice_auto_setup_with(move |_,_,_,cancel,_|{
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(cancel.load(Ordering::Relaxed));
+            auto_setup_done(fixture(InstallState::Installed))
+        }).unwrap();
+        service.cancel_voice_auto_setup(ticket);
+        release.send(()).unwrap();
+        complete(&mut service);
+        assert!(matches!(service.take_voice_auto_setup_result(ticket),Some(Err(_))));
+        let fresh=service.request_voice_auto_setup_with(|_,_,_,_,_|auto_setup_done(fixture(InstallState::Installed))).unwrap();
+        complete(&mut service);
+        service.cancel_voice_auto_setup(fresh);
+        assert!(matches!(service.take_voice_auto_setup_result(fresh),Some(Err(_))));
+        let fresh=service.request_voice_auto_setup_with(|_,_,_,_,_|auto_setup_done(fixture(InstallState::Installed))).unwrap();
+        complete(&mut service);
+        service.spawn_job(JobKind::Refresh,|_,_,_|auto_setup_done(fixture(InstallState::Installed)));
+        assert!(matches!(service.take_voice_auto_setup_result(fresh),Some(Err(_))));
+        complete(&mut service);
+    }
+
+    #[test]
+    fn auto_setup_rejects_false_ready_or_changed_tier() {
+        let mut service=AiService::new(fixture(InstallState::NotInstalled),None);
+        let ticket=service.request_voice_auto_setup_with(|_,_,_,_,_|auto_setup_done(fixture(InstallState::NotInstalled))).unwrap();
+        complete(&mut service);
+        assert!(matches!(service.take_voice_auto_setup_result(ticket),Some(Err(_))));
+        let ticket=service.request_voice_auto_setup_with(|_,_,_,_,_| {
+            let mut new=fixture(InstallState::Installed);
+            new.speech_model=SpeechModel::SmallAccuracy;
+            auto_setup_done(new)
+        }).unwrap();
+        complete(&mut service);
+        assert!(matches!(service.take_voice_auto_setup_result(ticket),Some(Err(_))));
+    }
+    #[test]
+    fn explicit_finish_wakes_fake_recording_and_does_not_apply_commands() {
+        let mut service = AiService::new(fixture(InstallState::Installed), None);
+        service.request_recording_checked_with(|_, finish, cancel| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !finish.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                assert!(std::time::Instant::now() < deadline, "Finish was never delivered");
+                std::thread::yield_now();
+            }
+            Ok("open appearance".into())
+        }, |_| fixture(InstallState::Installed));
+        assert!(service.capture_pending());
+        assert!(!service.finishing_recording());
+        service.finish_recording_now();
+        assert!(service.finishing_recording());
+        complete(&mut service);
+        assert!(!service.capture_pending());
+        assert!(!service.finishing_recording());
+        assert_eq!(service.speech_review.as_deref(), Some("open appearance"));
+        assert!(service.reply.is_none());
+    }
+
     #[test]
     fn fake_local_recording_is_transcript_only_and_feature_gated() {
         let mut service = AiService::new(fixture(InstallState::Installed), None);
@@ -1326,6 +1656,33 @@ mod tests {
             service.reply.as_ref().unwrap().proposal,
             Some(HudSuggestion::Anchor(dewpoint_ai::HudAnchor::BottomLeft))
         );
+    }
+
+    #[test]
+    fn typed_prompt_admission_never_silently_truncates_or_consumes_image() {
+        let mut service = AiService::new(fixture(InstallState::Installed), None);
+        let image = PathBuf::from("synthetic-selected-image-never-opened.bmp");
+        service.choose_image_for_request(image.clone());
+        let at_limit = "x".repeat(dewpoint_ai::vision::MAX_PROMPT_CHARS);
+        service.prompt = TextEdit::new(format!("{at_limit}y"));
+        service.request_ask_with(
+            |_, _, _| panic!("oversize prompt dispatched"),
+            |_| panic!("oversize prompt touched store"),
+        );
+        assert!(!service.busy());
+        assert!(service.notice.as_ref().is_some_and(|n| n.failed && n.text.contains("1-240")));
+        assert_eq!(service.selected_image.as_ref(), Some(&image));
+        service.prompt = TextEdit::new(&at_limit);
+        service.request_ask_with(
+            move |_, prompt, _| {
+                assert_eq!(prompt, at_limit);
+                Ok(dewpoint_ai::AiResult { reply: "Observation only".into(), actions: vec![] })
+            },
+            |_| fixture(InstallState::Installed),
+        );
+        complete(&mut service);
+        assert!(service.reply.is_some());
+        assert!(service.selected_image.is_none());
     }
 
     #[test]

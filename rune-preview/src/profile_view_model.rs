@@ -1,6 +1,6 @@
 use dewpoint_core::codec::{ANIM_STEADY, Rgb};
 use dewpoint_core::engine::Op;
-use dewpoint_core::fields::{DeviceFamily, Family};
+use dewpoint_core::fields::{ChamberType, DeviceFamily, Family, PEAK_XL_INTENSITY};
 use dewpoint_core::profile::{Profile, ProfileCaps, ProfileLighting, ProfileLightingFormat, SLOT_COUNT};
 use dewpoint_core::snapshot::{ConnStatus, Snapshot};
 
@@ -52,6 +52,15 @@ fn connection_key(snap: &Snapshot) -> Option<ConnectionKey> {
     })
 }
 
+/// The separately observed Peak XL preset is a discrete wire value, not
+/// an extension of the standard 0..1 intensity slider. Authoring it is
+/// available only on a connected, verified Peak with a known 3DXL chamber.
+pub fn xl_authoring_available(s: &Snapshot) -> bool {
+    connection_key(s).is_some()
+        && !s.live.stale
+        && s.device.as_ref().is_some_and(|d| d.family == Family::Peak && d.chamber == ChamberType::Xl)
+}
+
 fn locked(s: &Snapshot) -> bool {
     s.live.heating || s.live.state.is_heating() || s.session.active || s.curve_run.is_some()
 }
@@ -73,6 +82,9 @@ struct Draft {
     profile: Profile,
     base: Option<Profile>,
     hex: Option<String>,
+    // A newer confirmed flash value arrived while this local draft was dirty.
+    // Keep the draft for review; never use it to overwrite the newer baseline.
+    conflicted: bool,
 }
 
 fn make_draft(s: &Snapshot, slot: u8) -> Draft {
@@ -81,6 +93,7 @@ fn make_draft(s: &Snapshot, slot: u8) -> Draft {
         profile: base.clone().unwrap_or_else(|| Profile::default_slot(slot)),
         base,
         hex: None,
+        conflicted: false,
     }
 }
 
@@ -94,6 +107,7 @@ struct PendingSave {
     token: SaveToken,
     key: ConnectionKey,
     submitted: Profile,
+    baseline: Profile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +127,7 @@ pub enum Denied {
     ConnectionUnverified,
     SessionLocked,
     SavePending,
+    DraftConflict,
     InvalidLighting,
     InvalidColorInput,
     InvalidProfile,
@@ -132,11 +147,13 @@ pub struct ProfileViewModel {
     next_token: u64,
     preview_active: bool,
     focused_slot: Option<u8>,
+    xl_authoring: bool,
 }
 
 impl ProfileViewModel {
     pub fn sync(&mut self, s: &Snapshot) {
         let key = connection_key(s);
+        self.xl_authoring = xl_authoring_available(s);
         if self.preview_active
             && (s.connection.status != ConnStatus::Disconnected || s.device.is_some())
         {
@@ -171,9 +188,18 @@ impl ProfileViewModel {
                 .as_ref()
                 .is_some_and(|base| !dirty(&old.profile, base))
                 && old.hex.as_ref().is_none_or(|s| decode_hex(s).is_some());
-            if !saving && (clean || self.key.is_none()) {
+            // On a partially hydrated connection, an absent baseline has
+            // no editable saved slot yet. Its first real readback is not an
+            // external edit. A dirty draft whose old baseline disappeared is
+            // different: its existing conflict must remain for review.
+            let first_readback = old.base.is_none() && !old.conflicted;
+            if !saving && ((clean && !old.conflicted) || first_readback || self.key.is_none()) {
                 *old = make_draft(s, slot);
             } else {
+                // A save acknowledgement owns its eventual readback. Outside
+                // that exact pending write, a changed saved slot is a conflict,
+                // not permission to publish the old local values.
+                old.conflicted |= !saving;
                 old.base = incoming;
             }
         }
@@ -280,6 +306,10 @@ impl ProfileViewModel {
             .is_some_and(|(d, s)| dirty(d, s))
     }
 
+    pub fn is_conflicted(&self, slot: u8) -> bool {
+        self.slots.get(slot as usize).is_some_and(|d| d.conflicted)
+    }
+
     pub fn saving_slot(&self) -> Option<u8> {
         self.pending.as_ref().map(|p| p.submitted.slot)
     }
@@ -311,7 +341,15 @@ impl ProfileViewModel {
             p.boost_temp_f = base.boost_temp_f;
             p.boost_time_s = base.boost_time_s;
         }
-        if caps.vapor_intensity {
+        if caps.vapor_intensity && p.intensity != d.profile.intensity {
+            // Preserve an existing observed intensity on unrelated edits. A
+            // changed value must be standard 0..1 or the explicit, verified XL
+            // preset — no arbitrary interval from 1.0 to 1.5, no Proxy XL.
+            if !(0.0..=1.0).contains(&p.intensity)
+                && !(caps.family == Family::Peak && self.xl_authoring && p.intensity == PEAK_XL_INTENSITY)
+            {
+                return Err(Denied::InvalidProfile);
+            }
             p.intensity = caps.quantize_intensity(p.intensity);
         }
         d.profile = p;
@@ -366,7 +404,7 @@ impl ProfileViewModel {
     }
 
     pub fn set_hex(&mut self, slot: u8, input: String) -> Result<(), Denied> {
-        self.lighting_edit_allowed(slot)?;
+        let family = self.lighting_edit_allowed(slot)?;
         let d = self
             .slots
             .get_mut(slot as usize)
@@ -379,7 +417,16 @@ impl ProfileViewModel {
         }
         // Keep incomplete text as a local draft; saving remains gated.
         if let Some(color) = decode_hex(&input) {
-            d.profile.color = color;
+            // Hex edits and swatches are both RGB-only edits. Preserve a
+            // supported compact animation rather than silently choosing steady.
+            let anim = if d.base.as_ref().is_some_and(|p| p.lighting_format == ProfileLightingFormat::Compact)
+                && family.profile_caps().animation_supported(d.profile.color.anim)
+            {
+                d.profile.color.anim
+            } else {
+                ANIM_STEADY
+            };
+            d.profile.color = Rgb { anim, ..color };
         }
         d.hex = Some(input);
         Ok(())
@@ -445,6 +492,7 @@ impl ProfileViewModel {
             .ok_or(Denied::SlotUnavailable)?;
         d.profile = d.base.clone().ok_or(Denied::SlotUnavailable)?;
         d.hex = None;
+        d.conflicted = false;
         Ok(())
     }
 
@@ -471,6 +519,9 @@ impl ProfileViewModel {
 
     pub fn request_select(&self, s: &Snapshot, slot: u8) -> Result<Op, Denied> {
         self.admit(s, slot)?;
+        let saved = saved_slot(s, slot).ok_or(Denied::SlotUnavailable)?;
+        saved.validate_selection(self.key.as_ref().ok_or(Denied::ConnectionUnverified)?.family)
+            .map_err(|_| Denied::InvalidProfile)?;
         if s.active_slot == Some(slot) {
             return Err(Denied::AlreadySelected);
         }
@@ -483,6 +534,9 @@ impl ProfileViewModel {
         let draft = self.admit(s, slot)?;
         let saved = saved_slot(s, slot).ok_or(Denied::SlotUnavailable)?;
         let d = &self.slots[slot as usize];
+        if d.conflicted {
+            return Err(Denied::DraftConflict);
+        }
         if d.hex.as_ref().is_some_and(|s| decode_hex(s).is_none()) {
             return Err(Denied::InvalidColorInput);
         }
@@ -501,11 +555,26 @@ impl ProfileViewModel {
         }
         // Reject nonfinite values and invalid profile fields rather than
         // silently dispatch an unintended out-of-range draft.
-        draft.validate().map_err(|_| Denied::InvalidProfile)?;
+        let family = self.key.as_ref().ok_or(Denied::ConnectionUnverified)?.family;
+        let chamber = if xl_authoring_available(s) { ChamberType::Xl } else { ChamberType::Unknown };
+        draft.validate_save(family, chamber, Some(saved)).map_err(|_| Denied::InvalidProfile)?;
         Ok(())
     }
 
     pub fn request_save(&mut self, s: &Snapshot, slot: u8) -> Result<(SaveToken, Op), Denied> {
+        self.request_save_inner(s, slot, false)
+    }
+
+    /// The live owner requires host-side validation of the exact displayed
+    /// flash baseline, after queuing and immediately before any writes.
+    pub fn request_live_save(&mut self, s: &Snapshot, slot: u8) -> Result<(SaveToken, Op), Denied> {
+        if self.key.as_ref().is_none_or(|key| key.id.is_none()) {
+            return Err(Denied::ConnectionUnverified);
+        }
+        self.request_save_inner(s, slot, true)
+    }
+
+    fn request_save_inner(&mut self, s: &Snapshot, slot: u8, conditional: bool) -> Result<(SaveToken, Op), Denied> {
         self.save_availability(s, slot)?;
         let submitted = self.draft(slot).ok_or(Denied::SlotUnavailable)?.clone();
         let saved = saved_slot(s, slot).ok_or(Denied::SlotUnavailable)?;
@@ -520,8 +589,27 @@ impl ProfileViewModel {
             token,
             key,
             submitted,
+            baseline: saved.clone(),
         });
-        Ok((token, Op::SaveProfile { profile }))
+        let op = if conditional {
+            Op::SaveProfileIfCurrent { profile, expected: saved.clone() }
+        } else {
+            Op::SaveProfile { profile }
+        };
+        Ok((token, op))
+    }
+
+    /// Final pre-dispatch check against the fresh authoritative snapshot.
+    /// A connection identity key alone cannot prove that the slot baseline
+    /// used to create this pending Save still owns the current flash values.
+    pub fn pending_save_matches(&self, token: SaveToken, s: &Snapshot) -> bool {
+        self.pending.as_ref().is_some_and(|p| {
+            p.token == token
+                && self.key.as_ref() == Some(&p.key)
+                && connection_key(s).as_ref() == Some(&p.key)
+                && !locked(s)
+                && saved_slot(s, p.submitted.slot) == Some(&p.baseline)
+        })
     }
 
     /// The host captures canonical slot readback immediately after the
@@ -558,6 +646,7 @@ impl ProfileViewModel {
                 };
                 let unchanged = d.profile == pending.submitted;
                 d.base = Some(canonical.clone());
+                d.conflicted = false;
                 if unchanged {
                     d.profile = canonical;
                     d.hex = None;
@@ -573,7 +662,11 @@ impl ProfileViewModel {
             let draft = self.slots.get(slot as usize).cloned();
             self.sync(latest);
             if let Some(mut d) = draft {
-                d.base = saved_slot(latest, slot).cloned();
+                let incoming = saved_slot(latest, slot).cloned();
+                // If a rejected/unconfirmed write changed flash, retrying an
+                // old draft is unsafe even if generic sync observed it first.
+                d.conflicted |= incoming.as_ref() != Some(&pending.baseline);
+                d.base = incoming;
                 self.slots[slot as usize] = d;
             }
         } else {
@@ -645,7 +738,7 @@ fn save_payload(draft: &Profile, saved: &Profile, family: Family) -> Profile {
         p.boost_temp_f = saved.boost_temp_f;
         p.boost_time_s = saved.boost_time_s;
     }
-    if caps.vapor_intensity {
+    if caps.vapor_intensity && p.intensity != saved.intensity {
         p.intensity = caps.quantize_intensity(p.intensity);
     }
     p.lighting_format = saved.lighting_format;
@@ -737,7 +830,7 @@ mod tests {
         assert_eq!(vm.save_availability(&s, 0), Ok(()));
         s.profiles[0].lighting_format = ProfileLightingFormat::Opaque;
         vm.sync(&s);
-        assert_eq!(vm.save_availability(&s, 0), Err(Denied::InvalidLighting));
+        assert_eq!(vm.save_availability(&s, 0), Err(Denied::DraftConflict));
     }
 
     #[test]
@@ -827,6 +920,123 @@ mod tests {
             Err(Denied::SlotUnavailable)
         ));
     }
+    #[test]
+    fn first_readback_on_same_connection_is_hydration_not_conflict() {
+        let mut s = connected();
+        let saved = s.profiles.remove(0);
+        let mut vm = ProfileViewModel::default();
+        vm.sync(&s);
+        assert!(vm.saved(0).is_none());
+        assert_eq!(vm.edit_fields(0, |p| p.name = "Not saved yet".into()), Err(Denied::SlotUnavailable));
+        s.profiles.push(saved.clone());
+        vm.sync(&s);
+        assert_eq!(vm.draft(0), Some(&saved));
+        assert!(!vm.is_conflicted(0));
+        vm.edit_fields(0, |p| p.name = "Now editable".into()).unwrap();
+        assert!(vm.save_availability(&s, 0).is_ok());
+        // A later missing/reappearing baseline with a dirty draft must
+        // preserve the conflict and must not be mistaken for first hydration.
+        s.profiles.retain(|p| p.slot != 0);
+        vm.sync(&s);
+        assert!(vm.is_conflicted(0));
+        s.profiles.push(saved);
+        vm.sync(&s);
+        assert!(vm.is_conflicted(0));
+        assert_eq!(vm.draft(0).unwrap().name, "Now editable");
+        assert!(matches!(vm.request_save(&s, 0), Err(Denied::DraftConflict)));
+    }
+
+    #[test]
+    fn live_save_carries_exact_saved_baseline_and_demo_stays_unconditional() {
+        let mut s = connected();
+        let mut vm = ProfileViewModel::default();
+        vm.sync(&s);
+        vm.edit_fields(0, |p| p.name = "Physical draft".into()).unwrap();
+        let (token, op) = vm.request_live_save(&s, 0).unwrap();
+        let Op::SaveProfileIfCurrent { profile, expected } = op else { panic!("conditional live save") };
+        assert_eq!(expected, s.profiles[0]);
+        assert_eq!(profile.name, "Physical draft");
+        assert_eq!(profile.temp_f, expected.temp_f);
+        assert!(vm.pending_save_matches(token, &s));
+        s.device.as_mut().unwrap().is_demo = true;
+        s.connection.device_id = None;
+        vm.sync(&s);
+        vm.edit_fields(0, |p| p.name = "Demo draft".into()).unwrap();
+        assert!(matches!(vm.request_live_save(&s, 0), Err(Denied::ConnectionUnverified)));
+        assert!(matches!(vm.request_save(&s, 0), Ok((_, Op::SaveProfile { .. }))));
+    }
+
+    #[test]
+    fn pending_save_denies_changed_baseline_before_dispatch() {
+        let mut s = connected();
+        let mut vm = ProfileViewModel::default();
+        vm.sync(&s);
+        vm.edit_fields(0, |p| p.name = "Local draft".into()).unwrap();
+        let (token, _) = vm.request_save(&s, 0).unwrap();
+        assert!(vm.pending_save_matches(token, &s));
+        s.profiles[1].temp_f += 5.0;
+        assert!(vm.pending_save_matches(token, &s), "unrelated slot change is not a baseline change");
+        let mut reconnect = s.clone();
+        reconnect.live.temp_display_epoch = Some(2);
+        assert!(!vm.pending_save_matches(token, &reconnect));
+        let mut locked = s.clone();
+        locked.session.active = true;
+        assert!(!vm.pending_save_matches(token, &locked));
+        s.profiles[0].temp_f += 5.0;
+        assert!(!vm.pending_save_matches(token, &s));
+        assert_eq!(vm.complete_save(token, Err("changed before dispatch".into()), &s),
+            Receipt::Failure("changed before dispatch".into()));
+        assert_eq!(vm.draft(0).unwrap().name, "Local draft");
+        assert!(vm.is_conflicted(0));
+        assert!(matches!(vm.request_save(&s, 0), Err(Denied::DraftConflict)));
+        assert!(!vm.pending_save_matches(token, &s));
+    }
+
+    #[test]
+    fn external_flash_change_retains_draft_without_allowing_stale_heat_overwrite() {
+        let mut s = connected();
+        s.active_slot = Some(1);
+        let mut vm = ProfileViewModel::default();
+        vm.sync(&s);
+        vm.edit_fields(0, |p| p.name = "Local draft".into()).unwrap();
+        let old_temp = vm.draft(0).unwrap().temp_f;
+        // A different observer updates the stored temperature/duration.
+        s.profiles[0].temp_f = old_temp + 5.0;
+        s.profiles[0].duration_s = 60.0;
+        vm.sync(&s);
+        assert!(vm.is_conflicted(0));
+        assert_eq!(vm.draft(0).unwrap().temp_f, old_temp);
+        assert_eq!(vm.saved(0), Some(&s.profiles[0]));
+        assert!(matches!(vm.request_save(&s, 0), Err(Denied::DraftConflict)));
+        // The separate idle register-selection operation still selects saved
+        // flash, not this local draft. No draft values are sent.
+        assert!(matches!(vm.request_select(&s, 0), Ok(Op::SelectSlot { slot: 0 })));
+        vm.revert(0).unwrap();
+        assert!(!vm.is_conflicted(0));
+        assert_eq!(vm.draft(0), Some(&s.profiles[0]));
+        vm.edit_fields(0, |p| p.name = "Reviewed new baseline".into()).unwrap();
+        let (_, Op::SaveProfile { profile }) = vm.request_save(&s, 0).unwrap() else { panic!("save") };
+        assert_eq!(profile.temp_f, s.profiles[0].temp_f);
+        assert_eq!(profile.duration_s, s.profiles[0].duration_s);
+    }
+
+    #[test]
+    fn rejected_save_after_changed_readback_requires_review_before_retry() {
+        let mut s = connected();
+        let mut vm = ProfileViewModel::default();
+        vm.sync(&s);
+        vm.edit_fields(0, |p| p.name = "Local draft".into()).unwrap();
+        let (token, _) = vm.request_save(&s, 0).unwrap();
+        s.profiles[0].temp_f += 5.0;
+        vm.sync(&s);
+        assert_eq!(vm.complete_save(token, Err("partial failure".into()), &s),
+            Receipt::Failure("partial failure".into()));
+        assert_eq!(vm.draft(0).unwrap().name, "Local draft");
+        assert!(matches!(vm.request_save(&s, 0), Err(Denied::DraftConflict)));
+        vm.revert(0).unwrap();
+        assert_eq!(vm.draft(0), Some(&s.profiles[0]));
+    }
+
     #[test]
     fn native_mood_capability_and_reset_are_exact() {
         use dewpoint_core::lantern::{LanternKind, LedParams};
@@ -1044,6 +1254,10 @@ mod family_tests {
         assert_eq!(vm2.draft(0).unwrap().color.anim, 7);
         vm2.set_color(0, Rgb::steady(40, 50, 60)).unwrap();
         assert_eq!(vm2.draft(0).unwrap().color.anim, 7, "colour change keeps Proxy animation");
+        vm2.set_hex(0, "#".into()).unwrap();
+        assert_eq!(vm2.save_availability(&s, 0), Err(Denied::InvalidColorInput));
+        vm2.set_hex(0, "#A1B2C3".into()).unwrap();
+        assert_eq!(vm2.draft(0).unwrap().color, Rgb { r: 0xA1, g: 0xB2, b: 0xC3, anim: 7 });
         assert_eq!(vm2.save_availability(&s, 0), Ok(()));
         assert_eq!(vm2.set_animation(0, 3), Err(Denied::InvalidLighting));
         assert_eq!(
@@ -1054,6 +1268,61 @@ mod family_tests {
         s.profiles[0].lighting_format = ProfileLightingFormat::CborMood;
         vm2.sync(&s);
         assert_eq!(vm2.set_lighting(0, ProfileLighting::Color), Err(Denied::InvalidLighting));
+    }
+
+    #[test]
+    fn observed_peak_xl_slot_can_select_and_preserve_intensity_on_unrelated_edit() {
+        let mut s = family_snapshot(Family::Peak);
+        s.active_slot = Some(1);
+        // Exact hardware-observed Peak f32 XL value on both units.
+        s.profiles[0].intensity = f64::from(f32::from_le_bytes(1.5f32.to_le_bytes()));
+        s.device.as_mut().unwrap().chamber = ChamberType::Unknown;
+        let mut vm = ProfileViewModel::default();
+        vm.sync(&s);
+        assert!(!xl_authoring_available(&s));
+        assert!(matches!(vm.request_select(&s, 0), Ok(Op::SelectSlot { slot: 0 })));
+        vm.edit_fields(0, |p| p.name = "Name only".into()).unwrap();
+        let draft = vm.draft(0).unwrap();
+        assert_eq!(draft.intensity, 1.5);
+        assert_eq!(draft.temp_f, s.profiles[0].temp_f);
+        assert_eq!(draft.duration_s, s.profiles[0].duration_s);
+        let (_, Op::SaveProfileIfCurrent { profile, expected }) = vm.request_live_save(&s, 0).unwrap() else { panic!("live XL save") };
+        assert_eq!(expected, s.profiles[0]);
+        assert_eq!(profile.intensity, 1.5);
+        assert_eq!(profile.temp_f, expected.temp_f);
+        assert_eq!(profile.duration_s, expected.duration_s);
+    }
+
+    #[test]
+    fn new_peak_xl_preset_requires_verified_chamber_and_does_not_extend_proxy_range() {
+        let mut peak = family_snapshot(Family::Peak);
+        peak.device.as_mut().unwrap().chamber = ChamberType::Unknown;
+        let mut vm = ProfileViewModel::default();
+        vm.sync(&peak);
+        assert_eq!(vm.edit_fields(0, |p| p.intensity = 1.5), Err(Denied::InvalidProfile));
+        peak.device.as_mut().unwrap().chamber = ChamberType::Xl;
+        vm.sync(&peak);
+        assert!(xl_authoring_available(&peak));
+        assert_eq!(vm.edit_fields(0, |p| p.intensity = 1.25), Err(Denied::InvalidProfile));
+        vm.edit_fields(0, |p| p.intensity = 1.5).unwrap();
+        assert!(vm.save_availability(&peak, 0).is_ok());
+        let mut changed_chamber = peak.clone();
+        changed_chamber.device.as_mut().unwrap().chamber = ChamberType::ThreeD;
+        vm.sync(&changed_chamber);
+        assert_eq!(vm.save_availability(&changed_chamber, 0), Err(Denied::InvalidProfile));
+        assert_eq!(vm.draft(0).unwrap().intensity, 1.5);
+        let mut stale = peak.clone();
+        stale.live.stale = true;
+        vm.sync(&stale);
+        assert!(!xl_authoring_available(&stale));
+        assert_eq!(vm.save_availability(&stale, 0), Err(Denied::InvalidProfile));
+        let mut proxy = family_snapshot(Family::Proxy);
+        proxy.device.as_mut().unwrap().chamber = ChamberType::Xl;
+        vm.sync(&proxy);
+        assert!(!xl_authoring_available(&proxy));
+        assert_eq!(vm.edit_fields(0, |p| p.intensity = 1.5), Err(Denied::InvalidProfile));
+        assert_eq!(vm.edit_fields(0, |p| p.intensity = 1.001), Err(Denied::InvalidProfile));
+        assert_eq!(vm.draft(0).unwrap().intensity, proxy.profiles[0].intensity);
     }
 
     #[test]

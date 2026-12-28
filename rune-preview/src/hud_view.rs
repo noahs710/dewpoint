@@ -2,7 +2,7 @@
 //! live gate is derived from the same ControlIntents/RenderControl as Dashboard.
 //! Only explicit pointer callbacks request the shell-owned physical control route.
 use crate::hud_native::{
-    CARD_MARGIN, CARD_RADIUS, HudLayout, HudSubtitle, HudSubtitleKind, HudTier, resize_grips,
+    CARD_MARGIN, CARD_RADIUS, HUD_SUBTITLE_MIN_RESERVE, HudLayout, HudSubtitle, HudSubtitleKind, HudTier, resize_grips,
 };
 use crate::palette::Palette;
 use crate::{DIM, MUTED, TEXT, c, ca, icon, label, mix, mono};
@@ -12,11 +12,11 @@ use crate::{
 };
 use dewpoint_core::{
     display_temp::DisplayTemperatureState,
-    fields::OpState,
+    fields::{Family, OpState},
     scoring::LiveScore,
-    snapshot::{ConnStatus, Snapshot},
+    snapshot::{ConnStatus, HeaterRawStatus, LiveTelemetry, Snapshot},
 };
-use rune::{El, Shape, col, el, row};
+use rune::{El, Shape, TextStyle, col, el, row, text};
 use std::time::Instant;
 const GOLD: u32 = 0xffd36e;
 const GREEN: u32 = 0x5fe6a0;
@@ -31,6 +31,54 @@ pub enum Source {
     Simulator,
     CartaReadOnly,
 }
+/// Display-only classification of the secondary heater sensor. The primary
+/// temperature remains independent, and only the shared device-control gate
+/// may authorize a hardware action. A measured sensor is not itself readiness.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeaterReadout {
+    Measured(f64),
+    Unobserved,
+    ProxyUnavailable,
+    Unavailable,
+    ReadFailed,
+    Stale,
+    Invalid,
+}
+impl HeaterReadout {
+    fn from_live(family: Family, live: &LiveTelemetry) -> Self {
+        if live.stale { return Self::Stale; }
+        match &live.heater_raw_status {
+            HeaterRawStatus::Unobserved => Self::Unobserved,
+            HeaterRawStatus::Unavailable if live.heater_raw_f.is_some() => Self::Invalid,
+            HeaterRawStatus::Unavailable if family == Family::Proxy => Self::ProxyUnavailable,
+            HeaterRawStatus::Unavailable => Self::Unavailable,
+            HeaterRawStatus::ReadFailed => Self::ReadFailed,
+            HeaterRawStatus::Measured => live.heater_raw_f
+                .filter(|v|v.is_finite()).map_or(Self::Invalid, Self::Measured),
+        }
+    }
+    fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Measured(_) => None,
+            Self::Unobserved => Some("Heater waiting"),
+            Self::ProxyUnavailable | Self::Unavailable => Some("Heater N/A"),
+            Self::ReadFailed => Some("Heater read failed"),
+            Self::Stale => Some("Heater stale"),
+            Self::Invalid => Some("Heater invalid"),
+        }
+    }
+    fn detail(self) -> String {
+        match self {
+            Self::Measured(v) => format!("Secondary heater temperature: {v:.1}\u{00b0}F (device reading)."),
+            Self::Unobserved => "Waiting for a verified secondary heater temperature reading.".into(),
+            Self::ProxyUnavailable => "Proxy reported secondary heater temperature unavailable (device sentinel). Primary chamber temperature is monitored separately; control readiness is checked independently.".into(),
+            Self::Unavailable => "Secondary heater temperature unavailable: the device reported no reading.".into(),
+            Self::ReadFailed => "Secondary heater temperature unavailable: the latest read failed.".into(),
+            Self::Stale => "Secondary heater temperature unavailable: device telemetry is stale.".into(),
+            Self::Invalid => "Secondary heater temperature unavailable: measured value missing or invalid.".into(),
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct HudModel<'a> {
     pub source: Source,
@@ -39,6 +87,7 @@ pub struct HudModel<'a> {
     pub state_color: u32,
     pub temp_f: Option<f64>, // exact accepted reading
     display_temp_f: Option<f64>, // presentation only
+    heater_readout: Option<HeaterReadout>,
     pub target_f: Option<f64>,
     pub battery_pct: Option<f64>,
     pub charging: bool,
@@ -93,6 +142,7 @@ impl<'a> HudModel<'a> {
             state_color: DIM,
             temp_f: None,
             display_temp_f: None,
+            heater_readout: None,
             target_f: None,
             battery_pct: None,
             charging: false,
@@ -170,6 +220,7 @@ impl<'a> HudModel<'a> {
             s.live.temp_display_sequence,now).filter(|t|t.temp_f.is_finite());
         d.temp_f=accepted.map(|t|t.temp_f);
         d.display_temp_f=accepted.map(|t|observer.map_or(t.temp_f,|o|o.presentation_for(t,now)));
+        d.heater_readout=Some(HeaterReadout::from_live(device.family,&s.live));
         if s.live.stale {
             d.state = "Telemetry stale";
             d.state_color = GOLD;
@@ -234,7 +285,7 @@ impl<'a> HudModel<'a> {
     fn temp_label(&self) -> String {
         self.display_temp_f
             .map(|v| format!("{v:.0}"))
-            .unwrap_or_else(|| "â€”".into())
+            .unwrap_or_else(|| "\u{2014}".into())
     }
     fn temp_color(&self, p: Palette) -> u32 {
         match (self.display_temp_f, self.hot) {
@@ -254,7 +305,7 @@ impl<'a> HudModel<'a> {
     }
     fn battery_label(&self) -> Option<String> {
         self.battery_pct
-            .map(|v| format!("{} {:.0}%", if self.charging { "ÏŸ" } else { "â–±" }, v))
+            .map(|v| format!("{} {:.0}%", if self.charging { "\u{26a1}" } else { "\u{25b1}" }, v))
     }
     fn status_label(&self) -> String {
         if self.hot {
@@ -263,7 +314,7 @@ impl<'a> HudModel<'a> {
                     let n = v.round() as u64;
                     format!("{}:{:02}", n / 60, n % 60)
                 })
-                .unwrap_or_else(|| "â€”".into())
+                .unwrap_or_else(|| "\u{2014}".into())
         } else {
             self.state.to_string()
         }
@@ -285,14 +336,30 @@ fn dot(d: &HudModel<'_>, radius: f32) -> El {
         .fill(c(color))
 }
 fn temperature(p: Palette, d: &HudModel<'_>, size: f32, unit: f32) -> El {
+    let mut detail = d.temp_f.map_or_else(|| "No fresh accepted primary temperature.".into(),
+        |v|if d.source==Source::CartaReadOnly {format!("Latest accepted CARTA reading: {v} F.")}
+            else {format!("Latest accepted primary sensor reading: {v} F. Display easing only.")});
+    if let Some(heater)=d.heater_readout {
+        detail.push(' ');
+        detail.push_str(&heater.detail());
+    }
     row()
         .gap(2.)
         .center_y()
-        .help(d.temp_f.map_or_else(||"No fresh accepted temperature".into(),
-            |v|if d.source==Source::CartaReadOnly {format!("Latest accepted CARTA reading: {v} F.")}
-                else {format!("Latest accepted sensor reading: {v} F. Display easing only.")}))
+        .help(detail)
         .child(mono(d.temp_label(), size, d.temp_color(p)))
-        .child(label("Â°F", unit, 600., d.temp_color(p)))
+        .child(label("\u{00b0}F", unit, 600., d.temp_color(p)))
+}
+fn heater_warning(d: &HudModel<'_>, compact: bool) -> Option<El> {
+    let heater = d.heater_readout?;
+    let warning = heater.warning()?;
+    let content = if compact {
+        label(warning, 9.5, 600., GOLD)
+    } else {
+        capsule(warning, GOLD, 20.)
+    };
+    let detail = heater.detail();
+    Some(content.key("hud-heater-readiness").role("status").label(detail.clone()).help(detail))
 }
 fn track(frac: Option<f32>, accent: u32, height: f32) -> El {
     let mut bar = row()
@@ -361,9 +428,9 @@ fn score_cluster(p: Palette, sc: &LiveScore, large: bool) -> El {
     if large && sc.trend.is_finite() {
         r = r.child(label(
             if sc.trend > 0.05 {
-                format!("â†‘ {:.1}", sc.trend)
+                format!("\u{2191} {:.1}", sc.trend)
             } else if sc.trend < -0.05 {
-                format!("â†“ {:.1}", sc.trend.abs())
+                format!("\u{2193} {:.1}", sc.trend.abs())
             } else {
                 "steady".into()
             },
@@ -408,7 +475,7 @@ fn score_bars(p: Palette, sc: &LiveScore) -> El {
                 if val.is_finite() {
                     format!("{val:.1} / {max:.0}")
                 } else {
-                    "â€”".into()
+                    "\u{2014}".into()
                 }
             ))
             .child(label(name, 8.5, 500., DIM).w(17.))
@@ -636,14 +703,14 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout, gate: Option<&HudCo
     if layout.show_quick_chips && d.hot {
         row = row
             .child(disabled_action(
-                "âˆ’10Â°F",
+                "\u{2212}10\u{00b0}F",
                 "\u{E32A}",
                 p.secondary,
                 false,
                 24.,
             ))
             .child(disabled_action(
-                "+10Â°F",
+                "+10\u{00b0}F",
                 "\u{E3D4}",
                 p.secondary,
                 false,
@@ -673,8 +740,11 @@ fn full(
     if d.curve {
         header = header.child(capsule("CURVE", p.secondary, 20.));
     }
+    if let Some(warning)=heater_warning(d,false) {
+        header=header.child(warning);
+    }
     // Profile/device may be long: constrain and omit if room scarce.
-    let show_name = width >= 560.;
+    let show_name = width >= if d.heater_readout.is_some_and(|h|h.warning().is_some()) { 680. } else { 560. };
     if show_name {
         if let Some(name) = d.profile.or(d.name) {
             header = header.child(label(
@@ -703,7 +773,7 @@ fn full(
                 col()
                     .gap(2.)
                     .child(label("SETPOINT", 9., 500., DIM))
-                    .child(mono(format!("{t:.0}Â°F"), 13., p.secondary)),
+                    .child(mono(format!("{t:.0}\u{00b0}F"), 13., p.secondary)),
             );
         }
     }
@@ -771,16 +841,19 @@ fn compact(
                     .gap(4.)
                     .center_y()
                     .child(label("SET", 9., 500., DIM))
-                    .child(mono(format!("{t:.0}Â°F"), 12.5, p.secondary)),
+                    .child(mono(format!("{t:.0}\u{00b0}F"), 12.5, p.secondary)),
             );
         }
     }
-    band = band.child(label(
+    let state = label(
         d.status_label().chars().take(17).collect::<String>(),
         12.,
         600.,
         d.state_color,
-    ));
+    );
+    band = band.child(if let Some(warning)=heater_warning(d,true) {
+        col().gap(2.).child(state).child(warning)
+    } else { state });
     if width >= 490. {
         if let Some(sc) = d.score {
             band = band.child(score_cluster(p, sc, false));
@@ -849,6 +922,9 @@ fn tiny(
             DIM,
         ));
     }
+    if let Some(warning)=heater_warning(d,true) {
+        status=status.child(warning);
+    }
     band = band.child(status);
     if width >= 345. {
         if let Some(sc) = d.score {
@@ -910,7 +986,7 @@ pub fn view_with_hud_glass(
     let (w, h) = size;
     let (base_h, reserve) = subtitle
         .and(expansion)
-        .filter(|(base,reserve)| *base >= crate::hud_native::MIN_SIZE.1 && *reserve >= 40.
+        .filter(|(base,reserve)| *base >= crate::hud_native::MIN_SIZE.1 && *reserve >= HUD_SUBTITLE_MIN_RESERVE
             && h + 1. >= *base + *reserve)
         .map_or((h,0.), |(base,reserve)| (base,reserve));
     let d = HudModel::from_snapshot_with_display(p,s,temp,now,observer);
@@ -1037,21 +1113,42 @@ fn subtitle_layer(
     p:Palette, subtitle:&HudSubtitle, cw:f32, top:f32, reserved:f32,
 ) -> Option<El> {
     let inset=8.;
-    if cw-2.*inset<40. || reserved<40. { return None; }
-    let (accent, title)=match subtitle.kind {
-        HudSubtitleKind::Heard => (p.primary, "HEARD"),
-        HudSubtitleKind::AiReply => (p.secondary, "AI RESPONSE"),
-        HudSubtitleKind::AiTranscript => (p.primary,"TRANSCRIPT / NOT A COMMAND"),
+    if cw-2.*inset<40. || reserved<HUD_SUBTITLE_MIN_RESERVE { return None; }
+    let (accent, title, reply)=match subtitle.kind {
+        HudSubtitleKind::Heard => (p.primary, "HEARD", false),
+        HudSubtitleKind::VoiceResult => (p.secondary, "VOICE RESULT", true),
+        HudSubtitleKind::AiReply => (p.secondary, "AI RESPONSE", true),
+        HudSubtitleKind::AiTranscript => (p.primary,"TRANSCRIPT / NOT A COMMAND", false),
     };
     let raw=if subtitle.partial { format!("{}...",subtitle.text) } else { subtitle.text.clone() };
-    let base=mix(0x0a101c,accent,0.1);
+    let base=mix(mix(0x090f1a,accent,if reply {0.12} else {0.07}),accent,if reply {0.05} else {0.0});
+    let title_color=mix(accent,0xffffff,if reply {0.18} else {0.08});
+    let body_color=if subtitle.partial {mix(TEXT,accent,0.16)} else if reply {mix(TEXT,accent,0.05)} else {TEXT};
+    let card_h=(reserved-3.).max(1.);
+    let rail_h=(card_h-14.).max(4.);
+    // The reserve is measured from the telemetry bottom. Keep the title at the
+    // top edge (no redundant top padding) while using a darker glass panel,
+    // accent rail and a clear title/body hierarchy for captions and responses.
     Some(col().key("hud-subtitle")
-        .absolute(inset,top+3.).size(cw-2.*inset,reserved-7.)
-        .radius(13.).padding(6.).gap(3.).no_window_drag()
-        .fill(ca(base,0.42)).border(1.,ca(accent,0.40)).role("status").label(raw.clone())
-        .child(label(title,9.,700.,accent))
-        .child(col().w_full().grow(1.).min_h(0.).scroll(rune::ScrollSpec::default())
-            .child(label(raw,12.,600.,TEXT).w_full().wrap_anywhere().min_w(0.))))
+        .absolute(inset,top).size(cw-2.*inset,card_h)
+        .radius(12.).px(10.).pt(0.).pb(5.).gap(2.).no_window_drag()
+        .fill(ca(base,0.78))
+        .border_gradient(1.,ca(accent,if reply {0.62} else {0.42}),ca(accent,if reply {0.24} else {0.16}))
+        .role("status").label(raw.clone())
+        .child(el().key("hud-subtitle-rail").absolute(0.,7.).size(2.5,rail_h)
+            .radius(1.25).fill(ca(accent,if reply {0.95} else {0.80})))
+        .child(row().key("hud-subtitle-title-row").w_full().gap(5.).center_y()
+            .child(el().key("hud-subtitle-dot").size(5.,5.).radius(2.5)
+                .fill(ca(accent,if subtitle.partial {0.95} else {0.78})))
+            .child(text(title).font(TextStyle::new(8.5,700.).tracking(0.85))
+                .color(c(title_color)).key("hud-subtitle-title")))
+        // If display bounds constrain growth, keep the newest words visible
+        // and let the user scroll back through the preceding transcript.
+        .child(col().key("hud-subtitle-viewport").w_full().grow(1.).min_h(0.)
+            .scroll(rune::ScrollSpec::stick_bottom())
+            .child(text(raw).font(TextStyle::new(12.5,600.).lh(17.).tracking(0.05))
+                .color(c(body_color)).key("hud-subtitle-text")
+                .w_full().wrap_anywhere().min_w(0.))))
 }
 #[cfg(test)]
 mod tests {
@@ -1073,11 +1170,77 @@ mod tests {
         s.live.updated_ms = 10_000;
         s.live.state = OpState::Idle;
         s.live.temp_f = 75.;
-        s.live.heater_raw_f = 75.;
+        s.live.heater_raw_f = Some(75.);
+        s.live.heater_raw_status = HeaterRawStatus::Measured;
         s.live.battery_pct = 50.;
         s.active_slot = Some(0);
         s
     }
+    #[test]
+    fn secondary_heater_readout_keeps_missing_failed_unobserved_and_stale_distinct() {
+        let mut s=physical_fixture();
+        s.device.as_mut().unwrap().family=dewpoint_core::fields::Family::Proxy;
+        let now=Instant::now();
+        let readout=|s:&Snapshot| HudModel::from_snapshot(THEMES[0],s,&Default::default(),now).heater_readout;
+        let d=HudModel::from_snapshot(THEMES[0],&s,&Default::default(),now);
+        assert_eq!(d.heater_readout,Some(HeaterReadout::Measured(75.)));
+        assert_eq!(d.heater_readout.unwrap().warning(),None);
+        s.live.heater_raw_f=None;
+        s.live.heater_raw_status=HeaterRawStatus::Unavailable;
+        let d=HudModel::from_snapshot(THEMES[0],&s,&Default::default(),now);
+        assert_eq!(d.heater_readout,Some(HeaterReadout::ProxyUnavailable));
+        assert_eq!(d.state,OpState::Idle.label());
+        assert!(!d.hot);
+        assert!(!d.heater_readout.unwrap().detail().contains("0\u{00b0}F"));
+        s.device.as_mut().unwrap().family=Family::Peak;
+        assert_eq!(readout(&s),Some(HeaterReadout::Unavailable));
+        s.device.as_mut().unwrap().family=Family::Proxy;
+        s.live.heater_raw_f=Some(75.);
+        assert_eq!(readout(&s),Some(HeaterReadout::Invalid));
+        s.live.heater_raw_f=None;
+        s.live.heater_raw_status=HeaterRawStatus::ReadFailed;
+        assert_eq!(readout(&s),Some(HeaterReadout::ReadFailed));
+        s.live.heater_raw_status=HeaterRawStatus::Unobserved;
+        s.live.heater_raw_f=Some(0.0); // legacy serialized placeholder, no provenance
+        assert_eq!(readout(&s),Some(HeaterReadout::Unobserved));
+        s.live.heater_raw_status=HeaterRawStatus::Measured;
+        s.live.heater_raw_f=Some(f64::NAN);
+        assert_eq!(readout(&s),Some(HeaterReadout::Invalid));
+        s.live.heater_raw_f=None;
+        assert_eq!(readout(&s),Some(HeaterReadout::Invalid));
+        s.live.heater_raw_f=Some(77.);
+        s.live.stale=true;
+        assert_eq!(readout(&s),Some(HeaterReadout::Stale));
+        s.connection.status=ConnStatus::Disconnected;
+        assert_eq!(readout(&s),None);
+    }
+
+    #[test]
+    fn proxy_heater_unavailable_is_visible_without_replacing_the_idle_state_at_all_normal_sizes() {
+        use crate::glass_surface_candidate::HudGlass;
+        fn view(_: &(),cx:&mut rune::Cx<()>)->El {
+            let mut s=physical_fixture();
+            s.device.as_mut().unwrap().family=dewpoint_core::fields::Family::Proxy;
+            s.live.heater_raw_status=HeaterRawStatus::Unavailable;
+            s.live.heater_raw_f=None;
+            s.live.target_f=480.;
+            view_with_hud_glass(THEMES[0],&s,&Default::default(),cx.window_size(),
+                Instant::now(),None,None,HudGlass::CLEAR,None,None)
+        }
+        for size in [(300.,72.),(470.,88.),(640.,190.)] {
+            let mut rt=rune::Runtime::new((),view,size,rune::Env::new(true,1.));
+            rt.frame(0.);
+            let elements=rt.elements();
+            let warning=elements.iter().find(|e|e.key.as_deref()==Some("hud-heater-readiness")).unwrap();
+            assert_eq!(warning.label.as_deref(),Some("Proxy reported secondary heater temperature unavailable (device sentinel). Primary chamber temperature is monitored separately; control readiness is checked independently."));
+            assert!(warning.visible[2]+1.>=warning.rect[2] && warning.visible[3]+1.>=warning.rect[3],
+                "{size:?}: heater status clipped: {:?} / {:?}",warning.rect,warning.visible);
+            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t=="Heater N/A")));
+            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.eq_ignore_ascii_case("Idle"))));
+            assert!(!elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t=="0" || t=="0\u{00b0}F")));
+        }
+    }
+
     #[test]
     fn live_hud_gate_is_shared_and_stop_survives_stale_or_pending() {
         let mode = Some(SessionMode::CallerOwnedStore);
@@ -1312,6 +1475,104 @@ mod tests {
         assert!(text.contains("TRANSCRIPT / NOT A COMMAND"),"{text}");
         assert!(text.contains("Dewpoint, start session."),"{text}");
         assert!(rt.find("hud-live-start").is_none());
+    }
+
+    #[test]
+    fn voice_route_review_result_is_visibly_distinct_from_heard_transcription() {
+        use crate::glass_surface_candidate::HudGlass;
+        const MESSAGE:&str="Voice recognized: Start session. Not executed; use the control in Control Deck to confirm manually.";
+        fn view(_: &(),cx:&mut rune::Cx<()>)->El {
+            let sub=HudSubtitle {kind:HudSubtitleKind::VoiceResult,text:MESSAGE.into(),partial:false};
+            let reserve=crate::hud_native::subtitle_space(470.,&sub);
+            view_with_hud_glass(THEMES[0],&Snapshot::default(),&Default::default(),cx.window_size(),
+                Instant::now(),None,Some(&sub),HudGlass::CLEAR,Some((88.,reserve)),None)
+        }
+        let sub=HudSubtitle {kind:HudSubtitleKind::VoiceResult,text:MESSAGE.into(),partial:false};
+        let reserve=crate::hud_native::subtitle_space(470.,&sub);
+        let mut rt=rune::Runtime::new((),view,(470.,88.+reserve),rune::Env::new(true,1.));
+        rt.frame(0.);
+        let elements=rt.elements();
+        let title=elements.iter().find(|e|e.key.as_deref()==Some("hud-subtitle-title")).unwrap();
+        let text=elements.iter().find(|e|e.key.as_deref()==Some("hud-subtitle-text")).unwrap();
+        assert_eq!(title.text.as_deref(),Some("VOICE RESULT"));
+        assert_eq!(text.text.as_deref(),Some(MESSAGE));
+        assert!(text.visible[3]+1.>=text.text_size.unwrap()[1],"voice result clipped: {:?} {:?}",text.rect,text.visible);
+        assert!(rt.find("hud-live-start").is_none());
+    }
+
+    #[test]
+    fn hud_temperature_and_setpoint_draw_exact_unicode_at_all_tiers() {
+        fn view(_: &(), cx: &mut rune::Cx<()>) -> El {
+            let mut snapshot=physical_fixture();
+            snapshot.live.target_f=480.;
+            snapshot.live.heating=true;
+            snapshot.live.state=OpState::Heating;
+            view_with_hud_glass(THEMES[0],&snapshot,&Default::default(),cx.window_size(),
+                Instant::now(),None,None,crate::glass_surface_candidate::HudGlass::CLEAR,None,None)
+        }
+        for size in [(260.,65.),(350.,76.),(470.,88.),(640.,190.)] {
+            let mut rt=rune::Runtime::new((),view,size,rune::Env::new(true,1.));
+            rt.frame(0.);
+            let text=rt.elements().into_iter().filter_map(|e|e.text).collect::<Vec<_>>();
+            assert!(text.iter().any(|t|t=="\u{00b0}F"),"{size:?}: {text:?}");
+            assert!(text.iter().any(|t|t=="\u{2014}"),"{size:?}: {text:?}");
+            if size.0>=460. {
+                assert!(text.iter().any(|t|t=="480\u{00b0}F"),"{size:?}: {text:?}");
+            }
+            if size.0>=620. {
+                assert!(text.iter().any(|t|t=="\u{2212}10\u{00b0}F"),"{size:?}: {text:?}");
+                assert!(text.iter().any(|t|t=="+10\u{00b0}F"),"{size:?}: {text:?}");
+            }
+            assert!(!text.iter().any(|t|t.contains('\u{00c2}') || t.contains('\u{fffd}')
+                || t.contains("\u{00e2}\u{20ac}")),"mojibake in {text:?}");
+        }
+    }
+
+    #[test]
+    fn heard_caption_text_is_fully_visible_not_merely_inside_the_card() {
+        use crate::glass_surface_candidate::HudGlass;
+        struct Fixture { base_h:f32, reserve:f32, subtitle:HudSubtitle }
+        fn view(f:&Fixture,cx:&mut rune::Cx<Fixture>)->El {
+            let snapshot=physical_fixture();
+            view_with_hud_glass(THEMES[0],&snapshot,&Default::default(),cx.window_size(),
+                Instant::now(),None,Some(&f.subtitle),HudGlass::CLEAR,
+                Some((f.base_h,f.reserve)),None)
+        }
+        for (width,base_h) in [(300.,72.),(470.,88.),(640.,190.)] {
+            for (raw,partial) in [
+                ("Heard a short phrase.".to_string(),false),
+                ("A multi-line transcript with punctuation, longer words, and final text to keep visible.".to_string(),true),
+                ("W".repeat(120),true),
+                ("\u{6f22}".repeat(120),false),
+            ] {
+                for scale in [1.,1.25] {
+                    let subtitle=HudSubtitle {kind:HudSubtitleKind::Heard,text:raw.clone(),partial};
+                    let reserve=crate::hud_native::subtitle_space(width,&subtitle);
+                    let mut rt=rune::Runtime::new(Fixture {base_h,reserve,subtitle},view,
+                        (width,base_h+reserve),rune::Env::new(true,scale));
+                    rt.frame(0.);
+                    let elements=rt.elements();
+                    let get=|key:&str| elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key);
+                    let telemetry=get("hud-telemetry");
+                    let card=get("hud-subtitle");
+                    let title=get("hud-subtitle-title");
+                    let viewport=get("hud-subtitle-viewport");
+                    let body=get("hud-subtitle-text");
+                    let expected=if partial {format!("{raw}...")} else {raw.clone()};
+                    assert_eq!(body.text.as_deref(),Some(expected.as_str()));
+                    let info=format!("{width}x{base_h}+{reserve} scale {scale}, {} chars; title {:?}; viewport {:?}; body {:?} visible {:?}, text_size {:?}",
+                        raw.chars().count(),title.rect,viewport.rect,body.rect,body.visible,body.text_size);
+                    assert!(card.rect[1]>=telemetry.rect[1]+telemetry.rect[3]-1.,"{info}");
+                    // Border contributes at most one point; the old six-point
+                    // top padding unnecessarily consumed the text viewport.
+                    assert!(title.rect[1]-card.rect[1]<=2.,"{info}");
+                    let text_height=body.text_size.expect("laid-out caption text")[1];
+                    assert!(viewport.rect[3]+1.>=text_height,"caption viewport too short: {info}");
+                    assert!(body.visible[3]+1.>=text_height,"caption text clipped: {info}");
+                    assert!(body.rect[1]+text_height<=card.rect[1]+card.rect[3]+1.,"caption overflows card: {info}");
+                }
+            }
+        }
     }
 
 }

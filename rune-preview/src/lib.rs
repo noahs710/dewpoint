@@ -102,3 +102,41 @@ pub fn show_startup_error(message: &str) {
     #[cfg(windows)]
     windows_instance::startup_error(message);
 }
+
+/// Read-only platform window observations for the owned Rune surface.
+#[cfg(windows)]
+pub fn native_visibility_observed(handle:&rune::WindowHandle)->bool {
+    use rune::raw_window_handle::RawWindowHandle;
+    #[link(name="user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd:isize)->i32;
+        fn IsIconic(hwnd:isize)->i32;
+    }
+    handle.with_raw_handle(|raw| match raw.as_raw() {
+        RawWindowHandle::Win32(w)=> {
+            // SAFETY: SDK lends a live owned HWND, used only within its
+            // lifetime for read-only Win32 window-state queries.
+            unsafe { IsWindowVisible(w.hwnd.get())!=0 && IsIconic(w.hwnd.get())==0 }
+        }
+        _=>false,
+    }).unwrap_or(false)
+}
+#[cfg(not(windows))]
+pub fn native_visibility_observed(_handle:&rune::WindowHandle)->bool { true }
+#[cfg(windows)]
+pub fn native_focus_observed(handle:&rune::WindowHandle)->bool {
+    use rune::raw_window_handle::RawWindowHandle;
+    #[link(name="user32")]
+    unsafe extern "system" { fn GetForegroundWindow()->isize; }
+    handle.with_raw_handle(|raw| match raw.as_raw() {
+        RawWindowHandle::Win32(w)=> {
+            // SAFETY: no arguments; compares against the borrowed owned HWND
+            // without changing foreground activation or retaining the handle.
+            let foreground=unsafe { GetForegroundWindow() };
+            foreground!=0 && foreground==w.hwnd.get()
+        }
+        _=>false,
+    }).unwrap_or(false)
+}
+#[cfg(not(windows))]
+pub fn native_focus_observed(_handle:&rune::WindowHandle)->bool { false }

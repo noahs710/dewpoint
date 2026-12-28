@@ -31,7 +31,9 @@ pub struct ProfileCaps {
 
 impl ProfileCaps {
     pub fn quantize_intensity(self, value: f64) -> f64 {
-        if self.intensity_step > 0.0 {
+        // Quantization must not turn an unsupported numeric input into a
+        // supported value (e.g. a Proxy 1.001 rounded down to 1.0).
+        if self.intensity_step > 0.0 && self.family.supports_profile_intensity(value) {
             let raw = 1.0 / self.intensity_step;
             (value * raw).round() / raw
         } else {
@@ -174,7 +176,9 @@ impl Profile {
         self.duration_s = self.duration_s.clamp(UI_DURATION_MIN_S, UI_DURATION_MAX_S);
         self.boost_temp_f = self.boost_temp_f.clamp(UI_BOOST_TEMP_MIN_F, UI_BOOST_TEMP_MAX_F);
         self.boost_time_s = self.boost_time_s.clamp(UI_BOOST_TIME_MIN_S, UI_BOOST_TIME_MAX_S);
-        self.intensity = self.intensity.clamp(0.0, 1.0);
+        // Keep the exact observed or authored intensity until a family-aware
+        // admission rule can validate it. Clamping silently downgrades XL
+        // saved profiles and turns unsupported values into apparently valid ones.
         if let ProfileLighting::Mood { params, .. } = &mut self.lighting {
             *params = params.normalized();
         }
@@ -182,19 +186,47 @@ impl Profile {
     }
 
     pub fn validate(&self) -> Result<(), CoreError> {
-        self.validate_fields(true)
+        self.validate_fields(true, false)
     }
 
     /// Selecting a flash slot only changes the selected idle register; it
     /// neither starts a session nor writes profile values. A Proxy's hidden
     /// optional boost leaves need not satisfy the Peak editor's boost bounds
-    /// merely to select an otherwise valid slot. Start/Boost/Save still use
-    /// the complete existing validation.
+    /// merely to select an otherwise valid slot. A Peak's observed XL level
+    /// is accepted for selection independently of the currently attached chamber.
     pub fn validate_selection(&self, family: Family) -> Result<(), CoreError> {
-        self.validate_fields(family.profile_caps().boost)
+        self.validate_fields(family.profile_caps().boost, family == Family::Peak)
     }
 
-    fn validate_fields(&self, validate_boost: bool) -> Result<(), CoreError> {
+    /// The manufacturer exposes XL only with a 3DXL chamber. Profile selection
+    /// alone establishes no chamber eligibility for a heater operation.
+    pub fn validate_activation(&self, family: Family, chamber: ChamberType) -> Result<(), CoreError> {
+        self.validate_fields(true, family == Family::Peak)?;
+        if self.intensity == PEAK_XL_INTENSITY && chamber != ChamberType::Xl {
+            return Err(CoreError::Invalid("Peak XL intensity requires a verified 3DXL chamber".into()));
+        }
+        Ok(())
+    }
+
+    /// Admission before saving flash fields. For an unrelated edit, an exact
+    /// XL value already observed on the same slot can be retained without
+    /// authoring a new XL value. The caller must obtain previous from a fresh,
+    /// authoritative device read, never the request/draft; if chamber eligibility
+    /// is absent, device code must leave the unchanged XL leaf untouched.
+    pub fn validate_save(
+        &self, family: Family, chamber: ChamberType, observed_previous: Option<&Profile>,
+    ) -> Result<(), CoreError> {
+        self.validate_fields(true, family == Family::Peak)?;
+        if self.intensity == PEAK_XL_INTENSITY && chamber != ChamberType::Xl
+            && !observed_previous.is_some_and(|previous| previous.slot == self.slot
+                && previous.intensity == PEAK_XL_INTENSITY)
+        {
+            return Err(CoreError::Invalid("New Peak XL intensity requires a verified 3DXL chamber".into()));
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self, validate_boost: bool, allow_peak_xl: bool) -> Result<(), CoreError> {
         if self.slot > 3 {
             return Err(CoreError::Invalid("slot must be 0..3".into()));
         }
@@ -213,8 +245,13 @@ impl Profile {
         if validate_boost && !(UI_BOOST_TIME_MIN_S..=UI_BOOST_TIME_MAX_S).contains(&self.boost_time_s) {
             return Err(CoreError::Invalid("boost time must be 1..60 s".into()));
         }
-        if !(0.0..=1.0).contains(&self.intensity) {
-            return Err(CoreError::Invalid("intensity must be 0..1".into()));
+        let intensity_family = if allow_peak_xl { Family::Peak } else { Family::Proxy };
+        if !intensity_family.supports_profile_intensity(self.intensity) {
+            return Err(CoreError::Invalid(if allow_peak_xl {
+                "Peak intensity must be 0..1 or exact XL (1.5)".into()
+            } else {
+                "intensity must be 0..1".into()
+            }));
         }
         Ok(())
     }
@@ -225,7 +262,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_clamps_everything() {
+    fn sanitize_normalizes_other_fields_without_coercing_invalid_intensity() {
         let mut p = Profile::default_slot(0);
         p.name = "  ".into();
         p.temp_f = 900.0;
@@ -235,8 +272,70 @@ mod tests {
         assert_eq!(p.name, "Profile 1");
         assert_eq!(p.temp_f, UI_TEMP_MAX_F);
         assert_eq!(p.duration_s, UI_DURATION_MIN_S);
-        assert_eq!(p.intensity, 1.0);
-        assert!(p.validate().is_ok());
+        assert_eq!(p.intensity, 3.0);
+        assert!(p.validate().is_err());
+        assert!(p.validate_selection(Family::Peak).is_err());
+        assert!(p.validate_selection(Family::Proxy).is_err());
+    }
+
+    #[test]
+    fn peak_xl_observed_selection_is_distinct_from_heating_and_save() {
+        let mut p = Profile::default_slot(2);
+        // Exact f32 values observed on Peak devices, promoted to f64.
+        p.intensity = f32::from_le_bytes([0, 0, 192, 63]) as f64;
+        assert_eq!(p.intensity, PEAK_XL_INTENSITY);
+        assert!(p.validate().is_err());
+        assert!(p.validate_selection(Family::Peak).is_ok());
+        assert!(p.validate_selection(Family::Proxy).is_err());
+        for chamber in [ChamberType::None, ChamberType::Classic, ChamberType::ThreeD,
+            ChamberType::Toad, ChamberType::Unknown] {
+            assert!(p.validate_activation(Family::Peak, chamber).is_err());
+            assert!(p.validate_save(Family::Peak, chamber, None).is_err());
+            let mut unrelated_edit = p.clone();
+            unrelated_edit.name = "Other name".into();
+            let unrelated_edit = unrelated_edit.sanitized();
+            assert_eq!(unrelated_edit.intensity, PEAK_XL_INTENSITY);
+            assert!(unrelated_edit.validate_save(Family::Peak, chamber, Some(&p)).is_ok());
+            let mut other_slot = p.clone();
+            other_slot.slot = 0;
+            assert!(unrelated_edit.validate_save(Family::Peak, chamber, Some(&other_slot)).is_err());
+            let mut ordinary_previous = p.clone();
+            ordinary_previous.intensity = 1.0;
+            assert!(unrelated_edit.validate_save(Family::Peak, chamber, Some(&ordinary_previous)).is_err());
+            assert!(unrelated_edit.validate_save(Family::Proxy, chamber, Some(&p)).is_err());
+        }
+        assert!(p.validate_activation(Family::Peak, ChamberType::Xl).is_ok());
+        assert!(p.validate_save(Family::Peak, ChamberType::Xl, None).is_ok());
+        assert!(p.validate_save(Family::Proxy, ChamberType::Xl, Some(&p)).is_err());
+        // Selection and existing XL preservation still validate other fields.
+        let mut invalid = p.clone();
+        invalid.temp_f = f64::NAN;
+        assert!(invalid.validate_selection(Family::Peak).is_err());
+        assert!(invalid.validate_activation(Family::Peak, ChamberType::Xl).is_err());
+        assert!(invalid.validate_save(Family::Peak, ChamberType::Xl, Some(&p)).is_err());
+    }
+
+    #[test]
+    fn unsupported_intensity_never_becomes_a_supported_level_through_normalization() {
+        for raw in [1.0001, 1.49999, 1.50001, 2.0, f64::INFINITY, f64::NAN, -0.001] {
+            for family in [Family::Peak, Family::Proxy] {
+                let mut p = Profile::default_slot(0);
+                p.intensity = family.profile_caps().quantize_intensity(raw);
+                let p = p.sanitized();
+                assert_eq!(p.intensity.to_bits(), raw.to_bits());
+                assert!(p.validate_selection(family).is_err());
+                assert!(p.validate_activation(family, ChamberType::Xl).is_err());
+                assert!(p.validate_save(family, ChamberType::Xl, Some(&p)).is_err());
+            }
+        }
+        for ordinary in [0.0, 0.5, 1.0] {
+            let mut p = Profile::default_slot(0);
+            p.intensity = ordinary;
+            for family in [Family::Peak, Family::Proxy] {
+                assert!(p.validate_selection(family).is_ok());
+                assert!(p.validate_save(family, ChamberType::Unknown, None).is_ok());
+            }
+        }
     }
 
     #[test]

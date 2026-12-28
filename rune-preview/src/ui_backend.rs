@@ -221,6 +221,15 @@ impl UiBackend {
                 .unwrap_or(0),
         }
     }
+    /// An action revision is only valid for an explicitly owned, open session.
+    /// Preview and a closed owner can never arm a physical voice confirmation.
+    pub(crate) fn action_revision(&self)->Option<u64> {
+        match self {
+            Self::Owned(h)=>h.slot.borrow().session.as_ref()?.action_revision(),
+            Self::Preview(_)=>None,
+        }
+    }
+
     pub(crate) fn pending_device(&self) -> Option<(ActionId, crate::core_bridge::PendingDevice)> {
         match self {
             Self::Preview(x) => x.pending_device(),

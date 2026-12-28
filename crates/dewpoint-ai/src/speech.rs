@@ -1,6 +1,8 @@
 //! Whisper.cpp transcription (ears) and PCM16 WAV encoding helpers.
 
 use crate::{catalog, store};
+use crate::catalog::SpeechModel;
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::Command;
@@ -9,9 +11,52 @@ use std::time::Duration;
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WAV_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WAV_SECONDS: usize = 60;
-/// Measured on a synthetic Dewpoint-domain speech fixture. The model returns
-/// original text, not a rewritten command. A prompt cannot guarantee accuracy.
-const INITIAL_PROMPT: &str = "The software is called Dewpoint. Dewpoint controls the HUD and device settings.";
+/// Domain vocabulary only (no example commands to imitate). Distinct
+/// development terms help avoid turning genuine dev/developer speech into
+/// the device's similar-sounding vocabulary. Compared on synthetic Windows
+/// TTS fixtures; real speech remains unverified and is not command evidence.
+const INITIAL_PROMPT: &str = "Dewpoint is the companion app for Puffco Peak Pro, Puffco Proxy, and CARTA. A dab, dabs, dabbing, a sesh, a session, heat profiles, mood lights, HUD, Bluetooth. Developer, dev tools.";
+
+/// Optional vocabulary hint for an explicitly resolved custom wake phrase.
+/// The independent voice parser remains the only wake/command authority.
+/// Never accept punctuation, control characters, unbounded text, or command
+/// examples in the model prompt. Invalid hints leave the verified default
+/// transcription route available rather than guessing a different wake phrase.
+fn prompt_for_wake(wake: Option<&str>) -> Cow<'static, str> {
+    let Some(wake) = wake.filter(|text| (2..=40).contains(&text.len())
+        && text.bytes().all(|b|b.is_ascii_alphabetic() || b == b' ')) else {
+        return Cow::Borrowed(INITIAL_PROMPT);
+    };
+    let words = wake.split_ascii_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    if words.is_empty() || words.len()>4 || words.join(" ").len()<2
+        || words.iter().any(|w| matches!(w.as_str(),
+            "start"|"stop"|"boost"|"open"|"close"|"move"|"set"|"select"|"run"|"heat"|
+            "turn"|"scan"|"disconnect"|"sleep"|"power"|"mute"|"unmute"|"reset"|
+            "add"|"increase"|"decrease"|"show"|"launch"|"begin"|"abort"|"resume"|"cancel"|"execute"))
+    {
+        return Cow::Borrowed(INITIAL_PROMPT);
+    }
+    // The ordinary family names are already in the baseline vocabulary.
+    if words.len()==1 && matches!(words[0].as_str(),"puffco"|"carta"|"dewpoint") {
+        return Cow::Borrowed(INITIAL_PROMPT);
+    }
+    let title = words.iter().map(|word| {
+        let mut canonical=word.clone();
+        canonical[0..1].make_ascii_uppercase();
+        canonical
+    }).collect::<Vec<_>>().join(" ");
+    // Keep the name in an early natural vocabulary sentence. Trailing
+    // "Wake phrase: ..." hints were observed to delete leading wake words
+    // from Tiny's transcript (including unrelated driver terms).
+    let mut prompt = format!("Dewpoint and {title} are names. ");
+    // Counter the observed Jarvis/drivers confusion without introducing a
+    // fuzzy recognition or promoting actual driver speech to the custom wake.
+    if words.iter().any(|word|word == "jarvis") {
+        prompt.push_str("Driver, drivers. ");
+    }
+    prompt.push_str(INITIAL_PROMPT);
+    Cow::Owned(prompt)
+}
 
 fn thread_budget(available: usize, physical: Option<usize>) -> usize {
     available.min(physical.unwrap_or(4)).clamp(1, 8)
@@ -66,41 +111,87 @@ pub fn transcribe_wav_in(dir: &Path, wav: &Path) -> Result<String, String> {
     transcribe_wav_cancellable_in(dir, wav, &|| false)
 }
 
-/// Explicit local WAV transcription. Never performs capture, inference dispatch, network
-/// access or installation. Only the pinned locally installed tiny.en files are admitted.
+/// Explicit local WAV transcription. Never performs capture, command dispatch, network
+/// access or installation. Only the selected pinned local English tier is admitted.
 pub fn transcribe_wav_cancellable_in(dir: &Path, wav: &Path, cancel: &dyn Fn() -> bool) -> Result<String, String> {
-    require_speech(dir)?;
-    transcribe_selected(wav, cancel, |snapshot, cancel| run_local_decoder(dir, snapshot, cancel))
+    if cancel() { return Err("Local speech request cancelled.".into()); }
+    let model = require_speech(dir)?;
+    transcribe_selected(wav, cancel, |snapshot, cancel| run_local_decoder(dir, model, snapshot, None, cancel))
 }
 
 /// Future explicit owned audio capture can feed bounded PCM directly, without
 /// creating a user-visible recording or routing a transcript into commands.
 pub fn transcribe_pcm_cancellable_in(dir: &Path, samples: &[i16], rate: u32, cancel: &dyn Fn() -> bool) -> Result<String, String> {
-    require_speech(dir)?;
+    if cancel() { return Err("Local speech request cancelled.".into()); }
+    let model = require_speech(dir)?;
+    transcribe_admitted_pcm(dir, model, samples, rate, None, cancel)
+}
+
+/// Live voice pins its explicit initial speech model; reject any newly selected
+/// tier rather than reloading a potentially different path during inference.
+pub fn transcribe_pcm_for_model_cancellable_in(
+    dir: &Path, expected: SpeechModel, samples: &[i16], rate: u32, cancel: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    transcribe_pcm_for_model_with_wake_cancellable_in(dir, expected, samples, rate, None, cancel)
+}
+
+/// Same pinned local model admission with the current resolved recognizer's
+/// optional vocabulary hint. The returned text is still untrusted speech;
+/// this function neither authorizes nor dispatches a command.
+pub fn transcribe_pcm_for_model_with_wake_cancellable_in(
+    dir: &Path, expected: SpeechModel, samples: &[i16], rate: u32, wake: Option<&str>, cancel: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    if cancel() { return Err("Local speech request cancelled.".into()); }
+    let model = require_speech(dir)?;
+    if model != expected { return Err("Local speech tier changed. Stop and restart local voice to select the new tier.".into()); }
+    transcribe_admitted_pcm(dir, expected, samples, rate, wake, cancel)
+}
+
+fn transcribe_admitted_pcm(
+    dir: &Path, model: SpeechModel, samples: &[i16], rate: u32, wake: Option<&str>, cancel: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    if cancel() { return Err("Local speech request cancelled.".into()); }
     if !(8_000..=96_000).contains(&rate) || samples.is_empty() || samples.len() > rate as usize * MAX_WAV_SECONDS {
-        return Err("PCM must contain non-empty mono audio up to 60 seconds at 8–96 kHz.".into());
+        return Err("PCM must contain non-empty mono audio up to 60 seconds at 8-96 kHz.".into());
     }
     let bytes = encode_wav_i16(samples, rate);
-    decode_validated(&bytes, cancel, |snapshot, cancel| run_local_decoder(dir, snapshot, cancel))
+    decode_validated(&bytes, cancel, |snapshot, cancel| run_local_decoder(dir, model, snapshot, wake, cancel))
 }
-fn require_speech(dir: &Path) -> Result<(), String> {
-    if store::status_in(dir).feature_available(store::Feature::Speech) { Ok(()) }
+fn require_speech(dir: &Path) -> Result<SpeechModel, String> {
+    let status = store::status_in(dir);
+    if status.feature_available(store::Feature::Speech) { Ok(status.speech_model) }
     else { Err("Enable local speech and install its verified components first.".into()) }
 }
-fn run_local_decoder(dir: &Path, snapshot: &Path, cancel: &dyn Fn() -> bool) -> Result<String, String> {
-        let cli = catalog::whisper_cli(dir);
-        let model = store::selected_speech_model_path(dir);
-        let mut command = Command::new(&cli);
-        command.arg("-m").arg(&model).arg("-f").arg(snapshot)
-            .arg("-nt").arg("-np").arg("-ng")
-            .arg("-t").arg(whisper_threads().to_string()).arg("-l").arg("en")
-            .arg("--prompt").arg(INITIAL_PROMPT);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        crate::process::run(&mut command, TRANSCRIBE_TIMEOUT, cancel)
+fn local_decoder_command(dir: &Path, model: SpeechModel, snapshot: &Path, threads: usize, wake: Option<&str>) -> Result<Command, String> {
+    let dir = std::path::absolute(dir).map_err(|_| "Local speech directory unavailable.")?;
+    let snapshot = std::path::absolute(snapshot).map_err(|_| "Selected audio path unavailable.")?;
+    let cli = catalog::whisper_cli(&dir);
+    let model = dir.join(model.model_dest());
+    let root = cli.parent().ok_or("Local speech runtime directory unavailable.")?;
+    let mut command = Command::new(&cli);
+    let prompt=prompt_for_wake(wake);
+    // The pinned b5907 CLI actually supports these switches. Do not let a
+    // parent process override decoder selection or access other backends.
+    command.current_dir(root)
+        .env_remove("GGML_BACKEND_PATH")
+        .env_remove("WHISPER_ARG_DEVICE")
+        .env_remove("WHISPER_COMMON_MINIAUDIO_SKIP")
+        .arg("-m").arg(&model).arg("-f").arg(snapshot)
+        .arg("-nt").arg("-np").arg("-ng")
+        .arg("-t").arg(threads.clamp(1, 8).to_string()).arg("-l").arg("en")
+        .arg("--prompt").arg(prompt.as_ref());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    Ok(command)
+}
+
+fn run_local_decoder(dir: &Path, model: SpeechModel, snapshot: &Path, wake: Option<&str>, cancel: &dyn Fn() -> bool) -> Result<String, String> {
+    if cancel() { return Err("Local speech request cancelled.".into()); }
+    let mut command = local_decoder_command(dir, model, snapshot, whisper_threads(), wake)?;
+    crate::process::run(&mut command, TRANSCRIBE_TIMEOUT, cancel)
 }
 
 struct WavSnapshot {
@@ -153,11 +244,12 @@ fn decode_validated(
     bytes: &[u8], cancel: &dyn Fn() -> bool,
     decode: impl FnOnce(&Path, &dyn Fn() -> bool) -> Result<String, String>,
 ) -> Result<String, String> {
-    let data = wav_payload(bytes)?;
+    let payload = wav_payload(bytes)?;
     if cancel() { return Err("Local speech request cancelled.".into()); }
-    // An exact digital silence cannot contain words. Never send it through a
-    // domain-prompted recognizer that might invent a transcript.
-    if data.iter().all(|&byte| byte == 0) { return Ok(String::new()); }
+    // Exact DC-flat audio (including non-zero offsets and stereo channels with
+    // distinct constant offsets) has no time-varying speech. Do not ask a
+    // prompted recognizer to guess. No amplitude gate discards quiet speech.
+    if payload.is_dc_flat() { return Ok(String::new()); }
     if cancel() { return Err("Local speech request cancelled.".into()); }
     // Decode exactly the validated bytes, not a user path that can change meanwhile.
     // The copy is temporary and removed on completion, failure or cancellation.
@@ -167,8 +259,16 @@ fn decode_validated(
     Ok(clean_transcript(&raw))
 }
 
+struct WavPayload<'a> { data: &'a [u8], frame_bytes: usize }
+impl WavPayload<'_> {
+    fn is_dc_flat(&self) -> bool {
+        let first = &self.data[..self.frame_bytes];
+        self.data.chunks_exact(self.frame_bytes).all(|frame| frame == first)
+    }
+}
+
 /// Validate bounded RIFF chunks and PCM layout before letting the native decoder read them.
-fn wav_payload(bytes: &[u8]) -> Result<&[u8], String> {
+fn wav_payload(bytes: &[u8]) -> Result<WavPayload<'_>, String> {
     if bytes.len() > MAX_WAV_BYTES || bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("Not a bounded RIFF/WAVE file.".into());
     }
@@ -206,7 +306,7 @@ fn wav_payload(bytes: &[u8]) -> Result<&[u8], String> {
             if n == 0 || n % block != 0 || n / block > rate * MAX_WAV_SECONDS {
                 return Err("WAV must contain non-empty audio up to 60 seconds.".into());
             }
-            data = Some(body);
+            data = Some(WavPayload { data: body, frame_bytes: block });
         }
         pos = end.checked_add(n % 2).filter(|&p| p <= bytes.len()).ok_or("Missing WAV padding.")?;
     }
@@ -214,15 +314,43 @@ fn wav_payload(bytes: &[u8]) -> Result<&[u8], String> {
 }
 
 
+fn whisper_timestamp(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 12 && b[2] == b':' && b[5] == b':' && b[8] == b'.'
+        && b.iter().enumerate().all(|(i, v)| matches!(i, 2 | 5 | 8) || v.is_ascii_digit())
+}
+
+fn strip_timestamp(line: &str) -> &str {
+    if let Some((prefix, suffix)) = line.strip_prefix('[').and_then(|s| s.split_once(']'))
+        && let Some((from, to)) = prefix.split_once(" --> ")
+        && whisper_timestamp(from) && whisper_timestamp(to)
+    { suffix.trim_start() } else { line }
+}
+
+fn strip_noise_prefix(mut line: &str) -> &str {
+    const MARKERS: &[&str] = &["[BLANK_AUDIO]", "[SILENCE]", "[NO SPEECH]", "[MUSIC]", "[INAUDIBLE]",
+        "(SILENCE)", "(MUSIC)", "(INAUDIBLE)"];
+    // Only exact recognized non-speech annotations at the front, separated
+    // from any words. Unknown square brackets or parentheses remain visible.
+    while let Some(rest) = MARKERS.iter().find_map(|mark| {
+        let head = line.get(..mark.len())?;
+        if !head.eq_ignore_ascii_case(mark) { return None; }
+        let rest = line.get(mark.len()..)?;
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) { Some(rest.trim_start()) } else { None }
+    }) { line = rest; }
+    line
+}
+
 pub fn clean_transcript(raw: &str) -> String {
     let mut parts = Vec::new();
     for line in raw.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('[') || line.starts_with('(') || line.starts_with("read_audio_data") {
-            continue;
-        }
-        parts.push(line.trim_start_matches(|c: char| c == '-' || c == ' '));
+        if line.is_empty() || line.starts_with("read_audio_data:") { continue; }
+        let line = strip_noise_prefix(strip_timestamp(line));
+        if !line.is_empty() { parts.push(line); }
     }
+    // Preserve the original words, punctuation and signs. A leading minus is
+    // not a speaker marker: stripping it can change the user's meaning.
     parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -323,7 +451,11 @@ mod tests {
     #[test]
     fn transcript_cleanup_strips_noise_markers() {
         assert_eq!(clean_transcript("  Move the HUD 2 pixels left.  \n[BLANK_AUDIO]\n"), "Move the HUD 2 pixels left.");
-        assert_eq!(clean_transcript("[00:00:00.000 --> 00:00:01.000]   hello   world\n"), "");
+        assert_eq!(clean_transcript("[00:00:00.000 --> 00:00:01.000]   hello   world\n"), "hello world");
+        assert_eq!(clean_transcript("[00:00:01.000 --> 00:00:02.500] [BLANK_AUDIO] -20 pixels.\n"), "-20 pixels.");
+        assert_eq!(clean_transcript("(quietly) Please open Appearance.\n[unverified] Text"), "(quietly) Please open Appearance. [unverified] Text");
+        assert_eq!(clean_transcript("[MUSIC] (silence)"), "");
+        assert_eq!(clean_transcript("-20 pixels\n-5 degrees"), "-20 pixels -5 degrees");
         assert_eq!(clean_transcript("read_audio_data: reading audio data from 'x.wav' ...\n Start a dab.\n"), "Start a dab.");
         assert_eq!(clean_transcript(""), "");
     }
@@ -352,7 +484,7 @@ mod selected_wav_tests {
     #[test]
     fn validates_data_length_format_and_duration() {
         let mut wav = encode_wav_i16(&[12, -12, 33], 16_000);
-        assert_eq!(wav_payload(&wav).unwrap().len(), 6);
+        assert_eq!(wav_payload(&wav).unwrap().data.len(), 6);
         wav.pop();
         assert!(wav_payload(&wav).is_err());
         let long = encode_wav_i16(&vec![1; 16_000 * 61], 16_000);
@@ -383,6 +515,76 @@ mod selected_wav_tests {
         }).unwrap(), "raw text");
         assert!(!seen.into_inner().unwrap().exists());
     }
+    #[test]
+    fn constant_offsets_are_silent_but_a_single_quiet_change_is_not() {
+        let flat = encode_wav_i16(&[123; 320], 16_000);
+        assert_eq!(decode_validated(&flat, &|| false, |_, _| panic!("DC offset decoded")).unwrap(), "");
+        let mut quiet = vec![123; 320];
+        quiet[160] = 124;
+        let quiet = encode_wav_i16(&quiet, 16_000);
+        assert_eq!(decode_validated(&quiet, &|| false, |_, _| Ok("quiet original".into())).unwrap(), "quiet original");
+
+        // Encode two constant but unequal channels in a valid stereo frame;
+        // a byte-wise zero gate would send this silent recording to Whisper.
+        let mut stereo = encode_wav_i16(&[123, -456, 123, -456], 16_000);
+        stereo[22..24].copy_from_slice(&2u16.to_le_bytes());
+        stereo[28..32].copy_from_slice(&64_000u32.to_le_bytes());
+        stereo[32..34].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(decode_validated(&stereo, &|| false, |_, _| panic!("stereo DC offset decoded")).unwrap(), "");
+    }
+
+    #[test]
+    fn decoder_uses_english_cpu_and_owned_runtime_paths() {
+        let cmd = local_decoder_command(Path::new("synthetic-ai"), SpeechModel::BaseBalanced, Path::new("selected.wav"), 99, None).unwrap();
+        assert!(Path::new(cmd.get_program()).is_absolute());
+        assert!(cmd.get_current_dir().unwrap().is_absolute());
+        let args = cmd.get_args().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(args.windows(2).any(|a| a[0] == "-l" && a[1] == "en"));
+        assert!(args.windows(2).any(|a| a[0] == "-m" && Path::new(&a[1]).ends_with(SpeechModel::BaseBalanced.model_dest())));
+        assert!(!args.iter().any(|a| a.contains("ggml-tiny")));
+        assert!(args.windows(2).any(|a| a[0] == "-t" && a[1] == "8"));
+        assert!(args.iter().any(|a| a == "-ng"));
+        assert!(args.iter().any(|a| a == "-nt"));
+        assert!(args.windows(2).any(|a| a[0] == "--prompt" && a[1] == INITIAL_PROMPT));
+        assert!(cmd.get_envs().any(|(k, v)| k == "WHISPER_COMMON_MINIAUDIO_SKIP" && v.is_none()));
+        assert!(cmd.get_envs().any(|(k, v)| k == "GGML_BACKEND_PATH" && v.is_none()));
+    }
+
+    #[test]
+    fn speech_prompt_has_bounded_domain_nouns_without_imitation_commands() {
+        let words = INITIAL_PROMPT.split(|ch:char| !ch.is_ascii_alphabetic())
+            .filter(|word| !word.is_empty()).collect::<Vec<_>>();
+        for term in ["Dewpoint","Puffco","Peak","Proxy","CARTA","dab","dabs","dabbing","sesh","session","HUD","Bluetooth","Developer","dev","tools"] {
+            assert!(words.contains(&term), "domain vocabulary missing: {term}");
+        }
+        assert!(INITIAL_PROMPT.len() <= 200);
+        // Keep the prompt as vocabulary, not an example heater command that
+        // could prime an unaddressed or ambiguous transcript to copy it.
+        assert!(!words.iter().any(|w| ["start","stop","boost"].contains(w)));
+    }
+
+    #[test]
+    fn custom_wake_is_bounded_vocabulary_only_and_one_decoder_argument() {
+        for wake in [None,Some("Puffco"),Some("CARTA"),Some("dewpoint"),
+            Some("J"),Some(""),Some("Jarvis\nstart dab"),Some("Jarvis --prompt"),
+            Some("Jarvis 123"),Some("start dab"),Some("open settings"),
+            Some("one two three four five"),Some("abcdefghijklmnopqrstuvwxyz abcdefghijklmno")] {
+            assert_eq!(prompt_for_wake(wake).as_ref(),INITIAL_PROMPT,"unexpected hint: {wake:?}");
+        }
+        let jarvis=format!("Dewpoint and Jarvis are names. Driver, drivers. {INITIAL_PROMPT}");
+        assert_eq!(prompt_for_wake(Some("  jarvis  ")).as_ref(),jarvis.as_str());
+        let other=format!("Dewpoint and Ada Lovelace are names. {INITIAL_PROMPT}");
+        assert_eq!(prompt_for_wake(Some("ADA lovelace")).as_ref(),other.as_str());
+        assert!(jarvis.len()<=260);
+        let cmd=local_decoder_command(Path::new("synthetic-ai"),SpeechModel::BaseBalanced,
+            Path::new("selected.wav"),2,Some("jarvis")).unwrap();
+        let args=cmd.get_args().map(|x|x.to_string_lossy()).collect::<Vec<_>>();
+        assert_eq!(args.iter().filter(|x|x.as_ref()=="--prompt").count(),1);
+        let value=args.windows(2).find(|pair|pair[0]=="--prompt").unwrap();
+        assert_eq!(value[1].as_ref(),jarvis.as_str());
+        assert!(args.windows(2).any(|p|p[0]=="-t" && p[1]=="2"));
+    }
+
     #[test]
     fn silence_and_cancel_do_not_invoke_decoder() {
         let source = WavSnapshot::new(&encode_wav_i16(&[0; 320], 16_000)).unwrap();

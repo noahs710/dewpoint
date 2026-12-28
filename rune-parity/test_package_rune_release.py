@@ -64,6 +64,9 @@ class PackageContractTest(unittest.TestCase):
                                  ["@echo off", 'cd /d "%~dp0"', f'start "" "%~dp0dewpoint.exe" {flag}'])
             self.assertIn('set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\\Dewpoint-Rune-Release-Test"',
                           zip_.read("Dewpoint/Dewpoint-Isolated-Data.cmd").decode())
+            self.assertIn(r'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\ai"',
+                          zip_.read("Dewpoint/Dewpoint-Isolated-Data.cmd").decode())
+            self.assertNotIn(b'DEWPOINT_AI_DIR', zip_.read("Dewpoint/Dewpoint.cmd"))
             self.assertNotIn("Dewpoint/Experimental-Live-Existing-Data.cmd", zip_.namelist())
 
     def test_carta_launch_is_isolated_and_logging_is_opt_in(self):
@@ -72,8 +75,10 @@ class PackageContractTest(unittest.TestCase):
         with zipfile.ZipFile(out) as z:
             route = z.read("Dewpoint/CARTA Test.cmd").decode("ascii")
             self.assertIn(r'set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\Dewpoint-CARTA-Test"', route)
+            self.assertIn(r'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\ai"', route)
             self.assertIn('set "DEWPOINT_SHOW_ALL_BLE=1"', route)
-            self.assertIn(r'set "DEWPOINT_CARTA_LOG=%~dp0CARTA-report.txt"', route)
+            self.assertIn(r'set "DEWPOINT_CARTA_LOG=%DEWPOINT_DATA_DIR%\CARTA-report.txt"', route)
+            self.assertNotIn('set "DEWPOINT_CARTA_LOG=%~dp0', route)
             self.assertIn('echo Dewpoint CARTA monitor report - run started %DATE% %TIME%', route)
             self.assertNotIn("R6", route)
             self.assertIn('"%~dp0dewpoint.exe" --live', route)
@@ -112,6 +117,32 @@ class PackageContractTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("overwrite", proc.stderr)
         self.assertEqual(out.read_bytes(), b"retain this")
+
+    def test_updater_e2e_fixture_is_complete_and_isolated(self):
+        # Import the source-only helper; do not build or launch an updater.
+        import test_updater_e2e as harness
+        root = self.root / "old-bundle"
+        root.mkdir()
+        harness.seed_isolated_old_bundle(root, self.exe)
+        self.assertEqual((root / "dewpoint.exe").read_bytes(), self.exe.read_bytes())
+        self.assertEqual((root / "SHA256.txt").read_text().split(),
+                         [self.digest, "dewpoint.exe"])
+        self.assertEqual({p.name for p in root.iterdir()},
+                         {"dewpoint.exe", "SHA256.txt", "README.txt", "Licenses",
+                          "Dewpoint.cmd", "Dewpoint-Isolated-Data.cmd",
+                          "Device-Free-Preview.cmd", "Simulator.cmd", "CARTA Test.cmd"})
+        index = json.loads((root / "Licenses/index.json").read_text())
+        self.assertEqual(index["packages"][0]["notice_files"], ["LICENSE"])
+        data = self.root / "data"
+        env = harness.build_run_env(data, {"DEWPOINT_DATA_DIR": "unsafe",
+                                     "DEWPOINT_AI_DIR": "unsafe", "DEWPOINT_NO_VOICE": "0",
+                                     "DEWPOINT_CARTA_LOG": "unsafe", "dewpoint_data_dir": "unsafe"})
+        self.assertEqual(env["DEWPOINT_DATA_DIR"], str(data))
+        self.assertEqual(env["DEWPOINT_AI_DIR"], str(data / "ai"))
+        for key in ["DEWPOINT_NO_API", "DEWPOINT_NO_VOICE", "DEWPOINT_NO_TRAY"]:
+            self.assertEqual(env[key], "1")
+        self.assertNotIn("DEWPOINT_CARTA_LOG", env)
+        self.assertNotIn("dewpoint_data_dir", env)
 
 
 if __name__ == "__main__":

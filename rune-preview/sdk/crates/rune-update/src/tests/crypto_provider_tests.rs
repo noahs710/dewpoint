@@ -878,6 +878,7 @@ fn file_hashing_and_supervisor_configs_use_custom_digest_provider() {
             #[cfg(feature = "win-install")]
             registry_base: None,
             on_post_publish_refresh: None,
+            before_publish: None,
             store: None,
             exit_wait_ms: None,
             ready_timeout: None,

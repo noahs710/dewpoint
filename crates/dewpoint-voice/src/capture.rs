@@ -34,10 +34,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn open(id: &str) -> Result<Self> {
-        let endpoint: Vec<_> = id
-            .rsplit('\\')
-            .next()
-            .unwrap_or(id)
+        let endpoint: Vec<_> = crate::native_input_endpoint_id(id)
             .encode_utf16()
             .chain([0])
             .collect();
@@ -63,6 +60,12 @@ impl Capture {
                 volume,
             })
         }
+    }
+
+    /// Actual shared-mode endpoint buffer size in frames at the capture format.
+    pub(crate) fn buffer_frames(&self) -> Result<u32> {
+        // SAFETY: this COM client is owned by the current capture worker.
+        unsafe { self.client.GetBufferSize() }
     }
 
     pub fn warning(&self, silent: bool) -> &'static str {
@@ -188,8 +191,11 @@ impl Feed {
     pub fn push(&mut self, samples: &[i16]) {
         let mut b = self.pipe.state.lock().unwrap();
         for block in samples.chunks(160) {
-            let rms = (block.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / block.len() as f32)
-                .sqrt();
+            let (energy, peak) = block.iter().fold((0.0f32, 0.0f32), |(energy, peak), &sample| {
+                let sample = sample as f32;
+                (energy + sample * sample, peak.max(sample.abs()))
+            });
+            let rms = (energy / block.len() as f32).sqrt();
             self.signal |= rms > 2.;
             self.floor += (rms - self.floor) * if rms < self.floor { 0.12 } else { 0.002 };
             let target = if rms > (self.floor * 2.2).max(12.) {
@@ -197,8 +203,15 @@ impl Feed {
             } else {
                 1.
             };
-            let old = self.gain.max(0.25);
-            self.gain = old + (target - old) * if target < old { 0.65 } else { 0.18 };
+            // A quiet preceding syllable may leave the AGC at 25x gain.
+            // Limit both ends of the existing ramp by this block's actual
+            // peak: a loud consonant must not saturate the i16 stream before
+            // the gradual AGC attack catches up. No lookahead beyond the
+            // existing 10 ms block, and the raw microphone path is untouched.
+            let peak_limit = 32_700.0 / peak.max(1.0);
+            let old = self.gain.max(0.25).min(peak_limit);
+            self.gain = (old + (target - old) * if target < old { 0.65 } else { 0.18 })
+                .min(peak_limit);
             self.level = (self.level * 0.96).max((rms - 1.).max(1.).log10() / 4.52);
             for (i, &sample) in block.iter().enumerate() {
                 let gain = old + (self.gain - old) * (i + 1) as f32 / block.len() as f32;
@@ -308,5 +321,42 @@ impl IStream_Impl for Reader_Impl {
     }
     fn Clone(&self) -> Result<IStream> {
         Err(E_NOTIMPL.into())
+    }
+}
+
+
+#[cfg(test)]
+mod conditioning_tests {
+    use super::Feed;
+
+    fn samples(feed: &Feed) -> Vec<i16> {
+        let pcm = feed.pipe.state.lock().unwrap();
+        let bytes: Vec<u8> = pcm.pcm.iter().copied().collect();
+        bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]])).collect()
+    }
+
+    #[test]
+    fn quiet_to_loud_syllable_preserves_transient_instead_of_clipping() {
+        let mut feed = Feed::default();
+        let quiet: Vec<i16> = [100, -100].repeat(80);
+        for _ in 0..30 { feed.push(&quiet); }
+        assert!(feed.gain > 10.0, "quiet speech is amplified");
+        let burst: Vec<i16> = [12_000, -12_000].repeat(80);
+        feed.push(&burst);
+        let output = samples(&feed);
+        let tail = &output[output.len()-burst.len()..];
+        assert!(tail.iter().all(|v| v.unsigned_abs() <= 32_700));
+        assert!(tail.iter().all(|v| v.unsigned_abs() > 2_000));
+        assert!(tail.chunks_exact(2).all(|v| v[0] > 0 && v[1] < 0));
+    }
+
+    #[test]
+    fn silence_remains_silence_and_feed_stays_sample_aligned() {
+        let mut feed = Feed::default();
+        feed.push(&vec![0; 20_000]);
+        let output = samples(&feed);
+        assert_eq!(output.len(), 16_000);
+        assert!(output.iter().all(|v| *v == 0));
+        assert!(!feed.signal);
     }
 }

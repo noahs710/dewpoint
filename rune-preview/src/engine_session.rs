@@ -340,6 +340,11 @@ impl EngineSession {
             .unwrap_or(0)
     }
 
+    /// No revision is available once the owned engine bridge is gone.
+    pub(crate) fn action_revision(&self)->Option<u64> {
+        self.bridge.as_ref().map(CoreBridge::action_revision)
+    }
+
     pub(crate) fn pending_device(&self) -> Option<(ActionId, crate::core_bridge::PendingDevice)> {
         self.bridge.as_ref()?.pending_device()
     }

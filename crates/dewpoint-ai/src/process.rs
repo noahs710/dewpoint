@@ -81,6 +81,14 @@ fn run_inner(command: &mut Command, timeout: Duration, cancel: &dyn Fn() -> bool
             let _ = child.wait();
             return Err(if cancel() { "Local AI request cancelled.".into() } else { format!("Local AI timed out after {}s.", timeout.as_secs()) });
         }
+        #[cfg(windows)]
+        match wait_for_exit(&mut child, 25) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => { let _ = child.kill(); let _ = child.wait(); return Err(err); }
+        }
+        #[cfg(not(windows))]
+        std::thread::sleep(Duration::from_millis(25));
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() { return Err(format!("Local AI exited with {status}.")); }
@@ -88,9 +96,27 @@ fn run_inner(command: &mut Command, timeout: Duration, cancel: &dyn Fn() -> bool
                 let log = match stderr { Some(reader) => finish_reader(reader, start, timeout, cancel)?, None => String::new() };
                 return Ok((output, log));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {}
             Err(err) => { let _ = child.kill(); let _ = child.wait(); return Err(format!("waiting for local AI: {err}")); }
         }
+    }
+}
+
+/// Block until the child exits or the short polling slice elapses, so
+/// completion is observed immediately instead of after a fixed sleep.
+#[cfg(windows)]
+fn wait_for_exit(child: &mut std::process::Child, timeout_ms: u32) -> Result<bool, String> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    }
+    // SAFETY: the process handle stays valid while child is alive.
+    let waited = unsafe { WaitForSingleObject(child.as_raw_handle().cast(), timeout_ms) };
+    match waited {
+        0 => Ok(true),
+        258 => Ok(false),
+        code => Err(format!("waiting for local AI: wait failed ({code})")),
     }
 }
 
@@ -117,5 +143,21 @@ mod tests {
             run(&mut command, Duration::from_secs(1), &|| true).unwrap_err(),
             "Local AI request cancelled."
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wait_for_exit_reports_completed_child() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if wait_for_exit(&mut child, 50).unwrap() { exited = true; break; }
+        }
+        let _ = child.wait();
+        assert!(exited);
     }
 }

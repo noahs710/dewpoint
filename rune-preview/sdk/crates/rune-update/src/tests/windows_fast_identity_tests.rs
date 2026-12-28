@@ -74,6 +74,42 @@ fn no_file_id_plan() -> FaultPlan {
 }
 
 #[test]
+fn host_final_root_admission_denies_before_any_directory_replacement() {
+    let sandbox = temp_sandbox("host-root-safety");
+    let root = sandbox.join("app");
+    let staged = beside(&root, "ready-fixture");
+    let updates = sandbox.join("updates");
+    for dir in [&root, &staged, &updates] { std::fs::create_dir(dir).unwrap(); }
+    std::fs::write(root.join("app.exe"), b"prior app bytes").unwrap();
+    std::fs::write(root.join("late-report.txt"), b"user report").unwrap();
+    std::fs::write(staged.join("app.exe"), b"replacement bytes").unwrap();
+    let expected = root.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = calls.clone();
+    let cfg = SupervisorConfig {
+        before_publish: Some(Arc::new(move |actual, exe_name| {
+            assert_eq!(actual, expected);
+            assert_eq!(exe_name, "app.exe");
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            Err("unlisted late report".into())
+        })),
+        ..Default::default()
+    };
+    let args = WindowsApplyArgs {
+        wait: 0, root: root.clone(), staged, exe: "app.exe".into(),
+        version: "2.0.0".into(), sha256: "2".repeat(64), updates: updates.clone(),
+        cwd: sandbox.clone(), relaunch: false, rest: Vec::new(),
+    };
+    assert_eq!(run_apply_args_with_digest(&args, &cfg, &ShaDigestProvider), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(root.join("app.exe")).unwrap(), b"prior app bytes");
+    assert_eq!(std::fs::read(root.join("late-report.txt")).unwrap(), b"user report");
+    let log = std::fs::read_to_string(updates.join("apply.log")).unwrap();
+    assert!(log.contains("host rejected update directory before publish") && log.contains("unlisted late report"));
+    std::fs::remove_dir_all(&sandbox).ok();
+}
+
+#[test]
 fn swap_id_matches_across_parent_rename_without_hashing_and_fails_closed() {
     let sandbox = temp_sandbox("swap-id");
     let staged = sandbox.join("staged");

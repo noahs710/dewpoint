@@ -44,7 +44,8 @@ isolated_name="Dewpoint-Isolated-Data.cmd"
 isolated_store="Dewpoint-Rune-Release-Test"
 
 def launcher(flag, data_dir=None):
-    isolated = f'set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\\{data_dir}"\r\n' if data_dir else ""
+    isolated = (f'set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\\{data_dir}"\r\n'
+                'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\\ai"\r\n') if data_dir else ""
     return f'@echo off\r\ncd /d "%~dp0"\r\n{isolated}start "" "%~dp0{program}"{flag}\r\n'
 
 def carta_launcher():
@@ -53,19 +54,22 @@ def carta_launcher():
         "setlocal DisableDelayedExpansion",
         'cd /d "%~dp0"',
         r'set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\Dewpoint-CARTA-Test"',
+        r'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\ai"',
         'set "DEWPOINT_SHOW_ALL_BLE=1"',
-        'set "DEWPOINT_CARTA_LOG=%~dp0CARTA-report.txt"',
+        r'set "DEWPOINT_CARTA_LOG=%DEWPOINT_DATA_DIR%\CARTA-report.txt"',
+        r'if not exist "%DEWPOINT_DATA_DIR%\." mkdir "%DEWPOINT_DATA_DIR%"',
         '>>"%DEWPOINT_CARTA_LOG%" echo Dewpoint CARTA monitor report - run started %DATE% %TIME%',
         'if errorlevel 1 (',
-        '  echo Extract the full folder to a writable location and try again.',
+        '  echo Could not open the CARTA report in local app data. Check that the folder is writable.',
         '  pause',
         '  exit /b 1',
         ')',
+        'echo CARTA report: "%DEWPOINT_CARTA_LOG%"',
         f'start "" "%~dp0{program}" --live',
         "",
     ])
 
-with zipfile.ZipFile(out,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+with zipfile.ZipFile(out,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=4) as z:
     z.writestr(root+program,exe)
     z.writestr(root+"README.txt",readme)
     z.writestr(root+"SHA256.txt",digest+"  "+program+"\r\n")
@@ -79,11 +83,30 @@ with zipfile.ZipFile(out,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=6) a
 with zipfile.ZipFile(out,"r") as z:
     if z.read(root+"CARTA Test.cmd").decode("ascii") != carta_launcher():
         raise SystemExit("CARTA launcher verification failure")
-    if z.testzip() is not None: raise SystemExit("ZIP CRC failure")
-    if len(z.namelist())!=len(set(z.namelist())): raise SystemExit("Duplicate ZIP entry")
-    if sha(z.read(root+program))!=digest: raise SystemExit("ZIP executable hash mismatch")
+    names = z.namelist()
+    entries = len(names)
+    verified_exe = hashlib.sha256()
+    verified_launchers = {}
+    launcher_paths = {root+n for n in (*launchers, isolated_name)}
+    try:
+        for info in z.infolist():
+            with z.open(info) as src:
+                chunks = []
+                while chunk := src.read(1 << 20):
+                    if info.filename == root+program:
+                        verified_exe.update(chunk)
+                    elif info.filename in launcher_paths:
+                        chunks.append(chunk)
+            if info.filename in launcher_paths:
+                verified_launchers[info.filename] = b"".join(chunks)
+    except zipfile.BadZipFile:
+        raise SystemExit("ZIP CRC failure")
+    if len(names)!=len(set(names)): raise SystemExit("Duplicate ZIP entry")
+    if verified_exe.hexdigest().upper()!=digest: raise SystemExit("ZIP executable hash mismatch")
     for name, flag in launchers.items():
-        if z.read(root+name).decode("ascii") != launcher(flag): raise SystemExit("Launch route verification failure")
-    if z.read(root+isolated_name).decode("ascii") != launcher(" --live",isolated_store): raise SystemExit("Isolated launch route verification failure")
-receipt={"exe_sha256":digest,"zip_sha256":sha(out.read_bytes()),"zip_bytes":out.stat().st_size,"dependency_groups":len(index["packages"]),"zip_entries":len(z.namelist()),"pe_machine":"AMD64","pe_subsystem":"GUI","zip_verified":True,"package_mode":"release","program":root+program,"live_launcher":root+"Dewpoint.cmd","launchers_verified":True}
+        if verified_launchers[root+name].decode("ascii") != launcher(flag): raise SystemExit("Launch route verification failure")
+    if verified_launchers[root+isolated_name].decode("ascii") != launcher(" --live",isolated_store): raise SystemExit("Isolated launch route verification failure")
+with out.open("rb") as zf:
+    zip_digest = hashlib.file_digest(zf,"sha256").hexdigest().upper()
+receipt={"exe_sha256":digest,"zip_sha256":zip_digest,"zip_bytes":out.stat().st_size,"dependency_groups":len(index["packages"]),"zip_entries":entries,"pe_machine":"AMD64","pe_subsystem":"GUI","zip_verified":True,"package_mode":"release","program":root+program,"live_launcher":root+"Dewpoint.cmd","launchers_verified":True}
 print(json.dumps(receipt,indent=2))

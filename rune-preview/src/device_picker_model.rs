@@ -135,7 +135,7 @@ pub fn picker_should_auto_close(previous: &Snapshot, current: &Snapshot) -> bool
 /// Whether to show the remember-device prompt for the currently connected device.
 pub fn remember_prompt_condition(s: &Snapshot) -> bool {
     if s.connection.status != ConnStatus::Connected || s.live.updated_ms == 0
-        || s.live.stale || active(s)
+        || s.scan.scanning || s.live.stale || active(s)
         || !matches!(s.live.state, dewpoint_core::fields::OpState::Idle | dewpoint_core::fields::OpState::TempSelect)
     {
         return false;
@@ -163,12 +163,29 @@ pub fn remember_prompt_condition(s: &Snapshot) -> bool {
         && !s.settings.remember_decided_serials.contains(serial)
 }
 
+/// A session-only "Not now" decision, keyed by verified stable device
+/// identity rather than a transient connection epoch. Never used to admit
+/// any device operation or change persisted startup settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RememberDecline {
+    serial: String,
+    family: dewpoint_core::fields::Family,
+}
+impl RememberDecline {
+    fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
+        PhysicalDeviceScope::from_snapshot(snapshot)?;
+        let device = snapshot.device.as_ref()?;
+        Some(Self { serial: device.serial.clone(), family: device.family })
+    }
+}
+
 /// One pre-connect preference, attached to the exact scanned ID. CARTA remains
 /// monitoring-only and does not enter the Puffco remember-write route.
 #[derive(Debug, Default)]
 pub struct RememberFlow {
     prechoice: Option<(String, bool)>,
     pending: Option<RememberPending>,
+    session_declines: Vec<RememberDecline>,
 }
 
 #[derive(Debug)]
@@ -179,6 +196,18 @@ enum RememberPending {
 }
 
 impl RememberFlow {
+    /// Honor a rendered, explicit decline in this process immediately, even
+    /// if its scoped persistence later fails during disconnect/reconnect.
+    /// A stale click cannot record a decision against a different device.
+    pub fn record_decline(&mut self, expected: &PhysicalDeviceScope, snapshot: &Snapshot) -> bool {
+        if !expected.matches_snapshot(snapshot) { return false; }
+        let Some(identity) = RememberDecline::from_snapshot(snapshot) else { return false; };
+        if !self.session_declines.contains(&identity) {
+            self.session_declines.push(identity);
+        }
+        true
+    }
+
     pub fn can_preselect(mode: Option<SessionMode>, s: &Snapshot, pending: usize, id: &str) -> bool {
         intent(mode, s, pending, DeviceChoice::Connect { scanned_id: id.into() }).is_ok()
             && s.scan.devices.iter().any(|d| d.id == id && d.is_puffco && d.hint != "carta")
@@ -204,17 +233,24 @@ impl RememberFlow {
         self.pending = match pending {
             RememberPending::Connect { action, id, enabled } if action == evidence.result.id => {
                 if evidence.result.outcome != Ok(ActionOutcome::EngineAccepted) { return; }
-                evidence.snapshot_after_ack.as_deref()
+                let observed = evidence.snapshot_after_ack.as_deref()
                     .filter(|s| s.connection.device_id.as_deref() == Some(id.as_str()))
                     .and_then(PhysicalDeviceScope::from_snapshot)
-                    .filter(|scope| scope.matches_snapshot(current))
-                    .map(|scope| RememberPending::Observed { scope, enabled })
+                    .filter(|scope| scope.matches_snapshot(current));
+                if let Some(scope) = observed.as_ref() {
+                    if !enabled { self.record_decline(scope, current); }
+                }
+                observed.map(|scope| RememberPending::Observed { scope, enabled })
             }
             RememberPending::Write { action, .. } if action == evidence.result.id => None,
             other => Some(other),
         };
     }
     pub fn holds_prompt(&self, current: &Snapshot) -> bool {
+        if RememberDecline::from_snapshot(current)
+            .is_some_and(|identity| self.session_declines.contains(&identity)) {
+            return true;
+        }
         match &self.pending {
             Some(RememberPending::Connect { id, .. }) =>
                 current.connection.device_id.as_deref() == Some(id.as_str()),
@@ -504,6 +540,46 @@ mod tests {
         cur.settings.startup_device = None;
         cur.settings.last_device_serial = Some("serial-1".into());
         assert!(!remember_prompt_condition(&cur));
+    }
+
+    #[test]
+    fn explicit_not_now_survives_failed_scoped_save_and_same_device_reconnect() {
+        let mut first = Snapshot::default();
+        first.connection.status = ConnStatus::Connected;
+        first.connection.device_id = Some("fixture-A".into());
+        first.device = Some(DeviceInfo { serial: "serial-A".into(), ..Default::default() });
+        first.live.temp_display_epoch = Some(1);
+        first.live.updated_ms = 1;
+        first.live.stale = false;
+        first.live.state = dewpoint_core::fields::OpState::Idle;
+        let scope = PhysicalDeviceScope::from_snapshot(&first).unwrap();
+        let mut flow = RememberFlow::default();
+        assert!(remember_prompt_condition(&first));
+        assert!(flow.record_decline(&scope, &first));
+        flow.begin_write(ActionId(7), scope.clone());
+
+        let mut reconnected = first.clone();
+        reconnected.live.temp_display_epoch = Some(2);
+        let failure = ActionEvidence {
+            result: crate::core_bridge::ActionResult {
+                id: ActionId(7), outcome: Err("connection changed before save".into()),
+            },
+            snapshot_after_ack: None,
+        };
+        flow.finish(&failure, &reconnected);
+        assert!(remember_prompt_condition(&reconnected), "disk was not updated");
+        assert!(flow.holds_prompt(&reconnected), "explicit decline survives reconnect locally");
+        assert!(flow.ready(Some(SessionMode::CallerOwnedStore), &reconnected, 0).is_none(),
+            "the old write must never replay on the new epoch");
+        assert!(reconnected.settings.startup_device.is_none());
+        assert!(reconnected.settings.remember_decided_serials.is_empty());
+
+        let mut other = reconnected.clone();
+        other.device.as_mut().unwrap().serial = "serial-B".into();
+        assert!(!flow.record_decline(&scope, &other), "stale click is not for another device");
+        assert!(!flow.holds_prompt(&other), "a different device still has its first-use choice");
+        let new_process = RememberFlow::default();
+        assert!(!new_process.holds_prompt(&reconnected), "failed save was not claimed persistent");
     }
 
     #[test]

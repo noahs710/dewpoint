@@ -9,7 +9,7 @@ use dewpoint_core::{
         UI_DURATION_MAX_S, UI_DURATION_MIN_S, UI_TEMP_MAX_F, UI_TEMP_MIN_F,
     },
     profile::{Profile, SLOT_COUNT},
-    snapshot::{ConnStatus, Snapshot},
+    snapshot::{ConnStatus, HeaterRawStatus, Snapshot},
 };
 
 // Mirrors the existing core TELEMETRY_STALE_MS for click admission (engine.rs).
@@ -53,6 +53,7 @@ pub enum Denied {
     BatteryLow,
     ChamberUnavailable,
     ChamberTooHot,
+    HeaterUnavailable,
     InvalidThermalLimit,
     TemperatureOutsideBounds,
     DurationOutsideBounds,
@@ -65,6 +66,7 @@ impl Denied {
             Self::BatteryUnknown => "Waiting for a valid battery reading.",
             Self::ChamberUnavailable => "Check the chamber connection.",
             Self::ChamberTooHot => "Wait for a safe chamber and heater reading.",
+            Self::HeaterUnavailable => "Waiting for verified heater temperature telemetry.",
             Self::InvalidThermalLimit => "Check the emergency temperature limit.",
             Self::TemperatureOutsideBounds => "Temperature is outside the allowed range.",
             Self::DurationOutsideBounds => "Duration is outside the allowed range.",
@@ -202,6 +204,7 @@ pub struct SetpointDraft {
     device: ObservedDeviceScope,
     slot: u8,
     base: Profile,
+    chamber: ChamberType,
     value_f: f64,
 }
 impl SetpointDraft {
@@ -219,7 +222,10 @@ impl SetpointDraft {
     pub fn matches_snapshot(&self, mode: ControlMode, s: &Snapshot) -> bool {
         self.device.matches(mode, s)
             && s.active_slot == Some(self.slot)
-            && profile_for(&s.profiles, self.slot).is_ok_and(|p| p == &self.base)
+            && s.device.as_ref().is_some_and(|device| {
+                (self.base.intensity != dewpoint_core::fields::PEAK_XL_INTENSITY || self.chamber == device.chamber)
+                    && profile_for(&s.profiles, self.slot, device.family, device.chamber).is_ok_and(|p| p == &self.base)
+            })
     }
     /// Exact user entry. Reject rather than silently changing a typed request.
     pub fn set(&mut self, value_f: f64) -> Result<(), Denied> {
@@ -246,6 +252,7 @@ pub struct ControlIntents {
     device: ObservedDeviceScope,
     rendered_active_slot: Option<u8>,
     rendered_profiles: Vec<Profile>,
+    rendered_chamber: ChamberType,
     rendered_session_start: Option<String>,
     rendered_heating: bool,
     rendered_target_f: f64,
@@ -262,9 +269,9 @@ fn unique_profile_for(profiles: &[Profile], slot: u8) -> Result<&Profile, Denied
     }
     Ok(p)
 }
-fn profile_for(profiles: &[Profile], slot: u8) -> Result<&Profile, Denied> {
+fn profile_for(profiles: &[Profile], slot: u8, family: Family, chamber: ChamberType) -> Result<&Profile, Denied> {
     let p = unique_profile_for(profiles, slot)?;
-    p.validate().map_err(|_| Denied::InvalidProfile)?;
+    p.validate_activation(family, chamber).map_err(|_| Denied::InvalidProfile)?;
     Ok(p)
 }
 fn fresh(s: &Snapshot, now_ms: u64) -> Result<(), Denied> {
@@ -309,6 +316,18 @@ fn valid_target(s: &Snapshot, value: f64, min: f64) -> Result<(), Denied> {
     }
     Ok(())
 }
+/// The secondary sensor is optional only for a specifically observed Proxy
+/// reserved unavailable sample. Never treat a cache, unobserved value or read
+/// failure as valid, and never substitute another temperature for it.
+pub(crate) fn secondary_thermal_guard(s: &Snapshot, limit: f64) -> Result<(), Denied> {
+    match (s.live.heater_raw_status, s.live.heater_raw_f) {
+        (HeaterRawStatus::Measured, Some(value)) if value.is_finite() => {
+            if value >= limit { Err(Denied::ChamberTooHot) } else { Ok(()) }
+        }
+        (HeaterRawStatus::Unavailable, None) if s.device.as_ref().is_some_and(|d| d.family == Family::Proxy) => Ok(()),
+        _ => Err(Denied::HeaterUnavailable),
+    }
+}
 fn start_guard(s: &Snapshot, p: &Profile) -> Result<(), Denied> {
     valid_target(s, p.temp_f, SAFE_TEMP_MIN_F)?;
     let batt = s.live.battery_pct;
@@ -331,11 +350,8 @@ fn start_guard(s: &Snapshot, p: &Profile) -> Result<(), Denied> {
         } else {
             EMERGENCY_TEMP_F
         };
-        if s.live.temp_f >= cutoff
-            || (s.live.heater_raw_f.is_finite() && s.live.heater_raw_f >= cutoff)
-        {
-            return Err(Denied::ChamberTooHot);
-        }
+        if s.live.temp_f >= cutoff { return Err(Denied::ChamberTooHot); }
+        secondary_thermal_guard(s, cutoff)?;
     }
     Ok(())
 }
@@ -365,6 +381,7 @@ impl ControlIntents {
             device: ObservedDeviceScope::capture(mode, s)?,
             rendered_active_slot: s.active_slot,
             rendered_profiles: s.profiles.clone(),
+            rendered_chamber: s.device.as_ref().map(|d| d.chamber).ok_or(Denied::UnverifiedDevice)?,
             rendered_session_start: s.session.started_at.clone(),
             rendered_heating: s.live.heating,
             rendered_target_f: s.live.target_f,
@@ -392,8 +409,12 @@ impl ControlIntents {
         Ok(slot)
     }
     fn same_profile<'a>(&self, s: &'a Snapshot, slot: u8) -> Result<&'a Profile, Denied> {
-        let p = profile_for(&s.profiles, slot)?;
-        if profile_for(&self.rendered_profiles, slot)? != p {
+        let device = s.device.as_ref().ok_or(Denied::UnverifiedDevice)?;
+        let p = profile_for(&s.profiles, slot, device.family, device.chamber)?;
+        if p.intensity == dewpoint_core::fields::PEAK_XL_INTENSITY && self.rendered_chamber != device.chamber {
+            return Err(Denied::ChangedProfile);
+        }
+        if profile_for(&self.rendered_profiles, slot, self.device.family, self.rendered_chamber)? != p {
             return Err(Denied::ChangedProfile);
         }
         Ok(p)
@@ -425,6 +446,7 @@ impl ControlIntents {
             device: self.device.clone(),
             slot,
             value_f: p.temp_f,
+            chamber: s.device.as_ref().ok_or(Denied::UnverifiedDevice)?.chamber,
             base: p,
         })
     }
@@ -519,7 +541,8 @@ impl ControlIntents {
                 if d.slot != active {
                     return Err(Denied::ChangedSlot);
                 }
-                if d.base != p {
+                if d.base != p || (p.intensity == dewpoint_core::fields::PEAK_XL_INTENSITY
+                    && s.device.as_ref().is_none_or(|device| device.chamber != d.chamber)) {
                     return Err(Denied::ChangedProfile);
                 }
                 if !d.is_valid() {
@@ -629,7 +652,8 @@ mod tests {
         s.live.temp_display_epoch = Some(42);
         s.live.updated_ms = NOW;
         s.live.temp_f = 75.0;
-        s.live.heater_raw_f = 75.0;
+        s.live.heater_raw_f = Some(75.0);
+        s.live.heater_raw_status = HeaterRawStatus::Measured;
         s.live.battery_pct = 50.0;
         s.live.state = OpState::Idle;
         s.active_slot = Some(0);
@@ -749,6 +773,48 @@ mod tests {
             ask(&m, &s, ControlAction::Start),
             Err(Denied::ChamberUnavailable)
         ));
+    }
+
+    #[test]
+    fn proxy_exact_unavailable_secondary_is_optional_but_real_failures_never_fake_readiness() {
+        let mut s = fixture(true);
+        s.device.as_mut().unwrap().family = Family::Proxy;
+        s.live.heater_raw_f = None;
+        s.live.heater_raw_status = HeaterRawStatus::Unavailable;
+        s.settings.emergency_cutoff = true;
+        let m = ControlIntents::capture(ControlMode::SimulatorOnly, &s).unwrap();
+        assert!(ask(&m, &s, ControlAction::Start).is_ok());
+        s.live.heater_raw_status = HeaterRawStatus::ReadFailed;
+        assert!(matches!(ask(&m, &s, ControlAction::Start), Err(Denied::HeaterUnavailable)));
+        s.live.heater_raw_status = HeaterRawStatus::Measured;
+        s.live.heater_raw_f = Some(700.0);
+        assert!(matches!(ask(&m, &s, ControlAction::Start), Err(Denied::ChamberTooHot)));
+        s.live.heater_raw_f = None;
+        s.live.heater_raw_status = HeaterRawStatus::Unavailable;
+        s.live.battery_pct = 11.0;
+        assert!(matches!(ask(&m, &s, ControlAction::Start), Err(Denied::BatteryLow)));
+        s.live.battery_pct = 80.0;
+        s.live.temp_f = 580.0;
+        assert!(matches!(ask(&m, &s, ControlAction::Start), Err(Denied::ChamberTooHot)));
+        s.live.temp_f = 75.0;
+        s.device.as_mut().unwrap().family = Family::Peak;
+        let peak = ControlIntents::capture(ControlMode::SimulatorOnly, &s).unwrap();
+        assert!(matches!(ask(&peak, &s, ControlAction::Start), Err(Denied::HeaterUnavailable)));
+        assert!(ask(&peak, &s, ControlAction::Stop).is_ok());
+    }
+
+    #[test]
+    fn peak_existing_xl_selects_but_heating_intent_requires_same_verified_xl_chamber() {
+        let mut s = fixture(true);
+        s.profiles[1].intensity = 1.5;
+        let m = ControlIntents::capture(ControlMode::SimulatorOnly, &s).unwrap();
+        assert!(matches!(ask(&m, &s, ControlAction::SelectSlot(1)).unwrap().op, Op::SelectSlot{slot:1}));
+        s.active_slot = Some(1);
+        let m = ControlIntents::capture(ControlMode::SimulatorOnly, &s).unwrap();
+        assert!(ask(&m, &s, ControlAction::Start).is_ok());
+        s.device.as_mut().unwrap().chamber = ChamberType::Unknown;
+        assert!(ask(&m, &s, ControlAction::Start).is_err());
+        assert!(ask(&m, &s, ControlAction::Stop).is_ok());
     }
 
     #[test]

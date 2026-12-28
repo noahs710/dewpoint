@@ -104,67 +104,93 @@ fn audio_category() -> windows::core::Result<ISpObjectTokenCategory> {
     Ok(category)
 }
 
-fn default_endpoint_id() -> Option<String> {
-    use windows::Win32::Media::Audio::{
-        eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator,
-    };
-    let enumerator: IMMDeviceEnumerator = unsafe {
-        CoCreateInstance(
-            &MMDeviceEnumerator,
-            None::<&windows::core::IUnknown>,
-            CLSCTX_ALL,
-        )
-    }
-    .ok()?;
-    let endpoint = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }.ok()?;
-    let id = unsafe { take_pwstr(endpoint.GetId().ok()?) };
-    (!id.is_empty()).then_some(id)
-}
-
-/// Lists the Windows audio capture endpoints SAPI can open, default first.
-pub fn input_devices() -> Vec<InputDevice> {
-    let _com = match ComGuard::init() {
-        Ok(guard) => guard,
-        Err(_) => return Vec::new(),
-    };
-    let Ok(category) = audio_category() else {
-        return Vec::new();
-    };
+/// Legacy SAPI tokens may be missing even when real Core Audio endpoints
+/// are available. Keep tokens solely for backward-compatible saved IDs.
+fn legacy_input_tokens() -> Vec<InputDevice> {
+    let Ok(category) = audio_category() else { return Vec::new(); };
     let Ok(tokens) = (unsafe { category.EnumTokens(PCWSTR::null(), PCWSTR::null()) }) else {
         return Vec::new();
     };
-    let default = default_endpoint_id();
     let mut devices = Vec::new();
-    let mut index = 0u32;
-    loop {
-        let Ok(token) = (unsafe { tokens.Item(index) }) else {
-            break;
-        };
-        index += 1;
+    for index in 0..256 {
+        let Ok(token) = (unsafe { tokens.Item(index) }) else { break; };
         let id = token_id(&token);
-        if id.is_empty() {
-            continue;
-        }
-        let name = token_name(&token);
-        let name = if name.is_empty() {
-            "Microphone".to_string()
-        } else {
-            name
-        };
-        let endpoint = id.rsplit('\\').next().unwrap_or(&id);
-        let is_default = default.as_deref().is_some_and(|default| {
-            default
-                .to_ascii_lowercase()
-                .contains(&endpoint.to_ascii_lowercase())
-        });
-        devices.push(InputDevice {
-            id,
-            name,
-            is_default,
-        });
+        if id.is_empty() { continue; }
+        devices.push(InputDevice { id, name: token_name(&token), is_default: false });
     }
-    devices.sort_by_key(|device| !device.is_default);
     devices
+}
+
+fn endpoint_friendly_name(endpoint: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    // PKEY_Device_FriendlyName, documented "{A45C254E-DF1C-4EFD-8020-67D146A850E0},14".
+    let key = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+    // SAFETY: metadata-only property store, no audio client activation or capture.
+    // Clear the returned variant and free the optional converted COM string.
+    unsafe {
+        let properties = endpoint.OpenPropertyStore(STGM_READ).ok()?;
+        let mut value = properties.GetValue(&key).ok()?;
+        let name = PropVariantToStringAlloc(&value).ok().map(|ptr| take_pwstr(ptr));
+        let _ = PropVariantClear(&mut value);
+        name.filter(|name| !name.trim().is_empty())
+    }
+}
+
+fn prefer_verified_legacy_id(mut active: InputDevice, legacy: &[InputDevice]) -> InputDevice {
+    let mut matches = legacy.iter().filter(|token|
+        crate::native_input_endpoint_id(&token.id) != token.id
+            && crate::same_input_endpoint(&token.id, &active.id));
+    if let Some(token) = matches.next().filter(|_| matches.next().is_none()) {
+        // This token is merely another representation of the same verified
+        // active endpoint. Missing/ambiguous tokens never hide the native ID.
+        if active.name.trim().is_empty() { active.name = token.name.clone(); }
+        active.id = token.id.clone();
+    }
+    if active.name.trim().is_empty() { active.name = "Microphone".into(); }
+    active
+}
+
+fn enumerate_active_wasapi() -> windows::core::Result<Vec<InputDevice>> {
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    // SAFETY: all COM objects and returned endpoint strings are scoped to this
+    // worker. Enumerating endpoints and metadata does not open a microphone.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None::<&windows::core::IUnknown>, CLSCTX_ALL)?;
+        let default = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()
+            .and_then(|device| device.GetId().ok()).map(|id| take_pwstr(id));
+        let collection = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        let count = collection.GetCount()?;
+        let mut devices = Vec::with_capacity(count.min(256) as usize);
+        for index in 0..count.min(256) {
+            let endpoint = collection.Item(index)?;
+            let id = take_pwstr(endpoint.GetId()?);
+            if id.trim().is_empty() { continue; }
+            let is_default = default.as_deref().is_some_and(|default| id.eq_ignore_ascii_case(default));
+            devices.push(InputDevice { id, name: endpoint_friendly_name(&endpoint).unwrap_or_default(), is_default });
+        }
+        Ok(devices)
+    }
+}
+
+/// Active WASAPI catalog, with optional matching legacy SAPI token IDs. This
+/// is the same capture endpoint space used by both local PCM and Windows
+/// recognition. No microphone is opened during enumeration.
+pub fn input_devices_checked() -> Result<Vec<InputDevice>, String> {
+    let _com = ComGuard::init().map_err(|e| format!("Cannot initialize audio endpoint enumeration: {e}"))?;
+    let native = enumerate_active_wasapi().map_err(|e| format!("Windows audio endpoint enumeration failed: {e}"))?;
+    let legacy = legacy_input_tokens();
+    let mut devices: Vec<_> = native.into_iter().map(|endpoint| prefer_verified_legacy_id(endpoint, &legacy)).collect();
+    devices.sort_by(|a,b| (!a.is_default, &a.name, &a.id).cmp(&(!b.is_default, &b.name, &b.id)));
+    Ok(devices)
+}
+
+/// Legacy convenience API; callers that need the actual failure use checked.
+pub fn input_devices() -> Vec<InputDevice> {
+    input_devices_checked().unwrap_or_default()
 }
 
 fn com_error(error: &windows::core::Error) -> SessionOutcome {
@@ -229,30 +255,115 @@ fn event_text(result: &ISpRecoResult) -> String {
     }
 }
 
+/// Additional evidence only for an explicitly recognized built-in wake. If
+/// the acoustic engine substitutes a low-confidence wake into a high-confidence
+/// command, the aggregate phrase confidence can hide the bad wake token.
+fn recognized_builtin_wake(text: &str) -> Option<&'static str> {
+    crate::WAKE_WORDS.iter().find_map(|word| {
+        matches!(crate::parse_wake_phrase(text, word.id),
+            crate::WakePhrase::Command(_) | crate::WakePhrase::WakeOnly).then_some(word.id)
+    })
+}
+
+/// Use the shortest lexical suffix of the leading wake-only prefix so an
+/// uncertain "hey" is not confused with the actual brand. Both words in a
+/// split wake (e.g. puff co) must have normal/high categorical confidence.
+/// No numeric engine-confidence threshold or fuzzy wake alias is introduced.
+fn built_in_wake_words_confident(wake: &str, words: &[(String, i8)]) -> bool {
+    if crate::wake_word(wake).is_none() { return false; }
+    let phrase = |start: usize, end: usize| words[start..end].iter()
+        .map(|(text, _)| text.as_str()).collect::<Vec<_>>().join(" ");
+    for end in 1..=words.len().min(12) {
+        if !matches!(crate::parse_wake_phrase(&phrase(0, end), wake), crate::WakePhrase::WakeOnly) {
+            continue;
+        }
+        let start = (0..end).rev().find(|start|
+            matches!(crate::parse_wake_phrase(&phrase(*start, end), wake), crate::WakePhrase::WakeOnly));
+        if let Some(start) = start {
+            return words[start..end].iter().all(|(text, confidence)|
+                !text.trim().is_empty() && matches!(*confidence, 0 | 1));
+        }
+    }
+    false
+}
+
+fn recognition_confidence(result: &ISpRecoResult, text: &str) -> Option<(i8, bool)> {
+    // SAFETY: SAPI owns and documents the returned phrase allocation and the
+    // contained rule/element pointers until CoTaskMemFree. The root rule
+    // identifies the entire top-level result; inspect only bounded, root-first
+    // elements for wake admission and opt-in file-only test diagnostics.
+    unsafe {
+        let phrase = result.GetPhrase().ok()?;
+        if phrase.is_null() { return None; }
+        let base = &(*phrase).Base;
+        let confidence = base.Rule.Confidence;
+        let wake_confident = if let Some(wake) = recognized_builtin_wake(text) {
+            // SAPI's root phrase owns the lexical element array. Reject an
+            // addressed result if its bounded word evidence is unavailable.
+            if base.pElements.is_null() || base.Rule.ulFirstElement != 0
+                || !(1..=64).contains(&base.Rule.ulCountOfElements) {
+                false
+            } else {
+                let words: Vec<(String, i8)> = (0..(base.Rule.ulCountOfElements as usize).min(12))
+                    .map(|i| {
+                        let element = &*base.pElements.add(i);
+                        let lexical = if element.pszLexicalForm.is_null() { String::new() }
+                            else { element.pszLexicalForm.to_string().unwrap_or_default() };
+                        (lexical, element.ActualConfidence)
+                    }).collect();
+                built_in_wake_words_confident(wake, &words)
+            }
+        } else {
+            true
+        };
+        #[cfg(test)]
+        if std::env::var_os("DEWPOINT_TEST_CONFIDENCE").is_some() {
+            let root = if base.Rule.pszName.is_null() { String::new() }
+                else { base.Rule.pszName.to_string().unwrap_or_default() };
+            eprintln!("sapi confidence root={root:?} text={text:?} rule={confidence} real={}", base.Rule.SREngineConfidence);
+            if !base.pElements.is_null() && base.Rule.ulFirstElement == 0 && base.Rule.ulCountOfElements <= 64 {
+                for i in 0..base.Rule.ulCountOfElements as usize {
+                    let word = &*base.pElements.add(i);
+                    let label = if word.pszLexicalForm.is_null() { String::new() }
+                        else { word.pszLexicalForm.to_string().unwrap_or_default() };
+                    eprintln!("  word={label:?} actual={} required={} real={} duration_100ns={}",
+                        word.ActualConfidence, word.RequiredConfidence, word.SREngineConfidence, word.ulAudioSizeTime);
+                }
+            }
+        }
+        CoTaskMemFree(Some(phrase.cast()));
+        Some((confidence, wake_confident))
+    }
+}
+
 fn handle_event(inner: &Inner, event: &SPEVENT) {
     let id = (event._bitfield as u32 & 0xFFFF) as i32;
-    if id == SPEI_RECOGNITION.0 || id == SPEI_HYPOTHESIS.0 {
+    if id == SPEI_RECOGNITION.0 || id == SPEI_HYPOTHESIS.0 || id == SPEI_FALSE_RECOGNITION.0 {
         let pointer = event.lParam.0 as *mut c_void;
         if pointer.is_null() {
+            if id == SPEI_FALSE_RECOGNITION.0 {
+                inner.on_untrusted_result("", "Speech was rejected by Windows; no command executed. Try the wake word and a short command.");
+            }
             return;
         }
+        // SAFETY: SAPI recognition/hypothesis events transfer an optional
+        // ISpRecoResult reference; from_raw takes the returned owned reference.
         let result = unsafe { ISpRecoResult::from_raw(pointer) };
         let text = event_text(&result);
-        if id == SPEI_RECOGNITION.0 {
-            let accepted = unsafe {
-                result.GetPhrase().is_ok_and(|phrase| {
-                    if phrase.is_null() {
-                        return false;
-                    }
-                    let confidence = (*phrase).Base.Rule.Confidence;
-                    CoTaskMemFree(Some(phrase.cast()));
-                    confidence >= 0
-                })
-            };
-            if accepted {
-                inner.on_result(&text);
-            } else {
-                inner.on_untrusted_result(&text, "Low or unknown speech confidence; no command executed. Try again.");
+        if id == SPEI_FALSE_RECOGNITION.0 {
+            // A false recognition is feedback only, even when Windows provides
+            // plausible text. Never parse/dispatch its words or arm the wake.
+            #[cfg(test)]
+            if std::env::var_os("DEWPOINT_TEST_CONFIDENCE").is_some() {
+                let _ = recognition_confidence(&result, &text);
+            }
+            inner.on_untrusted_result(&text, "Speech was rejected by Windows; no command executed. Try the wake word and a short command.");
+        } else if id == SPEI_RECOGNITION.0 {
+            match recognition_confidence(&result, &text) {
+                Some((confidence, true)) if confidence >= 0 => inner.on_result(&text),
+                Some((confidence, false)) if confidence >= 0 => inner.on_untrusted_result(&text,
+                    "Wake word confidence was low or unavailable; no command executed. Try the wake word again."),
+                _ => inner.on_untrusted_result(&text, "Low or unknown speech confidence; no command executed. Try again."),
             }
         } else {
             inner.on_partial(&text);
@@ -315,12 +426,16 @@ impl SapiBackend {
         if let Some(pcm) = self.fixture.clone() {
             return Ok((Source::Fixture(pcm.into_iter()), "Test audio".into()));
         }
-        let device = input_devices().into_iter().find(|d| match &self.device_id {
-            Some(id) => d.id.eq_ignore_ascii_case(id),
+        let devices = input_devices_checked().map_err(|detail| SessionOutcome::Failed {
+            state: VoiceState::NoMic, detail,
+        })?;
+        let mut candidates = devices.into_iter().filter(|d| match &self.device_id {
+            Some(id) => crate::same_input_endpoint(&d.id, id),
             None => d.is_default,
-        }).ok_or_else(|| SessionOutcome::Failed {
+        });
+        let device = candidates.next().filter(|_| candidates.next().is_none()).ok_or_else(|| SessionOutcome::Failed {
             state: VoiceState::NoMic,
-            detail: "Selected microphone is not available. Connect it or choose another input in Settings > Voice.".into(),
+            detail: "Selected or default microphone is unavailable or ambiguous. Connect it or choose another input in Settings > Voice.".into(),
         })?;
         Ok((
             Source::Mic(crate::capture::Capture::open(&device.id).map_err(|e| com_error(&e))?),
@@ -436,6 +551,7 @@ impl SapiBackend {
         notify.map_err(|error| com_error(&error))?;
         let interest = event_bit(SPEI_RECOGNITION.0)
             | event_bit(SPEI_HYPOTHESIS.0)
+            | event_bit(SPEI_FALSE_RECOGNITION.0)
             | event_bit(SPEI_END_SR_STREAM.0);
         unsafe { context.SetInterest(interest, interest) }.map_err(|error| com_error(&error))?;
         unsafe { context.SetContextState(SPCS_ENABLED) }.map_err(|error| com_error(&error))?;
@@ -640,6 +756,44 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "file-only PCM fixture; set DEWPOINT_TEST_NEGATIVE_PCM to a naked command or non-wake lookalike"]
+    fn rejects_unaddressed_audio() {
+        let bytes = std::fs::read(std::env::var("DEWPOINT_TEST_NEGATIVE_PCM").unwrap()).unwrap();
+        assert!(bytes.len() >= 320 && bytes.len() % 2 == 0);
+        let samples: Vec<i16> = bytes.chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]])).collect();
+        assert!(samples.iter().any(|sample| *sample != 0), "fixture must contain actual speech");
+        for divisor in [1, 24] {
+            let mut backend = SapiBackend::new(false, None);
+            backend.fixture = Some(std::iter::repeat_n(0, 32000)
+                .chain(samples.iter().map(|sample| *sample / divisor))
+                .collect());
+            let engine = VoiceEngine::start_with(move || Box::new(backend));
+            let mut rx = engine.subscribe_commands();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(7);
+            let (mut peak, mut listening, mut ever_armed) = (0.0f32, false, false);
+            let mut unexpected = None;
+            while std::time::Instant::now() < deadline {
+                let status = engine.status();
+                peak = peak.max(status.input_level);
+                listening |= status.state == VoiceState::Listening;
+                ever_armed |= status.wake_armed;
+                if let Ok(event) = rx.try_recv() {
+                    unexpected = Some(event);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let status = engine.status();
+            engine.stop();
+            assert!(listening && peak > 0.0, "audio fixture must have been processed, peak={peak}, {status:?}");
+            assert!(unexpected.is_none(), "unaddressed speech emitted a command: {unexpected:?}");
+            assert!(!ever_armed && !status.wake_armed, "unaddressed speech incorrectly armed wake: {status:?}");
+            println!("divisor={divisor} level={peak} last phrase={:?}; no command", status.last_phrase);
+        }
+    }
+
+    #[test]
     #[ignore = "opens each connected microphone in shared mode"]
     fn live_all_inputs() {
         let devices = input_devices();
@@ -667,6 +821,33 @@ mod tests {
     }
 
     #[test]
+    fn wasapi_catalog_preserves_exact_legacy_identity_without_substring_matching() {
+        let native = "{0.0.1.00000000}.{fixture-endpoint}";
+        let legacy = format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\AudioInput\TokenEnums\MMAudioIn\{native}");
+        let input = |id: &str, name: &str, default: bool| InputDevice {id:id.into(), name:name.into(), is_default:default};
+        let active = input(native, "Real Mic", true);
+        let stale = input(&format!("{legacy}-different"), "Stale", false);
+        let matched = input(&legacy, "Legacy display name", false);
+        assert!(crate::same_input_endpoint(native, &legacy));
+        assert!(!crate::same_input_endpoint(native, &stale.id));
+        assert!(!crate::same_input_endpoint(native, &format!(r"arbitrary\{native}")));
+        let preserved = prefer_verified_legacy_id(active.clone(), &[stale.clone(), matched.clone()]);
+        assert_eq!(preserved, input(&legacy, "Real Mic", true));
+        assert_eq!(prefer_verified_legacy_id(active.clone(), &[stale]), active);
+        assert_eq!(prefer_verified_legacy_id(active.clone(), &[matched.clone(), matched]), active);
+    }
+
+    #[test]
+    #[ignore = "read-only Windows audio endpoint metadata, never starts audio capture"]
+    fn active_wasapi_catalog_read_only() {
+        let devices = input_devices_checked().expect("WASAPI metadata enumeration");
+        println!("Active capture endpoints: {}, verified default count: {}", devices.len(), devices.iter().filter(|x| x.is_default).count());
+        for d in &devices { println!("{} | default={}", d.name, d.is_default); }
+        assert!(devices.iter().all(|x| !x.id.trim().is_empty() && !x.name.trim().is_empty()));
+        assert!(devices.iter().filter(|x| x.is_default).count() <= 1);
+    }
+
+    #[test]
     fn grammar_xml_has_all_phrases() {
         let xml = grammar_xml(crate::winrt::grammar_phrases());
         for phrase in crate::winrt::grammar_phrases() {
@@ -684,6 +865,39 @@ mod tests {
         let custom = grammar_xml(grammar_phrases_for("opal assistant"));
         assert!(custom.contains("<item>opal assistant, open hud</item>"));
         assert!(!custom.contains("<item>Puffco, boost</item>"));
+    }
+
+    #[test]
+    fn built_in_wake_requires_confident_lexical_evidence_not_lead_in_or_command_confidence() {
+        let words = |items: &[(&str, i8)]| items.iter().map(|(w, c)| ((*w).into(), *c)).collect::<Vec<_>>();
+        assert_eq!(recognized_builtin_wake("hey Puffco open curves"), Some("puffco"));
+        assert_eq!(recognized_builtin_wake("Car ta"), Some("carta"));
+        assert_eq!(recognized_builtin_wake("open curves"), None);
+        assert_eq!(recognized_builtin_wake("hey puppy open curves"), None);
+        assert_eq!(recognized_builtin_wake("opal assistant open curves"), None);
+        assert!(built_in_wake_words_confident("puffco", &words(&[("hey", -1), ("puffco", 1), ("open", -1), ("curves", 1)])));
+        assert!(!built_in_wake_words_confident("puffco", &words(&[("hey", 1), ("puffco", -1), ("open", 1), ("curves", 1)])));
+        assert!(built_in_wake_words_confident("puffco", &words(&[("puff", 0), ("co", 1), ("open", 1), ("hud", 1)])));
+        assert!(!built_in_wake_words_confident("puffco", &words(&[("puff", 1), ("co", -1), ("open", 1), ("hud", 1)])));
+        assert!(built_in_wake_words_confident("carta", &words(&[("hey", -1), ("car", 0), ("tah", 1)])));
+        assert!(!built_in_wake_words_confident("puffco", &words(&[("puppy", 1), ("open", 1), ("hud", 1)])));
+        assert!(!built_in_wake_words_confident("puffco", &words(&[("carta", 1), ("open", 1), ("hud", 1)])));
+        assert!(!built_in_wake_words_confident("puffco", &words(&[("puffco", 2)])), "invalid confidence is not high");
+        assert!(!built_in_wake_words_confident("puffco", &[]));
+    }
+
+    #[test]
+    fn brand_wake_grammar_keeps_both_addressed_and_plain_phrases() {
+        let puffco = grammar_xml(grammar_phrases_for("puffco"));
+        assert!(puffco.contains("<item>puffco, open hud</item>"));
+        assert!(puffco.contains("<item>puff co, open hud</item>"));
+        assert!(puffco.contains("<item>hey puff co, open control deck</item>"));
+        assert!(puffco.contains("<item>open hud</item>"));
+        assert!(!puffco.contains("<item>puppy, open hud</item>"));
+        let carta = grammar_xml(grammar_phrases_for("carta"));
+        assert!(carta.contains("<item>car ta, open hud</item>"));
+        assert!(carta.contains("<item>car tah, open hud</item>"));
+        assert!(!carta.contains("<item>puff co, open hud</item>"));
     }
 
     #[test]

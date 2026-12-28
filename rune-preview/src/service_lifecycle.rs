@@ -3,14 +3,30 @@
 //! API and voice stop acknowledgments must distinguish returned/timeout from verified
 //! resource release; the legacy stop methods cannot currently prove this distinction.
 use dewpoint_core::{engine::Op, snapshot::Snapshot};
-use dewpoint_voice::{HudPosition, VoiceCommand, VoiceEvent, VoiceState, VoiceStatus};
+use dewpoint_voice::{HudPosition, VoiceCommand, VoiceEvent, VoiceReviewDecision, VoiceReviewDecisionEvent, VoiceReviewEvent, VoiceStartEvidence, VoiceStartMode, VoiceStopEvidence, VoiceState, VoiceStatus, VoiceStatusQuery};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket(u64);
+impl Ticket { pub(crate) fn caption_generation(self) -> u64 { self.0 } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceProvider {
+    /// Legacy identifier retained for migration and negative/old fixture coverage.
+    /// The production lifecycle and real microphone driver never admit it.
+    #[cfg_attr(not(test),allow(dead_code))]
+    Windows,
+    LocalWhisper(dewpoint_ai::catalog::SpeechModel),
+}
+impl Default for VoiceProvider {
+    fn default()->Self {Self::LocalWhisper(dewpoint_ai::catalog::SpeechModel::default())}
+}
+impl VoiceProvider {
+    pub fn is_local(self) -> bool { matches!(self, Self::LocalWhisper(_)) }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceConfig {
     pub input_id: Option<String>,
     pub online_dictation: bool,
+    pub provider: VoiceProvider,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ServiceAdmission {
@@ -18,7 +34,8 @@ pub struct ServiceAdmission {
     pub loopback_control_api: bool,
     /// Separate explicit user approval to open the selected shared microphone.
     pub microphone: bool,
-    /// Separate opt-in to online speech recognition; not inherited from settings.
+    /// Retained legacy fixture permission; production always rejects online
+    /// recognition regardless of this flag.
     pub online_dictation: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +167,8 @@ pub struct ServiceLifecycle {
     voice_muted_requested: bool,
     pending_mute: Option<(Ticket, Ticket, bool)>,
     pending_inputs: Option<Ticket>,
+    #[cfg(test)]
+    legacy_voice_fixture:bool,
 }
 impl ServiceLifecycle {
     /// Default and detached construction can neither open nor enumerate a service.
@@ -163,6 +182,15 @@ impl ServiceLifecycle {
             admission: Some(admission),
             ..Self::default()
         }
+    }
+    /// Existing fake Windows lifecycle tests exercise resource state without
+    /// opening a microphone. Only those explicit fixtures opt into the old
+    /// paths. This capability is absent from production binaries.
+    #[cfg(test)]
+    pub(crate) fn allow_legacy_voice_fixture(&mut self) {self.legacy_voice_fixture=true;}
+    fn legacy_provider_allowed(&self)->bool {
+        #[cfg(test)] {self.legacy_voice_fixture}
+        #[cfg(not(test))] {false}
     }
     pub fn phase_api(&self) -> &Phase<u16> {
         &self.api.phase
@@ -211,6 +239,8 @@ impl ServiceLifecycle {
     pub fn request_voice(&mut self, config: Option<VoiceConfig>) -> Result<Vec<Effect>, Denied> {
         if let Some(c) = &config {
             self.admit(|a| a.microphone && (!c.online_dictation || a.online_dictation))?;
+            if !c.provider.is_local() && !self.legacy_provider_allowed() {return Err(Denied::NotAdmitted);}
+            if c.online_dictation && (c.provider.is_local() || !self.legacy_provider_allowed()) {return Err(Denied::NotAdmitted);}
             if c.input_id.as_ref().is_some_and(|s| {
                 s.trim().is_empty() || s.len() > 4096 || s.chars().any(char::is_control)
             }) {
@@ -219,6 +249,31 @@ impl ServiceLifecycle {
         }
         if matches!(self.voice.phase, Phase::Unconfirmed { .. }) {
             return Err(Denied::Unavailable);
+        }
+        if let Some(c) = &config {
+            // The Windows reconfiguration path remains reachable only by
+            // explicit fake fixtures. A local switch waits for verified
+            // stop; never reopen, migrate, or change local model while active.
+            if c.provider.is_local()
+                && (!matches!(self.voice.phase, Phase::Off) || self.voice.desired.is_some())
+            {
+                return Err(Denied::Busy);
+            }
+            if self.voice.desired.as_ref().is_some_and(|current| {
+                current.provider != c.provider || current.provider.is_local()
+            }) {
+                return Err(Denied::Busy);
+            }
+            if matches!(&self.voice.phase,
+                Phase::Starting { config, .. } | Phase::Running { config, .. } | Phase::Stopping { config, .. }
+                    if config.provider != c.provider || config.provider.is_local())
+            {
+                return Err(Denied::Busy);
+            }
+        } else if matches!(self.voice.phase, Phase::Failed { .. }) {
+            // No resource was acquired in a Failed (Absent) start. Explicit
+            // reset returns to Off, which permits a later deliberate local start.
+            self.voice.phase = Phase::Off;
         }
         // A fresh explicit enable may start the microphone. Editing the selected
         // input/dictation while muted must not reopen it; retain the mute intent.
@@ -592,12 +647,13 @@ impl ServiceLifecycle {
     ) -> VoiceRoute {
         let Phase::Running {
             generation: expected,
-            ..
+            ref config,
         } = self.voice.phase
         else {
             return VoiceRoute::Ignored;
         };
         if expected != generation
+            || (!config.provider.is_local()&&!self.legacy_provider_allowed())
             || self.closing
             || self.voice_muted_requested
             || self.pending_mute.is_some()
@@ -612,7 +668,42 @@ impl ServiceLifecycle {
             self.voice_muted_requested = true;
             return VoiceRoute::VoiceAlreadyMuteRequested;
         }
-        plan_voice(&event.command, snap)
+        let route = plan_voice(&event.command, snap);
+        if config.provider.is_local() && matches!(&route, VoiceRoute::OwnerReview(_) | VoiceRoute::StartDabTimed { .. }) {
+            // Defense in depth: arbitrary local transcripts cannot be routed
+            // into physical operations, even if a backend emits an unexpected
+            // valid physical command.
+            return VoiceRoute::LocalVoiceNotApplied(event.command.clone());
+        }
+        route
+    }
+
+    /// Separate, typed, local recognizer review channel. It cannot enter
+    /// plan_voice or manufacture either Windows timed-start or an Engine Op.
+    pub fn voice_review_event(&self, generation: Ticket, event: &VoiceReviewEvent, snap: &Snapshot) -> VoiceRoute {
+        let Phase::Running { generation: expected, ref config } = self.voice.phase else { return VoiceRoute::Ignored; };
+        if expected != generation || !config.provider.is_local() || self.closing
+            || self.voice_muted_requested || self.pending_mute.is_some()
+            || self.voice_status.as_ref().is_none_or(|s| s.state != VoiceState::Listening)
+            || !review_is_physical(&event.command)
+            || event.utterance_started_at>event.emitted_at
+            || !review_age_valid(event.emitted_at, std::time::Instant::now())
+        {
+            return VoiceRoute::Ignored;
+        }
+        VoiceRoute::LocalPhysicalReview(LocalVoiceReview::capture(generation,event,snap,self.voice_status.as_ref().map(|v|v.wake_word.as_str())))
+    }
+    /// A second, separately typed exact same-wake decision is never itself an
+    /// Engine operation. The UI still owns the one-use reviewed start lease.
+    pub fn voice_review_decision(&self,generation:Ticket,event:&VoiceReviewDecisionEvent)->VoiceRoute {
+        let Phase::Running { generation:expected,ref config }=self.voice.phase else {return VoiceRoute::Ignored;};
+        if expected!=generation || !config.provider.is_local() || self.closing || self.voice_muted_requested
+            || self.pending_mute.is_some() || self.voice_status.as_ref().is_none_or(|s|s.state!=VoiceState::Listening)
+            || event.utterance_started_at>event.emitted_at
+            || !review_age_valid(event.emitted_at,std::time::Instant::now()) {
+            return VoiceRoute::Ignored;
+        }
+        VoiceRoute::LocalStartDecision {generation,decision:event.decision,emitted_at:event.emitted_at,utterance_started_at:event.utterance_started_at}
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +723,257 @@ pub enum LocalPage {
     History,
     Achievements,
     Settings,
+    Appearance,
+}
+/// Existing Windows timed-start authorizations were formerly reconstructed
+/// from whatever device happened to be current when the UI drained a reply.
+/// Bind this host-observed route to one exact device and active flash profile;
+/// the serialized physical-control admission remains authoritative.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedVoiceScope {
+    device: dewpoint_core::engine::PhysicalDeviceScope,
+    active: dewpoint_core::profile::Profile,
+    chamber: dewpoint_core::fields::ChamberType,
+    observed_ms: u64,
+    captured: std::time::Instant,
+}
+impl TimedVoiceScope {
+    fn capture(s: &Snapshot, observed: std::time::Instant, wall_ms: u64) -> Option<Self> {
+        let device = dewpoint_core::engine::PhysicalDeviceScope::from_snapshot(s)?;
+        let slot = s.active_slot?;
+        let mut profiles = s.profiles.iter().filter(|p| p.slot == slot);
+        let active = profiles.next()?.clone();
+        let chamber = s.device.as_ref()?.chamber;
+        if slot as usize >= dewpoint_core::profile::SLOT_COUNT || profiles.next().is_some()
+            || s.live.stale || s.live.updated_ms == 0
+            || wall_ms.checked_sub(s.live.updated_ms).is_none_or(|age| age > crate::control_intents::MAX_TELEMETRY_AGE_MS)
+        {
+            return None;
+        }
+        Some(Self { device, active, chamber, observed_ms: s.live.updated_ms, captured: observed })
+    }
+    pub fn matches_snapshot(&self, s: &Snapshot, now: std::time::Instant, wall_ms: u64) -> bool {
+        now.checked_duration_since(self.captured).is_some_and(|age| age <= std::time::Duration::from_secs(2))
+            && self.device.matches_snapshot(s)
+            && !s.live.stale && s.live.updated_ms >= self.observed_ms
+            && wall_ms.checked_sub(s.live.updated_ms).is_some_and(|age| age <= crate::control_intents::MAX_TELEMETRY_AGE_MS)
+            && s.active_slot == Some(self.active.slot)
+            && s.device.as_ref().is_some_and(|d| d.chamber == self.chamber)
+            && {
+                let mut p = s.profiles.iter().filter(|p| p.slot == self.active.slot);
+                p.next() == Some(&self.active) && p.next().is_none()
+            }
+    }
+}
+fn wall_now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |v| v.as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn review_age_valid(emitted: std::time::Instant, now: std::time::Instant) -> bool {
+    now.checked_duration_since(emitted).is_some_and(|age| age <= std::time::Duration::from_secs(2))
+}
+pub(crate) fn is_absolute_voice_lighting(command:&VoiceCommand)->bool {
+    matches!(command,VoiceCommand::LanternOn|VoiceCommand::LanternOff|VoiceCommand::LanternSelect(_)|VoiceCommand::SetBrightness(_))
+}
+fn review_is_physical(command: &VoiceCommand) -> bool {
+    use VoiceCommand as V;
+    match command {
+        V::StartSession | V::StartDabTimed { .. } | V::StartDabSpecified { .. } | V::StopSession | V::Boost
+        | V::AddTemp(_) | V::AddTime(_) | V::SetTemp(_) | V::SetTime(_) | V::SelectSlot(_)
+        | V::RunCurve(_) | V::StopCurve | V::LanternOn | V::LanternOff | V::LanternSelect(_)
+        | V::SetBrightness(_) | V::BrightnessUp | V::BrightnessDown | V::LedSpeedUp
+        | V::LedSpeedDown | V::RunLedShow(_) | V::StopLedShow | V::AutoSessionGlow(_)
+        | V::SetPalette(_) | V::Scan | V::Disconnect | V::PowerOff | V::Sleep => true,
+        V::OpenTab(_) | V::OpenHud | V::CloseHud | V::MoveHud(_) | V::NudgeHud { .. }
+        | V::ResetHudPosition | V::ShowScores | V::ReadStatus(_) | V::Mute | V::Unmute => false,
+    }
+}
+fn unique_review_profile(s: &Snapshot, slot: u8) -> Option<dewpoint_core::profile::Profile> {
+    if slot as usize >= dewpoint_core::profile::SLOT_COUNT { return None; }
+    let mut rows=s.profiles.iter().filter(|p|p.slot==slot);
+    let p=rows.next()?.clone();
+    rows.next().is_none().then_some(p)
+}
+/// Snapshot-bound review evidence; heat and other unsupported controls still
+/// require their dedicated guarded admission. Absolute lighting may produce
+/// only a separately checked scoped operation, not dispatch it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalVoiceReview {
+    pub generation: Ticket,
+    pub command: VoiceCommand,
+    start_mode:VoiceStartMode,
+    exact_wake_start:bool,
+    acknowledged_wake:Option<String>,
+    stop_evidence:VoiceStopEvidence,
+    emitted_at: std::time::Instant,
+    device: Option<dewpoint_core::engine::PhysicalDeviceScope>,
+    active: Option<TimedVoiceScope>,
+    requested_profile: Option<dewpoint_core::profile::Profile>,
+    lighting_basis: Option<crate::voice_lighting::VoiceLightingBasis>,
+    observed_active_slot:Option<u8>,
+    observed_ms: u64,
+    host_fresh: bool,
+    heating: bool,
+    session_start: Option<String>,
+    target_f: f64,
+    total_s: f64,
+    cutoff: bool,
+    cutoff_f: f64,
+}
+impl LocalVoiceReview {
+    fn capture(generation: Ticket,event: &VoiceReviewEvent,s: &Snapshot,wake:Option<&str>)->Self {
+        let requested_profile=if let VoiceCommand::SelectSlot(slot)=event.command {unique_review_profile(s,slot)} else {None};
+        let wall=wall_now_ms();
+        let lighting_basis=if is_absolute_voice_lighting(&event.command) {
+            crate::voice_lighting::VoiceLightingBasis::capture(s,wall)
+        } else {None};
+        Self {
+            generation,command:event.command.clone(),emitted_at:event.emitted_at,
+            start_mode:event.start_mode,stop_evidence:event.stop_evidence,acknowledged_wake:wake.map(str::to_owned),
+            exact_wake_start:event.start_evidence==VoiceStartEvidence::ExactLiteral&&wake.is_some_and(|w|dewpoint_voice::exact_direct_start_phrase(&event.phrase,w)),
+            device:dewpoint_core::engine::PhysicalDeviceScope::from_snapshot(s),
+            active:TimedVoiceScope::capture(s,std::time::Instant::now(),wall),
+            lighting_basis,requested_profile,observed_active_slot:s.active_slot,observed_ms:s.live.updated_ms,
+            host_fresh:!s.live.stale && s.live.updated_ms!=0 && wall.checked_sub(s.live.updated_ms)
+                .is_some_and(|age|age<=crate::control_intents::MAX_TELEMETRY_AGE_MS),
+            heating:s.live.heating,
+            session_start:s.session.started_at.clone(),target_f:s.live.target_f,total_s:s.live.total_s,
+            cutoff:s.settings.emergency_cutoff,cutoff_f:s.settings.emergency_cutoff_f,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(generation:Ticket,command:VoiceCommand,s:&Snapshot,emitted_at:std::time::Instant)->Self {
+        Self::capture(generation,&VoiceReviewEvent {command,phrase:"fixture".into(),emitted_at,utterance_started_at:emitted_at,start_mode:VoiceStartMode::Confirm,start_evidence:VoiceStartEvidence::ReviewOnly,stop_evidence:VoiceStopEvidence::NotStop},s,Some("puffco"))
+    }
+    pub fn is_fresh(&self,now:std::time::Instant)->bool {review_age_valid(self.emitted_at,now)}
+    pub fn emitted_at(&self)->std::time::Instant {self.emitted_at}
+    pub(crate) fn lighting_plan(&self,ctx:crate::live_device_control_candidate::Context<'_>,
+        now:std::time::Instant,wall:u64)->Result<(dewpoint_core::engine::PhysicalDeviceScope,dewpoint_core::engine::Op),String> {
+        if !self.is_fresh(now) {return Err("Voice lighting request expired. Repeat it.".into());}
+        self.lighting_basis.as_ref().ok_or_else(||"No fresh, verified idle lighting state was observed at recognition.".to_owned())?
+            .plan(&self.command,ctx,wall).map_err(|e|e.reason())
+    }
+    pub fn start_mode_matches(&self,mode:VoiceStartMode,wake:&str)->bool {
+        self.start_mode==mode&&self.acknowledged_wake.as_deref()==Some(wake)
+    }
+    pub fn permits_direct_start(&self,mode:VoiceStartMode,wake:&str)->bool {
+        self.command==VoiceCommand::StartSession && mode==VoiceStartMode::Direct
+            && self.start_mode_matches(mode,wake)&&self.exact_wake_start
+    }
+    pub fn is_stop_followup(&self)->bool {self.command==VoiceCommand::StopSession&&self.stop_evidence==VoiceStopEvidence::FollowupAfterStart}
+    pub fn device_matches(&self,s:&Snapshot)->bool {self.device.as_ref().is_some_and(|d|d.matches_snapshot(s))}
+    /// Capture an independently confirmed *normal* profile start proposal,
+    /// never a timed override. The deadline starts at recognition, not drain.
+    pub fn start_scope(&self,s:&Snapshot,now:std::time::Instant,wall:u64)->Option<VoiceStartScope> {
+        if self.command!=VoiceCommand::StartSession || self.context(s,now,wall).is_err() || self.heating
+            || self.cutoff!=s.settings.emergency_cutoff || self.cutoff_f!=s.settings.emergency_cutoff_f {return None;}
+        let active=self.active.as_ref()?;
+        let scope=VoiceStartScope {
+            generation:self.generation,emitted_at:self.emitted_at,
+            deadline:self.emitted_at.checked_add(std::time::Duration::from_secs(8))?,
+            device:active.device.clone(),profile:active.active.clone(),chamber:active.chamber,
+            observed_ms:active.observed_ms,cutoff:self.cutoff,cutoff_f:self.cutoff_f,session_start:self.session_start.clone(),
+            device_name:s.device.as_ref()?.name.clone(),
+        };
+        scope.matches(s,now,wall).then_some(scope)
+    }
+
+    /// Context for a manual confirmation prompt, never approval to act.
+    pub fn context(&self,s:&Snapshot,now:std::time::Instant,wall:u64)->Result<String,String> {
+        use VoiceCommand as V;
+        if !self.is_fresh(now) { return Err("Voice review expired. Repeat the request or use the normal controls.".into()); }
+        if matches!(&self.command,V::Scan) { return Ok("Device scan is still manual.".into()); }
+        if matches!(&self.command,V::PowerOff|V::Sleep) { return Err("This device command is not exposed by Dewpoint.".into()); }
+        let Some(device)=&self.device else {
+            return Err(if s.carta.is_some() {"CARTA controls are read-only."} else {"No verified Puffco connection was observed; connect a device first."}.into());
+        };
+        if !device.matches_snapshot(s) { return Err("Device connection changed. Review the current device independently.".into()); }
+        let name=s.device.as_ref().map(|d|d.name.trim()).filter(|name|!name.is_empty()).unwrap_or("Connected Puffco");
+        // Manual emergency Stop and disconnect remain accessible without
+        // fresh heat/slot data. Do not represent stale numbers as current.
+        if matches!(&self.command,V::StopSession|V::StopCurve|V::Disconnect) {
+            if self.command==V::StopSession && !s.live.stale && self.session_start!=s.session.started_at {
+                return Err("Current session changed; use the manual emergency Stop if needed.".into());
+            }
+            return Ok(format!("Device: {name}. Use the current manual Stop/Disconnect control."));
+        }
+        if !self.host_fresh || s.live.stale || self.observed_ms==0 || s.live.updated_ms<self.observed_ms
+            || wall.checked_sub(s.live.updated_ms).is_none_or(|age|age>crate::control_intents::MAX_TELEMETRY_AGE_MS)
+        {
+            return Err("Waiting for fresh device readings.".into());
+        }
+        let needs_active=matches!(&self.command,V::StartSession|V::StartDabTimed{..}|V::StartDabSpecified{..}|V::Boost|V::AddTemp(_)|V::AddTime(_)|V::SetTemp(_)|V::SetTime(_)|V::RunCurve(_));
+        if needs_active && self.active.as_ref().is_none_or(|scope|!scope.matches_snapshot(s,now,wall)) {
+            return Err("Active profile or device changed, or the profile is unverified.".into());
+        }
+        if let V::SelectSlot(slot)=self.command {
+            if self.observed_active_slot!=s.active_slot || self.requested_profile.is_none() || self.requested_profile!=unique_review_profile(s,slot) {
+                return Err("Requested flash slot is missing or changed; review it directly.".into());
+            }
+            return Ok(format!("Device: {name}; requested slot {}. Confirm using its displayed Select control.",usize::from(slot)+1));
+        }
+        if needs_active && (self.heating!=s.live.heating || self.session_start!=s.session.started_at
+            || (self.heating && (!self.target_f.is_finite() || !self.total_s.is_finite()
+                || self.target_f!=s.live.target_f || self.total_s!=s.live.total_s)))
+        {
+            return Err("Session or target changed; review the current controls.".into());
+        }
+        if let Some(active)=self.active.as_ref().filter(|scope|scope.matches_snapshot(s,now,wall)) {
+            let target=if s.live.heating {s.live.target_f} else {active.active.temp_f};
+            if target.is_finite() {
+                return Ok(format!("Device: {name}; active slot {}; target {:.0} F.",usize::from(active.active.slot)+1,target));
+            }
+        }
+        Ok(format!("Device: {name}. No control has been applied."))
+    }
+}
+
+/// One-use, short-lived review evidence anchored to the exact physical profile
+/// observed by the first utterance. This does not contain an Engine Op and
+/// cannot substitute stale observations for the normal start control's checks.
+#[derive(Debug,Clone,PartialEq)]
+pub struct VoiceStartScope {
+    pub generation:Ticket,
+    pub emitted_at:std::time::Instant,
+    pub deadline:std::time::Instant,
+    device:dewpoint_core::engine::PhysicalDeviceScope,
+    profile:dewpoint_core::profile::Profile,
+    chamber:dewpoint_core::fields::ChamberType,
+    observed_ms:u64,
+    cutoff:bool,
+    cutoff_f:f64,
+    session_start:Option<String>,
+    device_name:String,
+}
+impl VoiceStartScope {
+    pub fn matches(&self,s:&Snapshot,now:std::time::Instant,wall:u64)->bool {
+        now>=self.emitted_at && now<self.deadline
+            && self.device.matches_snapshot(s)
+            && s.device.as_ref().is_some_and(|d|d.chamber==self.chamber)
+            && s.active_slot==Some(self.profile.slot)
+            && unique_review_profile(s,self.profile.slot).as_ref()==Some(&self.profile)
+            && self.cutoff==s.settings.emergency_cutoff && self.cutoff_f==s.settings.emergency_cutoff_f
+            && self.session_start==s.session.started_at
+            && !s.scan.scanning && !s.live.heating && !s.session.active && !s.session.curve_run
+            && s.curve_run.is_none() && matches!(s.live.state,dewpoint_core::fields::OpState::Idle|dewpoint_core::fields::OpState::TempSelect)
+            && !s.live.stale && s.live.updated_ms>=self.observed_ms
+            && wall.checked_sub(s.live.updated_ms).is_some_and(|age|age<=crate::control_intents::MAX_TELEMETRY_AGE_MS)
+    }
+    /// Emergency grace only: retain exact physical identity and named profile
+    /// while allowing the expected start transition from idle into warmup.
+    pub fn stop_grace_scope_matches(&self,s:&Snapshot,now:std::time::Instant)->bool {
+        now>=self.emitted_at&&now<self.deadline&&self.device.matches_snapshot(s)
+            && s.device.as_ref().is_some_and(|d|d.chamber==self.chamber)
+            && s.active_slot==Some(self.profile.slot)
+            && unique_review_profile(s,self.profile.slot).as_ref()==Some(&self.profile)
+            && self.cutoff==s.settings.emergency_cutoff&&self.cutoff_f==s.settings.emergency_cutoff_f
+    }
+    pub fn prior_session_start(&self)->Option<&str> {self.session_start.as_deref()}
+    pub fn summary(&self)->String {
+        let name=if self.device_name.trim().is_empty() {"Connected Puffco"} else {self.device_name.trim()};
+        format!("{name} · slot {} ({}) · {:.0} F · {:.0} s",usize::from(self.profile.slot)+1,self.profile.name,self.profile.temp_f,self.profile.duration_s)
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceRoute {
@@ -644,16 +986,24 @@ pub enum VoiceRoute {
     NudgeHud { dx: i32, dy: i32 },
     ResetHudPosition,
     /// Start the active profile now with only the session length overridden (15-120 s).
-    StartDabTimed { duration_s: u32 },
+    StartDabTimed { duration_s: u32, scope: TimedVoiceScope },
     ShowScores,
+    /// A UI-only read of the latest observed Snapshot at receipt. Never
+    /// invokes a device operation, extra BLE poll or external transmission.
+    ReadStatus(VoiceStatusQuery),
     VoiceAlreadyMuteRequested,
     ExplicitUnmuteRequired,
     /// Conservatively preserve original recognized hardware/persistent-control
     /// intent. No automatic dispatch; future owner must independently approve
     /// device operations and route through the real core with current validation.
     OwnerReview(VoiceCommand),
+    /// A local speech model attempted to produce a non-UI route; no action.
+    LocalVoiceNotApplied(VoiceCommand),
+    LocalPhysicalReview(LocalVoiceReview),
+    LocalStartDecision { generation:Ticket,decision:VoiceReviewDecision,emitted_at:std::time::Instant,utterance_started_at:std::time::Instant },
+    LocalStartInvalidated(Ticket),
 }
-fn plan_voice(cmd: &VoiceCommand, _snap: &Snapshot) -> VoiceRoute {
+fn plan_voice(cmd: &VoiceCommand, snap: &Snapshot) -> VoiceRoute {
     use LocalPage as P;
     use VoiceCommand as V;
     match cmd {
@@ -676,6 +1026,8 @@ fn plan_voice(cmd: &VoiceCommand, _snap: &Snapshot) -> VoiceRoute {
                 Some(P::Achievements)
             } else if n.contains("setting") {
                 Some(P::Settings)
+            } else if n.contains("appearance") || n.contains("theme") {
+                Some(P::Appearance)
             } else {
                 None
             };
@@ -687,13 +1039,17 @@ fn plan_voice(cmd: &VoiceCommand, _snap: &Snapshot) -> VoiceRoute {
         V::MoveHud(p) => VoiceRoute::MoveHud(*p),
         V::NudgeHud { dx, dy } => VoiceRoute::NudgeHud { dx: *dx, dy: *dy },
         V::ResetHudPosition => VoiceRoute::ResetHudPosition,
-        V::StartDabTimed { duration_s } => VoiceRoute::StartDabTimed { duration_s: *duration_s },
+        V::StartDabTimed { duration_s } => TimedVoiceScope::capture(snap, std::time::Instant::now(), wall_now_ms())
+            .map(|scope| VoiceRoute::StartDabTimed {duration_s:*duration_s,scope})
+            .unwrap_or_else(|| VoiceRoute::OwnerReview(cmd.clone())),
         V::ShowScores => VoiceRoute::ShowScores,
+        V::ReadStatus(query)=>VoiceRoute::ReadStatus(*query),
         V::Mute => VoiceRoute::VoiceAlreadyMuteRequested,
         V::Unmute => VoiceRoute::ExplicitUnmuteRequired,
         // Exhaustive: future host can keep the full command without guessing a
         // payload or performing a physical action in the UI-only adapter.
         V::StartSession
+        | V::StartDabSpecified { .. }
         | V::StopSession
         | V::Boost
         | V::AddTemp(_)
@@ -726,11 +1082,13 @@ fn plan_voice(cmd: &VoiceCommand, _snap: &Snapshot) -> VoiceRoute {
 mod tests {
     use super::*;
     fn owner() -> ServiceLifecycle {
-        ServiceLifecycle::for_explicitly_owned_host(ServiceAdmission {
+        let mut life=ServiceLifecycle::for_explicitly_owned_host(ServiceAdmission {
             loopback_control_api: true,
             microphone: true,
             online_dictation: false,
-        })
+        });
+        life.allow_legacy_voice_fixture();
+        life
     }
     fn ticket(e: &Effect) -> Ticket {
         match e {
@@ -764,6 +1122,7 @@ mod tests {
         VoiceConfig {
             input_id: None,
             online_dictation: false,
+            provider: VoiceProvider::Windows,
         }
     }
     fn event(cmd: VoiceCommand) -> VoiceEvent {
@@ -772,6 +1131,212 @@ mod tests {
             phrase: "fixture".into(),
         }
     }
+    #[test]
+    fn windows_timed_route_carries_host_device_profile_and_expiration() {
+        use dewpoint_core::{fields::{Family, ChamberType}, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
+        let mut s = Snapshot::default();
+        let wall = wall_now_ms();
+        s.connection.status = ConnStatus::Connected;
+        s.connection.device_id = Some("host-fixture".into());
+        s.device = Some(DeviceInfo {family:Family::Peak,chamber:ChamberType::Xl,serial:"fixture".into(),..Default::default()});
+        s.active_slot = Some(0);
+        s.live.temp_display_epoch = Some(1);
+        s.live.updated_ms = wall;
+        let command = VoiceCommand::StartDabTimed {duration_s:45};
+        let VoiceRoute::StartDabTimed {scope, ..} = plan_voice(&command,&s) else { panic!("expected bound timed route") };
+        let now = std::time::Instant::now();
+        assert!(scope.matches_snapshot(&s,now,wall));
+        let mut different = s.clone();
+        different.live.temp_display_epoch=Some(2);
+        assert!(!scope.matches_snapshot(&different,now,wall));
+        let mut different = s.clone();
+        different.active_slot=Some(1);
+        assert!(!scope.matches_snapshot(&different,now,wall));
+        let mut different = s.clone();
+        different.profiles[0].temp_f+=5.;
+        assert!(!scope.matches_snapshot(&different,now,wall));
+        assert!(!scope.matches_snapshot(&s,now+std::time::Duration::from_secs(3),wall));
+        s.live.stale = true;
+        assert_eq!(plan_voice(&command,&s),VoiceRoute::OwnerReview(command));
+    }
+
+    #[test]
+    fn local_provider_only_starts_explicitly_from_off_and_never_routes_physical_commands() {
+        use dewpoint_ai::catalog::SpeechModel;
+        let local = VoiceConfig {
+            input_id: Some("fixture-selected-mic".into()),
+            online_dictation: false,
+            provider: VoiceProvider::LocalWhisper(SpeechModel::BaseBalanced),
+        };
+        let mut c = owner();
+        assert_eq!(c.request_voice(Some(VoiceConfig {input_id:Some("".into()), ..local.clone()})), Err(Denied::InvalidInput));
+        let mut default_mic = owner();
+        assert!(matches!(default_mic.request_voice(Some(VoiceConfig {input_id:None, ..local.clone()})).unwrap()[0], Effect::StartVoice {..}));
+        let windows = c.request_voice(Some(cfg())).unwrap();
+        let g = ticket(&windows[0]);
+        c.complete_voice_start(g, Ok(status(VoiceState::Listening))).unwrap();
+        assert_eq!(c.request_voice(Some(local.clone())), Err(Denied::Busy));
+        let stop = c.request_voice(None).unwrap();
+        assert_eq!(c.request_voice(Some(local.clone())), Err(Denied::Busy));
+        c.complete_voice_stop(ticket(&stop[0]), StopEvidence::VerifiedReleased).unwrap();
+        let start = c.request_voice(Some(local.clone())).unwrap();
+        let g = ticket(&start[0]);
+        c.complete_voice_start(g, Ok(status(VoiceState::Listening))).unwrap();
+        assert_eq!(c.request_voice(Some(cfg())), Err(Denied::Busy));
+        assert_eq!(c.request_voice(Some(VoiceConfig {provider:VoiceProvider::LocalWhisper(SpeechModel::SmallAccuracy), ..local.clone()})), Err(Denied::Busy));
+        let snap = Snapshot::default();
+        assert_eq!(c.voice_event(g, &event(VoiceCommand::OpenHud), &snap), VoiceRoute::OpenHud);
+        for command in [VoiceCommand::StartSession, VoiceCommand::StartDabTimed {duration_s:45}, VoiceCommand::SelectSlot(2), VoiceCommand::StopSession] {
+            assert_eq!(c.voice_event(g,&event(command.clone()),&snap), VoiceRoute::LocalVoiceNotApplied(command));
+        }
+        let stop = c.request_voice(None).unwrap();
+        c.complete_voice_stop(ticket(&stop[0]), StopEvidence::Unconfirmed("fixture".into())).unwrap();
+        assert_eq!(c.request_voice(Some(cfg())), Err(Denied::Unavailable));
+        assert_eq!(c.request_voice(Some(local)), Err(Denied::Unavailable));
+    }
+
+    #[test]
+    fn direct_start_requires_captured_opt_in_and_exact_current_literal_wake() {
+        let mut life=owner();
+        let mut cfg=cfg();cfg.provider=VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast);
+        let g=ticket(&life.request_voice(Some(cfg)).unwrap()[0]);
+        let now=std::time::Instant::now();
+        let base=VoiceReviewEvent{command:VoiceCommand::StartSession,phrase:"Jarvis, start a dab.".into(),
+            start_mode:VoiceStartMode::Direct,start_evidence:VoiceStartEvidence::ExactLiteral,stop_evidence:VoiceStopEvidence::NotStop,
+            utterance_started_at:now,emitted_at:now};
+        let snap=Snapshot::default();
+        let direct=LocalVoiceReview::capture(g,&base,&snap,Some("jarvis"));
+        assert!(direct.permits_direct_start(VoiceStartMode::Direct,"jarvis"));
+        assert!(!direct.permits_direct_start(VoiceStartMode::Confirm,"jarvis"));
+        assert!(!direct.permits_direct_start(VoiceStartMode::Direct,"puffco"));
+        for accepted in ["Jarvis, start a dab.","Hey Jarvis start dab.","Jarvis begin the session","Okay, Jarvis, start my session please.","Jarvis, start a new dab session now.","Jarvis, please start a dab, thanks."] {
+            let event=VoiceReviewEvent{phrase:accepted.into(),..base.clone()};
+            assert!(LocalVoiceReview::capture(g,&event,&snap,Some("jarvis")).permits_direct_start(VoiceStartMode::Direct,"jarvis"),"{accepted}");
+        }
+        for rejected in ["Drivers, start a dab.","Jarvis start dab start session","Jarvis start a dab?","Jarvis start a dab for one minute","Jarvis start a dab at five fifty for two minutes","Jarvis, um start a dab.","Jarvis, can you start a dab.","\"Jarvis start a dab.\"","Jarvis start a dab, stop.","Jarvis stop then start a dab.","Jarvis start this session."] {
+            let event=VoiceReviewEvent{phrase:rejected.into(),..base.clone()};
+            assert!(!LocalVoiceReview::capture(g,&event,&snap,Some("jarvis")).permits_direct_start(VoiceStartMode::Direct,"jarvis"),"{rejected}");
+        }
+        let timed=VoiceReviewEvent{command:VoiceCommand::StartDabSpecified{temp_f:550.0,duration_s:120},phrase:"Jarvis, start a dab at five fifty for two minutes.".into(),..base.clone()};
+        assert!(!LocalVoiceReview::capture(g,&timed,&snap,Some("jarvis")).permits_direct_start(VoiceStartMode::Direct,"jarvis"));
+        let confirm=VoiceReviewEvent{start_mode:VoiceStartMode::Confirm,..base.clone()};
+        assert!(!LocalVoiceReview::capture(g,&confirm,&snap,Some("jarvis")).permits_direct_start(VoiceStartMode::Direct,"jarvis"));
+        let repaired=VoiceReviewEvent{start_evidence:VoiceStartEvidence::ReviewOnly,..base.clone()};
+        assert!(!LocalVoiceReview::capture(g,&repaired,&snap,Some("jarvis")).permits_direct_start(VoiceStartMode::Direct,"jarvis"));
+        assert!(!LocalVoiceReview::capture(g,&base,&snap,Some("drivers")).permits_direct_start(VoiceStartMode::Direct,"drivers"));
+    }
+
+    #[test]
+    fn typed_local_reviews_are_fresh_scoped_and_never_normal_timed_routes() {
+        use dewpoint_core::{fields::{Family,ChamberType},snapshot::{ConnStatus,DeviceInfo,Snapshot}};
+        let mut lifecycle=owner();
+        let mut config=cfg();
+        config.provider=VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast);
+        let g=ticket(&lifecycle.request_voice(Some(config)).unwrap()[0]);
+        lifecycle.complete_voice_start(g,Ok(status(VoiceState::Listening))).unwrap();
+        let mut snap=Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.connection.device_id=Some("review-test".into());
+        snap.device=Some(DeviceInfo {name:"Fixture Puffco".into(),family:Family::Peak,chamber:ChamberType::Xl,serial:"review".into(),..Default::default()});
+        snap.active_slot=Some(0);
+        snap.live.temp_display_epoch=Some(1);
+        snap.live.updated_ms=wall_now_ms();
+        let now=std::time::Instant::now();
+        let event=VoiceReviewEvent {command:VoiceCommand::StartDabTimed{duration_s:45},phrase:"Puffco, start dab for 45 seconds".into(),start_mode:VoiceStartMode::Confirm,start_evidence:VoiceStartEvidence::ReviewOnly,stop_evidence:VoiceStopEvidence::NotStop,utterance_started_at:now-std::time::Duration::from_millis(20),emitted_at:now-std::time::Duration::from_millis(10)};
+        let VoiceRoute::LocalPhysicalReview(review)=lifecycle.voice_review_event(g,&event,&snap) else {panic!("typed review route missing")};
+        assert_eq!(review.command,event.command);
+        // The UI receives the route after its host scope was captured. Pin
+        // that actual monotonic sample so this fixture cannot assess in the past.
+        let assessed=review.active.as_ref().expect("fixture active slot").captured;
+        let before_capture=assessed-std::time::Duration::from_millis(1);
+        assert!(review.is_fresh(before_capture),"only the host scope is still in the future");
+        assert!(review.context(&snap,before_capture,wall_now_ms()).unwrap_err().contains("profile"));
+        let text=review.context(&snap,assessed,wall_now_ms()).unwrap();
+        assert!(text.contains("Fixture Puffco")&&text.contains("active slot 1")&&text.contains("target"));
+        assert_eq!(lifecycle.voice_event(g,&VoiceEvent{command:event.command.clone(),phrase:event.phrase.clone()},&snap),VoiceRoute::LocalVoiceNotApplied(event.command.clone()));
+        assert_eq!(lifecycle.voice_review_event(Ticket(g.0+1),&event,&snap),VoiceRoute::Ignored);
+        let old=VoiceReviewEvent{emitted_at:now-std::time::Duration::from_secs(3),..event.clone()};
+        assert_eq!(lifecycle.voice_review_event(g,&old,&snap),VoiceRoute::Ignored);
+        let ui_event=VoiceReviewEvent {command:VoiceCommand::OpenHud,..event.clone()};
+        assert_eq!(lifecycle.voice_review_event(g,&ui_event,&snap),VoiceRoute::Ignored);
+        let mut changed=snap.clone();
+        changed.live.temp_display_epoch=Some(2);
+        assert!(review.context(&changed,assessed,wall_now_ms()).unwrap_err().contains("changed"));
+        let mut changed=snap.clone();
+        changed.profiles[0].temp_f+=5.;
+        assert!(review.context(&changed,assessed,wall_now_ms()).unwrap_err().contains("profile"));
+        assert!(review.context(&snap,assessed+std::time::Duration::from_secs(3),wall_now_ms()).is_err());
+        let mut stale=snap.clone();
+        stale.live.stale=true;
+        assert!(review.context(&stale,assessed,wall_now_ms()).unwrap_err().contains("fresh device readings"));
+        let stop=VoiceReviewEvent {command:VoiceCommand::StopSession,..event.clone()};
+        let VoiceRoute::LocalPhysicalReview(review)=lifecycle.voice_review_event(g,&stop,&stale) else {panic!("stop review missing")};
+        assert!(review.context(&stale,std::time::Instant::now(),wall_now_ms()).is_ok(),"manual Stop remains visible on same device despite stale heat");
+        lifecycle.request_mute(true).unwrap();
+        assert_eq!(lifecycle.voice_review_event(g,&event,&snap),VoiceRoute::Ignored);
+        let mut win=owner();
+        let g=ticket(&win.request_voice(Some(cfg())).unwrap()[0]);
+        win.complete_voice_start(g,Ok(status(VoiceState::Listening))).unwrap();
+        assert_eq!(win.voice_review_event(g,&event,&snap),VoiceRoute::Ignored);
+    }
+
+    #[test]
+    fn lighting_review_captures_exact_recognized_state_once() {
+        use dewpoint_core::{codec::Rgb,fields::{Family,OpState},lantern::LanternKind,
+            snapshot::{ConnStatus,DeviceInfo}};
+        use crate::live_device_control_candidate as gate;
+        let wall=wall_now_ms();
+        let mut s=Snapshot::default();
+        s.connection.status=ConnStatus::Connected;
+        s.connection.device_id=Some("review-fixture-transport".into());
+        s.device=Some(DeviceInfo{serial:"fixture-serial".into(),family:Family::Peak,brightness:120,..Default::default()});
+        s.live.state=OpState::Idle;s.live.stale=false;s.live.updated_ms=wall;s.live.temp_display_epoch=Some(1);
+        s.led.brightness=120;s.led.kind=Some(LanternKind::Static);s.lantern.kind=s.led.kind;
+        s.led.color=Rgb::steady(12,34,56);s.lantern.color=s.led.color;
+        let t=std::time::Instant::now();
+        let r=LocalVoiceReview::fixture(Ticket(1),VoiceCommand::SetBrightness(128),&s,t);
+        let plan=|snap:&Snapshot,now|r.lighting_plan(gate::Context{owner:gate::Owner::ExplicitLive,closed:false,pending:0,snapshot:snap},now,wall);
+        assert!(matches!(plan(&s,t),Ok((_,dewpoint_core::engine::Op::SetBrightness{value:128}))));
+        let mut changed=s.clone();changed.led.brightness=121;
+        assert!(plan(&changed,t).is_err());
+        changed=s.clone();changed.live.temp_display_epoch=Some(2);
+        assert!(plan(&changed,t).is_err());
+        assert!(plan(&s,t+std::time::Duration::from_secs(3)).is_err());
+        let prior=LocalVoiceReview::fixture(Ticket(1),VoiceCommand::SetBrightness(128),&Snapshot::default(),t);
+        assert!(prior.lighting_plan(gate::Context{owner:gate::Owner::ExplicitLive,closed:false,pending:0,snapshot:&s},t,wall).is_err());
+    }
+
+    #[test]
+    fn actual_admission_is_local_whisper_only_and_no_online_fallback() {
+        let mut life=ServiceLifecycle::for_explicitly_owned_host(ServiceAdmission {
+            microphone:true,loopback_control_api:true,online_dictation:true,
+        });
+        assert_eq!(life.request_voice(Some(cfg())),Err(Denied::NotAdmitted));
+        assert_eq!(life.request_voice(Some(VoiceConfig{online_dictation:true,..cfg()})),Err(Denied::NotAdmitted));
+        assert_eq!(life.request_voice(Some(VoiceConfig{
+            provider:VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast),online_dictation:true,..cfg()
+        })),Err(Denied::NotAdmitted));
+        assert!(life.verified_quiescent());
+        assert!(VoiceProvider::default().is_local());
+        let local=VoiceConfig{provider:VoiceProvider::default(),..cfg()};
+        let effects=life.request_voice(Some(local)).unwrap();
+        let g=ticket(&effects[0]);
+        life.complete_voice_start(g,Ok(status(VoiceState::Listening))).unwrap();
+        let snap=Snapshot::default();
+        for q in [VoiceStatusQuery::Battery,VoiceStatusQuery::Temperature,VoiceStatusQuery::Session,VoiceStatusQuery::Device,VoiceStatusQuery::Profile] {
+            let command=VoiceCommand::ReadStatus(q);
+            assert_eq!(life.voice_event(g,&event(command.clone()),&snap),VoiceRoute::ReadStatus(q));
+            assert!(!review_is_physical(&command));
+        }
+        assert_eq!(life.voice_event(g,&event(VoiceCommand::StartSession),&snap),VoiceRoute::LocalVoiceNotApplied(VoiceCommand::StartSession));
+        let specified=VoiceCommand::StartDabSpecified {temp_f:520.,duration_s:40};
+        assert!(review_is_physical(&specified));
+        assert_eq!(life.voice_event(g,&event(specified.clone()),&snap),VoiceRoute::LocalVoiceNotApplied(specified));
+        let stop=life.request_voice(None).unwrap();
+        life.complete_voice_stop(ticket(&stop[0]),StopEvidence::VerifiedReleased).unwrap();
+        assert!(life.verified_quiescent());
+    }
+
     #[test]
     fn inert_default_and_separate_admission() {
         let mut c = ServiceLifecycle::detached();
@@ -917,6 +1482,19 @@ mod tests {
         assert!(c.voice_muted_requested());
     }
     #[test]
+    fn appearance_routes_and_hardware_review_are_explicit() {
+        let snap = Snapshot::default();
+        assert_eq!(plan_voice(&VoiceCommand::OpenTab("appearance".into()), &snap),
+            VoiceRoute::OpenPage(LocalPage::Appearance));
+        assert_eq!(plan_voice(&VoiceCommand::OpenTab("theme".into()), &snap),
+            VoiceRoute::OpenPage(LocalPage::Appearance));
+        assert_eq!(plan_voice(&VoiceCommand::OpenTab("unknown".into()), &snap),
+            VoiceRoute::UnknownPage);
+        let command = VoiceCommand::SelectSlot(2);
+        assert_eq!(plan_voice(&command, &snap), VoiceRoute::OwnerReview(command));
+    }
+
+    #[test]
     fn new_microphone_waits_for_stop_confirmation_and_rejects_stale_events() {
         let mut c = owner();
         let e = c.request_voice(Some(cfg())).unwrap();
@@ -927,6 +1505,7 @@ mod tests {
             .request_voice(Some(VoiceConfig {
                 input_id: Some("fixture mic".into()),
                 online_dictation: false,
+                provider: VoiceProvider::Windows,
             }))
             .unwrap();
         assert!(matches!(e[0], Effect::StopVoice { .. }));
@@ -950,6 +1529,7 @@ mod tests {
         let new = VoiceConfig {
             input_id: Some("different mic".into()),
             online_dictation: false,
+            provider: VoiceProvider::Windows,
         };
         let e = c.request_voice(Some(new.clone())).unwrap();
         assert!(matches!(e[0], Effect::StopVoice { .. }));

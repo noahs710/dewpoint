@@ -1,0 +1,846 @@
+//! Experimental local speech backend. No model dependency: the explicit app
+//! owner supplies a bounded, cancellable local decoder. This module never
+//! activates a device or dispatches a physical command.
+use crate::{parser::parse_command, types::{VoiceCommand, VoicePrefs, VoiceReviewDecision, VoiceStartEvidence}};
+
+/// Hard limits for one capture. Energy segmentation is not a speech-confidence
+/// model; physical proposals still need an exact same-utterance wake and command.
+const RATE: usize = 16_000;
+const FRAME: usize = 320;
+const PRE_ROLL: usize = 15; // 300 ms
+const ONSET: usize = 4; // 80 ms consecutive activity
+const END_SILENCE: usize = 30; // 600 ms; reset fixed suppression boundary
+const MAX_END_SILENCE: usize = 35; // 700 ms
+
+/// Short completed phrases get a faster endpoint; very short wake-sized
+/// bursts and long/complex utterances retain time for natural intra-phrase gaps.
+/// Noise increases the quiet requirement, never the maximum clip bound.
+fn end_silence_frames(voiced: usize, floor: f32) -> usize {
+    let base = match voiced {
+        0..=17 => 33, // <=340 ms: likely wake or a first word
+        18..=59 => 25, // 360 ms–1.18 s: ordinary short phrase
+        60..=124 => 30,
+        _ => MAX_END_SILENCE,
+    };
+    (base + usize::from(floor > 0.01) * 3).min(MAX_END_SILENCE)
+}
+
+/// Host-side conservative earliest capture estimate; subtract all not-yet
+/// consumed PCM, pre-roll, and the measured shared capture buffer. No inference
+/// completion timestamp can masquerade as the first audio timestamp.
+fn estimate_utterance_start(now: std::time::Instant, remaining_pcm: usize, capture_buffer_frames: usize) -> Option<std::time::Instant> {
+    let samples = remaining_pcm.checked_add(PRE_ROLL * FRAME)?.checked_add(capture_buffer_frames)?;
+    let seconds = samples as f64 / RATE as f64;
+    now.checked_sub(std::time::Duration::from_secs_f64(seconds))
+}
+const MAX_FRAMES: usize = 8 * RATE / FRAME;
+const MAX_PACKET: usize = RATE;
+
+pub(crate) type Decoder = dyn Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum LocalIntent {
+    Ui(VoiceCommand),
+    PhysicalReview(VoiceCommand),
+    ReviewDecision(VoiceReviewDecision),
+    WakeOnly,
+    NoWake,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectPunctuation { None, Comma, Period, Exclamation }
+
+struct DirectToken { word: String, punctuation: DirectPunctuation }
+
+fn direct_tokens(text: &str) -> Option<Vec<DirectToken>> {
+    let mut tokens = Vec::new();
+    for raw in text.split_whitespace() {
+        // Allocation-free strictness: no digits, quotes, brackets, hyphens,
+        // ellipses, question marks, annotations or non-ASCII dashes can be
+        // stripped into a heater command.
+        if raw.is_empty() || !raw.is_ascii() { return None; }
+        let (word, punctuation) = match raw.as_bytes().last()? {
+            b',' => (&raw[..raw.len()-1], DirectPunctuation::Comma),
+            b'.' => (&raw[..raw.len()-1], DirectPunctuation::Period),
+            b'!' => (&raw[..raw.len()-1], DirectPunctuation::Exclamation),
+            _ => (raw, DirectPunctuation::None),
+        };
+        if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic()) { return None; }
+        tokens.push(DirectToken { word: word.to_ascii_lowercase(), punctuation });
+    }
+    Some(tokens)
+}
+
+/// Exact, bounded direct-start grammar shared by voice evidence and service
+/// admission. This is deliberately stricter than the flexible command parser:
+/// only one complete ordinary request qualifies. Hesitations, interrogatives,
+/// negations, quoted/annotated text, numbers, durations, repeated starts and
+/// arbitrary extra words remain review-only proposals.
+pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
+    const LEADING_ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "please"];
+    let Some(tokens) = direct_tokens(text) else { return false; };
+    let wake = wake_word.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    if wake.is_empty() || wake.iter().any(|word| word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic())) {
+        return false;
+    }
+    let mut i = 0;
+    let mut leading = Vec::new();
+    while i < tokens.len() && leading.len() < 2 && LEADING_ADDRESS.contains(&tokens[i].word.as_str()) {
+        if matches!(tokens[i].punctuation, DirectPunctuation::Period | DirectPunctuation::Exclamation)
+            || leading.contains(&tokens[i].word.as_str()) {
+            return false;
+        }
+        leading.push(tokens[i].word.as_str());
+        i += 1;
+    }
+    if i.checked_add(wake.len()).is_none_or(|end| end > tokens.len()) { return false; }
+    for (offset, expected) in wake.iter().enumerate() {
+        let token = &tokens[i + offset];
+        if token.word != *expected { return false; }
+        let last_wake = offset + 1 == wake.len();
+        if !last_wake && token.punctuation != DirectPunctuation::None { return false; }
+        if last_wake && !matches!(token.punctuation, DirectPunctuation::None | DirectPunctuation::Comma | DirectPunctuation::Period) {
+            return false;
+        }
+    }
+    i += wake.len();
+    if i >= tokens.len() { return false; }
+    // One polite lead-in after the wake; hesitation fillers never qualify.
+    if matches!(tokens[i].word.as_str(), "please" | "kindly") {
+        if !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+        i += 1;
+    }
+    if i >= tokens.len() || !matches!(tokens[i].word.as_str(), "start" | "begin")
+        || tokens[i].punctuation != DirectPunctuation::None {
+        return false;
+    }
+    i += 1;
+    if i < tokens.len() && matches!(tokens[i].word.as_str(), "a" | "the" | "my") {
+        if tokens[i].punctuation != DirectPunctuation::None { return false; }
+        i += 1;
+    }
+    if i < tokens.len() && matches!(tokens[i].word.as_str(), "new" | "fresh") {
+        if tokens[i].punctuation != DirectPunctuation::None { return false; }
+        i += 1;
+    }
+    if i >= tokens.len() { return false; }
+    let object_start = i;
+    match tokens[i].word.as_str() {
+        "dab" => {
+            i += 1;
+            if i < tokens.len() && tokens[i].word == "session" { i += 1; }
+        }
+        "sesh" | "session" => i += 1,
+        _ => return false,
+    }
+    let object_last = i - 1;
+    if object_last > object_start && tokens[object_start].punctuation != DirectPunctuation::None { return false; }
+    if i == tokens.len() {
+        return matches!(tokens[object_last].punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation);
+    }
+    if !matches!(tokens[object_last].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+    let mut rest = &tokens[i..];
+    if rest.first().is_some_and(|token| token.word == "now") {
+        if rest.len() == 1 {
+            return matches!(rest[0].punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation);
+        }
+        if !matches!(rest[0].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+        rest = &rest[1..];
+    }
+    match rest {
+        [courtesy] if matches!(courtesy.word.as_str(), "please" | "thanks")
+            && matches!(courtesy.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation) => true,
+        [thank, you] if thank.word == "thank" && thank.punctuation == DirectPunctuation::None && you.word == "you"
+            && matches!(you.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation) => true,
+        _ => false,
+    }
+}
+
+/// Deliberately separate from the flexible command parser. Only the exact
+/// active wake and a complete bounded ordinary start request can qualify for
+/// direct start. Repaired words, hesitation fillers, repeated starts and
+/// numeric/time requests are always manual-review proposals.
+pub(crate) fn start_evidence(text: &str, prefs: &VoicePrefs, command: &VoiceCommand) -> VoiceStartEvidence {
+    if !prefs.wake_enabled || *command != VoiceCommand::StartSession { return VoiceStartEvidence::ReviewOnly; }
+    if exact_direct_start_phrase(text, &prefs.wake_word) { VoiceStartEvidence::ExactLiteral }
+    else { VoiceStartEvidence::ReviewOnly }
+}
+
+/// A short, exact stop imperative only. This never parses other commands,
+/// negation, a different wake, or background references such as music.
+pub(crate) fn is_stop_followup(text: &str) -> bool {
+    let mut words = text.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let Some(last) = words.last_mut() else { return false; };
+    if let Some(clean) = last.strip_suffix('.').or_else(|| last.strip_suffix('!')) { *last = clean.to_owned(); }
+    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    matches!(words.as_slice(), ["stop"] | ["wait" | "wait,", "stop"] | ["stop", "session"] | ["cancel"])
+}
+
+/// If one utterance contains an exact addressed normal Start immediately
+/// followed by a literal Stop, prioritize Stop and never propose Start. A
+/// written pause/ellipsis is allowed only at that boundary.
+fn addressed_start_then_stop(text: &str, prefs: &VoicePrefs) -> bool {
+    let words = text.split_whitespace().collect::<Vec<_>>();
+    for suffix_len in [2, 1] {
+        if words.len() <= suffix_len || !is_stop_followup(&words[words.len()-suffix_len..].join(" ")) { continue; }
+        let mut start = words[..words.len()-suffix_len].to_vec();
+        if let Some(last) = start.last_mut() { *last = last.trim_end_matches(|c| c == '.' || c == ','); }
+        if start_evidence(&start.join(" "), prefs, &VoiceCommand::StartSession) == VoiceStartEvidence::ExactLiteral {
+            return true;
+        }
+    }
+    false
+}
+
+/// A complete addressed command must contain the exact current family/custom
+/// wake as leading word(s). The engine can also admit a one-shot UI-only
+/// follow-up through `local_followup_intent`; never allow wake-disabled mode.
+pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
+    if addressed_start_then_stop(text, prefs) { return LocalIntent::PhysicalReview(VoiceCommand::StopSession); }
+    let wake = prefs.wake_word.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let words = text.split_whitespace().map(|word| {
+        // Preserve an explicitly spoken/decoded percentage rather than silently
+        // turning 50% into a raw 0..255 brightness value. Other outer sentence
+        // punctuation still follows the existing conservative parser path.
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '%');
+        word.to_ascii_lowercase()
+    }).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    // Tolerate a short bounded conversational address, not arbitrary preceding
+    // conversation. Use exact wake tokens (no phonetic or fuzzy substitution).
+    const ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "um", "uh", "please"];
+    let mut pos = 0;
+    while pos < 3 && words.get(pos).is_some_and(|s| ADDRESS.contains(&s.as_str())) { pos += 1; }
+    if wake.is_empty() || !words.get(pos..).is_some_and(|rest| rest.starts_with(&wake)) {
+        return LocalIntent::NoWake;
+    }
+    let mut body = &words[pos + wake.len()..];
+    if body.is_empty() { return LocalIntent::WakeOnly; }
+    // A second review decision is a tighter grammar than a proposal. It must
+    // begin with the active wake itself, contain only two exact command words,
+    // and never use the conversational filler or alias path.
+    if pos == 0 && body.len() == 2 && body[1] == "start" {
+        match body[0].as_str() {
+            "confirm" => return LocalIntent::ReviewDecision(VoiceReviewDecision::ConfirmStart),
+            "cancel" => return LocalIntent::ReviewDecision(VoiceReviewDecision::CancelStart),
+            _ => {}
+        }
+    }
+    // The raw local ASR sometimes transcribes dab as dev. Correct only this
+    // exact active-wake start phrase, only to a manual start proposal. Never
+    // add dev to the shared parser, an executable command, or confirmation.
+    if body.len() == 2 && body[0] == "start" && body[1] == "dev" {
+        return LocalIntent::PhysicalReview(VoiceCommand::StartSession);
+    }
+    // Reject an explicit second family and negation/conflicting alternatives,
+    // even if a legacy command matcher otherwise happens to accept the words.
+    if body.iter().any(|s| matches!(s.as_str(), "puffco" | "puffcoo" | "carta" | "cartah" | "not" | "never" | "don't" | "dont" | "no" | "or" | "instead" | "unless")) {
+        return LocalIntent::Unsupported;
+    }
+    // Only remove utterance-edge fillers. Never truncate arbitrary background
+    // chatter or try to extract a command from a larger sentence.
+    while body.first().is_some_and(|s| ADDRESS.contains(&s.as_str())) { body = &body[1..]; }
+    while body.last().is_some_and(|s| matches!(s.as_str(), "please" | "kindly" | "thanks" | "um" | "uh")) { body = &body[..body.len()-1]; }
+    if body.ends_with(&["thank".to_string(), "you".to_string()]) { body = &body[..body.len()-2]; }
+    let mut command_words = body.iter().map(|s| if s == "sesh" { "session" } else { s.as_str() }).collect::<Vec<_>>();
+    // Natural spoken profile selection, without broadening unrelated "switch"
+    // commands or interpreting a mention of cannabis as a device operation.
+    if matches!(command_words.as_slice(), ["switch", "to", "profile" | "slot" | "preset", _]) {
+        command_words[0] = "select";
+    }
+    let command_text = command_words.join(" ");
+    // The legacy parser strips leading normalized brand aliases; do not let
+    // a split second wake survive our address/filler trimming.
+    if crate::parser::starts_with_builtin_wake(&command_text) { return LocalIntent::Unsupported; }
+    match parse_command(&command_text) {
+        Some(command) => match command {
+            VoiceCommand::OpenTab(_) | VoiceCommand::OpenHud | VoiceCommand::CloseHud
+            | VoiceCommand::MoveHud(_) | VoiceCommand::NudgeHud { .. }
+            | VoiceCommand::ResetHudPosition | VoiceCommand::ShowScores | VoiceCommand::Mute | VoiceCommand::ReadStatus(_)
+                => LocalIntent::Ui(command),
+            // Every other command (including timed heating, Stop, profile/LED
+            // writes and persistent changes) is only a separate review proposal.
+            VoiceCommand::Unmute => LocalIntent::Unsupported,
+            _ => LocalIntent::PhysicalReview(command),
+        },
+        None => LocalIntent::Unsupported,
+    }
+}
+
+/// A wake-only result permits exactly one subsequent UI command. No explicit
+/// (including split or wrong-family) built-in wake may be stripped as a plain
+/// command. Review proposals and persistence/device actions always require
+/// the exact same-utterance wake, even while an earlier one is armed.
+pub(crate) fn local_followup_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
+    if crate::parser::starts_with_builtin_wake(text) { return LocalIntent::Unsupported; }
+    match local_intent(&format!("{} {text}", prefs.wake_word), prefs) {
+        LocalIntent::Ui(command) => LocalIntent::Ui(command),
+        _ => LocalIntent::Unsupported,
+    }
+}
+
+/// RMS of AC energy avoids treating a constant non-zero electrical offset as
+/// speech. No samples are altered before the decoder.
+fn frame_energy(frame: &[i16]) -> f32 {
+    if frame.is_empty() { return 0.0; }
+    let count = frame.len() as f64;
+    let sum = frame.iter().map(|&s| s as f64).sum::<f64>();
+    let squares = frame.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
+    ((squares / count - (sum / count).powi(2)).max(0.0).sqrt() / 32768.0) as f32
+}
+/// Display-only logarithmic level; never change VAD input or decoder PCM.
+fn display_level(previous: f32, energy: f32) -> f32 {
+    let mapped = ((energy * 32768.0 - 1.0).max(1.0).log10() / 4.52).clamp(0.0, 1.0);
+    let level = (previous * 0.92).max(mapped);
+    if level < 0.005 { 0.0 } else { level }
+}
+
+#[derive(Debug)]
+enum Segment {
+    Utterance(Vec<i16>),
+    /// Never decode a clipped utterance. Wait for a quiet boundary before
+    /// accepting another one (including continuous music/noise).
+    TooLong,
+}
+// After discarding an overlong segment, accept an alternative quiet boundary
+// only when low/moderate background noise remains stationary for 1.2 seconds.
+// Never decode or retain audio from the abandoned segment during calibration.
+const FLOOR_CALIBRATION_FRAMES: usize = 60;
+#[derive(Default)]
+struct StationaryFloor { count: usize, min: f32, max: f32, sum: f32 }
+impl StationaryFloor {
+    fn feed(&mut self, energy: f32) -> Option<f32> {
+        if !(0.003..=0.035).contains(&energy) {
+            *self = Self::default();
+            return None;
+        }
+        let min = if self.count == 0 { energy } else { self.min.min(energy) };
+        let max = self.max.max(energy);
+        if max > min * 1.25 {
+            *self = Self { count: 1, min: energy, max: energy, sum: energy };
+            return None;
+        }
+        self.count += 1;
+        self.min = min;
+        self.max = max;
+        self.sum += energy;
+        (self.count >= FLOOR_CALIBRATION_FRAMES).then(|| self.sum / self.count as f32)
+    }
+}
+
+struct Segmenter {
+    lead: std::collections::VecDeque<[i16; FRAME]>,
+    speech: Vec<i16>,
+    floor: f32,
+    onset: usize,
+    quiet: usize,
+    voiced: usize,
+    suppress: bool,
+    stationary: StationaryFloor,
+}
+impl Segmenter {
+    fn new() -> Self {
+        Self { lead: std::collections::VecDeque::with_capacity(PRE_ROLL), speech: Vec::new(),
+            floor: 0.0008, onset: 0, quiet: 0, voiced: 0, suppress: false,
+            stationary: StationaryFloor::default() }
+    }
+    fn reset_with_floor(&mut self, floor: f32) {
+        *self = Self { floor: floor.clamp(0.0005, 0.035), ..Self::new() };
+    }
+    fn feed(&mut self, frame: [i16; FRAME]) -> Option<Segment> {
+        let energy = frame_energy(&frame);
+        let start_threshold = (self.floor * 3.0).clamp(0.003, 0.07);
+        let continuation_threshold = (start_threshold * 0.62).max(0.0013);
+        if self.suppress {
+            if energy < continuation_threshold { self.quiet += 1; } else { self.quiet = 0; }
+            if self.quiet >= END_SILENCE {
+                *self = Self::new();
+            } else if let Some(floor) = self.stationary.feed(energy) {
+                // A stationary low/moderate noise floor is the new quiet
+                // boundary, not a decodable utterance. Preserve no pre-roll.
+                self.reset_with_floor(floor);
+            }
+            return None;
+        }
+        if self.speech.is_empty() {
+            if self.lead.len() == PRE_ROLL { self.lead.pop_front(); }
+            self.lead.push_back(frame);
+            if energy > start_threshold {
+                self.onset += 1;
+            } else {
+                self.onset = 0;
+                // Adapt only while idle and below the trigger. Never amplify
+                // audio or raise the floor from an active speech event.
+                self.floor = (self.floor * 0.96 + energy * 0.04).clamp(0.0005, 0.035);
+            }
+            if self.onset >= ONSET {
+                self.speech = self.lead.drain(..).flatten().collect();
+                self.quiet = 0;
+                self.voiced = self.onset;
+            }
+            return None;
+        }
+        self.speech.extend_from_slice(&frame);
+        if energy < continuation_threshold { self.quiet += 1; }
+        else { self.quiet = 0; self.voiced += 1; }
+        if self.quiet >= end_silence_frames(self.voiced, self.floor) && self.speech.len() / FRAME <= MAX_FRAMES {
+            let samples = std::mem::take(&mut self.speech);
+            self.reset_with_floor(self.floor);
+            return Some(Segment::Utterance(samples));
+        }
+        if self.speech.len() / FRAME >= MAX_FRAMES {
+            self.speech.clear();
+            self.lead.clear();
+            self.suppress = true;
+            self.quiet = 0;
+            return Some(Segment::TooLong);
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct WhisperLive {
+    pub endpoint: String,
+    pub decoder: Box<Decoder>,
+}
+#[cfg(windows)]
+impl crate::engine::Backend for WhisperLive {
+    fn run(&mut self, inner: &std::sync::Arc<crate::engine::Inner>) -> crate::engine::SessionOutcome {
+        use crate::engine::SessionOutcome;
+        use crate::types::VoiceState;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        // Capture and COM belong to this worker. OwnedMicrophoneBackend (not
+        // this backend) retains the process-wide capture lease until checked
+        // release. Do not call record_owned_pcm here; that would reacquire it.
+        struct Com;
+        impl Drop for Com {
+            fn drop(&mut self) { unsafe { CoUninitialize() }; }
+        }
+        if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
+            return SessionOutcome::Failed { state: VoiceState::Error, detail: format!("Cannot initialize local voice capture: {error}") };
+        }
+        let _com = Com;
+        let epoch = inner.local_epoch();
+        let changed = || {
+            if inner.is_stopped() { SessionOutcome::Stopped }
+            else if inner.is_muted() { SessionOutcome::Muted }
+            else { SessionOutcome::Ended }
+        };
+        if !inner.local_current(epoch) { return changed(); }
+        let mut capture = match crate::capture::Capture::open(&self.endpoint) {
+            Ok(capture) => capture,
+            Err(error) => return SessionOutcome::Failed { state: VoiceState::NoMic, detail: format!("Cannot open the selected local voice microphone: {error}") },
+        };
+        if !inner.local_current(epoch) { return changed(); }
+        inner.set_listening("Local Whisper (experimental)", "Say the exact wake and command together, or say the wake alone then one UI command within 3 seconds. Physical actions require the same utterance and manual review. Capture pauses during local decoding.");
+        let mut capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
+        let mut utterance_started_at = None;
+        let mut segmenter = Segmenter::new();
+        let mut pending = Vec::with_capacity(MAX_PACKET + FRAME);
+        let mut packet = Vec::with_capacity(MAX_PACKET);
+        let mut last_packet = std::time::Instant::now();
+        let mut last_signal = last_packet;
+        let mut last_warning = last_packet;
+        let mut meter = 0.0;
+        while inner.local_current(epoch) {
+            packet.clear();
+            match capture.pump_raw(&mut packet, MAX_PACKET) {
+                Ok(false) => {
+                    if last_packet.elapsed() >= std::time::Duration::from_secs(2) {
+                        return SessionOutcome::Failed { state: VoiceState::NoMic, detail: "No audio from the selected microphone for two seconds.".into() };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                Ok(true) => { last_packet = std::time::Instant::now(); }
+                Err(_) => return SessionOutcome::Failed { state: VoiceState::Error, detail: "Local microphone read failed. Check the selected input.".into() },
+            }
+            if packet.len() >= MAX_PACKET {
+                inner.local_notice(epoch, "Microphone packet exceeded the local utterance bound; audio discarded.");
+                return SessionOutcome::Ended;
+            }
+            pending.extend_from_slice(&packet);
+            let mut utterance = None;
+            let mut consumed = 0;
+            for bytes in pending.chunks_exact(FRAME) {
+                if !inner.local_current(epoch) { return changed(); }
+                let frame: [i16; FRAME] = bytes.try_into().expect("fixed frame");
+                consumed += FRAME;
+                let energy = frame_energy(&frame);
+                meter = display_level(meter, energy);
+                inner.on_level(meter);
+                if energy > 2.0 / 32768.0 { last_signal = std::time::Instant::now(); }
+                let was_active = !segmenter.speech.is_empty();
+                match segmenter.feed(frame) {
+                    Some(Segment::Utterance(samples)) => { utterance = Some(samples); break; }
+                    Some(Segment::TooLong) => {
+                        utterance_started_at = None;
+                        inner.local_notice(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
+                    }
+                    None if !was_active && !segmenter.speech.is_empty() => {
+                        utterance_started_at = estimate_utterance_start(last_packet,
+                            pending.len().saturating_sub(consumed), capture_buffer_frames);
+                    }
+                    None => {}
+                }
+            }
+            drop(pending.drain(..consumed));
+            if last_warning.elapsed() >= std::time::Duration::from_millis(500) {
+                inner.input_warning(capture.warning(last_signal.elapsed() >= std::time::Duration::from_secs(2)));
+                last_warning = std::time::Instant::now();
+            }
+            let Some(samples) = utterance else { continue; };
+            // An unprovable onset is never passed as a fresh confirmation.
+            let Some(started_at) = utterance_started_at.take() else {
+                inner.local_notice(epoch, "Cannot establish utterance capture timing; audio discarded.");
+                continue;
+            };
+            // Never retain a backlog that may be interpreted after the current
+            // utterance. Pause and drop capture while the synchronous decoder
+            // works; subsequent capture starts with fresh PCM and no pre-roll.
+            drop(capture);
+            pending.clear();
+            packet.clear();
+            inner.on_level(0.0);
+            inner.local_notice(epoch, "Transcribing the bounded utterance locally...");
+            let cancel = || !inner.local_current(epoch);
+            // The selected family/custom wake is a vocabulary hint, not an
+            // alternate action route. A changed preference invalidates this
+            // entire capture/inference epoch and its eventual result.
+            let active_wake = inner.prefs().wake_word;
+            if !inner.local_current(epoch) { return changed(); }
+            let result = (self.decoder)(&samples, RATE as u32, &active_wake, &cancel);
+            if !inner.local_current(epoch) { return changed(); }
+            match result {
+                Ok(text) => inner.on_local_capture_result(epoch, &text, started_at),
+                Err(error) => {
+                    // No raw audio/transcript in a log. Decoder error detail
+                    // may be displayed as a local status only.
+                    return SessionOutcome::Failed { state: VoiceState::Error,
+                        detail: format!("Local transcription failed: {error}") };
+                }
+            }
+            if !inner.local_current(epoch) { return changed(); }
+            capture = match crate::capture::Capture::open(&self.endpoint) {
+                Ok(capture) => capture,
+                Err(error) => return SessionOutcome::Failed { state: VoiceState::NoMic,
+                    detail: format!("Cannot reopen the selected local microphone: {error}") },
+            };
+            capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
+            // Segmenter was already reset after the finished utterance; retain
+            // its calibrated floor for the same selected endpoint and epoch.
+            last_packet = std::time::Instant::now();
+            last_signal = last_packet;
+            last_warning = last_packet;
+            meter = 0.0;
+        }
+        changed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn active() -> [i16; FRAME] {
+        std::array::from_fn(|i| if i % 2 == 0 { 2000 } else { -2000 })
+    }
+    #[test]
+    fn exact_same_utterance_ui_or_review_only_and_no_legacy_ungated_mode() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word="puffco".into();
+        assert_eq!(local_intent("Puffco, open Appearance.", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("appearance".into())));
+        for phrase in ["open Appearance", "Puffcoo, open appearance", "Puffco", "Hey Puppy, open settings", "CARTA open settings"] {
+            assert!(!matches!(local_intent(phrase, &prefs), LocalIntent::Ui(_)), "{phrase}");
+        }
+        assert_eq!(local_intent("Puffco, start a dab for 2 minutes.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartDabTimed { duration_s: 120 }));
+        assert_eq!(local_intent("Puffco, boost.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::Boost));
+        assert_eq!(local_intent("Puffco, stop session.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+        assert_eq!(local_intent("Puffco, start session.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(local_intent("Puffco, start session or boost.", &prefs), LocalIntent::Unsupported);
+        for phrase in ["Okay, hey Puffco, um start sesh please.", "Puffco, start dab start sesh thanks.", "Puffco, could you start a session thank you."] {
+            assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
+        }
+        for phrase in ["We should tell Puffco start sesh", "Puffco don't start sesh", "Puffco start sesh open HUD", "Puffco Carta start sesh", "Puffco, I heard loud music and start sesh"] {
+            assert!(!matches!(local_intent(phrase, &prefs), LocalIntent::Ui(_) | LocalIntent::PhysicalReview(_)), "{phrase}");
+        }
+        assert_eq!(local_intent("Hey, Puffco!", &prefs), LocalIntent::WakeOnly);
+        assert_eq!(local_followup_intent("open HUD", &prefs), LocalIntent::Ui(VoiceCommand::OpenHud));
+        for rejected in ["start sesh", "boost", "stop session", "Carta open HUD", "car ta open HUD", "hi car ta open HUD", "puff co open HUD", "don't open HUD", "open HUD or close HUD", "I heard the music"] {
+            assert_eq!(local_followup_intent(rejected, &prefs), LocalIntent::Unsupported, "{rejected}");
+        }
+        prefs.wake_enabled=false;
+        assert_eq!(local_intent("open settings", &prefs), LocalIntent::NoWake);
+        prefs.wake_word="opal assistant".into();
+        assert!(matches!(local_intent("Opal assistant, open HUD", &prefs), LocalIntent::Ui(VoiceCommand::OpenHud)));
+    }
+
+    #[test]
+    fn local_voice_routes_read_only_status_and_preserves_explicit_units() {
+        use crate::types::VoiceStatusQuery;
+        let mut prefs = VoicePrefs::default(); prefs.wake_word = "puffco".into();
+        assert_eq!(local_intent("Puffco, battery status.", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(VoiceStatusQuery::Battery)));
+        assert_eq!(local_intent("Puffco, set brightness to 50%." , &prefs), LocalIntent::PhysicalReview(VoiceCommand::SetBrightness(128)));
+        assert_eq!(local_intent("Puffco, start a dab at five fifty for two minutes.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartDabSpecified { temp_f: 550., duration_s: 120 }));
+        assert_eq!(local_intent("Puffco, start a dab at five fifty for five minutes.", &prefs), LocalIntent::Unsupported);
+        assert_eq!(start_evidence("Puffco start a dab at five fifty for two minutes", &prefs, &VoiceCommand::StartDabSpecified { temp_f: 550., duration_s: 120 }), VoiceStartEvidence::ReviewOnly);
+        assert_eq!(local_followup_intent("start a dab at five fifty for two minutes", &prefs), LocalIntent::Unsupported);
+    }
+
+    #[test]
+    fn direct_start_evidence_requires_exact_literal_wake_and_start() {
+        let mut prefs = VoicePrefs::default(); prefs.wake_word = "puffco".into();
+        for exact in [
+            "Puffco start dab", "Puffco, start a dab.", "Puffco start session", "Puffco start a session",
+            "Puffco start sesh", "Puffco. Start dab!", "Hey Puffco start dab", "Puffco start dab please",
+            "Puffco, start the dab.", "Puffco start my session", "Puffco, begin a dab.", "Puffco begin my session.",
+            "Puffco, please start a dab.", "Puffco kindly start the session.",
+            "Okay, hey Puffco, start a dab please.", "Puffco, start a dab, please.",
+            "Puffco, start a dab thanks.", "Puffco, start a dab thank you.",
+            "Puffco, start a dab now.", "Puffco, start a new dab session now please.",
+            "Puffco start a fresh sesh.", "Puffco, start my new session.",
+        ] {
+            assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{exact}");
+            assert_eq!(start_evidence(exact, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral, "{exact}");
+        }
+        for uncertain in [
+            "Puffco start dev", "Puffco start dab start sesh", "Puffco start", "Puffco start dab for 60 seconds",
+            "Puffco start a dab at five fifty", "Puffco start a dab at five fifty for two minutes",
+            "Puffco start a dab now at 550", "Puffco start a dab for...", "start dab", "Carta start dab",
+            "Puffcoo start dab", "Puffco don't start dab", "Puffco should I start dab", "Puffco can you start a dab",
+            "Puffco could you start a dab", "Puffco start dab?", "Puffco [start] dab", "[Puffco] start dab",
+            "Puffco start dab...", "Puffco start dab.?", "Puffco start-dab", "Puffco start, dab",
+            "\"Puffco start dab\"", "Puffco start dab start session", "Okay, hey Puffco, um start sesh please.",
+            "Puffco, um start a dab.", "Puffco start a dab, um.", "Puffco start a dab thanks um.",
+            "Puffco, please please start a dab.", "Hey hey Puffco start dab.", "Puffco start an dab.",
+            "Puffco start this session.", "Puffco start dab right now.", "Puffco start dab and stop.",
+            "Puffco start dab or stop.", "Puffco stop then start dab.", "Puffco start dab no stop.",
+            "Puffco start dab wait stop.", "Puffco start dab — wait",
+        ] {
+            assert_eq!(start_evidence(uncertain, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{uncertain}");
+        }
+        prefs.wake_word = "jarvis".into();
+        assert_eq!(start_evidence("Jarvis, start dab.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(local_intent("drivers start dab", &prefs), LocalIntent::NoWake);
+        assert_eq!(start_evidence("drivers start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+        prefs.wake_word = "opal assistant".into();
+        assert_eq!(local_intent("Hey, Opal assistant, start the session please.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(start_evidence("Hey, Opal assistant, start the session please.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("Opal assistant start a dab.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        prefs.wake_enabled = false;
+        assert_eq!(start_evidence("Jarvis start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+        assert_eq!(start_evidence("Jarvis start dab", &prefs, &VoiceCommand::StopSession), VoiceStartEvidence::ReviewOnly);
+    }
+
+    #[test]
+    fn natural_colloquial_session_and_slot_commands_remain_typed_reviews() {
+        let mut prefs = VoicePrefs::default(); prefs.wake_word = "puffco".into();
+        for exact in ["Puffco stop the sesh", "Puffco end the dab", "Puffco end session", "Puffco end the sesh"] {
+            assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession), "{exact}");
+        }
+        for exact in ["Puffco switch to profile two", "Puffco switch to slot 2", "Puffco switch to preset two"] {
+            assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::SelectSlot(1)), "{exact}");
+        }
+        assert_eq!(local_intent("Puffco start my session", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(start_evidence("Puffco start my session", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        for unrelated in ["Puffco I had a dab", "Puffco take a hit", "Puffco don't start", "Puffco start developer tools", "Puffco reclaim my rig", "Puffco switch to the music", "Drivers start dab"] {
+            assert!(!matches!(local_intent(unrelated, &prefs), LocalIntent::PhysicalReview(_)), "{unrelated}");
+        }
+    }
+
+    #[test]
+    fn stop_followup_and_same_utterance_cancellation_are_exact() {
+        let mut prefs = VoicePrefs::default(); prefs.wake_word = "puffco".into();
+        for exact in ["stop", "wait stop", "wait, stop!", "stop session", "cancel"] { assert!(is_stop_followup(exact)); }
+        for invalid in ["stop the music", "don't stop", "stop?", "stop and start", "Puffco stop", "Carta stop", "start dab", "boost", "[stop]", "I heard stop"] { assert!(!is_stop_followup(invalid), "{invalid}"); }
+        for exact in [
+            "Puffco start a dab wait stop", "Puffco, start a dab.... wait stop", "Puffco start session stop",
+            "Puffco start sesh cancel", "Puffco, start the dab, stop.", "Hey Puffco start my session wait stop",
+            "Puffco begin the session cancel",
+        ] {
+            assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession), "{exact}");
+            assert_eq!(start_evidence(exact, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{exact}");
+        }
+        for invalid in ["Puffco start a dab or stop", "Puffco start a dab wait don't stop", "Carta start a dab wait stop", "Puffco start dev wait stop", "Puffco start a dab wait stop the music"] {
+            assert!(!matches!(local_intent(invalid, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession | VoiceCommand::StopSession)), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn exact_start_correction_and_review_decisions_are_local_and_separate() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word = "puffco".into();
+        assert_eq!(local_intent("Puffco, start dev.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(local_intent("Puffco, confirm start.", &prefs), LocalIntent::ReviewDecision(VoiceReviewDecision::ConfirmStart));
+        assert_eq!(local_intent("Puffco, cancel start.", &prefs), LocalIntent::ReviewDecision(VoiceReviewDecision::CancelStart));
+        assert_eq!(parse_command("start dev"), None);
+        for rejected in ["start dev", "confirm start", "Carta start dev", "Puffco start dev tools", "Puffco please confirm start", "Puffco confirm start please", "Puffco confirm start or cancel", "Puffco don't confirm start", "Puffco confirm dev", "Hey Puffco confirm start", "Puffcoo confirm start", "I heard Puffco confirm start"] {
+            assert!(!matches!(local_intent(rejected, &prefs), LocalIntent::ReviewDecision(_) | LocalIntent::PhysicalReview(_)), "{rejected}");
+        }
+        for rejected in ["confirm start", "cancel start", "start dev"] {
+            assert_eq!(local_followup_intent(rejected, &prefs), LocalIntent::Unsupported);
+        }
+        prefs.wake_word = "carta".into();
+        assert_eq!(local_intent("Carta, confirm start.", &prefs), LocalIntent::ReviewDecision(VoiceReviewDecision::ConfirmStart));
+        prefs.wake_word = "opal assistant".into();
+        assert_eq!(local_intent("Opal assistant, cancel start.", &prefs), LocalIntent::ReviewDecision(VoiceReviewDecision::CancelStart));
+    }
+
+    #[test]
+    fn pinned_whisper_sapi_acoustic_corpus_routes_only_exact_positives() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word="puffco".into();
+        // Raw transcript strings from the pinned Tiny synthetic acoustic corpus.
+        // This fixture tests routing, not recognition on a live microphone.
+        let positives = [
+            "Puffco, Open Curves.", "Hey, Puffco, Open HUD.",
+            "Puffco, Open Flash Profiles.", "Hey Puffco, Open Appearance.",
+            "Puffco, Open Curves.", "Puffco, Open Settings.",
+        ];
+        let negatives = [
+            "Hey Puffball, Open Curves.", "Can you show the settings for this game?",
+            "Hey, Peter, open settings.", "Hey Coffee! Open HUD.",
+            "There are some interesting temperatures in the weather forecast today.",
+            "Open Curves.", "Hey Puppy, Open Curves.", "CARTA, Open Settings.",
+            "Open Settings.", "Hey Popcorn. Open Settings.",
+        ];
+        for text in positives {
+            assert!(matches!(local_intent(text, &prefs), LocalIntent::Ui(_)), "{text}");
+        }
+        for text in negatives {
+            assert_eq!(local_intent(text, &prefs), LocalIntent::NoWake, "{text}");
+        }
+    }
+
+    #[test]
+    fn perceptual_meter_shows_quiet_usable_pcm_and_decay_without_changing_pcm() {
+        let quiet: [i16; FRAME] = std::array::from_fn(|i| if i % 2 == 0 { 100 } else { -100 });
+        let retained = quiet;
+        let energy = frame_energy(&quiet);
+        let heard = display_level(0.0, energy);
+        assert!(heard > 0.4 && heard < 0.5);
+        assert_eq!(quiet, retained);
+        assert_eq!(display_level(0.0, frame_energy(&[0; FRAME])), 0.0);
+        assert!(display_level(heard, 0.0) < heard);
+        let mut decayed = heard;
+        for _ in 0..100 { decayed = display_level(decayed, 0.0); }
+        assert_eq!(decayed, 0.0);
+    }
+
+    #[test]
+    fn segmenter_preserves_onset_and_bounds_with_no_dc_or_short_click() {
+        let mut vad=Segmenter::new();
+        for _ in 0..100 { assert!(vad.feed([1000; FRAME]).is_none()); }
+        assert!(vad.feed(active()).is_none());
+        for _ in 0..20 { assert!(vad.feed([0; FRAME]).is_none()); }
+        for _ in 0..15 { assert!(vad.feed(active()).is_none()); }
+        let mut output=None;
+        for _ in 0..MAX_END_SILENCE {
+            if let Some(Segment::Utterance(samples))=vad.feed([0; FRAME]) { output=Some(samples); }
+        }
+        let pcm=output.unwrap();
+        assert!(pcm.windows(FRAME).any(|frame| frame==active()));
+        assert!(pcm.len() <= MAX_FRAMES*FRAME);
+        assert!(pcm.len() >= (15+END_SILENCE)*FRAME);
+    }
+
+    #[test]
+    fn adaptive_endpoint_preserves_short_wake_and_long_natural_pause() {
+        for (voiced, expected) in [(8, 33), (35, 25), (90, 30), (130, 35)] {
+            let mut vad = Segmenter::new();
+            for _ in 0..voiced { assert!(vad.feed(active()).is_none()); }
+            for _ in 1..expected { assert!(vad.feed([0; FRAME]).is_none()); }
+            assert!(matches!(vad.feed([0; FRAME]), Some(Segment::Utterance(_))), "{voiced}");
+        }
+        let mut vad = Segmenter::new();
+        for _ in 0..10 { assert!(vad.feed(active()).is_none()); }
+        for _ in 0..28 { assert!(vad.feed([0; FRAME]).is_none(), "560ms wake gap"); }
+        for _ in 0..40 { assert!(vad.feed(active()).is_none()); }
+        for _ in 0..24 { assert!(vad.feed([0; FRAME]).is_none()); }
+        let Some(Segment::Utterance(pcm)) = vad.feed([0; FRAME]) else { panic!("complete phrase"); };
+        assert!(pcm.len() >= (10+28+40+25)*FRAME);
+        assert_eq!(end_silence_frames(35, 0.012), 28);
+    }
+
+    #[test]
+    fn conservative_utterance_timestamp_includes_pcm_and_endpoint_buffer() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let start = estimate_utterance_start(now, 1600, 3200).unwrap();
+        assert_eq!(now.duration_since(start), Duration::from_millis(600));
+        assert!(estimate_utterance_start(now, usize::MAX, 3200).is_none());
+        // Decoder completion notably later does not change this timestamp.
+        let completion = now + Duration::from_secs(2);
+        assert_eq!(completion.duration_since(start), Duration::from_millis(2600));
+    }
+
+    #[test]
+    fn stationary_background_rearms_only_after_discard_and_calibration() {
+        let mut vad = Segmenter::new();
+        let noise = |n: usize| -> [i16; FRAME] {
+            let level = 500 + (n % 7) as i16 * 7;
+            std::array::from_fn(|i| if (i + n) % 2 == 0 { level } else { -level })
+        };
+        let mut abandoned = 0;
+        for n in 0..(MAX_FRAMES + FLOOR_CALIBRATION_FRAMES + 100) {
+            match vad.feed(noise(n)) {
+                Some(Segment::TooLong) => abandoned += 1,
+                Some(Segment::Utterance(_)) => panic!("background or clipped speech decoded"),
+                None => {}
+            }
+        }
+        assert_eq!(abandoned, 1);
+        assert!(!vad.suppress);
+        assert!(vad.floor > 0.01);
+        for _ in 0..15 { assert!(vad.feed(active()).is_none()); }
+        let mut output = None;
+        for n in 0..MAX_END_SILENCE {
+            if let Some(Segment::Utterance(samples)) = vad.feed(noise(n)) { output = Some(samples); }
+        }
+        let pcm = output.expect("new distinct speech above recovered floor");
+        assert!(pcm.windows(FRAME).any(|frame| frame == active()));
+        assert!(pcm.len() <= MAX_FRAMES * FRAME);
+        // No repeated background-only decode and the next speech still works.
+        for n in 0..100 { assert!(vad.feed(noise(n)).is_none()); }
+        for _ in 0..ONSET { assert!(vad.feed(active()).is_none()); }
+        let mut second = false;
+        for n in 0..MAX_END_SILENCE {
+            second |= matches!(vad.feed(noise(n)), Some(Segment::Utterance(_)));
+        }
+        assert!(second);
+    }
+
+    #[test]
+    fn variable_overlong_audio_does_not_calibrate_or_decode_its_tail() {
+        let mut vad = Segmenter::new();
+        for _ in 0..MAX_FRAMES { let _ = vad.feed(active()); }
+        assert!(vad.suppress);
+        for n in 0..(FLOOR_CALIBRATION_FRAMES * 3) {
+            let level = if n % 2 == 0 { 300 } else { 900 };
+            let frame = std::array::from_fn(|i| if i % 2 == 0 { level } else { -level });
+            assert!(vad.feed(frame).is_none());
+        }
+        assert!(vad.suppress);
+        assert_eq!(vad.stationary.count, 1);
+    }
+
+    #[test]
+    fn continuous_overlong_activity_is_never_truncated_to_a_command() {
+        let mut vad=Segmenter::new(); let mut denied=0;
+        for _ in 0..(MAX_FRAMES*3) {
+            match vad.feed(active()) {
+                Some(Segment::TooLong) => denied+=1,
+                Some(Segment::Utterance(_)) => panic!("clipped speech must not decode"),
+                None=>{}
+            }
+        }
+        assert_eq!(denied,1);
+        for _ in 0..END_SILENCE { assert!(vad.feed([0; FRAME]).is_none()); }
+        for _ in 0..ONSET { assert!(vad.feed(active()).is_none()); }
+        let mut recovered=false;
+        for _ in 0..MAX_END_SILENCE {
+            if let Some(Segment::Utterance(_))=vad.feed([0; FRAME]) { recovered=true; }
+        }
+        assert!(recovered);
+    }
+}

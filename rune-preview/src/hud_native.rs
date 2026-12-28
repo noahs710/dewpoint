@@ -362,13 +362,19 @@ impl HudGeometry {
     }
 }
 
+/// Minimum room for a complete single body line, including the caption title,
+/// border, horizontal caption gap and bottom padding in hud_view. Shared by
+/// the native growth admission and actual layout so partial capacity cannot clip
+/// a one-line caption into a sliver.
+pub const HUD_SUBTITLE_MIN_RESERVE: f32 = 44.;
+
 /// Space reserved below the original telemetry; conservative width-based wrapping.
 pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
     if !width.is_finite() || width < MIN_SIZE.0 { return 0.; }
     let chars = subtitle.text.chars().count() + if subtitle.partial {3} else {0};
-    let per_line = ((width - 44.) / 12.).floor().max(1.) as usize;
+    let per_line = ((width - 58.) / 13.).floor().max(1.) as usize;
     let lines = chars.div_ceil(per_line).clamp(1, 6);
-    24. + lines as f32 * 17.
+    HUD_SUBTITLE_MIN_RESERVE + (lines - 1) as f32 * 18.
 }
 
 /// Native coordinates are converted only from a valid current monitor and DPI.
@@ -590,6 +596,13 @@ impl HudLifecycle {
     pub fn wants_open(&self) -> bool {
         matches!(self.phase, HudPhase::Opening | HudPhase::Ready)
     }
+    /// Ready does not prove a visible native window. This observation is
+    /// independent of focus, so a background but shown HUD is eligible.
+    pub(crate) fn voice_surface_visible(&self)->bool {
+        self.phase==HudPhase::Ready && self.handle.as_ref()
+            .is_some_and(crate::main_window_spec::voice_surface_is_visible)
+    }
+
 
     /// UI-thread poll only. Is-ready is an SDK first-frame-ready signal, not a
     /// promise that pixels are visible or that native composition passed QA.
@@ -646,6 +659,17 @@ impl HudLifecycle {
         }
     }
 
+    /// A close can race a geometry settle, native handle teardown, or an
+    /// outstanding expansion. Flush the last *validated* observation even
+    /// when no safe new frame is available; never persist guessed coordinates.
+    fn flush_observed_geometry(&mut self, now: Instant) {
+        if self.geometry_dirty {
+            if let Some(geometry)=self.geometry {
+                self.persist_geometry(geometry,now,true);
+            }
+        }
+    }
+
     /// Restore once valid geometry becomes observable. Do not overwrite a saved
     /// monitor position with default startup coordinates while the frame is unsettled.
     fn try_restore(&mut self,now:Instant)->bool {
@@ -683,9 +707,15 @@ impl HudLifecycle {
 
     fn remember_geometry(&mut self, now: Instant, force: bool)->bool {
         if self.phase != HudPhase::Ready || self.restore_pending.is_some() ||
-            self.geometry_settle_until.is_some_and(|deadline| now < deadline) { return false; }
+            self.geometry_settle_until.is_some_and(|deadline| now < deadline) {
+            if force { self.flush_observed_geometry(now); }
+            return false;
+        }
         let Some(frame)=self.handle.as_ref().and_then(WindowHandle::placement)
-            .as_ref().and_then(HudFrame::from_placement) else { return false; };
+            .as_ref().and_then(HudFrame::from_placement) else {
+            if force { self.flush_observed_geometry(now); }
+            return false;
+        };
         let queued=self.queued_position.take().is_some();
         let settled=self.geometry_settle_until.take().is_some();
         let previous=self.geometry;
@@ -700,7 +730,11 @@ impl HudLifecycle {
                 }
             }
         } else { frame.without_caption(0.,GrowthAnchor::Top) };
-        if let Some(geometry)=geometry { self.persist_geometry(geometry,now,force); }
+        if let Some(geometry)=geometry {
+            self.persist_geometry(geometry,now,force);
+        } else if force {
+            self.flush_observed_geometry(now);
+        }
         queued || settled || previous!=self.geometry
     }
 
@@ -760,7 +794,7 @@ impl HudLifecycle {
             let reserve=wanted.min(MAX_RESIZE_SIZE.1-h).min(frame.available(base,anchor));
             // If the monitor cannot fit even one caption line, don't risk
             // hiding telemetry. Partial capacity uses a scrollable caption.
-            if reserve<40. {
+            if reserve<HUD_SUBTITLE_MIN_RESERVE {
                 if let Some(expansion)=self.expansion.take() {
                     handle.resize_instant(expansion.base.size());
                     self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
@@ -907,6 +941,9 @@ impl HudLifecycle {
     }
 
     fn note_close(&mut self) {
+        // Programmatic/host teardown may precede native close-request handling.
+        // Retry a throttled or failed save without consulting a closed window.
+        self.flush_observed_geometry(Instant::now());
         self.handle = None;
         self.expansion = None;
         self.queued_position=None;
@@ -923,12 +960,16 @@ impl HudLifecycle {
 /// How long a heard phrase or AI reply stays visible in the HUD subtitle.
 pub const HUD_SUBTITLE_HOLD: Duration = Duration::from_secs(4);
 const MAX_SUBTITLE_CHARS: usize = 120;
+const MAX_VOICE_RESULT_CHARS: usize = 240;
 
 /// Where a HUD subtitle line came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudSubtitleKind {
     /// Speech recognized by voice control (final phrase or live partial words).
     Heard,
+    /// Exact disposition returned by the shell after processing a voice route.
+    /// This is not a command parser guess or a physical-device acknowledgement.
+    VoiceResult,
     /// Short response from the optional local-AI module.
     AiReply,
     /// Explicit local speech transcription, unverified and never a command.
@@ -951,15 +992,18 @@ struct TimedLine {
 }
 
 fn bounded_line(text: &str) -> String {
+    bounded_line_limit(text,MAX_SUBTITLE_CHARS)
+}
+fn bounded_line_limit(text: &str, limit: usize) -> String {
     let sanitized:String=text.chars().map(|ch|if ch.is_control() && !ch.is_whitespace() {' '} else {ch}).collect();
     let collapsed: String = sanitized
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if collapsed.chars().count() <= MAX_SUBTITLE_CHARS {
+    if collapsed.chars().count() <= limit {
         return collapsed;
     }
-    let mut short: String = collapsed.chars().take(MAX_SUBTITLE_CHARS - 1).collect();
+    let mut short: String = collapsed.chars().take(limit - 1).collect();
     short.push('…');
     short
 }
@@ -968,42 +1012,74 @@ fn bounded_line(text: &str) -> String {
 /// reply from the optional local-AI module (which takes precedence while fresh).
 #[derive(Debug, Default)]
 pub struct HudSubtitleState {
+    voice_generation: Option<u64>,
     seen_phrase_seq: u64,
     heard: Option<TimedLine>,
     partial: Option<TimedLine>,
+    voice_result: Option<TimedLine>,
     ai: Option<(HudSubtitleKind,TimedLine)>,
 }
 
 impl HudSubtitleState {
-    /// Feeds the latest voice status snapshot. Unaddressed speech, wake-only phrases and
-    /// commands all count as heard activity; nothing is shown when voice control is off or muted.
-    pub fn observe_voice(&mut self, status: Option<&dewpoint_voice::VoiceStatus>, now: Instant) {
-        let Some(st) = status else {
-            self.partial = None;
+    fn clear_voice_lines(&mut self) {
+        self.heard=None;
+        self.partial=None;
+        self.voice_result=None;
+    }
+
+    /// A phrase sequence belongs to one recognizer generation, not the HUD
+    /// lifetime. Accept new phrases even when a later worker reuses sequence
+    /// 1 before the UI observes its initial empty status.
+    pub fn observe_voice(&mut self, generation: Option<u64>,
+        status: Option<&dewpoint_voice::VoiceStatus>, now: Instant) {
+        if self.voice_generation!=generation {
+            self.voice_generation=generation;
+            self.seen_phrase_seq=0;
+            self.clear_voice_lines();
+        }
+        let Some(st) = status.filter(|_|generation.is_some()) else {
+            self.clear_voice_lines();
             return;
         };
+        // A backend can pause/restart capture within one owned generation.
+        // Advance the watermark without displaying unseen muted/off text,
+        // and prevent its cached last phrase from reappearing on unmute.
         if st.state != dewpoint_voice::VoiceState::Listening {
             self.partial = None;
-        }
-        if st.state == dewpoint_voice::VoiceState::Listening {
-            if st.last_phrase_seq < self.seen_phrase_seq {
-                // Recognizer restarted: never replay the previous session's phrase.
-                self.seen_phrase_seq = st.last_phrase_seq;
-                self.partial = None;
-            } else if st.last_phrase_seq > self.seen_phrase_seq {
-                self.seen_phrase_seq = st.last_phrase_seq;
-                self.partial = None;
-                if let Some(text) = st.last_phrase.as_deref().map(bounded_line).filter(|t| !t.is_empty()) {
-                    self.heard = Some(TimedLine { text, at: now });
-                }
-            } else if let Some(text) = st.partial_phrase.as_deref().map(bounded_line).filter(|t| !t.is_empty()) {
-                let started = self.partial.as_ref().is_none_or(|p| p.text != text);
-                let at = if started { now } else { self.partial.as_ref().map_or(now, |p| p.at) };
-                self.partial = Some(TimedLine { text, at });
-            } else {
-                self.partial = None;
+            self.seen_phrase_seq=self.seen_phrase_seq.max(st.last_phrase_seq);
+            if st.state!=dewpoint_voice::VoiceState::Muted {
+                self.clear_voice_lines();
             }
+            return;
         }
+        if st.last_phrase_seq < self.seen_phrase_seq {
+            // Same generation with an older sequence is not a new owner.
+            // Ignore it rather than lowering the watermark and replaying text.
+            return;
+        }
+        if st.last_phrase_seq > self.seen_phrase_seq {
+            self.seen_phrase_seq = st.last_phrase_seq;
+            self.partial=None;
+            self.voice_result=None;
+            self.heard=st.last_phrase.as_deref().map(bounded_line).filter(|t|!t.is_empty())
+                .map(|text|TimedLine {text,at:now});
+        }
+        if let Some(text) = st.partial_phrase.as_deref().map(bounded_line).filter(|t| !t.is_empty()) {
+            let started = self.partial.as_ref().is_none_or(|p| p.text != text);
+            let at = if started { now } else { self.partial.as_ref().map_or(now, |p| p.at) };
+            if started {self.voice_result=None;}
+            self.partial = Some(TimedLine { text, at });
+        } else {
+            self.partial = None;
+        }
+    }
+
+    /// Show one exact shell disposition, only for the currently observed
+    /// owned generation. Never infer success from a recognizer phrase.
+    pub fn set_voice_result(&mut self,generation:u64,text:&str,now:Instant) {
+        if self.voice_generation!=Some(generation) {return;}
+        let text=bounded_line_limit(text,MAX_VOICE_RESULT_CHARS);
+        self.voice_result=(!text.is_empty()).then_some(TimedLine{text,at:now});
     }
 
     /// Hook for explicit local AI responses: display-only text, not a proposal action.
@@ -1032,6 +1108,9 @@ impl HudSubtitleState {
         }
         if let Some(partial) = self.partial.as_ref().filter(|l| fresh(l)) {
             return Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: partial.text.clone(), partial: true });
+        }
+        if let Some(result)=self.voice_result.as_ref().filter(|l|fresh(l)) {
+            return Some(HudSubtitle {kind:HudSubtitleKind::VoiceResult,text:result.text.clone(),partial:false});
         }
         let heard = self.heard.as_ref().filter(|l| fresh(l))?;
         Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: heard.text.clone(), partial: false })
@@ -1091,7 +1170,9 @@ fn shared_hud_spec_with_geometry<S: HudOwner + 'static>(
 
 fn hud_local_key<S: HudOwner>(_shell: &mut S, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == Key::Escape && event.mods == rune::Mods::NONE && !tx.key_repeat() {
-        tx.close_window();
+        // User Escape must take the same close-request path as the window
+        // close button. Programmatic close_window bypasses geometry capture.
+        tx.request_user_close();
         true
     } else {
         false
@@ -1381,6 +1462,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn hud_escape_uses_the_same_user_close_hook_as_native_close() {
+        let mut rt=rune::Runtime::new(PreviewHudOwner::default(),preview_hud_view,
+            DEFAULT_SIZE,rune::Env::new(true,1.));
+        let escape=KeyEvent {key:Key::Escape,mods:rune::Mods::NONE};
+        rt.update(|owner,tx| assert!(hud_local_key(owner,&escape,tx)));
+        // Inspect Rune's actual queued request. Direct programmatic close
+        // skips on_close_request, losing the last observed HUD position.
+        assert!(rt.take_user_close_request());
+        assert!(rt.take_shell_request().is_none());
+        let modified=KeyEvent {key:Key::Escape,mods:rune::Mods::SHIFT};
+        rt.update(|owner,tx| assert!(!hud_local_key(owner,&modified,tx)));
+        assert!(!rt.take_user_close_request());
+        assert!(rt.take_shell_request().is_none());
+    }
+
     fn voice_status(state: dewpoint_voice::VoiceState, phrase: Option<&str>, seq: u64, partial: Option<&str>) -> dewpoint_voice::VoiceStatus {
         dewpoint_voice::VoiceStatus {
             state,
@@ -1400,36 +1497,40 @@ mod tests {
         }
     }
 
+    // Opaque generation IDs from the service owner; the standalone native DWM witness does not own a service.
+    fn voice_generations() -> (u64,u64) { (1,3) }
+
     #[test]
     fn subtitle_shows_heard_partial_and_ai_reply_then_expires() {
         use dewpoint_voice::VoiceState;
         let t0 = Instant::now();
+        let generation=Some(voice_generations().0);
         let mut sub = HudSubtitleState::default();
         assert_eq!(sub.current(t0), None, "nothing heard yet");
-        sub.observe_voice(Some(&voice_status(VoiceState::Listening, None, 0, None)), t0);
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Listening, None, 0, None)), t0);
         assert_eq!(sub.current(t0), None);
 
         // Live partial words appear while the user is still speaking.
-        sub.observe_voice(Some(&voice_status(VoiceState::Listening, None, 0, Some("dewpoint move the hud"))), t0);
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Listening, None, 0, Some("dewpoint move the hud"))), t0);
         assert_eq!(
             sub.current(t0 + Duration::from_millis(200)),
             Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: "dewpoint move the hud".into(), partial: true })
         );
         // The finalized phrase replaces the partial, even when the words are identical.
-        sub.observe_voice(Some(&voice_status(VoiceState::Listening, Some("Dewpoint, move the HUD 2 pixels to the left"), 1, None)), t0 + Duration::from_millis(500));
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Listening, Some("Dewpoint, move the HUD 2 pixels to the left"), 1, None)), t0 + Duration::from_millis(500));
         assert_eq!(
             sub.current(t0 + Duration::from_millis(600)),
             Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: "Dewpoint, move the HUD 2 pixels to the left".into(), partial: false })
         );
         // A repeated phrase is noticed through the phrase sequence number and restarts the timer.
-        sub.observe_voice(Some(&voice_status(VoiceState::Listening, Some("Dewpoint, move the HUD 2 pixels to the left"), 2, None)), t0 + Duration::from_secs(2));
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Listening, Some("Dewpoint, move the HUD 2 pixels to the left"), 2, None)), t0 + Duration::from_secs(2));
         assert_eq!(sub.current(t0 + Duration::from_secs(5)).map(|s| s.text), Some("Dewpoint, move the HUD 2 pixels to the left".into()));
 
         // Heard subtitle clears about four seconds after the last voice activity.
         assert_eq!(sub.current(t0 + Duration::from_secs(2) + HUD_SUBTITLE_HOLD), None);
 
         // An AI reply replaces the heard subtitle while it is fresh.
-        sub.observe_voice(Some(&voice_status(VoiceState::Listening, Some("Dewpoint move hud left 2"), 3, None)), t0 + Duration::from_secs(6));
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Listening, Some("Dewpoint move hud left 2"), 3, None)), t0 + Duration::from_secs(6));
         sub.set_ai_reply("Moved the HUD left 2 px.", t0 + Duration::from_secs(6));
         assert_eq!(
             sub.current(t0 + Duration::from_secs(7)),
@@ -1442,19 +1543,21 @@ mod tests {
     fn subtitle_ignores_muted_or_stopped_voice_and_bounds_text() {
         use dewpoint_voice::VoiceState;
         let t0 = Instant::now();
+        let (first,second)=voice_generations();
+        let generation=Some(first);
         let mut sub = HudSubtitleState::default();
-        sub.observe_voice(Some(&voice_status(VoiceState::Listening, Some("Dewpoint boost"), 4, None)), t0);
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Listening, Some("Dewpoint boost"), 4, None)), t0);
         assert!(sub.current(t0).is_some());
         // Muting clears live partial words but keeps an already heard phrase until it expires.
-        sub.observe_voice(Some(&voice_status(VoiceState::Listening, None, 4, Some("stop"))), t0 + Duration::from_millis(100));
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Listening, None, 4, Some("stop"))), t0 + Duration::from_millis(100));
         assert!(sub.current(t0 + Duration::from_millis(150)).is_some_and(|s| s.partial));
-        sub.observe_voice(Some(&voice_status(VoiceState::Muted, None, 4, None)), t0 + Duration::from_millis(200));
+        sub.observe_voice(generation,Some(&voice_status(VoiceState::Muted, None, 4, None)), t0 + Duration::from_millis(200));
         assert_eq!(sub.current(t0 + Duration::from_millis(250)).map(|s| (s.text, s.partial)), Some(("Dewpoint boost".into(), false)));
         // A restarted recognizer (sequence reset) never replays the previous phrase.
         let mut restarted = HudSubtitleState::default();
-        restarted.observe_voice(Some(&voice_status(VoiceState::Listening, Some("old phrase"), 9, None)), t0);
-        restarted.observe_voice(Some(&voice_status(VoiceState::Listening, None, 0, None)), t0 + Duration::from_millis(100));
-        assert!(restarted.current(t0 + Duration::from_secs(5)).is_none());
+        restarted.observe_voice(generation,Some(&voice_status(VoiceState::Listening, Some("old phrase"), 9, None)), t0);
+        restarted.observe_voice(Some(second),Some(&voice_status(VoiceState::Listening, None, 0, None)), t0 + Duration::from_millis(100));
+        assert!(restarted.current(t0 + Duration::from_millis(100)).is_none());
         // Long or whitespace-heavy replies are collapsed and bounded.
         sub.set_ai_reply(format!("  {}\n\tsecond line  ", "word ".repeat(60)), t0);
         let line = sub.current(t0).unwrap();
@@ -1465,6 +1568,47 @@ mod tests {
         assert_eq!(sub.current(t0).map(|s| s.kind), Some(HudSubtitleKind::Heard), "empty AI reply falls back to the heard line");
         sub.clear_ai_reply();
         assert_eq!(sub.current(t0).map(|s| s.kind), Some(HudSubtitleKind::Heard));
+    }
+
+    #[test]
+    fn voice_generation_reuse_and_exact_route_result_do_not_replay_or_fake_execution() {
+        use dewpoint_voice::VoiceState;
+        let t=Instant::now();
+        let (first,second)=voice_generations();
+        let mut sub=HudSubtitleState::default();
+        sub.observe_voice(Some(first),Some(&voice_status(VoiceState::Listening,Some("old phrase"),1,None)),t);
+        sub.set_voice_result(first,"Opened Control Deck.",t);
+        assert_eq!(sub.current(t).unwrap().kind,HudSubtitleKind::VoiceResult);
+        // The first snapshot from a new worker may already contain its first
+        // phrase at sequence 1; no intermediate empty status is guaranteed.
+        let reused=voice_status(VoiceState::Listening,Some("new phrase"),1,None);
+        let now=t+Duration::from_millis(100);
+        sub.observe_voice(Some(second),Some(&reused),now);
+        assert_eq!(sub.current(now),Some(HudSubtitle {kind:HudSubtitleKind::Heard,text:"new phrase".into(),partial:false}));
+        sub.set_voice_result(first,"Old result must not return.",now);
+        assert_eq!(sub.current(now).unwrap().kind,HudSubtitleKind::Heard);
+        let reviewed="Voice recognized: Start session. Not executed; use the control in Control Deck to confirm manually.";
+        sub.set_voice_result(second,reviewed,now);
+        assert_eq!(sub.current(now),Some(HudSubtitle {kind:HudSubtitleKind::VoiceResult,text:reviewed.into(),partial:false}));
+        // Repeated and out-of-order snapshots in this generation never
+        // regress the phrase watermark or clear a fresh, actual disposition.
+        let next=now+Duration::from_millis(100);
+        sub.observe_voice(Some(second),Some(&reused),next);
+        sub.observe_voice(Some(second),Some(&voice_status(VoiceState::Listening,Some("obsolete"),0,None)),next);
+        assert_eq!(sub.current(next).unwrap().text,reviewed);
+        sub.observe_voice(Some(second),Some(&voice_status(VoiceState::Listening,Some("new phrase"),1,Some("new words"))),next);
+        assert_eq!(sub.current(next),Some(HudSubtitle {kind:HudSubtitleKind::Heard,text:"new words".into(),partial:true}));
+        // Error/off clears all recognition captions immediately. A separate
+        // explicit local AI response is not tied to the Windows voice owner.
+        sub.set_ai_reply("AI is separate.",next);
+        sub.observe_voice(Some(second),Some(&voice_status(VoiceState::Error,None,1,None)),next);
+        assert_eq!(sub.current(next).unwrap().kind,HudSubtitleKind::AiReply);
+        sub.clear_ai_reply();
+        assert!(sub.current(next).is_none());
+        sub.observe_voice(Some(second),Some(&reused),next);
+        assert!(sub.current(next).is_none(),"do not replay retained phrase after backend resumes");
+        sub.observe_voice(None,Some(&reused),next);
+        assert!(sub.current(next).is_none(),"no owned generation, no recognized caption");
     }
 
     #[test]
@@ -1623,9 +1767,26 @@ mod hud_geometry_observation_tests {
         life.persist_geometry(moved,now+Duration::from_millis(10),false);
         assert!(life.geometry_dirty);
         assert_eq!(HudGeometry::decode(&std::fs::read_to_string(&file).unwrap()),Some(first));
-        life.persist_geometry(moved,now+Duration::from_millis(20),true);
+        // Escape/native close can happen while the freshly moved native
+        // frame is still settling. In that case no new position is safe to
+        // infer, but the last observed position already existed and is dirty.
+        life.phase=HudPhase::Ready;
+        life.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
+        assert!(!life.remember_geometry(now+Duration::from_millis(20),false));
+        assert!(life.geometry_dirty);
+        assert_eq!(HudGeometry::decode(&std::fs::read_to_string(&file).unwrap()),Some(first));
+        assert!(!life.remember_geometry(now+Duration::from_millis(20),true));
         assert!(!life.geometry_dirty);
         assert_eq!(HudGeometry::decode(&std::fs::read_to_string(&file).unwrap()),Some(moved));
+        // An app/host teardown which never delivers a user-close request
+        // must still flush the validated observation without a native handle.
+        let last=HudGeometry {pos:(50,60),logical_size:(500,88)};
+        life.persist_geometry(last,now+Duration::from_millis(30),false);
+        assert!(life.geometry_dirty);
+        life.note_close();
+        assert_eq!(life.phase(),HudPhase::Closed);
+        assert!(!life.geometry_dirty);
+        assert_eq!(HudGeometry::decode(&std::fs::read_to_string(&file).unwrap()),Some(last));
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir(root).unwrap();
     }

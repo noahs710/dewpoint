@@ -7,11 +7,13 @@
 //! driver receipts and do not construct the actual driver.
 use crate::service_lifecycle::{
     ApiPublication, Denied, Effect, InputReceipt, Phase, ServiceAdmission, ServiceKind,
-    ServiceLifecycle, StartFailure, StopEvidence, Ticket, Transition, VoiceConfig, VoiceRoute,
+    ServiceLifecycle, StartFailure, StopEvidence, Ticket, Transition, VoiceConfig, VoiceProvider, VoiceRoute,
 };
 use dewpoint_api::{ApiServer, server::ApiStopOutcome};
 use dewpoint_core::{engine::Engine, snapshot::Snapshot};
-use dewpoint_voice::{InputDevice, VoiceEngine, VoiceEvent, VoicePrefs, VoiceStatus};
+use dewpoint_voice::{InputDevice, VoiceEngine, VoiceEvent, VoicePrefs, VoiceReviewDecision, VoiceReviewDecisionEvent, VoiceReviewEvent, VoiceStopEvidence, VoiceStatus};
+#[cfg(test)]
+use dewpoint_voice::{VoiceStartEvidence,VoiceStartMode};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -27,6 +29,47 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// A saved selection must still be enumerated exactly. Only an unset
+/// preference is eligible for the unique verified Windows default endpoint.
+fn resolve_local_input(saved: Option<&str>, inputs: &[InputDevice]) -> Result<String, String> {
+    let valid = |d: &&InputDevice| !d.id.trim().is_empty() && d.id.len() <= 4096 && !d.id.chars().any(char::is_control);
+    let mut matches = inputs.iter().filter(|d| match saved {
+        Some(id) => dewpoint_voice::same_input_endpoint(&d.id,id),
+        None => d.is_default,
+    }).filter(valid);
+    let device = matches.next().ok_or_else(|| match saved {
+        Some(_) => "Saved microphone is unavailable. Choose a different microphone in Settings; no fallback was opened.",
+        None => "Windows has no verified default microphone. Select a microphone in Settings.",
+    }.to_string())?;
+    if matches.next().is_some() { return Err("Microphone identity is ambiguous; select an exact input.".into()); }
+    Ok(device.id.clone())
+}
+async fn local_input_endpoint(saved: Option<&str>) -> Result<String, StartFailure> {
+    let inputs = tokio::task::spawn_blocking(dewpoint_voice::input_devices_checked).await
+        .map_err(|e| StartFailure::Absent(format!("Microphone enumeration worker failed: {e}")))?
+        .map_err(|e| StartFailure::Absent(format!("Microphone enumeration failed: {e}")))?;
+    resolve_local_input(saved, &inputs).map_err(StartFailure::Absent)
+}
+#[cfg(test)]
+#[test]
+fn local_input_resolves_exact_saved_or_unique_current_default_only() {
+    fn input(id: &str, default: bool) -> InputDevice { InputDevice {id:id.into(),name:id.into(),is_default:default} }
+    let inputs = vec![input("other", false),input("default", true)];
+    assert_eq!(resolve_local_input(None,&inputs).unwrap(),"default");
+    assert_eq!(resolve_local_input(Some("other"),&inputs).unwrap(),"other");
+    assert!(resolve_local_input(Some("missing"),&inputs).is_err());
+    assert!(resolve_local_input(None,&[input("other",false)]).is_err());
+    assert!(resolve_local_input(None,&[input("a",true),input("b",true)]).is_err());
+    assert!(resolve_local_input(Some("same"),&[input("same",true),input("same",false)]).is_err());
+    let raw="{0.0.1.00000000}.{01234567-89ab-cdef-0123-456789abcdef}";
+    let legacy=format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\AudioInput\TokenEnums\MMAudioIn\{raw}");
+    let different="{0.0.1.00000000}.{01234567-89ab-cdef-0123-456789abcdee}";
+    assert_eq!(resolve_local_input(Some(&legacy),&[input(raw,false),input(different,true)]).unwrap(),raw);
+    assert!(resolve_local_input(Some(&legacy),&[input(different,true)]).is_err());
+    let fake=format!(r"unverified\{raw}");
+    assert!(resolve_local_input(Some(&fake),&[input(raw,true)]).is_err());
+    assert!(resolve_local_input(Some(raw),&[input(raw,true),input(&legacy,false)]).is_err());
+}
 const REQUEST_CAPACITY: usize = 16;
 const VOICE_DRAIN_CAP: usize = 64;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -119,10 +162,18 @@ struct VoiceBatch {
     generation: Ticket,
     status: VoiceStatus,
     events: Vec<VoiceEvent>,
+    reviews: Vec<VoiceReviewEvent>,
+    decisions: Vec<VoiceReviewDecisionEvent>,
+    review_invalidated:bool,
+    review_snapshot: Arc<Snapshot>,
 }
 /// Internal phase executor. None of these methods are exposed to UI, so a caller
 /// cannot manufacture a service Effect or skip lifecycle ticket/admission checks.
 trait ServiceDriver: Send + 'static {
+    /// Legacy Windows coverage is isolated to an inert fake driver; the real
+    /// driver and production build never declare this test capability.
+    #[cfg(test)]
+    fn legacy_voice_fixture(&self)->bool {false}
     fn start_api(&mut self, port: u16) -> BoxFuture<'_, Result<u16, StartFailure>>;
     fn stop_api(&mut self) -> BoxFuture<'_, StopEvidence>;
     fn start_voice(
@@ -148,6 +199,68 @@ struct VoiceOwned {
     generation: Ticket,
     engine: VoiceEngine,
     commands: Option<broadcast::Receiver<VoiceEvent>>,
+    reviews: Option<broadcast::Receiver<VoiceReviewEvent>>,
+    decisions: Option<broadcast::Receiver<VoiceReviewDecisionEvent>>,
+    review_context_changed_at: std::time::Instant,
+    stop_context_changed_at:std::time::Instant,
+    lighting_context_changed_at:std::time::Instant,
+    local: bool,
+    last_review_snapshot: Option<Arc<Snapshot>>,
+}
+impl VoiceOwned {
+    fn apply_prefs(&mut self, resolved: VoicePrefs) {
+        let previous = self.engine.prefs();
+        if previous == resolved { return; }
+        let reset_receiver = !previous.same_recognition_options(&resolved);
+        if reset_receiver { self.commands = None; self.reviews = None; self.decisions=None; self.review_context_changed_at=std::time::Instant::now(); self.stop_context_changed_at=self.review_context_changed_at; self.lighting_context_changed_at=self.review_context_changed_at; }
+        self.engine.set_prefs(resolved);
+        if reset_receiver && !self.engine.is_muted() {
+            self.commands = Some(self.engine.subscribe_commands());
+            if self.local { self.reviews = Some(self.engine.subscribe_reviews()); self.decisions=Some(self.engine.subscribe_review_decisions()); }
+        }
+    }
+}
+/// A connection/profile/session change between host polls invalidates queued
+/// review utterances. A model transcript cannot be rebound to a new target.
+fn same_stop_capture_context(before:&Snapshot,after:&Snapshot)->bool {
+    use dewpoint_core::engine::PhysicalDeviceScope;
+    PhysicalDeviceScope::from_snapshot(before)==PhysicalDeviceScope::from_snapshot(after)
+        && before.connection.status==after.connection.status
+        && before.connection.device_id==after.connection.device_id
+        && before.live.temp_display_epoch==after.live.temp_display_epoch
+        && before.active_slot==after.active_slot
+        && before.device.as_ref().map(|d|d.chamber)==after.device.as_ref().map(|d|d.chamber)
+        && before.settings.emergency_cutoff==after.settings.emergency_cutoff
+        && before.settings.emergency_cutoff_f==after.settings.emergency_cutoff_f
+        && before.scan.scanning==after.scan.scanning
+        && before.profiles==after.profiles
+}
+fn same_review_capture_context(before:&Snapshot,after:&Snapshot)->bool {
+    same_stop_capture_context(before,after)
+        && before.session.active==after.session.active
+        && before.session.curve_run==after.session.curve_run
+        && before.curve_run.is_some()==after.curve_run.is_some()
+        && before.live.heating==after.live.heating
+        && before.session.started_at==after.session.started_at
+        && (!before.live.heating||(before.live.target_f==after.live.target_f&&before.live.total_s==after.live.total_s))
+}
+// Only decision-relevant stable lighting fields; animation frame/progress
+// and telemetry timestamp are not context changes.
+fn same_lighting_capture_context(before:&Snapshot,after:&Snapshot)->bool {
+    before.led.kind==after.led.kind && before.led.color==after.led.color
+        && before.lantern.kind==after.lantern.kind && before.lantern.color==after.lantern.color
+        && before.led.params==after.led.params && before.led.palettes==after.led.palettes
+        && before.led.capabilities==after.led.capabilities && before.lantern.active==after.lantern.active
+        && before.live.lantern_on==after.live.lantern_on && before.live.state==after.live.state
+        && before.live.stale==after.live.stale && before.led.active_show==after.led.active_show
+        && before.led.brightness==after.led.brightness && before.led.stealth==after.led.stealth
+        && before.device.as_ref().map(|d|(d.brightness,d.stealth,d.fw_api))
+            ==after.device.as_ref().map(|d|(d.brightness,d.stealth,d.fw_api))
+}
+fn local_voice_prefs(prefs:VoicePrefs)->VoicePrefs {
+    let mut prefs=prefs.sanitized();
+    prefs.wake_enabled=true;
+    prefs
 }
 struct LiveDriver {
     engine: Engine,
@@ -164,7 +277,7 @@ impl LiveDriver {
             engine,
             api: None,
             voice: None,
-            voice_prefs: VoicePrefs::load(&voice_prefs_path()),
+            voice_prefs: local_voice_prefs(VoicePrefs::load(&voice_prefs_path())),
         }
     }
 }
@@ -219,15 +332,76 @@ impl ServiceDriver for LiveDriver {
                     "Previous voice owner is still retained".into(),
                 ));
             }
-            let engine = VoiceEngine::start_with_device(config.online_dictation, config.input_id);
-            let carta = self.engine.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
-            engine.set_prefs(self.voice_prefs.for_family(carta));
+            let snap = self.engine.snapshot();
+            let engine = match config.provider {
+                // Independent hard gate: even if a legacy request somehow
+                // reaches this driver, it acquires neither SAPI nor WinRT,
+                // microphone capture, model resources or network access.
+                VoiceProvider::Windows => return Err(StartFailure::Absent(
+                    "The legacy Windows voice provider is disabled. Enable local Whisper in Settings.".into()
+                )),
+                VoiceProvider::LocalWhisper(model) => {
+                    let saved_endpoint = config.input_id;
+                    if config.online_dictation {
+                        return Err(StartFailure::Absent("Online voice recognition is disabled; nothing was opened.".into()));
+                    }
+                    if snap.settings.voice_input.as_ref().map(|v| v.id.as_str()) != saved_endpoint.as_deref() {
+                        return Err(StartFailure::Absent("Selected local voice microphone changed; nothing was opened.".into()));
+                    }
+                    let endpoint = local_input_endpoint(saved_endpoint.as_deref()).await?;
+                    let dir = dewpoint_ai::store::ai_dir();
+                    let status = dewpoint_ai::status_in(&dir);
+                    if !status.feature_available(dewpoint_ai::store::Feature::Speech) || status.speech_model != model {
+                        return Err(StartFailure::Absent("Enable and install the selected verified Whisper speech tier before starting local voice.".into()));
+                    }
+                    // Verify the pinned runtime and the complete model once,
+                    // before capture. Large model hashing is off both UI and
+                    // asynchronous device workers; never rehash on a poll.
+                    let verify_dir = dir.clone();
+                    let verified_files = tokio::task::spawn_blocking(move || {
+                        dewpoint_ai::store::verify_whisper_runtime_and_model(&verify_dir, model, &|| false)
+                    }).await.map_err(|e| StartFailure::Absent(format!("Local speech verification worker failed: {e}")))?
+                        .map_err(|e| StartFailure::Absent(format!("Local speech verification failed: {e}")))?;
+                    let current_endpoint = local_input_endpoint(saved_endpoint.as_deref()).await?;
+                    let current = self.engine.snapshot();
+                    let config = dewpoint_ai::store::load_config_in(&dir);
+                    if !dewpoint_voice::same_input_endpoint(&current_endpoint,&endpoint) || current.settings.voice_input.as_ref().map(|v| v.id.as_str()) != saved_endpoint.as_deref()
+                        || !config.speech_enabled || config.speech_model != model {
+                        return Err(StartFailure::Absent("Selected local microphone or speech model changed during verification; nothing was opened.".into()));
+                    }
+                    // The resolved wake options remain device-family specific,
+                    // even if the owner connected a different device while hashing.
+                    let prefs = self.voice_prefs.for_family(current.device_family() == dewpoint_core::fields::DeviceFamily::Carta);
+                    VoiceEngine::start_local_transcriber(endpoint, prefs, move |pcm, rate, wake, cancel| {
+                        let _held_verified_files = &verified_files;
+                        // The app prevents model changes while this worker is
+                        // owned. Also reject an external model/preference change
+                        // rather than silently using another tier's transcript.
+                        let matches_model = || {
+                            let c = dewpoint_ai::store::load_config_in(&dir);
+                            c.speech_enabled && c.speech_model == model
+                        };
+                        if !matches_model() { return Err("Local speech model changed; stop the microphone before changing its tier.".into()); }
+                        let text = dewpoint_ai::speech::transcribe_pcm_for_model_with_wake_cancellable_in(&dir, model, pcm, rate, Some(wake), cancel)?;
+                        if !matches_model() { return Err("Local speech model changed during transcription; transcript discarded.".into()); }
+                        Ok(text)
+                    }).map_err(StartFailure::Absent)?
+                }
+            };
             let commands = engine.subscribe_commands();
+            let local=config.provider.is_local();
+            let reviews=local.then(||engine.subscribe_reviews());
+            let decisions=local.then(||engine.subscribe_review_decisions());
             let status = engine.status();
             self.voice = Some(VoiceOwned {
                 generation,
                 engine,
                 commands: Some(commands),
+                reviews,decisions,local,
+                review_context_changed_at:std::time::Instant::now(),
+                stop_context_changed_at:std::time::Instant::now(),
+                lighting_context_changed_at:std::time::Instant::now(),
+                last_review_snapshot: local.then(||self.engine.snapshot()),
             });
             // Starting/Error/NoMic is honest observed state, not proof of permission or listening.
             Ok(status)
@@ -242,6 +416,8 @@ impl ServiceDriver for LiveDriver {
             };
             // Old recognition events must never survive a stop/reconfiguration.
             owned.commands = None;
+            owned.reviews = None;
+            owned.decisions=None;
             let stopped = tokio::task::spawn_blocking(move || {
                 let receipt = owned.engine.stop_checked();
                 (owned, receipt)
@@ -275,12 +451,20 @@ impl ServiceDriver for LiveDriver {
             // Reset the broadcast receiver on EVERY explicit mute/unmute. A queued
             // phrase from before mute must not become a post-unmute command.
             owned.commands = None;
+            owned.reviews = None;
+            owned.decisions=None;
+            owned.review_context_changed_at=std::time::Instant::now();
+            owned.stop_context_changed_at=owned.review_context_changed_at;
+            owned.lighting_context_changed_at=owned.review_context_changed_at;
             if !muted {
                 owned.commands = Some(owned.engine.subscribe_commands());
+                if owned.local { owned.reviews = Some(owned.engine.subscribe_reviews()); owned.decisions=Some(owned.engine.subscribe_review_decisions()); }
             }
             owned.engine.set_muted(muted);
             if owned.engine.is_muted() != muted {
                 owned.commands = None;
+                owned.reviews = None;
+                owned.decisions=None;
                 return Err("Voice mute request did not commit to current worker".into());
             }
             Ok(owned.engine.status()) // logical mute acceptance, not OS release proof
@@ -290,7 +474,7 @@ impl ServiceDriver for LiveDriver {
         self.voice_prefs.clone()
     }
     fn set_voice_prefs(&mut self, prefs: VoicePrefs) -> Result<VoicePrefs, String> {
-        let prefs = prefs.sanitized();
+        let prefs = local_voice_prefs(prefs);
         if prefs != self.voice_prefs {
             prefs
                 .save(&voice_prefs_path())
@@ -299,20 +483,15 @@ impl ServiceDriver for LiveDriver {
         }
         let carta = self.engine.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
         if let Some(owned) = self.voice.as_mut() {
-            let resolved = prefs.for_family(carta);
-            if owned.engine.prefs() != resolved {
-                owned.commands = None;
-                owned.engine.set_prefs(resolved);
-                if !owned.engine.is_muted() { owned.commands = Some(owned.engine.subscribe_commands()); }
-            }
+            owned.apply_prefs(prefs.for_family(carta));
         }
         Ok(prefs)
     }
     fn inputs(&mut self) -> BoxFuture<'_, Result<Vec<InputDevice>, String>> {
         Box::pin(async move {
-            tokio::task::spawn_blocking(dewpoint_voice::input_devices)
+            tokio::task::spawn_blocking(dewpoint_voice::input_devices_checked)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| format!("Microphone enumeration worker failed: {e}"))?
         })
     }
     fn publish(&self, p: ApiPublication) -> BoxFuture<'_, Result<(), String>> {
@@ -322,18 +501,40 @@ impl ServiceDriver for LiveDriver {
         self.engine.snapshot()
     }
     fn poll_voice(&mut self) -> Option<VoiceBatch> {
-        let carta = self.engine.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
+        let review_snapshot=self.engine.snapshot();
+        let carta = review_snapshot.device_family() == dewpoint_core::fields::DeviceFamily::Carta;
         let resolved = self.voice_prefs.for_family(carta);
         let owned = self.voice.as_mut()?;
-        if owned.engine.prefs() != resolved {
-            owned.commands = None;
-            owned.engine.set_prefs(resolved);
-            if !owned.engine.is_muted() { owned.commands = Some(owned.engine.subscribe_commands()); }
-        }
+        owned.apply_prefs(resolved);
         let status = owned.engine.status();
+        let mut review_invalidated=false;
+        if owned.local {
+            if owned.last_review_snapshot.as_ref().is_none_or(|before|!same_lighting_capture_context(before,&review_snapshot)) {
+                owned.lighting_context_changed_at=std::time::Instant::now();
+            }
+            if owned.last_review_snapshot.as_ref().is_none_or(|before|!same_review_capture_context(before,&review_snapshot)) {
+                owned.review_context_changed_at=std::time::Instant::now();
+                review_invalidated=true;
+                // A genuine start may enter warmup while the owner's grace
+                // Stop is being spoken/decoded. Preserve only this narrowly
+                // typed stop across that transition, never across identity,
+                // slot/chamber/profile or safety-policy changes.
+                let stop_context_changed=owned.last_review_snapshot.as_ref().is_none_or(|before|!same_stop_capture_context(before,&review_snapshot));
+                if stop_context_changed {
+                    owned.stop_context_changed_at=owned.review_context_changed_at;
+                    if owned.reviews.is_some() {owned.reviews=Some(owned.engine.subscribe_reviews());}
+                }
+                if owned.decisions.is_some(){owned.decisions=Some(owned.engine.subscribe_review_decisions());}
+            }
+            owned.last_review_snapshot=Some(review_snapshot.clone());
+        }
         let mut events = Vec::new();
+        let mut reviews = Vec::new();
+        let mut decisions=Vec::new();
         if owned.engine.is_muted() {
             owned.commands = None;
+            owned.reviews = None;
+            owned.decisions=None;
         }
         if let Some(rx) = owned.commands.as_mut() {
             for _ in 0..VOICE_DRAIN_CAP {
@@ -348,15 +549,58 @@ impl ServiceDriver for LiveDriver {
                     Err(broadcast::error::TryRecvError::Lagged(_)) => {
                         events.clear();
                         owned.commands = Some(owned.engine.subscribe_commands());
+                        // Cross-channel ordering is unknown after a command lag.
+                        // Discard any queued (separate) local manual reviews too.
+                        if owned.local { owned.reviews=Some(owned.engine.subscribe_reviews()); owned.decisions=Some(owned.engine.subscribe_review_decisions()); review_invalidated=true; }
                         break;
                     }
                 }
             }
         }
+        if let Some(rx)=owned.reviews.as_mut() {
+            for _ in 0..VOICE_DRAIN_CAP {
+                match rx.try_recv() {
+                    Ok(review)=>reviews.push(review),
+                    Err(broadcast::error::TryRecvError::Empty|broadcast::error::TryRecvError::Closed)=>break,
+                    Err(broadcast::error::TryRecvError::Lagged(_))=>{
+                        // Do not navigate from an ambiguous sequence.
+                        reviews.clear(); review_invalidated=true;
+                        owned.reviews=Some(owned.engine.subscribe_reviews());
+                        owned.decisions=Some(owned.engine.subscribe_review_decisions());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(rx)=owned.decisions.as_mut() {
+            for _ in 0..VOICE_DRAIN_CAP {
+                match rx.try_recv() {
+                    Ok(decision)=>decisions.push(decision),
+                    Err(broadcast::error::TryRecvError::Empty|broadcast::error::TryRecvError::Closed)=>break,
+                    Err(broadcast::error::TryRecvError::Lagged(_))=>{
+                        decisions.clear();review_invalidated=true;
+                        owned.decisions=Some(owned.engine.subscribe_review_decisions());
+                        break;
+                    }
+                }
+            }
+        }
+        // A context switch during capture/inference must not rebind the old
+        // utterance to the new current device. Conservative onset includes the
+        // capture buffer and pre-roll; repeat if identity/readback changed.
+        reviews.retain(|r| {
+            let changed=if r.stop_evidence==VoiceStopEvidence::FollowupAfterStart {owned.stop_context_changed_at} else {owned.review_context_changed_at};
+            r.utterance_started_at>changed && (!crate::service_lifecycle::is_absolute_voice_lighting(&r.command)
+                || r.utterance_started_at>owned.lighting_context_changed_at)
+        });
+        decisions.retain(|r|r.utterance_started_at>owned.review_context_changed_at);
         Some(VoiceBatch {
             generation: owned.generation,
             status,
             events,
+            reviews,
+            decisions,review_invalidated,
+            review_snapshot,
         })
     }
     fn handles_released(&self) -> bool {
@@ -371,11 +615,14 @@ struct Coordinator<D: ServiceDriver> {
 impl<D: ServiceDriver> Coordinator<D> {
     fn new(driver: D, admission: ServiceAdmission) -> Self {
         let voice_prefs = driver.voice_prefs();
-        Self {
-            driver,
-            lifecycle: ServiceLifecycle::for_explicitly_owned_host(admission),
-            voice_prefs,
-        }
+        let lifecycle=ServiceLifecycle::for_explicitly_owned_host(admission);
+        #[cfg(test)]
+        let lifecycle={
+            let mut life=lifecycle;
+            if driver.legacy_voice_fixture(){life.allow_legacy_voice_fixture();}
+            life
+        };
+        Self { driver, lifecycle, voice_prefs }
     }
     fn status(&self) -> HostStatus {
         HostStatus {
@@ -495,6 +742,12 @@ impl<D: ServiceDriver> Coordinator<D> {
                     if let Some(batch) = self.driver.poll_voice() {
                         self.lifecycle.observe_voice(batch.generation, batch.status);
                         let snapshot = self.driver.snapshot();
+                        // Cross-channel ordering cannot be proven in a mixed
+                        // batch. A confirm is admitted only if it arrives alone;
+                        // an intervening recognized utterance invalidates the lease.
+                        let ambiguous=batch.review_invalidated||!batch.events.is_empty()||!batch.reviews.is_empty()||batch.decisions.len()!=1;
+                        let suppress_start=batch.review_invalidated||!batch.events.is_empty()||batch.reviews.len()!=1||!batch.decisions.is_empty();
+                        if batch.review_invalidated { reply.routes.push(VoiceRoute::LocalStartInvalidated(batch.generation)); }
                         for event in batch.events {
                             let r = self
                                 .lifecycle
@@ -502,6 +755,21 @@ impl<D: ServiceDriver> Coordinator<D> {
                             if r != VoiceRoute::Ignored {
                                 reply.routes.push(r);
                             }
+                        }
+                        // A start must arrive alone. Cross-channel and mixed
+                        // review ordering cannot establish whether a corrective
+                        // stop/cancel/other phrase followed it before UI drain.
+                        for review in batch.reviews {
+                            if suppress_start&&review.command==dewpoint_voice::VoiceCommand::StartSession {
+                                continue;
+                            }
+                            let route=self.lifecycle.voice_review_event(batch.generation,&review,&batch.review_snapshot);
+                            if route!=VoiceRoute::Ignored { reply.routes.push(route); }
+                        }
+                        for mut decision in batch.decisions {
+                            if ambiguous && decision.decision==VoiceReviewDecision::ConfirmStart {decision.decision=VoiceReviewDecision::Invalidate;}
+                            let route=self.lifecycle.voice_review_decision(batch.generation,&decision);
+                            if route!=VoiceRoute::Ignored {reply.routes.push(route);}
                         }
                     }
                 }
@@ -745,7 +1013,10 @@ mod tests {
         api_fail_publish: bool,
         published: Vec<ApiPublication>,
         voice_events: Vec<VoiceEvent>,
+        voice_reviews: Vec<VoiceReviewEvent>,
+        voice_decisions: Vec<VoiceReviewDecisionEvent>,
         voice_prefs: VoicePrefs,
+        disable_legacy_voice_fixture:bool,
     }
     #[derive(Default, Clone)]
     struct Fake {
@@ -770,6 +1041,7 @@ mod tests {
         }
     }
     impl ServiceDriver for Fake {
+        fn legacy_voice_fixture(&self)->bool {!self.inner.lock().unwrap().disable_legacy_voice_fixture}
         fn start_api(&mut self, p: u16) -> BoxFuture<'_, Result<u16, StartFailure>> {
             Box::pin(async move {
                 let mut s = self.inner.lock().unwrap();
@@ -862,6 +1134,9 @@ mod tests {
                 generation,
                 status: status(if s.voice_muted { VoiceState::Muted } else { VoiceState::Listening }),
                 events: std::mem::take(&mut s.voice_events),
+                reviews: std::mem::take(&mut s.voice_reviews),
+                decisions:std::mem::take(&mut s.voice_decisions),review_invalidated:false,
+                review_snapshot:Arc::new(Snapshot::default()),
             })
         }
         fn handles_released(&self) -> bool {
@@ -886,6 +1161,7 @@ mod tests {
         VoiceConfig {
             input_id: None,
             online_dictation: false,
+            provider: VoiceProvider::Windows,
         }
     }
     #[test]
@@ -1117,6 +1393,169 @@ mod tests {
             vec![ApiPublication::Running(8137)]
         );
     }
+    #[tokio::test]
+    async fn local_typed_review_channel_never_enters_normal_device_route() {
+        let fake=Fake::default();
+        let mut host=LiveServiceHost::spawn(fake.clone(),permissions(),&Handle::current());
+        let mut local=cfg();
+        local.provider=VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast);
+        host.request(HostRequest::Voice(Some(local))).await.unwrap();
+        let now=std::time::Instant::now();
+        let typed=VoiceReviewEvent{command:VoiceCommand::StartDabTimed{duration_s:30},phrase:"Puffco, start dab for 30 seconds".into(),start_mode:VoiceStartMode::Confirm,start_evidence:VoiceStartEvidence::ReviewOnly,stop_evidence:VoiceStopEvidence::NotStop,utterance_started_at:now-std::time::Duration::from_millis(20),emitted_at:now};
+        fake.inner.lock().unwrap().voice_reviews.extend([
+            typed.clone(),
+            VoiceReviewEvent {command:VoiceCommand::OpenHud,..typed.clone()},
+            VoiceReviewEvent {emitted_at:now-std::time::Duration::from_secs(3),..typed.clone()},
+        ]);
+        fake.inner.lock().unwrap().voice_events.push(VoiceEvent {command:typed.command.clone(),phrase:typed.phrase.clone()});
+        let reply=host.request(HostRequest::Poll).await.unwrap();
+        assert_eq!(reply.routes.len(),2);
+        assert!(matches!(&reply.routes[0],VoiceRoute::LocalVoiceNotApplied(_)));
+        let VoiceRoute::LocalPhysicalReview(review)=&reply.routes[1] else {panic!("expected separately typed review")};
+        assert_eq!(review.command,typed.command);
+        assert!(review.context(&Snapshot::default(),now,0).is_err());
+        assert_eq!(fake.inner.lock().unwrap().events,["voice-start"]);
+        host.request(HostRequest::Mute(true)).await.unwrap();
+        fake.inner.lock().unwrap().voice_reviews.push(typed);
+        assert!(host.request(HostRequest::Poll).await.unwrap().routes.is_empty());
+        assert!(host.shutdown_checked().await.unwrap().safe_to_drain_engine());
+    }
+
+    #[tokio::test]
+    async fn local_start_decisions_are_separate_and_mixed_batches_invalidate() {
+        let fake=Fake::default();
+        let mut host=LiveServiceHost::spawn(fake.clone(),permissions(),&Handle::current());
+        let mut config=cfg();
+        config.provider=VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast);
+        host.request(HostRequest::Voice(Some(config))).await.unwrap();
+        let now=std::time::Instant::now();
+        let decision=VoiceReviewDecisionEvent{decision:VoiceReviewDecision::ConfirmStart,phrase:"Puffco confirm start".into(),utterance_started_at:now-std::time::Duration::from_millis(20),emitted_at:now};
+        fake.inner.lock().unwrap().voice_decisions.push(decision.clone());
+        let r=host.request(HostRequest::Poll).await.unwrap();
+        assert!(matches!(r.routes.as_slice(),[VoiceRoute::LocalStartDecision{decision:VoiceReviewDecision::ConfirmStart,..}]));
+        {
+            let mut f=fake.inner.lock().unwrap();
+            f.voice_reviews.push(VoiceReviewEvent{command:VoiceCommand::StartSession,phrase:"Puffco start session".into(),start_mode:VoiceStartMode::Confirm,start_evidence:VoiceStartEvidence::ExactLiteral,stop_evidence:VoiceStopEvidence::NotStop,utterance_started_at:decision.utterance_started_at,emitted_at:now});
+            f.voice_decisions.push(decision);
+        }
+        let r=host.request(HostRequest::Poll).await.unwrap();
+        assert!(matches!(r.routes.as_slice(),[VoiceRoute::LocalStartDecision{decision:VoiceReviewDecision::Invalidate,..}]));
+        assert_eq!(fake.inner.lock().unwrap().events,["voice-start"]);
+        assert!(host.shutdown_checked().await.unwrap().safe_to_drain_engine());
+    }
+
+    #[tokio::test]
+    async fn queued_start_then_grace_stop_never_briefly_dispatches_start() {
+        let fake=Fake::default();
+        let mut host=LiveServiceHost::spawn(fake.clone(),permissions(),&Handle::current());
+        let mut config=cfg();config.provider=VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast);
+        host.request(HostRequest::Voice(Some(config))).await.unwrap();
+        let now=std::time::Instant::now();
+        let start=VoiceReviewEvent{command:VoiceCommand::StartSession,phrase:"Puffco start dab".into(),start_mode:VoiceStartMode::Direct,
+            start_evidence:VoiceStartEvidence::ExactLiteral,stop_evidence:VoiceStopEvidence::NotStop,utterance_started_at:now,emitted_at:now};
+        fake.inner.lock().unwrap().voice_reviews.extend([start.clone(),VoiceReviewEvent{command:VoiceCommand::StopSession,
+            phrase:"wait stop".into(),start_evidence:VoiceStartEvidence::ReviewOnly,stop_evidence:VoiceStopEvidence::FollowupAfterStart,..start}]);
+        let r=host.request(HostRequest::Poll).await.unwrap();
+        assert!(matches!(r.routes.as_slice(),[VoiceRoute::LocalPhysicalReview(review)] if review.is_stop_followup()));
+        // Addressed Stop is preserved and the mixed Start is suppressed.
+        let start=VoiceReviewEvent{command:VoiceCommand::StartSession,phrase:"Puffco start dab".into(),
+            start_mode:VoiceStartMode::Direct,start_evidence:VoiceStartEvidence::ExactLiteral,
+            stop_evidence:VoiceStopEvidence::NotStop,utterance_started_at:now,emitted_at:now};
+        fake.inner.lock().unwrap().voice_reviews.extend([start.clone(),VoiceReviewEvent{
+            command:VoiceCommand::StopSession,phrase:"Puffco stop".into(),start_evidence:VoiceStartEvidence::ReviewOnly,
+            stop_evidence:VoiceStopEvidence::Addressed,..start.clone()
+        }]);
+        let r=host.request(HostRequest::Poll).await.unwrap();
+        assert!(matches!(r.routes.as_slice(),[VoiceRoute::LocalPhysicalReview(review)] if review.command==VoiceCommand::StopSession));
+        // A separate cancellation or non-command invalidation queued in this
+        // same drain must not allow a momentary direct heat activation.
+        for decision in [VoiceReviewDecision::CancelStart,VoiceReviewDecision::Invalidate] {
+            {
+                let mut f=fake.inner.lock().unwrap();
+                f.voice_reviews.push(start.clone());
+                f.voice_decisions.push(VoiceReviewDecisionEvent{decision,phrase:"fixture".into(),utterance_started_at:now,emitted_at:now});
+            }
+            let r=host.request(HostRequest::Poll).await.unwrap();
+            assert!(matches!(r.routes.as_slice(),[VoiceRoute::LocalStartDecision{decision:actual,..}] if *actual==decision));
+        }
+        fake.inner.lock().unwrap().voice_reviews.extend([start.clone(),start]);
+        assert!(host.request(HostRequest::Poll).await.unwrap().routes.is_empty(),"duplicate starts in a single batch cannot arm");
+        assert_eq!(fake.inner.lock().unwrap().events,["voice-start"]);
+        assert!(host.shutdown_checked().await.unwrap().safe_to_drain_engine());
+    }
+
+    #[test]
+    fn legacy_disabled_wake_migrates_without_changing_other_preferences() {
+        let mut old=VoicePrefs::default();
+        old.wake_enabled=false;
+        old.wake_word="jarvis".into();
+        old.hud_offset=[-12,34];
+        old.start_mode=dewpoint_voice::VoiceStartMode::Direct;
+        let mut expected=old.clone();
+        expected.wake_enabled=true;
+        assert_eq!(local_voice_prefs(old),expected);
+        assert_eq!(local_voice_prefs(expected.clone()),expected);
+    }
+
+    #[test]
+    fn lighting_capture_fingerprint_detects_control_not_new_sample() {
+        let mut s=Snapshot::default();
+        let original=s.clone();
+        s.live.updated_ms+=1;
+        assert!(same_lighting_capture_context(&original,&s));
+        s.led.brightness=original.led.brightness.saturating_add(1);
+        if s.led.brightness==original.led.brightness {s.led.brightness=0;}
+        assert!(!same_lighting_capture_context(&original,&s));
+        assert!(same_stop_capture_context(&original,&s),"a lighting-only change cannot cancel an emergency stop scope");
+        let mut s=original.clone();
+        s.lantern.active=!s.lantern.active;
+        assert!(!same_lighting_capture_context(&original,&s));
+    }
+
+    #[test]
+    fn review_capture_context_rejects_changed_target_and_connection() {
+        let mut snap=Snapshot::default();
+        let before=snap.clone();
+        assert!(same_review_capture_context(&before,&snap));
+        snap.active_slot=Some(1);
+        assert!(!same_review_capture_context(&before,&snap));
+        let before=snap.clone();
+        snap.live.temp_display_epoch=Some(2);
+        assert!(!same_review_capture_context(&before,&snap));
+        let old=snap.clone();
+        snap.live.heating=true;
+        assert!(same_stop_capture_context(&old,&snap));
+        assert!(!same_review_capture_context(&old,&snap));
+        let before=snap.clone();
+        snap.live.target_f+=5.;
+        assert!(!same_review_capture_context(&before,&snap));
+        let before=snap.clone();snap.settings.emergency_cutoff_f-=5.;
+        assert!(!same_review_capture_context(&before,&snap));
+        let before=snap.clone();snap.session.active=true;
+        assert!(!same_review_capture_context(&before,&snap));
+    }
+
+    #[tokio::test]
+    async fn host_with_production_policy_rejects_legacy_and_online_before_driver_start() {
+        let fake=Fake::default();
+        fake.inner.lock().unwrap().disable_legacy_voice_fixture=true;
+        let mut admission=permissions();admission.online_dictation=true;
+        let mut host=LiveServiceHost::spawn(fake.clone(),admission,&Handle::current());
+        let r=host.request(HostRequest::Voice(Some(cfg()))).await.unwrap();
+        assert!(matches!(r.result,Err(HostError::Denied(Denied::NotAdmitted))));
+        let local=VoiceConfig{provider:VoiceProvider::default(),..cfg()};
+        let r=host.request(HostRequest::Voice(Some(VoiceConfig{online_dictation:true,..local.clone()}))).await.unwrap();
+        assert!(matches!(r.result,Err(HostError::Denied(Denied::NotAdmitted))));
+        assert!(fake.inner.lock().unwrap().events.is_empty());
+        let r=host.request(HostRequest::Voice(Some(local))).await.unwrap();
+        assert!(r.result.is_ok());
+        fake.inner.lock().unwrap().voice_events.push(VoiceEvent{command:VoiceCommand::ReadStatus(dewpoint_voice::VoiceStatusQuery::Battery),phrase:"fixture".into()});
+        let r=host.request(HostRequest::Poll).await.unwrap();
+        assert_eq!(r.routes,vec![VoiceRoute::ReadStatus(dewpoint_voice::VoiceStatusQuery::Battery)]);
+        assert_eq!(fake.inner.lock().unwrap().events,["voice-start"]);
+        assert!(host.shutdown_checked().await.unwrap().safe_to_drain_engine());
+    }
+
     #[tokio::test]
     async fn voice_routes_are_intents_not_engine_operations() {
         let fake = Fake::default();

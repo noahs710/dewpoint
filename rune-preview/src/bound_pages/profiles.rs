@@ -3,11 +3,11 @@ use crate::engine_session::SessionMode;
 use crate::live_device_control_candidate::ControlKey;
 use crate::palette::Palette;
 use crate::profile_text_input_candidate::{ProfileField, ProfileTextEditor};
-use crate::profile_view_model::{Denied, ProfileViewModel};
+use crate::profile_view_model::{Denied, ProfileViewModel, xl_authoring_available};
 use crate::{DIM, MUTED, TEXT, ca, label, mono, panel, pill, tile};
 use crate::{State, core_bridge::BridgeMode};
 use dewpoint_core::codec::Rgb;
-use dewpoint_core::fields::DeviceFamily;
+use dewpoint_core::fields::{DeviceFamily, PEAK_XL_INTENSITY};
 use dewpoint_core::profile::{Profile, ProfileCaps, ProfileLighting, ProfileLightingFormat};
 use dewpoint_core::snapshot::{ConnStatus, Snapshot};
 use dewpoint_core::{
@@ -78,7 +78,13 @@ fn adjust(p: &mut Profile, field: Field, direction: f64) {
     match field {
         Field::Temperature => p.temp_f = (p.temp_f + direction * 5.0).clamp(400.0, 644.0),
         Field::Duration => p.duration_s = (p.duration_s + direction * 5.0).clamp(15.0, 120.0),
-        Field::Intensity => p.intensity = (p.intensity + direction * 0.05).clamp(0.0, 1.0),
+        Field::Intensity => {
+            // A stale click on a standard control cannot coerce an XL value
+            // rendered by a newer snapshot down to 100%.
+            if (0.0..=1.0).contains(&p.intensity) {
+                p.intensity = (p.intensity + direction * 0.05).clamp(0.0, 1.0);
+            }
+        },
         Field::BoostTemperature => p.boost_temp_f = (p.boost_temp_f + direction).clamp(1.0, 36.0),
         Field::BoostTime => p.boost_time_s = (p.boost_time_s + direction).clamp(1.0, 60.0),
     }
@@ -131,6 +137,7 @@ fn intensity_preset(slot: u8, value: f64, current: f64, p: Palette, live_key: Op
     // These four presets are exactly representable in both supported wire
     // formats (quarters of one, including Proxy's 1/256 quantization).
     let selected = current == value;
+    let is_xl = value == PEAK_XL_INTENSITY;
     el().key(format!("profile-{}-intensity-preset-{}", slot, (value * 100.0) as u32))
         .h(24.0)
         .px(8.0)
@@ -140,12 +147,12 @@ fn intensity_preset(slot: u8, value: f64, current: f64, p: Palette, live_key: Op
         .border(1.0, ca(if selected { p.primary } else { p.tint }, if selected { 0.85 } else { 0.19 }))
         .with_feedback(p.primary, true)
         .role("button")
-        .label(format!("Set vapor intensity to {:.0}%", value * 100.0))
+        .label(if is_xl { "Select XL vapor mode".into() } else { format!("Set vapor intensity to {:.0}%", value * 100.0) })
         .checked(selected)
         .focusable(true)
         .on_press(move |s: &mut State| {
             let snap = s.bridge.snapshot();
-            if !scope_current(s, live_key.as_ref(), &snap) {
+            if !scope_current(s, live_key.as_ref(), &snap) || (is_xl && !xl_authoring_available(&snap)) {
                 return;
             }
             if s.bridge.mode() == BridgeMode::Preview {
@@ -156,7 +163,7 @@ fn intensity_preset(slot: u8, value: f64, current: f64, p: Palette, live_key: Op
                 let _ = s.profile_model.edit_fields(slot, |p| p.intensity = value);
             }
         })
-        .child(label(format!("{:.0}%", value * 100.0), 11.0, 600.0, TEXT))
+        .child(label(if is_xl { "XL".into() } else { format!("{:.0}%", value * 100.0) }, 11.0, 600.0, TEXT))
 }
 
 fn editable_field(
@@ -668,6 +675,7 @@ fn denied_text(denied: Denied) -> &'static str {
         Denied::ConnectionUnverified => "Connection identity not verified",
         Denied::SessionLocked => "Locked during active session or curve",
         Denied::SavePending => "A flash save is pending",
+        Denied::DraftConflict => "Device slot changed; review the latest slot by reverting this draft before saving",
         Denied::InvalidLighting => "Lighting format or effect not supported",
         Denied::InvalidColorInput => "Enter six hexadecimal color digits",
         Denied::InvalidProfile => "Draft contains invalid profile fields",
@@ -767,10 +775,32 @@ fn profile_card(
     let verified_demo =
         simulator_enabled && is_connected && snap.device.as_ref().is_some_and(|d| d.is_demo);
     let verified_device = verified_demo || verified_live;
-    let can_select = verified_device && model.request_select(snap, slot).is_ok();
+    let select_result = model.request_select(snap, slot);
+    let can_select = verified_device && select_result.is_ok();
+    // The draft editor and the active flash register are distinct. The number
+    // tile is an intuitive alternative to the explicit Select saved button,
+    // but only when that exact same scoped selection is currently available.
+    let select_key = live_key.cloned();
+    let select_note = if !is_connected || active {
+        None
+    } else if !verified_device {
+        Some(if pending.is_some() {
+            "Selection paused while a device action is pending."
+        } else if snap.live.stale {
+            "Selection paused until live telemetry is verified."
+        } else if snap.scan.scanning || snap.session.active || snap.live.heating
+            || snap.live.state.is_heating() || snap.curve_run.is_some() {
+            "Selection paused while the device is busy."
+        } else {
+            "Selection requires a verified, idle device connection."
+        })
+    } else {
+        select_result.err().map(denied_text)
+    };
     let can_save = verified_device && editor.permit_save(model, snap, slot);
     let dirty = model.is_dirty(slot) && (is_connected || model.preview_active());
     let saving = model.saving_slot() == Some(slot);
+    let conflicted = model.is_conflicted(slot);
     let state = if !is_connected {
         if model.preview_active() && dirty {
             "Local-only draft"
@@ -779,6 +809,8 @@ fn profile_card(
         }
     } else if saving {
         "Save pending"
+    } else if conflicted {
+        "Device changed / draft retained"
     } else if dirty {
         "Unsaved draft"
     } else if active {
@@ -786,7 +818,9 @@ fn profile_card(
     } else {
         "Saved slot"
     };
-    let save_note = if editor.invalid(slot, ProfileField::Name) {
+    let save_note = if conflicted {
+        denied_text(Denied::DraftConflict)
+    } else if editor.invalid(slot, ProfileField::Name) {
         "Enter a nonempty name (up to 29 characters)"
     } else if editor.invalid(slot, ProfileField::Hex)
         && matches!(
@@ -808,6 +842,10 @@ fn profile_card(
     let family = snap.device.as_ref().map(|d| d.family);
     let caps: Option<ProfileCaps> = ui_family.puffco().map(Family::profile_caps);
     let boost_visible = caps.is_none_or(|c| c.boost);
+    let observed_or_draft_xl = ui_family.puffco() == Some(Family::Peak) && draft.intensity == PEAK_XL_INTENSITY;
+    let authored_xl = observed_or_draft_xl && saved.is_none_or(|base| base.intensity != PEAK_XL_INTENSITY);
+    let can_author_xl = verified_device && xl_authoring_available(snap);
+    let standard_intensity = (0.0..=1.0).contains(&draft.intensity);
     let raw_animation = caps.is_some_and(|c| c.raw_animation) && format == ProfileLightingFormat::Compact;
     let keeping = matches!(
         draft.lighting,
@@ -873,14 +911,25 @@ fn profile_card(
                     tile(&(index + 1).to_string(), color, 42.0)
                         .key(format!("profile-focus-{slot}"))
                         .role("button")
-                        .label(format!("Focus local draft slot {}", slot + 1))
-                        .checked(focused)
-                        .border(if focused { 2.0 } else { 1.0 }, ca(p.primary, if focused { 0.86 } else { 0.20 }))
+                        .label(if can_select {
+                            format!("Select saved slot {}", slot + 1)
+                        } else {
+                            format!("Focus local draft slot {}", slot + 1)
+                        })
+                        .checked(if is_connected { active } else { focused })
+                        .border(if active || (!is_connected && focused) { 2.0 } else { 1.0 }, ca(p.primary, if active || (!is_connected && focused) { 0.86 } else { 0.20 }))
                         .focusable(true)
                         .with_feedback(p.primary, true)
                         .on_press(move |s: &mut State| {
                             let snap = s.bridge.snapshot();
                             let _ = s.profile_model.focus_draft(&snap, slot);
+                            if can_select {
+                                if let Some(key) = &select_key {
+                                    s.request_live_profile_select(key, slot);
+                                } else {
+                                    s.request_profile_select(slot);
+                                }
+                            }
                         }),
                 )
                 .child(
@@ -955,13 +1004,17 @@ fn profile_card(
                 .gap(6.0)
                 .child(editable_field(
                     ui_family.vapor_label(),
-                    format!("{:.0}%", draft.intensity * 100.0),
+                    if observed_or_draft_xl {
+                        if authored_xl { "XL (draft)".into() } else { "XL (saved)".into() }
+                    } else {
+                        format!("{:.0}%", draft.intensity * 100.0)
+                    },
                     draft.intensity as f32,
                     p.iris,
                     p,
                     slot,
                     Field::Intensity,
-                    local,
+                    local && standard_intensity,
                     live_key,
                 ))
                 .child(if local {
@@ -970,8 +1023,13 @@ fn profile_card(
                             .child(intensity_preset(slot, 0.25, draft.intensity, p, live_key))
                             .child(intensity_preset(slot, 0.5, draft.intensity, p, live_key))
                             .child(intensity_preset(slot, 0.75, draft.intensity, p, live_key))
-                            .child(intensity_preset(slot, 1.0, draft.intensity, p, live_key)))
-                        .child(label("Preset shortcuts; use + or - for finer control.", 10.0, 400.0, DIM))
+                            .child(intensity_preset(slot, 1.0, draft.intensity, p, live_key))
+                            .child(if can_author_xl { intensity_preset(slot, PEAK_XL_INTENSITY, draft.intensity, p, live_key) } else { el() }))
+                        .child(label(if observed_or_draft_xl {
+                            if can_author_xl { "XL is a separate preset; choose 0-100% to leave XL." }
+                            else { "Saved XL stays unchanged on other edits. New XL edits require a verified 3DXL chamber." }
+                        } else if can_author_xl { "+ / - adjust 0-100%; XL is a separate 3DXL preset." }
+                        else { "Preset shortcuts; use + or - for finer control." }, 10.0, 400.0, DIM).wrap())
                 } else {
                     label("Read-only profile value.", 10.0, 400.0, DIM)
                 })
@@ -1142,7 +1200,7 @@ fn profile_card(
                 .center_y()
                 .child(pill(
                     state,
-                    if dirty || saving {
+                    if dirty || saving || conflicted {
                         p.iris
                     } else if active {
                         p.primary
@@ -1180,7 +1238,12 @@ fn profile_card(
                 })
                 .child(simulator_action(p, slot, true, can_save, live_key)),
         )
-        .child(label(save_note, 11.0, 400.0, DIM))
+        .child(label(save_note, 11.0, 400.0, DIM).wrap())
+        .child(if let Some(note) = select_note {
+            label(note, 11.0, 400.0, MUTED).wrap()
+        } else {
+            el()
+        })
 }
 
 fn carta_chip(p: Palette, name: &str, value: &str) -> El {
@@ -1288,7 +1351,7 @@ pub fn view(
                     .child(label(title,18.0,650.0,TEXT))
                     .child(label(lead,12.0,400.0,MUTED)))
                 .child(el().grow(1.0)).child(pill("4 FLASH SLOTS",p.secondary)))
-            .child(label(if live_key.is_some() {"Explicit live mode: Select and Save are scoped to this verified physical device."} else if simulator_enabled {"Only this temporary simulator can select/save. No physical device or user store."} else {"Only local draft edits are enabled. Device select and save remain disabled."},12.0,400.0,DIM)))
+            .child(label(if live_key.is_some() {"Tap a slot number or Select saved to activate it. Save writes draft changes separately to this verified device."} else if simulator_enabled {"Only this temporary simulator can select/save. No physical device or user store."} else {"Only local draft edits are enabled. Device select and save remain disabled."},12.0,400.0,DIM)))
         ;
     let card = |i| profile_card(p,i,snap,model,simulator_enabled,editor,live_key,pending);
     // The detailed slot editor has an approximately 518 point intrinsic minimum.
@@ -1430,6 +1493,15 @@ mod pointer_tests {
             rt.state.last_action.as_ref().unwrap().outcome,
             Ok(crate::core_bridge::ActionOutcome::EngineAccepted)
         ));
+        assert!(!rt.state.bridge.snapshot().live.heating);
+        // The numbered slot tile itself also selects the verified saved
+        // profile; it is no longer just an invisible local focus action.
+        let other = initial_active.unwrap();
+        click(&mut rt, &format!("profile-focus-{other}"));
+        wait(&mut rt, |s| {
+            s.bridge.snapshot().active_slot == Some(other) && s.bridge.pending_count() == 0
+        });
+        assert_eq!(rt.state.bridge.snapshot().profiles, committed.profiles);
         assert!(!rt.state.bridge.snapshot().live.heating);
         drop(rt);
         let report = owner.shutdown(Duration::from_secs(3)).unwrap();
@@ -1588,6 +1660,26 @@ mod family_tests {
             assert!(readonly.find("profile-0-Intensity-plus").is_none());
             assert!(texts(&readonly).contains("Read-only profile value"));
         }
+    }
+
+    #[test]
+    fn observed_peak_xl_is_labelled_without_offering_unverified_xl_edits() {
+        let mut peak = connected(Family::Peak, ProfileLightingFormat::CborMood);
+        peak.profiles[0].intensity = 1.5;
+        peak.device.as_mut().unwrap().chamber = dewpoint_core::fields::ChamberType::Unknown;
+        let rt = render(peak, 2, (1440., 1200.));
+        assert!(texts(&rt).contains("XL (saved)"));
+        assert!(rt.find("profile-0-intensity-preset-150").is_none());
+        assert!(rt.find("profile-0-Intensity-plus").is_none());
+        for family in [DeviceFamily::Peak, DeviceFamily::Proxy] {
+            let rt = render(disconnected(family), 2, (1440., 1200.));
+            assert!(rt.find("profile-0-intensity-preset-150").is_none());
+        }
+        let mut p = Profile::default_slot(0);
+        p.intensity = 1.5;
+        adjust(&mut p, Field::Intensity, 1.0);
+        adjust(&mut p, Field::Intensity, -1.0);
+        assert_eq!(p.intensity, 1.5, "stale standard control must not change XL");
     }
 
     #[test]

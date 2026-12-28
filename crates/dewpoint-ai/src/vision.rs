@@ -11,6 +11,18 @@ use std::time::Duration;
 
 pub const MAX_ACTIONS: usize = 3;
 pub const MAX_REPLY_CHARS: usize = 160;
+/// A shared limit for the exact user request admitted by the UI, CLI and runtime.
+/// Never silently truncate a longer command or question before inference.
+pub const MAX_PROMPT_CHARS: usize = 240;
+
+pub fn validate_prompt(text: &str) -> Result<&str, &'static str> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > MAX_PROMPT_CHARS {
+        Err("Local assistant prompt must contain 1-240 characters; shorten it before retrying.")
+    } else {
+        Ok(text)
+    }
+}
 const VLM_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_REPLY_TOKENS: u32 = 128;
 const IMAGE_MAX_TOKENS: u32 = 64;
@@ -76,7 +88,7 @@ const IMAGE_REPLY_CHARS: usize = 96;
 pub const IMAGE_REPLY_SCHEMA: &str = r#"{"type":"object","properties":{"reply":{"type":"string","minLength":1,"maxLength":96},"actions":{"type":"array","maxItems":0,"items":{"type":"object"}}},"required":["reply","actions"],"additionalProperties":false}"#;
 
 fn image_prompt(question: &str) -> String {
-    format!("Answer only the question about this image in one short sentence. If unclear, say unsure. Do not guess device readings or execute actions. Question: {}", sanitize_inline(question, 240))
+    format!("Answer only the question about this image in one short sentence. If unclear, say unsure. Do not guess device readings or execute actions. Question: {}", sanitize_inline(question, MAX_PROMPT_CHARS))
 }
 
 fn parse_image_output(raw: &str) -> Result<AiResult, String> {
@@ -274,7 +286,7 @@ pub fn build_prompt(transcript: &str, ctx: &AiContext) -> String {
     }
     prompt.push_str(&format!(
         "Command: \"{}\"",
-        sanitize_inline(transcript, 240)
+        sanitize_inline(transcript, MAX_PROMPT_CHARS)
     ));
     prompt
 }
@@ -406,9 +418,9 @@ pub fn parse_model_output(raw: &str) -> AiResult {
     }
     let reply = if raw_reply.is_empty() {
         if actions.is_empty() {
-            "Done.".to_owned()
+            "No reply from the local model.".to_owned()
         } else {
-            "Applying the command.".to_owned()
+            "The local model returned suggestions only; no actions were applied.".to_owned()
         }
     } else {
         raw_reply
@@ -491,6 +503,7 @@ pub fn interpret_cancellable_in(
 /// temporary copy, preserving small images and downsampling large 24-bit BMPs.
 pub fn interpret_selected_image_cancellable_in(dir: &Path, transcript: &str, selected: &Path, cancel: &dyn Fn() -> bool) -> Result<AiResult, String> {
     if cancel() { return Err("Local AI request cancelled.".into()); }
+    let transcript = validate_prompt(transcript)?;
     let image = crate::image_input::OwnedImage::new(dir, selected)?;
     let ctx = AiContext { screen_width: image.width, screen_height: image.height, hint: Some("Owner-selected image only; not a live screen and no device or sensor data is available.".into()), ..Default::default() };
     interpret_with_budget(dir, transcript, Some(&image.path), &ctx, DETAILED_IMAGE_MAX_TOKENS, true, cancel)
@@ -500,10 +513,7 @@ fn interpret_with_budget(dir: &Path, transcript: &str, screenshot: Option<&Path>
     if cancel() {
         return Err("Local AI request cancelled.".into());
     }
-    let transcript = transcript.trim();
-    if transcript.is_empty() {
-        return Err("empty transcript".to_owned());
-    }
+    let transcript = validate_prompt(transcript)?;
     let status = store::status_in(dir);
     if !status.feature_available(store::Feature::Vision) {
         return Err("Enable installed speech and the complete selected vision tier first.".to_owned());
@@ -781,7 +791,24 @@ mod tests {
         assert!(!empty.reply.is_empty());
         assert!(empty.actions.is_empty());
         let no_reply = parse_model_output(r#"{"reply":"","actions":[]}"#);
-        assert_eq!(no_reply.reply, "Done.");
+        assert_eq!(no_reply.reply, "No reply from the local model.");
+        let only_action = parse_model_output(r#"{"actions":[{"type":"hud_reset"}]}"#);
+        assert_eq!(only_action.reply, "The local model returned suggestions only; no actions were applied.");
+        assert_eq!(only_action.actions, vec![AiAction::HudReset]);
+    }
+
+    #[test]
+    fn prompt_admission_rejects_truncation_before_accessing_files() {
+        let at_limit = "x".repeat(MAX_PROMPT_CHARS);
+        assert_eq!(validate_prompt(&at_limit), Ok(at_limit.as_str()));
+        let unicode = format!(" {}", "é".repeat(MAX_PROMPT_CHARS));
+        assert_eq!(validate_prompt(&unicode).unwrap().chars().count(), MAX_PROMPT_CHARS);
+        let long = format!("{at_limit}y");
+        let message = validate_prompt(&long).unwrap_err();
+        assert!(validate_prompt("  ").is_err());
+        let never_open = Path::new("synthetic-invalid-request-never-opened");
+        assert_eq!(interpret_selected_image_cancellable_in(never_open, &long, never_open, &|| false).unwrap_err(), message);
+        assert_eq!(interpret_cancellable_in(never_open, &long, None, &AiContext::default(), &|| false).unwrap_err(), message);
     }
 
     #[test]

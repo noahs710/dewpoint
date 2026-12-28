@@ -13,8 +13,8 @@ Option B - Portable ZIP:
 
 LAUNCHERS (portable ZIP)
 - Dewpoint.cmd: normal app using the real Dewpoint engine and your existing data.
-- Dewpoint-Isolated-Data.cmd: same app with a separate test Store under
-  %LOCALAPPDATA%\Dewpoint-Rune-Release-Test.
+- Dewpoint-Isolated-Data.cmd: same app with a separate test Store and AI
+  configuration/model directory under %LOCALAPPDATA%\Dewpoint-Rune-Release-Test.
 - Device-Free-Preview.cmd: read-only UI without Store, Bluetooth or services.
 - Simulator.cmd: temporary in-memory virtual device.
 - CARTA Test.cmd: CARTA monitor with isolated data and CARTA-report.txt logging.
@@ -31,7 +31,8 @@ CARTA 2 / CARTA SPORT (EXPERIMENTAL, READ-ONLY)
 1. Turn on Windows Bluetooth, wake the CARTA and close any app connected to it,
    including on your phone. Keep it nearby. No heat cycle is needed.
 2. For a test with logging, use CARTA Test.cmd from the portable ZIP; it keeps
-   separate test settings and writes CARTA-report.txt beside the launcher.
+   separate test settings and writes CARTA-report.txt under
+   %LOCALAPPDATA%\Dewpoint-CARTA-Test (outside the update directory).
    The report records events such as HandshakeSent, HandshakeFailed, ReadFallback,
    ReadFailed, ReadNoStatus, FirstStatus, Streaming, StatusExpired and LinkLost so a
    failed attempt can be diagnosed from the log alone.
@@ -48,11 +49,26 @@ sent after subscribe to trigger the status dump; no CARTA heat, profile, preset 
 settings are changed.
 
 VOICE, HUD AND DEVICE FAMILY
-- Voice control is optional and off until started. Wake word is selectable (Dewpoint,
-  Dewp, Dab AI); the phrase window arms the engine for a follow-up command for 1.5 to
-  10 seconds (default 4 seconds). A timed start such as "start a dab for 2 minutes"
-  keeps the active profile temperature and applies a temporary 15-120 s session length.
-  Disable with DEWPOINT_NO_VOICE=1.
+- Voice control is off until explicitly enabled. In Settings, Enable voice prepares
+  the selected local Whisper speech tier (Tiny Fast by default), configures the
+  selected or Windows default microphone, and starts the local voice worker after
+  verifying the runtime and model. No voice downloads or capture start at app launch.
+  Say Puffco or Carta (or your configured wake) and a UI/HUD command. A short
+  wake-only window accepts UI commands only. Common conversational fillers and
+  "sesh" are supported. Device commands require the exact wake in the same
+  utterance. Stop and idle slot selection use the scoped device controls.
+  Fresh installs default to Direct start: a clear exact wake plus a bounded Start
+  request (for example "Puffco, start dab" or "Hey Puffco, please begin a new
+  session now") starts the guarded active profile without a countdown or second
+  phrase. Confirm is available as an optional setting that requires "confirm
+  start" within the displayed window. After an admitted start, an eight-second
+  one-use grace permits "wait stop" without repeating the wake. Corrected,
+  negated, quoted, partial, mixed Start/Stop or uncertain starts never heat;
+  mixed Stop takes priority and gets a retry hint. Whisper is the only live
+  voice provider. Ask about battery, temperature, session, device, or active
+  profile for a read-only result. Explicit combined temperature/duration starts
+  are recognized for review, not silently applied. Disable voice with
+  DEWPOINT_NO_VOICE=1.
 - The HUD is a frameless, always-on-top glass card with Full / Compact / Tiny / Micro
   layouts that reflow as it resizes. Toggle with Ctrl+Alt+H, the top bar, palette or tray.
 - Settings and profiles are device-family aware: Peak Pro vs Proxy fields, and CARTA
@@ -60,10 +76,11 @@ VOICE, HUD AND DEVICE FAMILY
   preferences are remembered in the local store.
 
 OPTIONAL LOCAL AI (EARS + SIGHT)
-- Not included in the release. Install on demand with dewpoint-ai-cli install into
-  %LOCALAPPDATA%\Dewpoint\ai (override with DEWPOINT_AI_DIR); check with
-  dewpoint-ai-cli status; enable or disable with dewpoint-ai-cli enable/disable.
-  Total download is about 360 MB and every file is SHA-256 verified. Off by default.
+- The speech models and runtime are downloaded on demand into
+  %LOCALAPPDATA%\Dewpoint\ai (override with DEWPOINT_AI_DIR). Enable voice prepares
+  speech only, not the optional vision model. The default Tiny speech download is
+  about 53 MB; Base/Small and optional vision are larger. Signed/pinned checksums
+  verify required speech artifacts. Capture is opt-in and can be stopped or muted.
 
 HARDWARE & SERVICES
 - Supervised release candidate: physical hardware behavior still needs controlled

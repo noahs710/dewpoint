@@ -46,6 +46,8 @@
 
 pub mod engine;
 pub mod capture_owner;
+#[cfg(any(windows, test))]
+mod whisper_live;
 pub mod parser;
 pub mod types;
 #[cfg(windows)]
@@ -56,28 +58,57 @@ mod capture;
 pub mod sapi;
 
 pub use engine::{VoiceEngine,VoiceStopReceipt};
+#[cfg(any(windows, test))]
+pub use whisper_live::exact_direct_start_phrase;
 pub use parser::{
     parse_command, parse_number_words, parse_wake_phrase, wake_word, WakePhrase, WakeWord,
     DEFAULT_TIME_STEP, DEFAULT_WAKE_WORD, WAKE_WORDS,
 };
 pub use types::{
-    clamp_dab_duration, command_label, HudPosition, VoiceCommand, VoiceEvent, VoicePrefs,
-    VoiceState, VoiceStatus, DAB_MAX_DURATION_S, DAB_MIN_DURATION_S, DEFAULT_HUD_ANCHOR,
+    clamp_dab_duration, command_label, HudPosition, VoiceCommand, VoiceEvent, VoicePrefs, VoiceStatusQuery,
+    VoiceReviewDecision, VoiceReviewDecisionEvent, VoiceReviewEvent, VoiceStartEvidence, VoiceStartMode, VoiceStopEvidence, VoiceState, VoiceStatus, DAB_MAX_DURATION_S, DAB_MIN_DURATION_S, DEFAULT_HUD_ANCHOR,
     DEFAULT_PHRASE_WINDOW_MS, HUD_ANCHORS, MAX_HUD_OFFSET_PX, MAX_PHRASE_WINDOW_MS,
     MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS,
 };
 #[cfg(windows)]
-pub use sapi::input_devices;
+pub use sapi::{input_devices, input_devices_checked};
 
-/// One Windows audio capture endpoint SAPI can bind to.
+/// One active Windows audio capture endpoint verified by WASAPI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputDevice {
-    /// SAPI audio input token id, persisted to remember the choice.
+    /// Native endpoint ID, or a matching legacy SAPI token ID if available.
     pub id: String,
     /// Friendly endpoint name such as "Headset Microphone (OBS Virtual Audio)".
     pub name: String,
     /// Whether Windows currently uses this endpoint as the default capture device.
     pub is_default: bool,
+}
+
+/// Legacy SAPI audio tokens previously persisted a registry path ending
+/// in the actual MMDevice endpoint ID. Unwrap only the exact supported prefix;
+/// arbitrary paths and display names are never accepted as a device identity.
+pub(crate) fn native_input_endpoint_id(id: &str) -> &str {
+    let Some((prefix, endpoint)) = id.rsplit_once('\\') else { return id; };
+    if !endpoint.is_empty() && [
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\AudioInput\TokenEnums\MMAudioIn",
+        r"HKLM\SOFTWARE\Microsoft\Speech\AudioInput\TokenEnums\MMAudioIn",
+    ].iter().any(|known| prefix.eq_ignore_ascii_case(known)) {
+        endpoint
+    } else {
+        id
+    }
+}
+
+/// Compare exact endpoint identity across native IDs and supported legacy
+/// tokens. No friendly-name, substring, or new-default fallback.
+pub fn same_input_endpoint(left: &str, right: &str) -> bool {
+    !left.trim().is_empty() && !right.trim().is_empty()
+        && native_input_endpoint_id(left).eq_ignore_ascii_case(native_input_endpoint_id(right))
+}
+
+#[cfg(not(windows))]
+pub fn input_devices_checked() -> Result<Vec<InputDevice>, String> {
+    Err("Audio endpoint enumeration is available on Windows only.".into())
 }
 
 #[cfg(not(windows))]

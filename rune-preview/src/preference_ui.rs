@@ -170,17 +170,16 @@ impl State {
                     .is_some_and(|s| !s.closing && matches!(s.api, Phase::Off)))
     }
     fn mic_enumerable(&self) -> bool {
+        // Reading endpoint names never opens or changes capture. In particular
+        // an owned worker may report NoMic/Error while its phase is Running.
+        // Do not disable discovery precisely when the user needs to recover.
         self.can_live_services()
             && !self.bridge.service_pending()
             && !self.service_ui.preferences.pending()
-            && self
-                .service_ui
-                .status
-                .as_ref()
-                .is_none_or(|s| !s.closing && matches!(s.voice, Phase::Off | Phase::Failed { .. }))
+            && self.service_ui.status.as_ref().is_none_or(|s| !s.closing)
     }
     fn mic_selectable(&self) -> bool {
-        self.prefs_ready()
+        !self.voice_auto_setup_pending() && self.prefs_ready()
             && self.can_live_services()
             && self
                 .service_ui
@@ -469,14 +468,14 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
     let mut body = col().w_full().gap(5.).child(action(
         p,
         "service-mic-enumerate",
-        "List microphone choices",
+        if matches!(model.catalog, Catalog::Confirmed(_) | Catalog::Unavailable(_)) { "Refresh microphone choices" } else { "List microphone choices" },
         s.mic_enumerable(),
         |s| s.enumerate_microphones(),
     ));
     match &model.catalog {
         Catalog::Idle => {
             body = body.child(label(
-                "Explicit live owner can list endpoint names without opening speech capture.",
+                "List available Windows input devices without opening or changing speech capture.",
                 11.,
                 400.,
                 DIM,
@@ -506,7 +505,7 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
             for (i, d) in rows.iter().enumerate() {
                 let chosen = base
                     .as_ref()
-                    .is_some_and(|x| x.id == d.id && x.name == d.name);
+                    .is_some_and(|x| dewpoint_voice::same_input_endpoint(&x.id,&d.id));
                 let title = format!(
                     "{}{}{}",
                     d.name,
@@ -540,7 +539,16 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
     {
         body = body.child(feedback);
     }
-    body.child(label("Selection saves only a preference. Stop speech capture before changing it; use the separate Enable microphone button to start later.",10.5,400.,DIM))
+    let selection_hint = if s.voice_auto_setup_pending() {
+        "Cancel the current Whisper setup before changing the saved input."
+    } else if s.service_ui.status.as_ref().is_some_and(|h| matches!(h.voice, Phase::Running { .. })) {
+        "You can inspect this list now. Stop the microphone below before choosing another input."
+    } else if s.service_ui.status.as_ref().is_some_and(|h| matches!(h.voice, Phase::Failed { .. } | Phase::Unconfirmed { .. })) {
+        "Reset or verify microphone release below before changing the saved input."
+    } else {
+        "Selection saves only a preference. Use Enable voice to start afterwards."
+    };
+    body.child(label(selection_hint,10.5,400.,DIM))
 }
 
 #[cfg(test)]
@@ -590,6 +598,47 @@ mod tests {
         p.observe_service(&mut closing);
         assert!(p.inputs.choice(p.inputs.generation(), Some(&d)).is_none());
     }
+    #[test]
+    fn live_capture_failure_can_list_without_changing_input_or_stopping() {
+        use crate::engine_session::{EngineSession,ServiceShutdown};
+        use crate::service_lifecycle::{VoiceConfig,VoiceProvider};
+        use std::time::{Duration,Instant};
+        let (session,observed)=EngineSession::fake_service_fixture().unwrap();
+        let (mut state,owner)=State::from_owned_session(session);
+        state.live_launch=true;
+        let wait=|s:&mut State| {
+            let until=Instant::now()+Duration::from_secs(2);
+            while s.bridge.service_pending() {
+                s.poll_service_receipt();
+                assert!(Instant::now()<until);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        state.request_live_service(HostRequest::Poll);
+        wait(&mut state);
+        state.request_live_service(HostRequest::Voice(Some(VoiceConfig {
+            input_id:None,online_dictation:false,provider:VoiceProvider::Windows,
+        })));
+        wait(&mut state);
+        assert!(matches!(state.service_ui.status.as_ref().unwrap().voice,Phase::Running{..}));
+        // Only the snapshot state changes; fake host never opens microphone.
+        state.service_ui.status.as_mut().unwrap().voice_status.as_mut().unwrap().state=dewpoint_voice::VoiceState::NoMic;
+        assert!(state.mic_enumerable());
+        assert!(!state.mic_selectable());
+        let before=state.bridge.snapshot().settings.voice_input.clone();
+        state.enumerate_microphones();
+        wait(&mut state);
+        assert!(matches!(state.service_ui.preferences.inputs.catalog,Catalog::Confirmed(_)));
+        assert_eq!(state.bridge.snapshot().settings.voice_input,before);
+        assert_eq!(observed(),["voice-start","enumerate"]);
+        assert!(!state.mic_selectable());
+        state.request_live_service(HostRequest::Voice(None));
+        wait(&mut state);
+        assert!(state.mic_selectable());
+        assert_eq!(observed(),["voice-start","enumerate","voice-stop"]);
+        assert_eq!(owner.shutdown(Duration::from_secs(2)).unwrap().services,ServiceShutdown::Verified);
+    }
+
     #[test]
     fn fake_receipt_cannot_admit_preview_mic_choice() {
         let mut s = State::default();

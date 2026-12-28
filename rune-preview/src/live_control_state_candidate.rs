@@ -118,7 +118,7 @@ impl State {
                 Some("Complete and validate profile draft text before saving.".into());
             return;
         }
-        let (token, op) = match self.profile_model.request_save(&snap, slot) {
+        let (token, op) = match self.profile_model.request_live_save(&snap, slot) {
             Ok(req) => req,
             Err(e) => {
                 self.action_note = Some(format!("Profile save unavailable: {e:?}"));
@@ -126,7 +126,7 @@ impl State {
             }
         };
         let now = self.bridge.snapshot();
-        if !matches!(op, Op::SaveProfile { .. })
+        if !matches!(op, Op::SaveProfileIfCurrent { .. })
             || gate::authorize(expected, self.live_device_context(&now), &op).is_err()
         {
             let message =
@@ -134,6 +134,12 @@ impl State {
             let _ = self
                 .profile_model
                 .complete_save(token, Err(message.clone()), &now);
+            self.action_note = Some(message);
+            return;
+        }
+        if !self.profile_model.pending_save_matches(token, &now) {
+            let message = "Saved slot changed before save; no write was queued. Review the draft.".to_string();
+            let _ = self.profile_model.complete_save(token, Err(message.clone()), &now);
             self.action_note = Some(message);
             return;
         }

@@ -4,7 +4,7 @@
 //! [`VoiceCommand`]. Every matcher validates that *all* tokens belong to the pattern, so unrelated
 //! speech such as "stop the music" is rejected instead of triggering a partial match.
 
-use crate::types::{HudPosition, VoiceCommand};
+use crate::types::{HudPosition, VoiceCommand, VoiceStatusQuery};
 
 /// Delta applied by "more time" / "less time" / "add time" when no number is spoken.
 pub const DEFAULT_TIME_STEP: f64 = 30.0;
@@ -64,6 +64,12 @@ pub fn custom_wake_phrase(input: &str) -> Option<String> {
 
 fn is_wake_alias(tok: &str) -> bool {
     WAKE_NAMES.contains(&tok)
+}
+
+/// An explicit different brand wake must not be stripped by the plain
+/// command parser when a previous wake-only phrase is still armed.
+pub(crate) fn starts_with_builtin_wake(input: &str) -> bool {
+    normalize(input).first().is_some_and(|word| is_wake_alias(word))
 }
 
 const TEMP_UNITS: &[&str] = &["degrees", "degree", "deg", "f", "fahrenheit"];
@@ -159,7 +165,9 @@ fn parse_tokens(tokens: &[String]) -> Option<VoiceCommand> {
     if tokens.is_empty() {
         return None;
     }
-    parse_mute(tokens)
+    parse_read_status(tokens)
+        .or_else(|| parse_natural_alias(tokens))
+        .or_else(|| parse_mute(tokens))
         .or_else(|| parse_hud(&tokens))
         .or_else(|| parse_scores(&tokens))
         .or_else(|| parse_stop_curve(&tokens))
@@ -185,6 +193,7 @@ fn parse_tokens(tokens: &[String]) -> Option<VoiceCommand> {
         .or_else(|| parse_set_temp(&tokens))
         .or_else(|| parse_add_temp(&tokens))
         .or_else(|| parse_set_time(&tokens))
+        .or_else(|| parse_start_specified(&tokens))
         .or_else(|| parse_start_timed(&tokens))
         .or_else(|| parse_add_time(&tokens))
         .or_else(|| parse_start_session(&tokens))
@@ -214,6 +223,11 @@ fn tokenize(input: &str) -> Vec<String> {
             // Thousands separator ("1,000"); drop it.
         } else if c == '-' && cur.is_empty() && next.is_some_and(|n| n.is_ascii_digit()) && prev.is_none_or(|p| !p.is_alphanumeric()) {
             cur.push('-');
+        } else if c == '%' {
+            // A percentage is a unit, not ignorable punctuation. Preserve it
+            // for brightness and prevent accidental numeric physical commands.
+            if !cur.is_empty() { tokens.push(std::mem::take(&mut cur)); }
+            tokens.push("percent".into());
         } else if !cur.is_empty() {
             tokens.push(std::mem::take(&mut cur));
         }
@@ -233,6 +247,7 @@ fn phrase_merge(rest: &[String]) -> Option<(Option<&'static str>, usize)> {
         return Some((None, 4));
     }
     match three {
+        (Some("heat"), Some("curve"), Some("studio")) => return Some((Some("curvestudio"), 3)),
         (Some("take"), Some("me"), Some("to")) => return Some((Some("open"), 3)),
         (Some("heads"), Some("up"), Some("display")) | (Some("head"), Some("up"), Some("display")) => {
             return Some((Some("hud"), 3));
@@ -252,18 +267,22 @@ fn phrase_merge(rest: &[String]) -> Option<(Option<&'static str>, usize)> {
         (Some("shut"), Some("down")) => Some((Some("shutdown"), 2)),
         (Some("un"), Some("mute")) => Some((Some("unmute"), 2)),
         (Some("re"), Some("scan")) => Some((Some("rescan"), 2)),
+        (Some("per"), Some("cent")) => Some((Some("percent"), 2)),
         (Some("night"), Some("light")) | (Some("night"), Some("lights")) => Some((Some("nightlight"), 2)),
         (Some("camp"), Some("fire")) | (Some("camp"), Some("fires")) => Some((Some("campfire"), 2)),
         (Some("water"), Some("fall")) | (Some("water"), Some("falls")) => Some((Some("waterfall"), 2)),
         (Some("fire"), Some("works")) | (Some("fire"), Some("work")) => Some((Some("fireworks"), 2)),
         (Some("shooting"), Some("star")) | (Some("shooting"), Some("stars")) => Some((Some("meteor"), 2)),
         (Some("color"), Some("palette")) | (Some("colour"), Some("palette")) => Some((Some("palette"), 2)),
+        (Some("control"), Some("deck")) => Some((Some("dashboard"), 2)),
+        (Some("flash"), Some("profiles")) => Some((Some("profiles"), 2)),
+        (Some("mood"), Some("lights")) => Some((Some("lantern"), 2)),
         (Some("curve"), Some("studio")) => Some((Some("curvestudio"), 2)),
         (Some("session"), Some("history")) => Some((Some("sessions"), 2)),
         (Some("good"), Some("night")) | (Some("night"), Some("night")) => Some((Some("goodnight"), 2)),
         (Some("dew"), Some("point")) | (Some("due"), Some("point")) | (Some("do"), Some("point")) => Some((Some("Puffco"), 2)),
         (Some("puff"), Some("co")) | (Some("puff"), Some("coo")) => Some((Some("puffco"), 2)),
-        (Some("car"), Some("ta")) => Some((Some("carta"), 2)),
+        (Some("car"), Some("ta")) | (Some("car"), Some("tah")) => Some((Some("carta"), 2)),
         (Some("can"), Some("you"))
         | (Some("could"), Some("you"))
         | (Some("would"), Some("you"))
@@ -385,25 +404,21 @@ fn parse_number_literal(tok: &str) -> Option<f64> {
     if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit() || c == '.') || !body.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
-    tok.parse::<f64>().ok()
+    tok.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// Scans one numeric expression starting at `start`. Returns the value and the index after it.
 fn scan_number(tokens: &[String], start: usize) -> Option<(f64, usize)> {
     let mut i = start;
-    let mut sign = 1.0;
-    while let Some(tok) = tokens.get(i).map(String::as_str) {
-        if tok == "minus" || tok == "negative" {
-            if scan_number(tokens, i + 1).is_some() {
-                sign = -sign;
-                i += 1;
-            } else {
-                return None;
-            }
-        } else {
-            break;
+    let sign = if matches!(tokens.get(i).map(String::as_str), Some("minus" | "negative")) {
+        i += 1;
+        // One explicit sign only; avoid recursive scanning and reject double
+        // signs rather than converting them into a different positive value.
+        if tokens.get(i).is_some_and(|tok| tok.starts_with('-') || matches!(tok.as_str(), "minus" | "negative")) {
+            return None;
         }
-    }
+        -1.0
+    } else { 1.0 };
 
     let mut total = 0.0f64;
     let mut chunk = 0.0f64;
@@ -545,7 +560,8 @@ fn scan_number(tokens: &[String], start: usize) -> Option<(f64, usize)> {
     if !saw {
         return None;
     }
-    Some((sign * (total + chunk), i))
+    let value = sign * (total + chunk);
+    value.is_finite().then_some((value, i))
 }
 
 fn find_number(tokens: &[String]) -> Option<(f64, usize, usize)> {
@@ -672,6 +688,64 @@ fn find_duration(tokens: &[String]) -> Option<(f64, usize, usize, bool)> {
 // Matchers (checked in parse_command order)
 // -------------------------------------------------------------------------------------------------
 
+/// Exact complete read-only utterances: never extract an operation from
+/// conversational text, and do not treat multiple unrelated nouns as a query.
+fn parse_read_status(s: &[String]) -> Option<VoiceCommand> {
+    let text = s.join(" ");
+    let query = match text.as_str() {
+        "battery" | "battery status" | "battery level" | "check battery" | "check the battery" | "show battery" | "show battery level" | "show my battery" | "whats the battery" | "whats my battery" | "whats my battery level" | "what is my battery level" | "what is the battery level" | "how much battery is left" | "how much battery do i have" | "how much charge is left" | "how much battery left" | "how charged is it" | "hows my battery" | "how much juice do i have left" | "how much charge do i have" | "how much battery have i got" | "is my battery low" => VoiceStatusQuery::Battery,
+        "current temperature" | "current temp" | "check temperature" | "check the temperature" | "whats the temp" | "whats the temperature" | "what is the temperature" | "what is the current temperature" | "whats my temperature" | "show current temperature" | "show temperature" | "how hot is it" | "how hot is my device" | "how hot is the chamber" | "hows the temperature" | "whats the chamber temperature" | "whats my current temp" | "is the chamber hot" | "how hot am i running" => VoiceStatusQuery::Temperature,
+        "session status" | "check session" | "check my session" | "show session status" | "how much time is left" | "how much time left" | "time remaining" | "session time left" | "whats the session status" | "is my session running" | "is my sesh running" | "is the session running" | "is it heating" | "am i still heating" | "how much longer on my sesh" | "how much longer is my session" | "is my dab done" | "hows my sesh going" | "is the session done" => VoiceStatusQuery::Session,
+        "device status" | "connection status" | "check device" | "check connection" | "show device status" | "is my device connected" | "is the device connected" | "am i connected" | "what device am i connected to" | "which device is connected" | "whats connected" | "which device am i using" | "which device am i connected to" | "whats my connected device" | "hows the connection" | "is it still connected" => VoiceStatusQuery::Device,
+        "active profile" | "current profile" | "selected profile" | "check active profile" | "show current profile" | "show active profile" | "what profile am i on" | "what profile is active" | "which profile is active" | "whats my profile" | "whats my active profile" | "what slot am i on" | "which slot is selected" | "which profile am i using" | "whats my current profile" | "which preset am i on" | "what active profile do i have" => VoiceStatusQuery::Profile,
+        _ => return None,
+    };
+    Some(VoiceCommand::ReadStatus(query))
+}
+
+/// Natural, complete alternative utterances. This intentionally matches an
+/// entire normalized phrase, not a keyword inside arbitrary conversation.
+/// Device-affecting aliases retain their existing typed review route.
+fn parse_natural_alias(s: &[String]) -> Option<VoiceCommand> {
+    use VoiceCommand as V;
+    let joined = s.join(" ");
+    let tab = match joined.as_str() {
+        "take me home" | "back to home" | "back to dashboard" | "back to the dashboard" | "show me the main screen" | "bring me back to the dashboard" | "let me see the dashboard" => Some("dashboard"),
+        "let me see my profiles" | "show me my profiles" | "where are my profiles" | "bring me to my profiles" | "get me to the profiles" => Some("profiles"),
+        "let me see my curves" | "show me my heat curves" | "where are my curves" | "bring me to the curvestudio" | "let me edit my curves" => Some("curves"),
+        "show the light settings" | "show the mood lighting settings" | "let me see my lantern effects" | "where are my moodlights" => Some("lantern"),
+        "let me see my sessions" | "show me my past sessions" | "show me my session history" | "where is my history" => Some("sessions"),
+        "show me my progress" | "how am i doing on achievements" | "show me what ive unlocked" | "let me see my achievements" => Some("achievements"),
+        "let me change my settings" | "where are the settings" | "bring me to settings" | "let me see the settings" => Some("settings"),
+        "let me change the look" | "show me the theme settings" | "where are the themes" | "let me see my themes" => Some("appearance"),
+        _ => None,
+    };
+    if let Some(tab) = tab { return Some(V::OpenTab(tab.into())); }
+    Some(match joined.as_str() {
+        "show the floating overlay" | "bring back the overlay" | "bring back the hud" | "let me see the hud" | "put the hud back on screen" => V::OpenHud,
+        "get the overlay out of the way" | "get the hud out of the way" | "take the hud off the screen" | "take the overlay off the screen" | "hide the floating overlay" => V::CloseHud,
+        "put the hud back in its default spot" | "put the overlay back where it was" | "restore the default hud position" => V::ResetHudPosition,
+        "put the hud in the middle of the screen" | "center the floating overlay" => V::MoveHud(HudPosition::Center),
+        "show me the live score" | "let me see my score" => V::ShowScores,
+        "turn on the mood lighting" | "turn the leds on" | "turn on the leds" | "enable the led lights" => V::LanternOn,
+        "turn off the mood lighting" | "turn the leds off" | "turn off the leds" | "disable the led lights" | "kill the led lights" => V::LanternOff,
+        "make the mood lighting brighter" | "make the led lights a little brighter" | "give me brighter lights" => V::BrightnessUp,
+        "make the mood lighting dimmer" | "take the brightness down a little" | "give me dimmer lights" => V::BrightnessDown,
+        "speed the lights up a little" | "make the light animation go faster" => V::LedSpeedUp,
+        "slow the lights down a little" | "make the light animation go slower" => V::LedSpeedDown,
+        // Only a constrained exact complete prefix and one known effect name;
+        // no arbitrary strings or vague "light it up" heater-like speech.
+        _ => {
+            let words = s.iter().map(String::as_str).collect::<Vec<_>>();
+            return match words.as_slice() {
+                ["make", "the", "lights", effect] | ["give", "me", effect, "lights"] |
+                ["set", "the", "mood", "lighting", "to", effect] => lantern_effect(effect).map(|id| V::LanternSelect(id.into())),
+                _ => None,
+            };
+        }
+    })
+}
+
 fn parse_mute(s: &[String]) -> Option<VoiceCommand> {
     const UNMUTE: &[&str] = &[
         "unmute", "resume", "start", "back", "on", "turn", "switch", "again", "now", "the", "my", "it", "mic", "microphone", "voice",
@@ -740,7 +814,7 @@ fn parse_hud_move(s: &[String]) -> Option<VoiceCommand> {
             if rest.first().map(String::as_str) == Some("the") {
                 rest = &rest[1..];
             }
-            if rest.first().map(String::as_str) != Some("hud") {
+            if !matches!(rest.first().map(String::as_str), Some("hud" | "overlay")) {
                 return None;
             }
             rest = &rest[1..];
@@ -761,7 +835,7 @@ fn parse_hud_move(s: &[String]) -> Option<VoiceCommand> {
     if s.get(i).map(String::as_str) == Some("the") {
         i += 1;
     }
-    if s.get(i).map(String::as_str) != Some("hud") {
+    if !matches!(s.get(i).map(String::as_str), Some("hud" | "overlay")) {
         return None;
     }
     i += 1;
@@ -782,6 +856,20 @@ fn parse_hud_move(s: &[String]) -> Option<VoiceCommand> {
         i = j + 1;
         if s.get(i).map(String::as_str) == Some("by") {
             i += 1;
+        }
+    }
+    // Explicit small relative movement needs no precise spoken pixel count.
+    // Keep the default action small (24 physical pixels), and still require
+    // a single direction plus the exact HUD/overlay target.
+    if let Some((ux, uy)) = direction {
+        let explicitly_small = matches!(s[i..].iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["a", "bit" | "little"]);
+        // Bare "move HUD left" is ambiguous with left-side anchor placement.
+        // "Nudge" explicitly requests a small relative change; dangling "by"
+        // still needs an amount rather than silently choosing one.
+        let bare_nudge = verb == "nudge" && s[i..].is_empty()
+            && s.last().is_some_and(|word| hud_direction(word).is_some());
+        if explicitly_small || bare_nudge {
+            return Some(VoiceCommand::NudgeHud { dx: ux * 24, dy: uy * 24 });
         }
     }
     let (value, next) = scan_number(s, i)?;
@@ -1014,16 +1102,23 @@ fn parse_auto_session_glow(s: &[String]) -> Option<VoiceCommand> {
 }
 
 fn parse_set_brightness(s: &[String]) -> Option<VoiceCommand> {
+    let words = s.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(words.as_slice(), ["full" | "max" | "maximum", "brightness"] | ["brightness", "full" | "max" | "maximum"]) { return Some(VoiceCommand::SetBrightness(255)); }
+    if matches!(words.as_slice(), ["half", "brightness"] | ["brightness", "half"]) { return Some(VoiceCommand::SetBrightness(128)); }
+    if matches!(words.as_slice(), ["minimum" | "min", "brightness"] | ["brightness", "minimum" | "min"]) { return Some(VoiceCommand::SetBrightness(0)); }
     if !any(s, &["brightness", "level"]) {
         return None;
     }
     let (value, start, end) = find_number(s)?;
-    if !(0.0..=255.0).contains(&value) {
+    let percent = s.get(end).is_some_and(|word| word == "percent");
+    if (percent && !(0.0..=100.0).contains(&value)) || (!percent && !(0.0..=255.0).contains(&value)) {
         return None;
     }
+    if s.iter().enumerate().any(|(i, word)| word == "percent" && (!percent || i != end)) { return None; }
+    let value = if percent { value * 255.0 / 100.0 } else { value };
     const ALLOWED: &[&str] = &[
         "set", "change", "adjust", "make", "put", "dial", "turn", "to", "at", "the", "a", "an", "my", "it", "now", "for", "brightness", "level", "led",
-        "light", "lights", "lantern", "lamp", "percent", "out", "of", "on", "up", "down",
+        "light", "lights", "lantern", "lamp", "percent", "on", "up", "down",
     ];
     for (i, tok) in s.iter().enumerate() {
         if i >= start && i < end {
@@ -1607,6 +1702,55 @@ fn parse_add_time(s: &[String]) -> Option<VoiceCommand> {
     Some(VoiceCommand::AddTime(if positive { DEFAULT_TIME_STEP } else { -DEFAULT_TIME_STEP }))
 }
 
+/// Review-only complete temperature + duration, never truncated or clamped.
+/// Bare temperature is Fahrenheit (the existing app domain); an explicit C
+/// unit converts before checking the intersection of UI and core safety bounds.
+fn parse_start_specified(s: &[String]) -> Option<VoiceCommand> {
+    let at = s.iter().position(|word| word == "at")?;
+    let prefix = s[..at].iter().map(String::as_str).collect::<Vec<_>>();
+    if !matches!(prefix.as_slice(), ["start" | "begin", "dab" | "session" | "sesh"] | ["start" | "begin", "a" | "the" | "my", "dab" | "session" | "sesh"]) { return None; }
+    let sep = s[at+1..].iter().position(|word| word == "for")? + at + 1;
+    let mut temp = s[at+1..sep].to_vec();
+    let mut celsius = false;
+    // Separate explicit F/C suffixes (including compact `550f` / `290c`).
+    if let Some(last) = temp.last_mut() {
+        let lower = last.as_str();
+        if matches!(lower, "f" | "fahrenheit" | "c" | "celsius" | "centigrade") {
+            celsius = matches!(lower, "c" | "celsius" | "centigrade");
+            temp.pop();
+        } else if let Some((number, unit)) = lower.split_at_checked(lower.len().saturating_sub(1)) {
+            if matches!(unit, "f" | "c") && parse_number_literal(number).is_some() {
+                celsius = unit == "c";
+                *last = number.to_owned();
+            }
+        }
+    }
+    if temp.last().is_some_and(|t| matches!(t.as_str(), "degree" | "degrees" | "deg")) { temp.pop(); }
+    let (mut temp_f, end) = scan_number(&temp, 0)?;
+    if end != temp.len() {
+        // Restrict common spoken shorthand to this specific temperature field:
+        // "five fifty" / "five fifty five"; never change generic numbers.
+        let hundreds = small_word(temp.first()?)?;
+        if !(1.0..=9.0).contains(&hundreds) || end != 1 { return None; }
+        let (rest, consumed) = scan_number(&temp, 1)?;
+        if consumed != temp.len() || !(10.0..100.0).contains(&rest) { return None; }
+        temp_f = hundreds * 100.0 + rest;
+    }
+    if celsius { temp_f = temp_f * 9.0 / 5.0 + 32.0; }
+    // UI lower bound 400 F, core upper bound 590 F. No clipping or rounding
+    // an invalid request to a valid one, and reject inconsistent units.
+    if !temp_f.is_finite() || !(400.0..=590.0).contains(&temp_f) { return None; }
+    let duration = &s[sep+1..];
+    if duration.iter().any(|t| t.starts_with('-') || matches!(t.as_str(), "minus" | "negative" | "more" | "extra" | "another")) { return None; }
+    // An explicitly repeated duration unit is ambiguous, not a second sum.
+    for unit in [TimeUnit::Second, TimeUnit::Minute, TimeUnit::Hour] {
+        if duration.iter().filter_map(|t| TimeUnit::from_token(t)).filter(|u| u.seconds() == unit.seconds()).count() > 1 { return None; }
+    }
+    let (seconds, end, had_unit) = scan_duration(duration, 0, false)?;
+    if !had_unit || end != duration.len() || !seconds.is_finite() || seconds.fract() != 0.0 || !(15.0..=120.0).contains(&seconds) { return None; }
+    Some(VoiceCommand::StartDabSpecified { temp_f, duration_s: seconds as u32 })
+}
+
 /// "start a dab for 2 minutes", "start dab for 90 seconds", "start a session for 1 minute 30 seconds".
 /// Length is the only override; temperature stays the active profile's own.
 fn parse_start_timed(s: &[String]) -> Option<VoiceCommand> {
@@ -2175,6 +2319,10 @@ mod tests {
         assert_eq!(parse_number_words("negative ten"), Some(-10.0));
         assert_eq!(parse_number_words("-5"), Some(-5.0));
         assert_eq!(parse_number_words("-2.5"), Some(-2.5));
+        assert_eq!(parse_number_words("minus negative ten"), None);
+        assert_eq!(parse_number_words("minus -5"), None);
+        assert_eq!(parse_number_words("50%"), None);
+        assert!(parse_number_words(&"9".repeat(400)).is_none());
     }
 
     #[test]
@@ -2198,6 +2346,66 @@ mod tests {
     }
 
     #[test]
+    fn specified_start_is_complete_review_only_without_clamping_or_unit_confusion() {
+        assert_parse(&["start a dab at five fifty for two minutes", "start dab at 550 F for 120 seconds", "start a sesh at 550f for one minute sixty seconds"], StartDabSpecified { temp_f: 550.0, duration_s: 120 });
+        assert_parse(&["start a session at 290 C for one and a half minutes", "begin a dab at 290 degrees Celsius for ninety seconds", "start dab at 290c for 90 seconds"], StartDabSpecified {temp_f: 554.0, duration_s: 90});
+        assert_parse(&["start dab at five fifty five degrees Fahrenheit for 60 seconds"], StartDabSpecified {temp_f: 555.0, duration_s: 60});
+        assert_none(&["start dab at 600 F for 30 seconds", "start dab at 399 F for 30 seconds", "start dab at 290 for 30 seconds", "start dab at 550 F and C for 30 seconds", "start dab at 550 F for 121 seconds", "start dab at 550 F for 14 seconds", "start dab at 550 F for 30.5 seconds", "start dab at 550 F for 90", "start dab at 550 F for one minute one minute", "start dab at 550 F for 60 seconds or stop", "don't start dab at 550 F for 60 seconds", "start dab at 550 F for minus 30 seconds"]);
+    }
+
+    #[test]
+    fn status_questions_are_complete_read_only_intents() {
+        for (phrases, query) in [
+            (&["whats my battery", "how much battery is left", "check battery", "can you show my battery"][..], VoiceStatusQuery::Battery),
+            (&["whats the temp", "what is the current temperature", "how hot is my device"], VoiceStatusQuery::Temperature),
+            (&["time remaining", "how much time is left", "is my sesh running"], VoiceStatusQuery::Session),
+            (&["device status", "am i connected", "which device is connected"], VoiceStatusQuery::Device),
+            (&["active profile", "what slot am i on", "what profile am i on"], VoiceStatusQuery::Profile),
+        ] {
+            assert_parse(phrases, ReadStatus(query));
+        }
+        assert_none(&["battery and temp", "my battery sounds good", "what profile should i use", "show device status and disconnect", "don't check battery", "check the temperature of the oven"]);
+        assert_eq!(parse_wake_phrase("Puffco, whats my battery", "puffco"), WakePhrase::Command(ReadStatus(VoiceStatusQuery::Battery)));
+        assert_eq!(parse_wake_phrase("Carta, whats my battery", "puffco"), WakePhrase::NoWake);
+    }
+
+    #[test]
+    fn natural_complete_aliases_cover_app_pages_hud_lights_and_status_without_substrings() {
+        let pages = [
+            ("take me home", "dashboard"), ("bring me back to the dashboard", "dashboard"),
+            ("let me see my profiles", "profiles"), ("where are my flash profiles", "profiles"),
+            ("let me edit my curves", "curves"), ("show me my heat curves", "curves"),
+            ("show the light settings", "lantern"), ("show the mood lighting settings", "lantern"),
+            ("show me my past sessions", "sessions"), ("show me my session history", "sessions"),
+            ("show me my progress", "achievements"), ("show me what I've unlocked", "achievements"),
+            ("where are the settings", "settings"), ("let me change my settings", "settings"),
+            ("where are the themes", "appearance"), ("let me change the look", "appearance"),
+        ];
+        for (phrase, tab) in pages { assert_parse(&[phrase], OpenTab(tab.into())); }
+        assert_parse(&["show the floating overlay", "bring back the HUD", "put the HUD back on screen"], OpenHud);
+        assert_parse(&["get the overlay out of the way", "take the HUD off the screen"], CloseHud);
+        assert_parse(&["put the HUD back in its default spot", "restore the default HUD position"], ResetHudPosition);
+        assert_parse(&["put the HUD in the middle of the screen", "center the floating overlay"], MoveHud(HudPosition::Center));
+        assert_parse(&["turn the LEDs on", "turn on the mood lighting"], LanternOn);
+        assert_parse(&["turn off the LEDs", "turn off the mood lighting"], LanternOff);
+        assert_parse(&["make the mood lighting brighter", "give me brighter lights"], BrightnessUp);
+        assert_parse(&["give me dimmer lights", "make the mood lighting dimmer"], BrightnessDown);
+        assert_parse(&["make the lights rainbow", "give me rainbow lights", "set the mood lighting to rainbow"], LanternSelect("rainbow".into()));
+        assert_parse(&["speed the lights up a little", "make the light animation go faster"], LedSpeedUp);
+        assert_parse(&["slow the lights down a little", "make the light animation go slower"], LedSpeedDown);
+        for (phrase, query) in [("how's my battery", VoiceStatusQuery::Battery), ("how hot is the chamber", VoiceStatusQuery::Temperature), ("how much longer on my sesh", VoiceStatusQuery::Session), ("which device am I using", VoiceStatusQuery::Device), ("which slot is selected", VoiceStatusQuery::Profile)] { assert_parse(&[phrase], ReadStatus(query)); }
+        assert_none(&["I said take me home yesterday", "don't take me home", "show me the floating overlay and start", "do not turn the leds on", "light it up", "give me a hit", "make the lights rainbow or blue", "I had a dab", "how much more juice should i buy", "how hot is my oven", "turn on the mood lighting and start"]);
+    }
+
+    #[test]
+    fn small_explicit_hud_relative_moves_are_bounded_and_targeted() {
+        assert_parse(&["nudge hud up", "move overlay up a bit", "move HUD up a little"], NudgeHud { dx: 0, dy: -24 });
+        assert_parse(&["nudge overlay right", "move HUD right a bit"], NudgeHud { dx: 24, dy: 0 });
+        assert_none(&["move the window up", "move HUD up and down", "move HUD up a ton", "don't move HUD up", "move HUD left", "move HUD up", "nudge HUD left by"]);
+        assert_parse(&["reset overlay position"], ResetHudPosition);
+    }
+
+    #[test]
     fn set_brightness_variants() {
         assert_parse(
             &[
@@ -2206,7 +2414,6 @@ mod tests {
                 "set the brightness to one hundred fifty",
                 "change the led brightness to 150",
                 "adjust brightness 150",
-                "brightness 150 percent",
             ],
             SetBrightness(150),
         );
@@ -2214,11 +2421,15 @@ mod tests {
         assert_parse(&["brightness 38", "set brightness to 38"], SetBrightness(38));
         assert_parse(&["brightness 255", "set brightness 255"], SetBrightness(255));
         assert_parse(&["brightness 0"], SetBrightness(0));
+        assert_parse(&["brightness 50 percent", "brightness 50%", "brightness fifty per cent", "half brightness"], SetBrightness(128));
+        assert_parse(&["brightness 100 percent", "max brightness", "full brightness"], SetBrightness(255));
+        assert_parse(&["brightness zero percent", "minimum brightness"], SetBrightness(0));
+        assert_parse(&["brightness 20 percent"], SetBrightness(51));
     }
 
     #[test]
     fn set_brightness_false_positives() {
-        assert_none(&["brightness", "set brightness", "the brightness is nice", "brightness 300", "brightness -5", "brightness 80 degrees"]);
+        assert_none(&["brightness", "set brightness", "the brightness is nice", "brightness 300", "brightness -5", "brightness 80 degrees", "brightness 150 percent", "brightness percent 50", "brightness 20 percent percent", "brightness 50 out of", "brightness -10%", "set temp to 50%"]);
         assert_eq!(parse_command("brightness up"), Some(BrightnessUp));
         assert_eq!(parse_command("brightness down"), Some(BrightnessDown));
         assert_eq!(parse_command("set temp to 500"), Some(SetTemp(500.0)));
@@ -2434,6 +2645,29 @@ mod tests {
         // The speech after the wake word is parsed on its own, not by finding keywords anywhere.
         assert_eq!(parse_wake_phrase("Puffco stop the music", "Puffco"), Unparsed);
         assert_eq!(parse_wake_phrase("Puffco, add a profile", "Puffco"), Unparsed);
+    }
+
+    #[test]
+    fn strict_brand_split_words_and_visible_page_names() {
+        use VoiceCommand::OpenTab;
+        use WakePhrase::{Command, NoWake, Unparsed, WakeOnly};
+        for spelling in ["Puffco", "puff co", "puff-co", "Puff Coo"] {
+            assert_eq!(parse_wake_phrase(spelling, "puffco"), WakeOnly, "{spelling}");
+            assert_eq!(parse_wake_phrase(&format!("hey {spelling}, open control deck"), "puffco"), Command(OpenTab("dashboard".into())));
+            assert_eq!(parse_wake_phrase(&format!("{spelling}, open HUD"), "carta"), NoWake);
+        }
+        for spelling in ["Carta", "car ta", "car tah"] {
+            assert_eq!(parse_wake_phrase(spelling, "carta"), WakeOnly, "{spelling}");
+            assert_eq!(parse_wake_phrase(&format!("{spelling}, open mood lights"), "carta"), Command(OpenTab("lantern".into())));
+            assert_eq!(parse_wake_phrase(&format!("{spelling}, open HUD"), "puffco"), NoWake);
+        }
+        assert_eq!(parse_command("open heat curve studio"), Some(OpenTab("curves".into())));
+        assert_eq!(parse_command("open flash profiles"), Some(OpenTab("profiles".into())));
+        for invalid in ["puff", "puff company open hud", "car", "car talk open hud", "puffin open hud"] {
+            assert_eq!(parse_wake_phrase(invalid, "puffco"), NoWake, "{invalid}");
+            assert_eq!(parse_wake_phrase(invalid, "carta"), NoWake, "{invalid}");
+        }
+        assert_eq!(parse_wake_phrase("Puffco open control deck and start", "puffco"), Unparsed);
     }
 
     #[test]

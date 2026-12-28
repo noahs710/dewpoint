@@ -284,12 +284,11 @@ fn pending_button(p: Palette, text: &str) -> El {
         .child(label(format!("{text}…"), 13.0, 650.0, p.secondary))
 }
 fn heading(_p: Palette, title: &str, trailing: &str) -> El {
-    row()
-        .w_full()
+    row().w_full().min_w(0.0).gap(8.0)
         .center_y()
         .justify_between()
         .child(label(title, 11.0, 700.0, MUTED))
-        .child(label(trailing, 11.0, 500.0, DIM))
+        .child(label(trailing, 11.0, 500.0, DIM).min_w(0.0).shrink().wrap_anywhere())
 }
 /// Dial marks are 400–640 F for Puffco, so below/above-range values
 /// saturate at the corresponding end without inventing a different scale.
@@ -375,10 +374,13 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
             ),
     )
 }
-fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlight: bool) -> El {
+fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlight: bool, width: f32) -> El {
+    let detail_size = if width < 196.0 { 13.0 } else { 15.0 };
     panel(p)
-        .grow(1.0)
-        .h(87.0)
+        .key(format!("dashboard-slot-{slot}"))
+        // Explicit equal tile budgets; text must not enlarge the parent.
+        .w(width).min_w(0.0).max_w(width)
+        .min_h(87.0)
         .padding(12.0)
         .gap(6.0)
         .radius(13.0)
@@ -395,14 +397,18 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
             ),
         )
         .child(
-            row()
+            row().w_full().min_w(0.0)
                 .center_y()
                 .justify_between()
                 .child(label(format!("SLOT {slot}"), 10.0, 700.0, DIM))
                 .child(el().size(10.0, 10.0).radius(5.0).fill(c(accent))),
         )
-        .child(label(title, 14.0, 600.0, TEXT))
-        .child(mono(range, 15.0, if highlight { p.primary } else { TEXT }))
+        .child(label(title, 14.0, 600.0, TEXT).key(format!("dashboard-slot-name-{slot}"))
+            .w_full().min_w(0.0).wrap_anywhere().max_lines(1).help(title))
+        // Keep every value, including the XL suffix, visible. Let the detail
+        // wrap instead of shrinking/overflowing the neighboring slot.
+        .child(mono(range, detail_size, if highlight { p.primary } else { TEXT })
+            .key(format!("dashboard-slot-detail-{slot}")).w_full().min_w(0.0).wrap_anywhere())
 }
 fn stat(p: Palette, icon: &str, key: &str, val: &str) -> El {
     col().grow(1.0).radius(15.).fill(ca(p.base, 0.24)).padding(11.).child(
@@ -612,7 +618,7 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
     }
     inset(p).key("dashboard-trace-chart").w_full().h(h).min_h(h).center().child(plot)
 }
-fn daily_card(p: Palette, m: &DeckView) -> El {
+fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
     use crate::dashboard_view_model::DailyAction;
     let d = &m.daily;
     let present = !d.id.is_empty();
@@ -647,41 +653,32 @@ fn daily_card(p: Palette, m: &DeckView) -> El {
     } else {
         "-- / --".into()
     };
-    let mut card = panel(p)
-        .padding(14.0)
-        .gap(9.0)
-        .border(1.0, ca(p.secondary, 0.30))
-        .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(tile("+", p.secondary, 38.0))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(5.0)
-                        .child(label("DAILY CHALLENGE", 11.0, 700.0, p.secondary))
-                        .child(label(title, 16.0, 600.0, TEXT))
-                        .child(label(desc, 11.0, 400.0, MUTED)),
-                )
-                .child(pill(
-                    if present {
-                        format!("{} day streak", d.streak)
-                    } else {
-                        "No data".into()
-                    },
-                    p.secondary,
-                )),
-        )
-        .child(progress(p, pct, p.secondary))
-        .child(
-            row()
-                .justify_between()
-                .child(mono(progress_value, 11.0, DIM))
-                .child(pill(status, p.secondary)),
-        );
+    let compact = width < 520.0;
+    let streak = pill(if present { format!("{} day streak", d.streak) } else { "No data".into() },p.secondary)
+        .key("dashboard-daily-streak");
+    let mut header = row().w_full().min_w(0.0).gap(10.0).center_y()
+        .child(tile("+",p.secondary,38.0))
+        .child(col().grow(1.0).min_w(0.0).gap(5.0)
+            .child(label("DAILY CHALLENGE",11.0,700.0,p.secondary).w_full().min_w(0.0).wrap_anywhere())
+            .child(label(title,16.0,600.0,TEXT).w_full().min_w(0.0).wrap_anywhere())
+            .child(label(desc,11.0,400.0,MUTED).w_full().min_w(0.0).wrap_anywhere().key("dashboard-daily-description")));
+    // When the description and badge do not comfortably fit in one row,
+    // preserve both using a separate aligned row; never intrude into the
+    // hardware column.
+    let mut card = panel(p).key("dashboard-daily-challenge").w_full().min_w(0.0)
+        .padding(14.0).gap(9.0).border(1.0,ca(p.secondary,0.30));
+    if compact {
+        card = card.child(header).child(row().w_full().min_w(0.0).justify_end().child(streak));
+    } else {
+        header = header.child(streak);
+        card = card.child(header);
+    }
+    card = card.child(progress(p,pct,p.secondary))
+        .child(row().w_full().min_w(0.0).gap(6.0).center_y().flex_wrap().justify_between()
+            .child(mono(progress_value,11.0,DIM).min_w(0.0).shrink().wrap_anywhere().key("dashboard-daily-progress-text"))
+            .child(pill(status,p.secondary).key("dashboard-daily-status")));
     if present && d.completed {
-        let mut actions = row().gap(6.0);
+        let mut actions = row().gap(6.0).min_w(0.0).flex_wrap();
         for (action, title) in [
             (DailyAction::Reroll, "Reroll"),
             (DailyAction::Dismiss, "Dismiss"),
@@ -725,14 +722,14 @@ fn daily_card(p: Palette, m: &DeckView) -> El {
             }
         }
         card = card.child(
-            row()
+            row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y()
                 .justify_between()
                 .child(label(
                     format!("{} XP earned today", d.earned_xp_today),
                     11.0,
                     500.0,
                     MUTED,
-                ))
+                ).min_w(0.0).shrink().wrap_anywhere())
                 .child(actions),
         );
     }
@@ -767,7 +764,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         .center_y()
                         .justify_between()
                         .child(pill(status, p.secondary))
-                        .child(label(name, 10.0, 600.0, DIM)),
+                        .child(label(name, 10.0, 600.0, DIM).min_w(0.0).shrink().wrap_anywhere()),
                 )
                 .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,false))
                 .child(
@@ -804,7 +801,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                 .child(if let Some(reason) = blocked {
                     let message = reason.reason();
                     label(&message, 12.0, 600.0, p.secondary)
-                        .key("physical-start-reason").role("status").label(message)
+                        .key("physical-start-reason").role("status").label(message).w_full().min_w(0.0).wrap_anywhere()
                 } else if s.session.active && controls.is_some() {
                     row()
                         .gap(6.0)
@@ -857,11 +854,12 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         .child(label(
                             if let Some(a) = active_profile(s, m) {
                                 format!(
-                                    "Active slot {}: {} / {:.0}F / {:.0}s",
+                                    "Active slot {}: {} / {:.0}F / {:.0}s{}",
                                     a.slot + 1,
                                     a.name,
                                     a.temp_f,
-                                    a.duration_s
+                                    a.duration_s,
+                                    profile_xl_suffix(s, a)
                                 )
                             } else {
                                 "No reported active flash slot. Device actions disabled in preview."
@@ -873,7 +871,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         )),
                 ),
         )
-        .child(daily_card(p, m))
+        .child(daily_card(p, m, viewport.0))
         .child(
             panel(p)
                 .padding(15.0)
@@ -890,12 +888,23 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                 .child(trace_chart(p, s, m, (plot_w, chart_h))),
         )
 }
+fn profile_xl_suffix(s: &Snapshot, profile: &dewpoint_core::profile::Profile) -> &'static str {
+    use dewpoint_core::fields::{Family, PEAK_XL_INTENSITY};
+    if s.device.as_ref().is_some_and(|d| d.family == Family::Peak)
+        && profile.intensity == PEAK_XL_INTENSITY
+    {
+        " / XL"
+    } else {
+        ""
+    }
+}
 fn flash_card(
     p: Palette,
     s: &Snapshot,
     m: &DeckView,
     slot: u8,
     controls: Option<&DashboardControls>,
+    width: f32,
 ) -> El {
     let data = if fresh_puffco(s, m) {
         let mut it = s.profiles.iter().filter(|p| p.slot == slot);
@@ -909,11 +918,12 @@ fn flash_card(
             p,
             slot as u32 + 1,
             &v.name,
-            &format!("{:.0}F / {:.0}s", v.temp_f, v.duration_s),
+            &format!("{:.0}F / {:.0}s{}", v.temp_f, v.duration_s, profile_xl_suffix(s, v)),
             (u32::from(v.color.r) << 16) | (u32::from(v.color.g) << 8) | u32::from(v.color.b),
             s.active_slot == Some(slot),
+            width,
         ),
-        None => profile(p, slot as u32 + 1, "Unavailable", "--", DIM, false),
+        None => profile(p, slot as u32 + 1, "Unavailable", "--", DIM, false, width),
     };
     if controls.is_some_and(|g| g.pending_device == Some(PendingDevice::SelectSlot(slot))) {
         return card
@@ -949,7 +959,29 @@ fn flash_card(
     }
     card
 }
-fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>) -> El {
+fn flash_profiles_grid(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, right_w: f32) -> El {
+    const PAD: f32 = 15.0;
+    const GAP: f32 = 8.0;
+    // Match panel padding; allow a single-column fallback if even compact
+    // two-column tiles would have less than 126pt of usable width.
+    let inner = (right_w - 2.0 * PAD - 2.0).max(1.0);
+    let two_columns = inner >= 260.0;
+    let tile_w = if two_columns { (inner - GAP) / 2.0 } else { inner };
+    let mut grid = panel(p).key("dashboard-flash-profiles")
+        .w_full().min_w(0.0).padding(PAD).gap(9.0)
+        .child(heading(p,"FLASH PROFILES",if fresh_puffco(s,m) { "Reported slots" } else { "Unavailable" }));
+    if two_columns {
+        for first in [0,2] {
+            grid = grid.child(row().w_full().min_w(0.0).gap(GAP)
+                .child(flash_card(p,s,m,first,controls,tile_w))
+                .child(flash_card(p,s,m,first+1,controls,tile_w)));
+        }
+    } else {
+        for slot in 0..4 { grid = grid.child(flash_card(p,s,m,slot,controls,tile_w)); }
+    }
+    grid
+}
+fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, right_w: f32) -> El {
     let ready = fresh_puffco(s, m);
     let active = active_profile(s, m);
     let (_, _, _, battery) = device_status(s, m);
@@ -985,32 +1017,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     };
     col()
         .gap(12.0)
-        .child(
-            panel(p)
-                .padding(15.0)
-                .gap(9.0)
-                .child(heading(
-                    p,
-                    "FLASH PROFILES",
-                    if ready {
-                        "Reported slots"
-                    } else {
-                        "Unavailable"
-                    },
-                ))
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(flash_card(p, s, m, 0, controls))
-                        .child(flash_card(p, s, m, 1, controls)),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(flash_card(p, s, m, 2, controls))
-                        .child(flash_card(p, s, m, 3, controls)),
-                ),
-        )
+        .child(flash_profiles_grid(p,s,m,controls,right_w))
         .child(
             panel(p)
                 .padding(15.0)
@@ -1117,7 +1124,7 @@ fn landing_feature(page: usize, glyph: &'static str, title: &'static str, descri
 }
 /// This landing view never starts discovery or connects. The existing picker owns explicit
 /// live/simulator admission, discovery state and user intent. Preview stays inert.
-fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView) -> El {
+fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> El {
     use dewpoint_core::fields::DeviceFamily;
     let busy = matches!(model.device, DeviceView::Connecting) || snap.scan.scanning;
     let family = snap.device_family();
@@ -1189,13 +1196,13 @@ fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView) -> El {
         .child(label("WHAT YOU GET", 11.0, 600.0, MUTED))
         .child(features);
     if model.daily.completed || model.daily.dismissed {
-        content = content.child(daily_card(p, model));
+        content = content.child(daily_card(p, model, width));
     }
     content
 }
 
 
-fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView) -> El {
+fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> El {
     let (status, _, temperature, _) = device_status(snap, model);
     let DeviceView::CartaReadOnly { connected, sample, .. } = &model.device else { return el() };
     let (title, hint) = if !connected {
@@ -1242,7 +1249,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView) -> El {
         .child(gauge(p,temperature,temperature,subtitle,true));
     col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default())
         .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)))
-        .child(daily_card(p, model))
+        .child(daily_card(p, model, width))
 }
 
 pub fn view(
@@ -1253,10 +1260,10 @@ pub fn view(
     viewport: (f32, f32),
 ) -> El {
     if matches!(model.device, DeviceView::CartaReadOnly { .. }) {
-        return carta_monitor(p, snap, model);
+        return carta_monitor(p, snap, model, viewport.0);
     }
     if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_)) {
-        return disconnected_landing(p, snap, model);
+        return disconnected_landing(p, snap, model, viewport.0);
     }
     let available = (viewport.0 - 12.0).max(2.0);
     let left_w = available * (1.28 / 2.28);
@@ -1274,7 +1281,7 @@ pub fn view(
                 // inverse and collapses the explicit column widths. Do not
                 // use grow() after resolving this row's exact width budget.
                 .child(left(p, snap, model, controls, (left_w, viewport.1)).w(left_w).min_w(0.0))
-                .child(right(p, snap, model, controls).key("dashboard-right").w(right_w).min_w(0.0)),
+                .child(right(p, snap, model, controls, right_w).key("dashboard-right").w(right_w).min_w(0.0)),
         )
 }
 
@@ -1283,6 +1290,123 @@ mod interaction_tests {
     use super::*;
     use crate::{State, core_bridge::ActionOutcome, view};
     use rune::Runtime;
+    #[test]
+    fn daily_badges_and_wrapped_copy_stay_inside_card_at_narrow_width_and_dpi() {
+        let mut snap=Snapshot::default();
+        snap.daily=dewpoint_core::daily::DailyInfo {
+            id:"fixture".into(),title:"Precision challenge".into(),description:"Keep your dashboard card copy readable even when a longer challenge description spans multiple lines.".into(),
+            progress:4.,goal:4.,unit:"sessions".into(),completed:true,can_reroll:true,streak:0,
+            earned_xp_today:120, ..Default::default()
+        };
+        fn render(state:&State,cx:&mut rune::Cx<State>)->El {
+            let snap=state.bridge.snapshot();
+            let model=DeckView::from_snapshot(&snap,&Default::default(),std::time::Instant::now());
+            let width=cx.window_size().0;
+            daily_card(crate::palette::THEMES[0],&model,width).w(width)
+        }
+        for (width,scale) in [(310.,1.25),(490.,1.0),(490.,1.25),(650.,1.25)] {
+            let mut rt=Runtime::new(State::from_preview_snapshot(snap.clone()),render,(width,620.),rune::Env::new(true,scale));
+            rt.frame(0.0);
+            let elements=rt.elements();
+            let rect=|k:&str| elements.iter().find(|e|e.key.as_deref()==Some(k)).unwrap_or_else(||panic!("missing {k}")).rect;
+            let outer=rect("dashboard-daily-challenge");
+            for key in ["dashboard-daily-streak","dashboard-daily-description","dashboard-daily-status","dashboard-daily-progress-text","daily-Reroll","daily-Dismiss"] {
+                let r=rect(key);
+                assert!(r[0]>=outer[0] && r[0]+r[2]<=outer[0]+outer[2]+1.,"daily width overflow {key}, {width}/{scale}: {r:?} vs {outer:?}");
+                assert!(r[1]>=outer[1] && r[1]+r[3]<=outer[1]+outer[3]+1.,"daily height overflow {key}, {width}/{scale}: {r:?} vs {outer:?}");
+            }
+            if width<520. { assert!(rect("dashboard-daily-streak")[1]>=rect("dashboard-daily-description")[1]+rect("dashboard-daily-description")[3]-1.); }
+        }
+    }
+
+    #[test]
+    fn flash_profiles_grid_contains_equal_width_xl_tiles_at_minimum_default_and_dpi() {
+        use dewpoint_core::{fields::{Family,OpState},snapshot::DeviceInfo};
+        let mut snap = Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.device=Some(DeviceInfo {family:Family::Peak, name:"Fixture Peak".into(),..Default::default()});
+        snap.active_slot=Some(0);
+        snap.live.state=OpState::Idle;
+        snap.live.updated_ms=now_ms();
+        for (i,profile) in snap.profiles.iter_mut().enumerate() {
+            profile.name=if i==3 { "ExtendedProfileNameWithoutAnySpaces".into() } else { format!("Profile {i}") };
+            profile.temp_f=565.;
+            profile.duration_s=110.;
+            profile.intensity=if i>=2 {1.5} else {1.0};
+        }
+        fn render(state:&State,cx:&mut rune::Cx<State>)->El {
+            let snap=state.bridge.snapshot();
+            let model=DeckView::from_snapshot(&snap,&Default::default(),std::time::Instant::now());
+            let width=cx.window_size().0;
+            flash_profiles_grid(crate::palette::THEMES[0],&snap,&model,None,width).w(width)
+        }
+        for (width,scale,stacked) in [(240.,1.25,true),(382.,1.0,false),(382.,1.25,false),(496.,1.25,false)] {
+            let mut rt=Runtime::new(State::from_preview_snapshot(snap.clone()),render,(width,700.),rune::Env::new(true,scale));
+            rt.frame(0.0);
+            let elems=rt.elements();
+            let rect = |key:&str| elems.iter().find(|e|e.key.as_deref()==Some(key)).unwrap_or_else(||panic!("missing {key}")).rect;
+            let outer=rect("dashboard-flash-profiles");
+            let tiles=(1..=4).map(|n|rect(&format!("dashboard-slot-{n}"))).collect::<Vec<_>>();
+            for (i,tile) in tiles.iter().enumerate() {
+                assert!((tile[2]-tiles[0][2]).abs()<=1., "unequal slot widths at {width}/{scale}: {tiles:?}");
+                assert!(tile[0]>=outer[0]+14. && tile[0]+tile[2]<=outer[0]+outer[2]-14., "tile outside parent at {width}/{scale}: {tile:?} vs {outer:?}");
+                let detail=rect(&format!("dashboard-slot-detail-{}",i+1));
+                assert!(detail[0]>=tile[0] && detail[0]+detail[2]<=tile[0]+tile[2]+1., "detail width at {width}/{scale}: {detail:?} vs {tile:?}");
+                assert!(detail[1]>=tile[1] && detail[1]+detail[3]<=tile[1]+tile[3]+1., "detail height at {width}/{scale}: {detail:?} vs {tile:?}");
+                let name=rect(&format!("dashboard-slot-name-{}",i+1));
+                assert!(name[0]+name[2]<=tile[0]+tile[2]+1.);
+            }
+            assert_eq!((tiles[0][0]-tiles[1][0]).abs()<=1.,stacked);
+            assert!(elems.iter().any(|e|e.key.as_deref()==Some("dashboard-slot-detail-4") && e.text.as_deref()==Some("565F / 110s / XL")));
+        }
+    }
+
+    #[test]
+    fn observed_peak_xl_dashboard_slot_has_label_and_can_select_without_authorizing_heat() {
+        use dewpoint_core::{fields::{ChamberType, Family, OpState}, snapshot::{DeviceInfo, HeaterRawStatus}};
+        let mut s = Snapshot::default();
+        s.connection.status = ConnStatus::Connected;
+        s.connection.device_id = Some("fixture".into());
+        s.device = Some(DeviceInfo {
+            serial: "fixture".into(),
+            family: Family::Peak,
+            chamber: ChamberType::Unknown,
+            ..Default::default()
+        });
+        s.active_slot = Some(0);
+        s.profiles[1].intensity = 1.5;
+        s.live.state = OpState::Idle;
+        s.live.temp_display_epoch = Some(1);
+        s.live.updated_ms = now_ms();
+        s.live.temp_f = 75.94;
+        s.live.heater_raw_f = Some(75.97);
+        s.live.heater_raw_status = HeaterRawStatus::Measured;
+        s.live.battery_pct = 100.0;
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+        assert!(gate.allows(&s, ControlAction::SelectSlot(1)));
+        assert_eq!(profile_xl_suffix(&s, &s.profiles[1]), " / XL");
+        assert_eq!(profile_xl_suffix(&s, &s.profiles[0]), "");
+        fn render(state: &State, _: &mut rune::Cx<State>) -> El {
+            let snap = state.bridge.snapshot();
+            let model = DeckView::from_snapshot(&snap, &Default::default(), std::time::Instant::now());
+            let gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
+            super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.))
+        }
+        let mut rt = Runtime::new(State::from_preview_snapshot(s.clone()), render,
+            (980., 800.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        assert!(rt.find("physical-slot-1").is_some());
+        assert!(rt.elements().into_iter().filter_map(|e| e.text).any(|t| t.ends_with(" / XL")));
+        // No pointer or hardware action: only current pure UI admission.
+        s.active_slot = Some(1);
+        let gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+        assert!(!gate.allows(&s, ControlAction::Start));
+        assert!(gate.allows(&s, ControlAction::Stop));
+        s.device.as_mut().unwrap().family = Family::Proxy;
+        assert_eq!(profile_xl_suffix(&s, &s.profiles[1]), "");
+    }
+
     #[tokio::test]
     async fn proxy_dashboard_minimum_slot_round_trip_and_start_reason() {
         use dewpoint_core::{
@@ -1291,6 +1415,9 @@ mod interaction_tests {
             snapshot::DeviceInfo,
             virtual_dev::virtual_link,
         };
+        // Represent one fresh synthetic sample per admission, independent of
+        // virtual link waits, expensive Rune frames, and wall-clock scheduling.
+        const FIXTURE_NOW: u64 = 10_000;
         let dev = PuffcoDevice::open(virtual_link(Family::Proxy, "Fixture")).await.unwrap();
         dev.write_leaf_f(0, "temp", 400.0).await.unwrap();
         dev.write_leaf_f(0, "time", 40.0).await.unwrap();
@@ -1308,13 +1435,15 @@ mod interaction_tests {
         s.profiles = dev.read_profiles().await;
         s.live.state = OpState::Idle;
         s.live.temp_display_epoch = Some(1);
-        s.live.updated_ms = now_ms();
+        s.live.updated_ms = FIXTURE_NOW;
         s.live.temp_f = 78.0;
-        s.live.heater_raw_f = 78.0;
+        s.live.heater_raw_f = Some(78.0);
+        s.live.heater_raw_status = dewpoint_core::snapshot::HeaterRawStatus::Measured;
         let mode = Some(SessionMode::CallerOwnedStore);
         for battery in [10.0, 11.0, 12.0] {
             s.live.battery_pct = battery;
-            let gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+            let mut gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+            gate.now = FIXTURE_NOW;
             assert!(gate.allows(&s, ControlAction::Stop));
             assert_eq!(gate.allows(&s, ControlAction::Start), battery >= 12.0);
             assert!(gate.allows(&s, ControlAction::SelectSlot(2)));
@@ -1322,7 +1451,8 @@ mod interaction_tests {
             fn render(state: &State, _: &mut rune::Cx<State>) -> El {
                 let snap = state.bridge.snapshot();
                 let model = DeckView::from_snapshot(&snap, &Default::default(), std::time::Instant::now());
-                let gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
+                let mut gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
+                if let Some(gate)=&mut gate { gate.now = FIXTURE_NOW; }
                 super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.))
             }
             let mut rt = Runtime::new(State::from_preview_snapshot(s.clone()), render,
@@ -1335,8 +1465,13 @@ mod interaction_tests {
         dev.select_slot(0).await.unwrap();
         s.active_slot = Some(0);
         s.profiles[0] = dev.read_profile_verified(0).await.unwrap();
-        let gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+        let mut gate = DashboardControls::capture(mode, true, false, &s, false, None).unwrap();
+        gate.now = FIXTURE_NOW;
         assert!(gate.allows(&s, ControlAction::Start));
+        gate.now = FIXTURE_NOW + crate::control_intents::MAX_TELEMETRY_AGE_MS + 1;
+        assert_eq!(gate.denial(&s, ControlAction::Start), Some(Denied::StaleTelemetry));
+        assert!(gate.allows(&s, ControlAction::Stop));
+        gate.now = FIXTURE_NOW;
         s.live.stale = true;
         assert!(!gate.allows(&s, ControlAction::Start));
         assert!(gate.allows(&s, ControlAction::Stop));

@@ -7,6 +7,7 @@
 //! No administrator rights are required.
 
 mod shortcut;
+mod install_files;
 #[path = "../../rune-preview/src/windows_startup.rs"]
 mod windows_startup;
 
@@ -136,10 +137,11 @@ impl Drop for TempGuard {
 
 fn run(opts: &Options) -> i32 {
     let temp = std::env::temp_dir().join(format!("dewpoint-setup-{}", std::process::id()));
-    let _temp_guard = TempGuard(temp.clone());
-    if let Err(e) = fs::create_dir_all(&temp) {
+    // Never reuse (or later delete) a preexisting folder from another process or a crash.
+    if let Err(e) = fs::create_dir(&temp) {
         return fail(opts, &format!("Could not create a temporary folder: {e}"));
     }
+    let _temp_guard = TempGuard(temp.clone());
     match install(opts, &temp) {
         Ok(message) => {
             if !opts.silent {
@@ -289,7 +291,21 @@ fn install(opts: &Options, temp: &Path) -> Result<String, String> {
 
     let target = install_dir(opts)?;
     say(opts, &format!("installing to {}.", target.display()));
-    replace_install(&bundle, &target)?;
+    let outcome = install_files::replace_install(
+        &bundle, &target, std::process::id(), existing_exe_hash,
+    )?;
+    let preserved = match outcome {
+        install_files::ReplaceOutcome::AlreadyIdentical => {
+            say(opts, "The existing installation already matches this verified package.");
+            String::new()
+        }
+        install_files::ReplaceOutcome::Installed { backup: Some(path) } => {
+            let message = format!("Previous installation preserved in '{}'.", path.display());
+            say(opts, &message);
+            format!("\n\n{message}")
+        }
+        install_files::ReplaceOutcome::Installed { backup: None } => String::new(),
+    };
     let exe = target.join("dewpoint.exe");
     say(opts, &format!("installed {} ({} bytes).", exe.display(), fs::metadata(&exe).map(|m| m.len()).unwrap_or(0)));
 
@@ -305,7 +321,7 @@ fn install(opts: &Options, temp: &Path) -> Result<String, String> {
         }
     }
     if opts.silent || opts.no_launch {
-        return Ok(format!("Dewpoint {} installed to {}", cand.offer.version, target.display()));
+        return Ok(format!("Dewpoint {} installed to {}{}", cand.offer.version, target.display(), preserved));
     }
     Command::new(&exe)
         .arg("--live")
@@ -313,9 +329,10 @@ fn install(opts: &Options, temp: &Path) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("Dewpoint was installed, but it could not be started: {e}"))?;
     Ok(format!(
-        "Dewpoint {} installed to {} and started.",
+        "Dewpoint {} installed to {} and started.{}",
         cand.offer.version,
-        target.display()
+        target.display(),
+        preserved
     ))
 }
 
@@ -442,82 +459,17 @@ fn install_dir(opts: &Options) -> Result<PathBuf, String> {
     Ok(raw)
 }
 
-fn replace_install(source: &Path, target: &Path) -> Result<(), String> {
-    let parent = target
-        .parent()
-        .ok_or("The install folder has no parent folder.")?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Could not create '{}': {e}", parent.display()))?;
-    let name = target
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or("The install folder has an invalid name.")?;
-    let pid = std::process::id();
-    let staging = parent.join(format!(".{name}.staging-{pid}"));
-    let backup = parent.join(format!(".{name}.old-{pid}"));
-    let _ = fs::remove_dir_all(&staging);
-    let _ = fs::remove_dir_all(&backup);
-
-    if target.exists() && !target.is_dir() {
-        return Err(format!(
-            "'{}' exists and is not a folder. Choose another --dir.",
-            target.display()
-        ));
+fn existing_exe_hash(path: &Path) -> io::Result<String> {
+    use rune_update::crypto::{DigestProvider, ShaDigestProvider};
+    let mut hash = ShaDigestProvider.sha256().map_err(io::Error::other)?;
+    let mut file = File::open(path)?;
+    let mut bytes = vec![0; 64 * 1024];
+    loop {
+        let count = file.read(&mut bytes)?;
+        if count == 0 { break; }
+        hash.update(&bytes[..count]);
     }
-    move_dir(source, &staging)
-        .map_err(|e| format!("Could not prepare files in '{}': {e}", parent.display()))?;
-    let had_existing = target.is_dir();
-    if had_existing {
-        if let Err(e) = fs::rename(target, &backup) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(format!(
-                "Could not replace '{}': {e}. Close Dewpoint and any window open in that folder, then run Setup again.",
-                target.display()
-            ));
-        }
-    }
-    if let Err(e) = fs::rename(&staging, target) {
-        if had_existing {
-            let _ = fs::rename(&backup, target);
-        }
-        let _ = fs::remove_dir_all(&staging);
-        return Err(format!("Could not finish installing to '{}': {e}", target.display()));
-    }
-    if had_existing {
-        let _ = fs::remove_dir_all(&backup);
-    }
-    Ok(())
-}
-
-fn move_dir(source: &Path, dest: &Path) -> io::Result<()> {
-    match fs::rename(source, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_tree(source, dest)?;
-            fs::remove_dir_all(source).ok();
-            Ok(())
-        }
-    }
-}
-
-fn copy_tree(source: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(dest)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let to = dest.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_tree(&entry.path(), &to)?;
-        } else if file_type.is_file() {
-            fs::copy(entry.path(), &to)?;
-        } else {
-            return Err(io::Error::other(format!(
-                "unsupported entry {}",
-                entry.path().display()
-            )));
-        }
-    }
-    Ok(())
+    Ok(hash.finalize().map_err(io::Error::other)?.to_hex())
 }
 
 fn create_shortcuts(install_dir: &Path, exe: &Path, opts: &Options) -> Result<(), String> {

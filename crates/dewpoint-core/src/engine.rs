@@ -131,6 +131,9 @@ pub enum Op {
     Sleep,
     Wake,
     SaveProfile { profile: Profile },
+    /// Internal scoped UI operation; the rendered baseline must still match
+    /// the actual slot at execution time. Legacy unscoped API is unchanged.
+    SaveProfileIfCurrent { profile: Profile, expected: Profile },
     ReloadProfiles,
     SaveCurve { curve: Curve },
     DeleteCurve { id: String },
@@ -242,7 +245,8 @@ impl PhysicalDeviceScope {
 fn scoped_current_device_action(op: &Op) -> bool {
     matches!(
         op,
-        Op::Disconnect | Op::RememberDevice(_) | Op::SaveProfile { .. } | Op::SelectSlot { .. }
+        Op::Disconnect | Op::RememberDevice(_) | Op::SaveProfile { .. }
+            | Op::SaveProfileIfCurrent { .. } | Op::SelectSlot { .. }
             | Op::LanternSelect { .. } | Op::LanternStart { .. }
             | Op::LanternStartWith { .. } | Op::LanternStop
             | Op::SetLedParams { .. } | Op::SetBrightness { .. } | Op::SetStealth { .. }
@@ -493,14 +497,14 @@ fn check_curve_scope(scope:&CurveRunScope,op:&Op,observed:ControlObservation<'_>
         || !control_fresh(live.updated_ms,now) || live.updated_ms<scope.observed_live_updated_ms{return Err(curve_scope_error("stale telemetry"));}
     if observed.scanning || observed.pending_start || observed.curve || observed.recording.is_some()
         || live.heating || !matches!(live.state,OpState::Idle|OpState::TempSelect){return Err(curve_scope_error("device busy or not idle"));}
-    if observed.active_slot!=Some(scope.active.slot) || control_profile(observed.profiles,scope.active.slot)?!=&scope.active
-        || control_profile(observed.profiles,CURVE_SLOT)?!=&scope.scratch{return Err(curve_scope_error("active or scratch profile changed"));}
+    if observed.active_slot!=Some(scope.active.slot) || control_profile(observed.profiles,scope.active.slot,scope.device.family,observed.chamber)?!=&scope.active
+        || curve_scratch_profile(observed.profiles,CURVE_SLOT,scope.device.family)?!=&scope.scratch{return Err(curve_scope_error("active or scratch profile changed"));}
     let settings=observed.settings;
     if settings.curve_driver_live!=scope.curve_driver_live || settings.emergency_cutoff!=scope.emergency_cutoff
         || settings.emergency_cutoff_f!=scope.emergency_cutoff_f{return Err(curve_scope_error("curve driver or thermal settings changed"));}
     if !live.battery_pct.is_finite() || !(START_MIN_BATTERY_PCT..=100.0).contains(&live.battery_pct)
         || matches!(observed.chamber,ChamberType::Unknown|ChamberType::None){return Err(curve_scope_error("battery or chamber unavailable"));}
-    control_thermal(settings,live.temp_f,live.heater_raw_f,true)?;
+    control_thermal(settings,scope.device.family,live.temp_f,live.heater_raw_f,live.heater_raw_status,true)?;
     for key in &scope.curve.keyframes {control_target(settings,key.temp_f,SAFE_TEMP_MIN_F)?;}
     Ok(())
 }
@@ -535,9 +539,18 @@ fn unique_control_profile(profiles: &[Profile], slot: u8) -> Result<&Profile, Co
     if matching.next().is_some() { return Err(control_denied("ambiguous profile")); }
     Ok(p)
 }
-fn control_profile(profiles: &[Profile], slot: u8) -> Result<&Profile, CoreError> {
+fn control_profile(profiles: &[Profile], slot: u8, family: Family, chamber: ChamberType) -> Result<&Profile, CoreError> {
     let p = unique_control_profile(profiles, slot)?;
-    p.validate()?;
+    p.validate_activation(family, chamber)?;
+    Ok(p)
+}
+fn curve_scratch_profile(profiles: &[Profile], slot: u8, family: Family) -> Result<&Profile, CoreError> {
+    let p = unique_control_profile(profiles, slot)?;
+    if family == Family::Peak {
+        p.validate_selection(family)?;
+    } else {
+        p.validate()?;
+    }
     Ok(p)
 }
 fn control_fresh(updated: u64, now: u64) -> bool {
@@ -555,24 +568,53 @@ fn control_target(settings: &crate::store::Settings, value: f64, min: f64) -> Re
     { return Err(control_denied("temperature outside safe bounds")); }
     Ok(())
 }
-fn control_thermal(settings: &crate::store::Settings, temp: f64, heater: f64, start: bool) -> Result<(), CoreError> {
+fn control_thermal(
+    settings: &crate::store::Settings, family: Family, temp: f64,
+    heater: Option<f64>, status: HeaterRawStatus, start: bool,
+) -> Result<(), CoreError> {
     if !temp.is_finite() || (start && temp >= 580.0) {
         return Err(control_denied("chamber temperature unavailable or too high"));
     }
     if let Some(limit) = control_cutoff(settings)? {
-        if !heater.is_finite() || temp >= limit || heater >= limit {
-            return Err(control_denied("emergency thermal limit or unavailable heater reading"));
+        if temp >= limit {
+            return Err(control_denied("chamber reached emergency thermal limit"));
+        }
+        match (family, heater, status) {
+            (_, Some(value), HeaterRawStatus::Measured) if value.is_finite() => {
+                if value >= limit {
+                    return Err(control_denied("secondary heater reached emergency thermal limit"));
+                }
+            }
+            // Toad's official operational temperature is userHeaterTemp, and
+            // tcrt's exact i32::MIN denotes unavailable. Only that explicit
+            // Proxy observation is optional; the primary remains mandatory.
+            (Family::Proxy, None, HeaterRawStatus::Unavailable) => {}
+            _ => return Err(control_denied("secondary heater temperature unverified")),
         }
     }
     Ok(())
 }
-fn control_start_safety(settings: &crate::store::Settings, profile: &Profile, battery: f64, chamber: ChamberType, temp: f64, heater: f64) -> Result<(), CoreError> {
+async fn read_control_heater(
+    settings: &crate::store::Settings, dev: &PuffcoDevice,
+) -> Result<(Option<f64>, HeaterRawStatus), CoreError> {
+    if control_cutoff(settings)?.is_none() {
+        return Ok((None, HeaterRawStatus::Unobserved));
+    }
+    let measured = dev.read_heater_raw_temperature().await?;
+    let status = if measured.is_some() { HeaterRawStatus::Measured } else { HeaterRawStatus::Unavailable };
+    Ok((measured, status))
+}
+fn control_start_safety(
+    settings: &crate::store::Settings, family: Family, profile: &Profile, battery: f64,
+    chamber: ChamberType, temp: f64, heater: Option<f64>, status: HeaterRawStatus,
+) -> Result<(), CoreError> {
+    profile.validate_activation(family, chamber)?;
     control_target(settings, profile.temp_f, SAFE_TEMP_MIN_F)?;
     if !battery.is_finite() || !(START_MIN_BATTERY_PCT..=100.0).contains(&battery) {
         return Err(control_denied(&format!("battery reading unavailable or below {START_MIN_BATTERY_PCT}%")));
     }
     if matches!(chamber, ChamberType::Unknown | ChamberType::None) { return Err(control_denied("chamber unavailable")); }
-    control_thermal(settings, temp, heater, true)
+    control_thermal(settings, family, temp, heater, status, true)
 }
 fn control_adjusted_time(total: f64, elapsed: f64, delta: f64) -> Result<(), CoreError> {
     if !total.is_finite() || !elapsed.is_finite() || !delta.is_finite()
@@ -624,20 +666,21 @@ fn check_control_observation(scope: &PhysicalControlScope, op: &Op, observed: Co
             if &observed.active_slot != expected_active_slot || observed.active_slot.is_some_and(|slot| slot as usize >= SLOT_COUNT) {
                 return Err(control_denied("active slot changed"));
             }
-            let current_profile = if matches!(op, Op::SelectSlot { .. }) {
+            let current_profile = if matches!(op, Op::SelectSlot { .. })
+                || (scope.device.family == Family::Peak && matches!(op, Op::QuickTemp { .. })) {
                 let p = unique_control_profile(observed.profiles, expected_profile.slot)?;
                 p.validate_selection(scope.device.family)?;
                 p
             } else {
-                control_profile(observed.profiles, expected_profile.slot)?
+                control_profile(observed.profiles, expected_profile.slot, scope.device.family, observed.chamber)?
             };
             if current_profile != expected_profile {
                 return Err(control_denied("profile changed"));
             }
             match op {
-                Op::Start { .. } => control_start_safety(observed.settings, expected_profile, live.battery_pct, observed.chamber, live.temp_f, live.heater_raw_f)?,
+                Op::Start { .. } => control_start_safety(observed.settings, scope.device.family, expected_profile, live.battery_pct, observed.chamber, live.temp_f, live.heater_raw_f, live.heater_raw_status)?,
                 Op::StartTimed { duration_s, .. } => {
-                    control_start_safety(observed.settings, expected_profile, live.battery_pct, observed.chamber, live.temp_f, live.heater_raw_f)?;
+                    control_start_safety(observed.settings, scope.device.family, expected_profile, live.battery_pct, observed.chamber, live.temp_f, live.heater_raw_f, live.heater_raw_status)?;
                     let delta = *duration_s - expected_profile.duration_s;
                     crate::codec::absolute_override_wire(scope.device.family, 0.0, delta)?;
                 }
@@ -654,11 +697,11 @@ fn check_control_observation(scope: &PhysicalControlScope, op: &Op, observed: Co
             if started.trim().is_empty() || started != expected_session_started_at || recorded_slot != Some(*expected_active_slot) || is_curve {
                 return Err(control_denied("session identity changed"));
             }
-            if control_profile(observed.profiles, *expected_active_slot)? != expected_profile
+            if control_profile(observed.profiles, *expected_active_slot, scope.device.family, observed.chamber)? != expected_profile
                 || live.target_f != *expected_target_f || live.total_s != *expected_total_s {
                 return Err(control_denied("profile or session controls changed"));
             }
-            control_thermal(observed.settings,live.temp_f,live.heater_raw_f,false)?;
+            control_thermal(observed.settings,scope.device.family,live.temp_f,live.heater_raw_f,live.heater_raw_status,false)?;
             control_relative_safety(scope.device.family,observed.settings,expected_profile,op,live.target_f,live.total_s,live.elapsed_s)?;
         }
         PhysicalControlGuard::EmergencyStop => unreachable!(),
@@ -785,8 +828,10 @@ impl Engine {
         let expected=displayed.curves.iter().filter(|c|c.id==curve.id).collect::<Vec<_>>();
         if expected.len()!=1 || serde_json::to_vec(expected[0]).map_err(|_|curve_scope_error("invalid displayed curve serialization"))?!=serde_json::to_vec(curve).map_err(|_|curve_scope_error("invalid selected curve serialization"))?{return Err(curve_scope_error("curve not displayed exactly"));}
         let active=displayed.active_slot.ok_or_else(||curve_scope_error("active slot unavailable"))?;
+        let family=device.family;
+        let chamber=displayed.device.as_ref().map(|d|d.chamber).unwrap_or(ChamberType::Unknown);
         let scope=CurveRunScope{owner:Arc::downgrade(&self.store),device,curve:curve.clone(),
-            active:control_profile(&displayed.profiles,active)?.clone(),scratch:control_profile(&displayed.profiles,CURVE_SLOT)?.clone(),
+            active:control_profile(&displayed.profiles,active,family,chamber)?.clone(),scratch:curve_scratch_profile(&displayed.profiles,CURVE_SLOT,family)?.clone(),
             observed_live_updated_ms:displayed.live.updated_ms,captured_ms:now_ms(),curve_driver_live:displayed.settings.curve_driver_live,
             emergency_cutoff:displayed.settings.emergency_cutoff,emergency_cutoff_f:displayed.settings.emergency_cutoff_f};
         let op=Op::RunCurve{id:curve.id.clone()};
@@ -1080,6 +1125,7 @@ struct Host {
     scan: ScanInfo,
     startup_pending: bool,
     activity: Vec<ActivityEntry>,
+    storage_warning: Option<ActivityEntry>,
     settings: crate::store::Settings,
     api_running: bool,
     api_port: u16,
@@ -1090,9 +1136,12 @@ struct Host {
 
 impl Host {
     fn new(store: Arc<StdMutex<Store>>, snap_tx: watch::Sender<Arc<Snapshot>>, ev_tx: mpsc::UnboundedSender<Internal>) -> Self {
-        let (settings, prefs) = {
+        let (settings, prefs, storage_warning) = {
             let guard = store.lock().unwrap_or_else(|p| p.into_inner());
-            (guard.data.settings.clone(), guard.data.led.clone())
+            let warning = guard.load_warning().map(|message| ActivityEntry {
+                at: now_rfc3339(), kind: "storage".into(), message: message.into(),
+            });
+            (guard.data.settings.clone(), guard.data.led.clone(), warning)
         };
         Self {
             store,
@@ -1151,6 +1200,7 @@ impl Host {
             scan: ScanInfo::default(),
             startup_pending: false,
             activity: Vec::new(),
+            storage_warning,
             api_port: settings.api_port,
             settings,
             api_running: false,
@@ -1375,7 +1425,7 @@ impl Host {
             level,
             stats,
             scan: self.scan.clone(),
-            activity: self.activity.clone(),
+            activity: self.storage_warning.iter().chain(self.activity.iter()).cloned().collect(),
             api: ApiInfo { running: self.api_running, port: self.api_port },
             daily,
         }
@@ -1400,7 +1450,11 @@ impl Host {
                         Some(cmd) => {
                             let res = match cmd.scope {
                                 Some(ScopedAdmission::Device(scope)) => match self.admit_physical_scope(&scope, &cmd.op) {
-                                    Ok(()) => self.handle_op(cmd.op).await,
+                                    Ok(()) => match cmd.op {
+                                        Op::SaveProfileIfCurrent { profile, expected } =>
+                                            self.op_save_profile_checked(profile, Some(expected)).await,
+                                        op => self.handle_op(op).await,
+                                    },
                                     Err(e) => Err(e),
                                 },
                                 Some(ScopedAdmission::Control(scope)) => match self.admit_control_scope(&scope, &cmd.op).await {
@@ -1477,10 +1531,14 @@ impl Host {
                     }
                 }
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {
+                    // poll_tick publishes accepted telemetry itself; publish
+                    // again here only if a later tick may have changed state.
+                    let mut published = false;
                     if self.dev.is_some() && Instant::now() >= self.poll_due {
                         let started = Instant::now();
                         let idle_before = rx.is_empty() && ev.is_empty() && self.quiescent_idle_poll(started);
                         self.poll_tick(&|| !rx.is_empty()).await;
+                        published = true;
                         let finished = Instant::now();
                         let interval = self.poll_interval();
                         let idle_after = idle_before && rx.is_empty() && ev.is_empty()
@@ -1495,15 +1553,19 @@ impl Host {
                     // them; no in-flight BLE transaction is cancelled.
                     if rx.is_empty() && self.lantern_active && self.dev.is_some() && Instant::now() >= self.lantern_due {
                         self.lantern_tick().await;
+                        published = false;
                     }
                     if rx.is_empty() && self.dev.is_some() && Instant::now() >= self.led_sched_due {
                         self.led_sched_due = Instant::now() + Duration::from_secs(10);
                         self.led_schedule_tick().await;
+                        published = false;
                     }
                     if self.curve_run.is_some() {
                         self.poll_due = self.poll_due.min(Instant::now() + Duration::from_millis(150));
                     }
-                    self.publish();
+                    if !published {
+                        self.publish();
+                    }
                 }
             }
         }
@@ -1624,24 +1686,17 @@ impl Host {
     /// poll deliberately falls back for optional registers; a scoped relative
     /// operation cannot treat such a fallback as authoritative device input.
     async fn control_wire_profile(&self, dev: &PuffcoDevice, expected: &Profile, op: &Op) -> Result<(), CoreError> {
-        let profile = dev.read_profile_verified(expected.slot).await?;
+        // Heat-affecting optional leaves must decode exactly for Start/Boost,
+        // in the same single device pass rather than a second round trip.
+        let exact: &[&str] = if matches!(op, Op::Boost) {
+            &["btmp", "btim"]
+        } else if matches!(op, Op::Start { .. } | Op::StartTimed { .. }) {
+            &["intn"]
+        } else {
+            &[]
+        };
+        let profile = dev.read_profile_verified_requiring(expected.slot, exact).await?;
         if &profile != expected { return Err(control_denied("device profile readback changed")); }
-        // read_profile_verified still allows optional boost/intensity fallback.
-        // Verify heat-affecting leaves explicitly for Start and Boost.
-        if matches!(op, Op::Start { .. } | Op::StartTimed { .. } | Op::Boost) {
-            let leaves: &[(&str, f64)] = if matches!(op, Op::Boost) {
-                &[("btmp",expected.boost_temp_f),("btim",expected.boost_time_s)]
-            } else {
-                &[("intn",expected.intensity)]
-            };
-            for &(leaf,want) in leaves {
-                let kind = crate::fields::profile_kind(leaf,dev.family).ok_or_else(||control_denied("required profile leaf unsupported"))?;
-                let raw=dev.read_leaf_raw(expected.slot,leaf).await?;
-                let got=crate::codec::decode(kind,dev.family,&raw)?.as_f64()
-                    .filter(|n|n.is_finite()).ok_or_else(||control_denied("required profile leaf invalid"))?;
-                if got!=want { return Err(control_denied("required profile field changed")); }
-            }
-        }
         Ok(())
     }
 
@@ -1658,7 +1713,6 @@ impl Host {
         // Read profile/limits before final state/slot verification. No device
         // writes occur in this stage; failures return without handler dispatch.
         self.control_wire_profile(&dev,profile,op).await?;
-        let cutoff=control_cutoff(&self.settings)?;
         if matches!(op,Op::Start{..} | Op::StartTimed{..}) {
             if let Op::StartTimed { duration_s, .. } = op {
                 let delta = *duration_s - profile.duration_s;
@@ -1667,10 +1721,13 @@ impl Host {
             let chamber=dev.read_chamber_type().await?;
             let battery=dev.read_f("battery").await?;
             let temperature=dev.read_f("user_temp").await?;
-            let heater=if cutoff.is_some(){dev.read_f("heater_raw").await?}else{0.0};
-            control_start_safety(&self.settings,profile,battery,chamber,temperature,heater)?;
+            let (heater, heater_status)=read_control_heater(&self.settings,&dev).await?;
+            control_start_safety(&self.settings,dev.family,profile,battery,chamber,temperature,heater,heater_status)?;
         }
         if let PhysicalControlGuard::ProfileHeating{expected_target_f,expected_total_s,..}=&scope.guard {
+            if profile.intensity == crate::fields::PEAK_XL_INTENSITY {
+                profile.validate_activation(dev.family, dev.read_chamber_type().await?)?;
+            }
             // Direct session_target required; do not substitute cached profile,
             // heater command, or display interpolation if unavailable.
             // Toad's /p/app/thc/temp is the temporary (index -1) profile,
@@ -1681,8 +1738,8 @@ impl Host {
             let elapsed=dev.read_f("elapsed").await?;
             if target!=*expected_target_f||total!=*expected_total_s{return Err(control_denied("device session controls changed"));}
             let temperature=dev.read_f("user_temp").await?;
-            let heater=if cutoff.is_some(){dev.read_f("heater_raw").await?}else{0.0};
-            control_thermal(&self.settings,temperature,heater,false)?;
+            let (heater, heater_status)=read_control_heater(&self.settings,&dev).await?;
+            control_thermal(&self.settings,dev.family,temperature,heater,heater_status,false)?;
             control_relative_safety(dev.family,&self.settings,profile,op,target,total,elapsed)?;
         }
         let current_slot=dev.read_f("active_slot").await?;
@@ -1745,9 +1802,10 @@ impl Host {
         let chamber=dev.read_chamber_type().await?;
         let battery=dev.read_f("battery").await?;
         let temp=dev.read_f("user_temp").await?;
-        let heater=if control_cutoff(&self.settings)?.is_some(){dev.read_f("heater_raw").await?}else{0.0};
+        let (heater, heater_status)=read_control_heater(&self.settings,&dev).await?;
         if matches!(chamber,ChamberType::Unknown|ChamberType::None)||!battery.is_finite()||!(START_MIN_BATTERY_PCT..=100.0).contains(&battery){return Err(curve_scope_error("battery or chamber unavailable"));}
-        control_thermal(&self.settings,temp,heater,true)?;
+        scope.active.validate_activation(dev.family,chamber)?;
+        control_thermal(&self.settings,dev.family,temp,heater,heater_status,true)?;
         if dev.read_f("active_slot").await?!=scope.active.slot as f64 || !matches!(dev.read_state().await?,OpState::Idle|OpState::TempSelect){return Err(curve_scope_error("slot or operating state changed"));}
         Ok(scratch)
     }
@@ -2003,6 +2061,9 @@ impl Host {
                 Ok(())
             }
             Op::SaveProfile { profile } => self.op_save_profile(profile).await,
+            Op::SaveProfileIfCurrent { .. } => Err(CoreError::Invalid(
+                "Conditional profile save requires current physical device scope.".into(),
+            )),
             Op::ReloadProfiles => {
                 let dev = self.require_dev()?;
                 self.profiles = self.load_profiles(&dev).await;
@@ -2328,10 +2389,28 @@ impl Host {
         if let Some(monitor) = self.carta_monitor.take() { monitor.disconnect().await; }
     }
 
-    async fn op_connect_carta(&mut self, id: String) -> Result<(), CoreError> {
-        if self.live.heating || self.curve_run.is_some() || self.rec.is_some() {
-            return Err(CoreError::Invalid("Finish the existing device session before switching to CARTA.".into()));
+    /// A new link must not silently abandon a heating/recording/starting
+    /// session on the current device. Explicit Stop/Disconnect remain the
+    /// owner's recovery operations and do not use this switch guard.
+    fn ensure_connection_switch_idle(&self) -> Result<(), CoreError> {
+        if self.dev.is_some() && (self.live.heating || self.live.state.is_heating()
+            || self.pending_start.is_some() || self.curve_run.is_some() || self.rec.is_some())
+        {
+            return Err(CoreError::Invalid("Stop or finish the existing device session before switching devices.".into()));
         }
+        Ok(())
+    }
+
+    /// Connection setup has already published Connecting. Failed setup can
+    /// leave no active device and hence no future poll to publish its error.
+    fn publish_connection_failure(&mut self, detail: String) {
+        self.set_connection(ConnStatus::Error, detail.clone());
+        self.activity("error", format!("Connection failed: {detail}"));
+        self.publish();
+    }
+
+    async fn op_connect_carta(&mut self, id: String) -> Result<(), CoreError> {
+        self.ensure_connection_switch_idle()?;
         if self.dev.is_some() { self.drop_device(ConnStatus::Disconnected, String::new()).await; }
         self.close_carta().await;
         self.set_connection(ConnStatus::Connecting, "Connecting to CARTA (read only)");
@@ -2363,6 +2442,7 @@ impl Host {
     }
 
     async fn op_connect(&mut self, id: String) -> Result<(), CoreError> {
+        self.ensure_connection_switch_idle()?;
         if ble::is_carta_candidate(&id).await? {
             return self.op_connect_carta(id).await;
         }
@@ -2381,14 +2461,12 @@ impl Host {
             Ok(Ok(dev)) => dev,
             Ok(Err(e)) => {
                 let msg = friendly_error(&e);
-                self.set_connection(ConnStatus::Error, msg.clone());
-                self.activity("error", format!("Connection failed: {msg}"));
+                self.publish_connection_failure(msg);
                 return Err(e);
             }
             Err(_) => {
                 let msg = "Connection timed out. Make sure the device is awake and in range.".to_string();
-                self.set_connection(ConnStatus::Error, msg.clone());
-                self.activity("error", format!("Connection failed: {msg}"));
+                self.publish_connection_failure(msg);
                 return Err(CoreError::Timeout);
             }
         };
@@ -2399,6 +2477,7 @@ impl Host {
 
     /// In-process Puffco simulator used by the automated tests and the UI screenshot harness.
     async fn op_connect_simulator(&mut self, family: Family) -> Result<(), CoreError> {
+        self.ensure_connection_switch_idle()?;
         if self.carta_identity.is_some() { self.close_carta().await; }
         if self.dev.is_some() {
             self.drop_device(ConnStatus::Disconnected, String::new()).await;
@@ -2407,7 +2486,13 @@ impl Host {
         self.publish();
         let name = family.label();
         let link = virtual_link(family, name);
-        let dev = PuffcoDevice::open(link).await?;
+        let dev = match PuffcoDevice::open(link).await {
+            Ok(dev) => dev,
+            Err(error) => {
+                self.publish_connection_failure(friendly_error(&error));
+                return Err(error);
+            }
+        };
         self.finish_connect(dev, true).await
     }
 
@@ -2452,8 +2537,11 @@ impl Host {
         let new_display = (*self.temp_display_tx.borrow()).cut();
         self.temp_display_tx.send_replace(new_display);
         self.live.temp_display_epoch = new_display.epoch();
-        self.live.state = OpState::Idle;
-        self.last_ok_ms = now_ms();
+        // Connecting is not a temperature/state observation. Wait for the
+        // first accepted mandatory poll rather than publishing an invented
+        // Idle state and default temperatures as current.
+        self.live.stale = true;
+        self.last_ok_ms = 0;
         self.last_slow_ms = 0;
         self.intentional_sleep = false;
         self.poll_fails = 0;
@@ -2561,6 +2649,20 @@ impl Host {
         Ok(())
     }
 
+    async fn verify_peak_activation_intensity(&self, dev: &PuffcoDevice, slot: u8) -> Result<(), CoreError> {
+        if dev.family != Family::Peak { return Ok(()); }
+        let raw = dev.read_leaf_raw(slot, "intn").await?;
+        let value = crate::codec::read_f32(&raw).filter(|_| raw.len() == 4)
+            .ok_or_else(|| control_denied("Peak profile intensity unavailable"))? as f64;
+        if !dev.family.supports_profile_intensity(value) {
+            return Err(control_denied("Peak profile intensity unsupported"));
+        }
+        if value == crate::fields::PEAK_XL_INTENSITY && dev.read_chamber_type().await? != ChamberType::Xl {
+            return Err(control_denied("Peak XL requires a verified 3DXL chamber"));
+        }
+        Ok(())
+    }
+
     async fn op_start(&mut self, slot: Option<u8>) -> Result<(), CoreError> {
         self.op_start_session(slot, None).await
     }
@@ -2605,6 +2707,7 @@ impl Host {
             dev.wake().await.map_err(|e| e.at_start_stage(StartStage::Wake))?;
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
+        self.verify_peak_activation_intensity(&dev, slot).await?;
         dev.start_session(slot).await?;
         if let Some((target, delta)) = override_delta {
             if let Err(e) = dev.set_absolute_overrides(None, Some(delta)).await {
@@ -2649,6 +2752,7 @@ impl Host {
         }
         let slot = self.rec.as_ref().and_then(|r| r.profile_slot).or(self.active_slot).unwrap_or(0) as usize;
         let profile = self.profiles.get(slot).cloned().unwrap_or_else(|| Profile::default_slot(slot as u8));
+        self.verify_peak_activation_intensity(&dev, slot as u8).await?;
         dev.boost(profile.boost_temp_f * 5.0 / 9.0, profile.boost_time_s).await?;
         self.activity("session", format!("Boosted +{:.0}°F for +{:.0}s", profile.boost_temp_f, profile.boost_time_s));
         self.wake_poll();
@@ -2673,12 +2777,22 @@ impl Host {
     }
 
     async fn op_save_profile(&mut self, profile: Profile) -> Result<(), CoreError> {
+        self.op_save_profile_checked(profile, None).await
+    }
+
+    async fn op_save_profile_checked(
+        &mut self, profile: Profile, expected: Option<Profile>,
+    ) -> Result<(), CoreError> {
         let dev = self.require_dev()?;
         if profile.slot as usize >= SLOT_COUNT {
             return Err(CoreError::Invalid("profile slot must be 0..3".into()));
         }
         let profile = profile.sanitized();
-        profile.validate()?;
+        if dev.family == Family::Peak && profile.intensity == crate::fields::PEAK_XL_INTENSITY {
+            profile.validate_selection(dev.family)?;
+        } else {
+            profile.validate()?;
+        }
         let slot = profile.slot;
         if self.live.heating || self.curve_run.is_some() || self.rec.is_some()
             || dev.read_state().await? != OpState::Idle {
@@ -2687,6 +2801,30 @@ impl Host {
         let pending_backup = self.with_store(|s| s.data.curve_vault.as_ref().is_some_and(|backup| backup.slot == slot));
         if pending_backup {
             return Err(CoreError::Invalid("This slot has a pending curve backup; restore it before saving.".into()));
+        }
+        if let Some(expected) = expected {
+            if expected.slot != slot {
+                return Err(CoreError::Invalid("Profile save baseline belongs to another slot; nothing was written.".into()));
+            }
+            let current = dev.read_profile_verified(slot).await?;
+            if current != expected {
+                // Publish the new verified observation before returning the
+                // error. No writes, slot changes, or achievement counters.
+                if let Some(saved) = self.profiles.get_mut(slot as usize) {
+                    *saved = current;
+                }
+                self.wake_poll();
+                self.publish();
+                return Err(CoreError::Invalid("Flash profile changed since editing began; review the latest saved profile before retrying. Nothing was written.".into()));
+            }
+            // Verifying all profile leaves takes multiple round trips. The
+            // physical device can enter a session independently of this Host
+            // during those reads. Recheck immediately before starting writes.
+            // This is a best-effort wire guard, not a device-side CAS lock.
+            if dev.read_state().await? != OpState::Idle {
+                self.wake_poll();
+                return Err(CoreError::Invalid("Device is no longer idle; no profile changes were written.".into()));
+            }
         }
         // A flash save is not slot selection. Read back the actual device even if
         // an operation partially fails; never publish the requested draft as fact.
@@ -2894,6 +3032,7 @@ impl Host {
             }
             dev.select_slot(CURVE_SLOT).await?;
             tokio::time::sleep(Duration::from_millis(40)).await;
+            self.verify_peak_activation_intensity(&dev, CURVE_SLOT).await?;
             dev.start_session(CURVE_SLOT).await?;
             Ok(())
         }
@@ -3260,8 +3399,8 @@ async fn apply_proxy_curve_setpoint(
     control_target(settings, desired, SAFE_TEMP_MIN_F)?;
     Self::proxy_curve_session_guard(dev, run, demo).await?;
     let temperature = dev.read_f("user_temp").await?;
-    let heater = if control_cutoff(settings)?.is_some() { dev.read_f("heater_raw").await? } else { 0.0 };
-    control_thermal(settings, temperature, heater, false)?;
+    let (heater, heater_status) = read_control_heater(settings, dev).await?;
+    control_thermal(settings, dev.family, temperature, heater, heater_status, false)?;
     let measured_base = Self::proxy_curve_base_f(dev).await?;
     let override_c = dev.read_f("temp_override").await?;
     let command = dev.heater_cmd_f().await?;
@@ -4068,7 +4207,14 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         } else { *self.temp_display_tx.borrow() };
         let heater_cmd_read = dev.read_f("heater_cmd").await.ok().filter(|v| v.is_finite());
         let heater_cmd = heater_cmd_read.unwrap_or(prev.heater_cmd_f);
-        let heater_raw = dev.read_f("heater_raw").await.unwrap_or(prev.heater_raw_f);
+        let (heater_raw, heater_raw_status) = match dev.read_heater_raw_temperature().await {
+            Ok(Some(value)) => (Some(value), HeaterRawStatus::Measured),
+            Ok(None) => (None, HeaterRawStatus::Unavailable),
+            Err(error) => {
+                tracing::debug!("secondary heater temperature read failed: {error}");
+                (None, HeaterRawStatus::ReadFailed)
+            }
+        };
         let heater_power = dev.read_f("heater_power").await.ok().filter(|v| v.is_finite()).unwrap_or(0.0);
         let session_target = if dev.family == Family::Proxy {
             // Do not substitute the separate temporary-profile target for a
@@ -4183,6 +4329,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             target_f,
             heater_cmd_f: heater_cmd,
             heater_raw_f: heater_raw,
+            heater_raw_status,
             heater_power,
             state,
             elapsed_s: elapsed,
@@ -4271,6 +4418,29 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         }
     }
 
+    async fn request_thermal_stop(&mut self, dev: &PuffcoDevice, reason: &str, now: u64) {
+        let announce = self.emergency_tripped_ms == 0
+            || now.saturating_sub(self.emergency_tripped_ms) > 5000;
+        if announce {
+            self.emergency_tripped_ms = now;
+            self.activity("error", format!("EMERGENCY CUTOFF: {reason}; stop requested"));
+        }
+        // Keep sending Stop while unsafe telemetry persists. A command receipt
+        // is not proof that the heater has stopped; wait for observed state.
+        if let Err(error) = dev.stop_session().await {
+            if announce {
+                self.activity("error", format!("EMERGENCY CUTOFF: Stop failed ({error}); check device immediately."));
+            }
+        }
+        if let Some(run) = self.curve_run.as_mut() {
+            run.stop_requested = true;
+            if !run.aborted && matches!(run.info.phase, CurvePhase::Preheat | CurvePhase::Running) {
+                run.aborted = true;
+                run.info.message = format!("EMERGENCY CUTOFF: {reason}");
+            }
+        }
+    }
+
     async fn poll_tick(&mut self, commands_waiting: &impl Fn() -> bool) {
         let Some(dev) = self.dev.clone() else { return };
         let poll_start = Instant::now();
@@ -4283,27 +4453,15 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 self.live.updated_ms = now;
                 self.live.stale = false;
 
-                // Emergency thermal cutoff: watches both the filtered chamber reading and the raw heater probe.
-                if self.settings.emergency_cutoff && self.live.heating {
-                    let cutoff = if self.settings.emergency_cutoff_f > 400.0 { self.settings.emergency_cutoff_f } else { crate::fields::EMERGENCY_TEMP_F };
-                    let peak = self.live.temp_f.max(self.live.heater_raw_f);
-                    let hot = peak >= cutoff;
-                    if hot {
-                        if self.emergency_tripped_ms == 0 || now.saturating_sub(self.emergency_tripped_ms) > 5000 {
-                            self.emergency_tripped_ms = now;
-                            self.activity("error", format!("EMERGENCY CUTOFF: chamber reached {:.0}°F - session stopped", peak));
-                        }
-                        if now.saturating_sub(self.emergency_tripped_ms) <= 5000 {
-                            // Keep issuing stop while the chamber stays above the limit.
-                            let _ = dev.stop_session().await;
-                            if let Some(run) = self.curve_run.as_mut() {
-                                run.stop_requested = true;
-                                if !run.aborted && matches!(run.info.phase, CurvePhase::Preheat | CurvePhase::Running) {
-                                    run.aborted = true;
-                                    run.info.message = format!("EMERGENCY CUTOFF: chamber reached {peak:.0}°F");
-                                }
-                            }
-                        }
+                // The primary chamber temperature is mandatory. A valid
+                // secondary also participates; only Toad's documented explicit
+                // unavailable sentinel is optional. Failed reads are not zero.
+                if self.settings.emergency_cutoff && (self.live.heating || self.pending_start.is_some()) {
+                    if let Err(error) = control_thermal(
+                        &self.settings, dev.family, self.live.temp_f,
+                        self.live.heater_raw_f, self.live.heater_raw_status, false,
+                    ) {
+                        self.request_thermal_stop(&dev, &friendly_error(&error), now).await;
                     }
                 } else if !self.live.heating && self.emergency_tripped_ms != 0 && now.saturating_sub(self.emergency_tripped_ms) > 1000 {
                     self.emergency_tripped_ms = 0;
@@ -4340,6 +4498,12 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 self.poll_fails += 1;
                 tracing::debug!("poll failed ({}): {e}", self.poll_fails);
                 let now = now_ms();
+                self.live.stale = true;
+                self.live.heater_raw_f = None;
+                self.live.heater_raw_status = HeaterRawStatus::ReadFailed;
+                if self.settings.emergency_cutoff && (self.live.heating || self.pending_start.is_some()) {
+                    self.request_thermal_stop(&dev, "fresh primary thermal telemetry could not be verified", now).await;
+                }
                 if self.poll_fails >= 3 || dev.client.is_dead() {
                     let reason = format!("Connection lost: {}", friendly_error(&e));
                     self.activity("error", reason.clone());
@@ -4351,7 +4515,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                     self.publish();
                     return;
                 }
-                self.live.stale = now.saturating_sub(self.last_ok_ms) > TELEMETRY_STALE_MS;
+                // A failed mandatory sample stays stale until a successful poll.
             }
         }
         self.publish();
@@ -4757,7 +4921,7 @@ mod physical_control_scope_tests {
         s.live.updated_ms=NOW;
         s.live.state=OpState::Idle;
         s.live.temp_f=74.0;
-        s.live.heater_raw_f=80.0;
+        s.live.heater_raw_f=Some(80.0);s.live.heater_raw_status=HeaterRawStatus::Measured;
         s.live.battery_pct=82.0;
         s
     }
@@ -4871,6 +5035,26 @@ mod physical_control_scope_tests {
     }
 
     #[test]
+    fn peak_xl_selection_allowed_without_chamber_but_activation_requires_3dxl() {
+        let mut s = fixture();
+        s.profiles[0].intensity = crate::fields::PEAK_XL_INTENSITY;
+        s.device.as_mut().unwrap().chamber = ChamberType::ThreeD;
+        s.active_slot = Some(1);
+        let choose = idle_scope(&s,s.profiles[0].clone());
+        assert!(check_control_observation(&choose,&Op::SelectSlot { slot: 0 },observation(&s),NOW).is_ok());
+        s.active_slot = Some(0);
+        let scope = idle_scope(&s,s.profiles[0].clone());
+        assert!(check_control_observation(&scope,&Op::Start { slot: Some(0) },observation(&s),NOW).is_err());
+        s.device.as_mut().unwrap().chamber = ChamberType::Xl;
+        assert!(check_control_observation(&scope,&Op::Start { slot: Some(0) },observation(&s),NOW).is_ok());
+        s.device.as_mut().unwrap().family = Family::Proxy;
+        s.device.as_mut().unwrap().chamber = ChamberType::Toad;
+        s.active_slot = Some(1);
+        let proxy = idle_scope(&s,s.profiles[0].clone());
+        assert!(check_control_observation(&proxy,&Op::SelectSlot { slot: 0 },observation(&s),NOW).is_err());
+    }
+
+    #[test]
     fn proxy_relative_control_checks_actual_quantized_boundary() {
         let mut settings = crate::store::Settings::default();
         settings.emergency_cutoff = false;
@@ -4880,6 +5064,38 @@ mod physical_control_scope_tests {
             &Op::AddTemp { delta_f: 5.0 }, 584.98, 50.0, 10.0).is_err());
         assert!(control_relative_safety(Family::Proxy, &settings, &p,
             &Op::AddTemp { delta_f: 5.0 }, 584.9, 50.0, 10.0).is_ok());
+    }
+
+    #[test]
+    fn proxy_sentinel_optional_only_with_fresh_safe_primary_for_idle_and_active() {
+        let settings = crate::store::Settings::default();
+        for start in [true, false] {
+            let check = |family, temp, heater, status| {
+                control_thermal(&settings, family, temp, heater, status, start)
+            };
+            assert!(check(Family::Proxy, 77.36, None, HeaterRawStatus::Unavailable).is_ok());
+            assert!(check(Family::Peak, 77.36, None, HeaterRawStatus::Unavailable).is_err());
+            assert!(check(Family::Proxy, 77.36, None, HeaterRawStatus::ReadFailed).is_err());
+            assert!(check(Family::Proxy, 77.36, None, HeaterRawStatus::Unobserved).is_err());
+            assert!(check(Family::Proxy, 77.36, Some(0.0), HeaterRawStatus::Unavailable).is_err());
+            assert!(check(Family::Proxy, 77.36, Some(80.0), HeaterRawStatus::Measured).is_ok());
+            assert!(check(Family::Proxy, 77.36, Some(650.0), HeaterRawStatus::Measured).is_err());
+            assert!(check(Family::Proxy, 650.0, None, HeaterRawStatus::Unavailable).is_err());
+            assert!(check(Family::Proxy, f64::NAN, None, HeaterRawStatus::Unavailable).is_err());
+        }
+        let mut s = fixture();
+        s.device.as_mut().unwrap().family = Family::Proxy;
+        s.device.as_mut().unwrap().chamber = ChamberType::Toad;
+        s.live.heater_raw_f = None;
+        s.live.heater_raw_status = HeaterRawStatus::Unavailable;
+        let scope = idle_scope(&s, s.profiles[0].clone());
+        let start = Op::Start { slot: Some(0) };
+        assert!(check_control_observation(&scope,&start,observation(&s),NOW).is_ok());
+        s.live.stale = true;
+        assert!(check_control_observation(&scope,&start,observation(&s),NOW).is_err());
+        s.live.stale = false;
+        s.live.battery_pct = 11.9;
+        assert!(check_control_observation(&scope,&start,observation(&s),NOW).is_err());
     }
 
     #[tokio::test]
@@ -4904,6 +5120,65 @@ mod physical_control_scope_tests {
         assert!(host.pending_start.is_some(),"predicate must not execute Stop handler");
     }
 
+    struct ControlProfileReadCountingLink {
+        inner: Arc<dyn crate::link::Link>,
+        profile_reads: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl crate::link::Link for ControlProfileReadCountingLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            if packet.get(2) == Some(&crate::protocol::OP_READ_SHORT)
+                && packet.get(7..).is_some_and(|path| path.starts_with(b"/u/app/hc/"))
+            {
+                self.profile_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn scoped_start_and_select_admission_read_each_profile_leaf_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let link = Arc::new(ControlProfileReadCountingLink {
+            inner: virtual_link(Family::Peak, "Scoped profile read fixture"),
+            profile_reads: AtomicUsize::new(0),
+        });
+        let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+        let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())), snap_tx, mpsc::unbounded_channel().0);
+        host.dev = Some(dev.clone());
+        host.settings.emergency_cutoff = true;
+        let mut observed = fixture();
+        let chamber = dev.read_chamber_type().await.unwrap();
+        let profile = dev.read_profile_verified(0).await.unwrap();
+        observed.device.as_mut().unwrap().serial = dev.identity.serial.clone();
+        observed.device.as_mut().unwrap().chamber = chamber;
+        observed.profiles[0] = profile.clone();
+        observed.live.updated_ms = now_ms();
+        let epoch = (*host.temp_display_tx.borrow()).cut();
+        host.temp_display_tx.send_replace(epoch);
+        observed.live.temp_display_epoch = epoch.epoch();
+        host.connection = observed.connection.clone();
+        host.device_info = observed.device.clone();
+        host.profiles = observed.profiles.clone();
+        host.active_slot = observed.active_slot;
+        host.live = observed.live.clone();
+        let scope = idle_scope(&observed, profile);
+        link.profile_reads.store(0, SeqCst);
+        host.admit_control_scope(&scope, &Op::Start { slot: Some(0) }).await.unwrap();
+        assert_eq!(link.profile_reads.load(SeqCst), 7, "scoped Start admission reads each profile leaf once");
+        let other = dev.read_profile_verified(1).await.unwrap();
+        observed.profiles[1] = other.clone();
+        host.profiles = observed.profiles.clone();
+        let select_scope = idle_scope(&observed, other);
+        link.profile_reads.store(0, SeqCst);
+        host.admit_control_scope(&select_scope, &Op::SelectSlot { slot: 1 }).await.unwrap();
+        assert_eq!(link.profile_reads.load(SeqCst), 7, "scoped slot admission reads each profile leaf once");
+        dev.client.shutdown().await;
+    }
+
     #[tokio::test]
     async fn proxy_start_preflight_requires_fresh_official_heater_telemetry_no_heat_command() {
         use crate::virtual_dev::{HeaterRegisterFixture, proxy_link_with_heater_fixture};
@@ -4912,7 +5187,7 @@ mod physical_control_scope_tests {
             ("normal", virtual_link(Family::Proxy, "Proxy verified thermal registry"), true),
             ("missing heater", proxy_link_with_heater_fixture(HeaterRegisterFixture::Missing), false),
             ("malformed heater", proxy_link_with_heater_fixture(HeaterRegisterFixture::Raw(vec![0, 0, 0])), false),
-            ("invalid heater sentinel", proxy_link_with_heater_fixture(HeaterRegisterFixture::Raw(i32::MIN.to_le_bytes().to_vec())), false),
+            ("explicit optional secondary sentinel", proxy_link_with_heater_fixture(HeaterRegisterFixture::Raw(i32::MIN.to_le_bytes().to_vec())), true),
             ("unsafe heater", proxy_link_with_heater_fixture(HeaterRegisterFixture::Raw(encode_temp_c(350.0, Family::Proxy))), false),
         ];
         for (name, link, accepted) in cases {
@@ -4920,8 +5195,8 @@ mod physical_control_scope_tests {
             assert_eq!(dev.family, Family::Proxy);
             assert_eq!(dev.read_chamber_type().await.unwrap(), ChamberType::Toad);
             // The simulated official Proxy registry does not contain the old
-            // Peak-only path. Both independent temperatures must now come
-            // from actual read-only registers, never a cached or command value.
+            // Peak-only path. Primary must be freshly read, and only the exact
+            // Proxy secondary sentinel is optional; no cached or command value.
             assert!(matches!(dev.read_raw("/p/htr/temp", 4).await, Err(CoreError::Lorax(2))));
             let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
             let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())), snap_tx, mpsc::unbounded_channel().0);
@@ -4946,6 +5221,14 @@ mod physical_control_scope_tests {
             assert_eq!(result.is_ok(), accepted, "{name}: {result:?}");
             assert_eq!(dev.read_state().await.unwrap(), OpState::Idle);
             assert!(host.pending_start.is_none());
+            host.read_live(&dev, &|| false).await.unwrap();
+            let (raw_expected, status_expected) = match name {
+                "explicit optional secondary sentinel" => (false, HeaterRawStatus::Unavailable),
+                "normal" | "unsafe heater" => (true, HeaterRawStatus::Measured),
+                _ => (false, HeaterRawStatus::ReadFailed),
+            };
+            assert_eq!(host.live.heater_raw_f.is_some(), raw_expected, "{name}");
+            assert_eq!(host.live.heater_raw_status, status_expected, "{name}");
             dev.client.shutdown().await;
         }
     }
@@ -5018,6 +5301,10 @@ mod physical_scope_tests {
         assert!(host.admit_physical_scope(&scope, &Op::Disconnect).is_ok());
         assert!(host.admit_physical_scope(&scope, &Op::RememberDevice(true)).is_ok());
         assert!(host.admit_physical_scope(&scope, &Op::RememberDevice(false)).is_ok());
+        let save = Op::SaveProfileIfCurrent {
+            profile: Profile::default_slot(0), expected: Profile::default_slot(0),
+        };
+        assert!(host.admit_physical_scope(&scope, &save).is_ok());
         // Same exact current device can always be explicitly disconnected;
         // Remember and other writes remain blocked while busy/stale.
         host.live.heating = true;
@@ -5027,6 +5314,7 @@ mod physical_scope_tests {
         assert!(host.admit_physical_scope(&scope, &Op::RememberDevice(true)).is_err());
         assert!(host.admit_physical_scope(&scope, &Op::RememberDevice(false)).is_err());
         assert!(host.admit_physical_scope(&scope, &Op::LanternStop).is_err());
+        assert!(host.admit_physical_scope(&scope, &save).is_err());
         for op in [
             Op::Start { slot: None }, Op::Boost, Op::AddTemp { delta_f: 1.0 },
             Op::AddTime { delta_s: 1.0 }, Op::QuickTemp { temp_f: 480.0 },
@@ -5113,6 +5401,87 @@ mod tests {
         Store::load(p)
     }
 
+    #[test]
+    fn failed_connection_is_published_without_requiring_a_device_poll() {
+        let (tx,rx) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())),tx,mpsc::unbounded_channel().0);
+        host.set_connection(ConnStatus::Connecting, "fixture connecting");
+        host.publish();
+        assert_eq!(rx.borrow().connection.status,ConnStatus::Connecting);
+        host.publish_connection_failure("fixture transport denied".into());
+        let observed=rx.borrow();
+        assert_eq!(observed.connection.status,ConnStatus::Error);
+        assert!(observed.connection.detail.contains("fixture transport denied"));
+        assert!(observed.activity.iter().any(|entry|entry.message.contains("fixture transport denied")));
+        assert!(host.dev.is_none());
+    }
+
+    #[tokio::test]
+    async fn device_switch_rejects_active_or_pending_without_touching_current_link() {
+        let (tx,_) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())),tx,mpsc::unbounded_channel().0);
+        let dev=PuffcoDevice::open(virtual_link(Family::Peak,"switch fixture")).await.unwrap();
+        host.dev=Some(dev.clone());
+        host.connection.status=ConnStatus::Connected;
+        host.live.state=OpState::Idle;
+        assert!(host.ensure_connection_switch_idle().is_ok());
+        for pending in [false,true] {
+            host.live.state=if pending {OpState::Idle} else {OpState::Active};
+            host.live.heating=!pending;
+            host.pending_start=pending.then(||StartHint{
+                slot:0,profile_name:"fixture".into(),planned_s:45.0,curve:None,at_ms:now_ms(),
+            });
+            // Guard must reject before even looking up a BLE adapter/id.
+            assert!(matches!(host.op_connect("not-a-real-device".into()).await, Err(CoreError::Invalid(_))));
+            assert!(matches!(host.op_connect_carta("not-a-real-device".into()).await, Err(CoreError::Invalid(_))));
+            assert!(matches!(host.op_connect_simulator(Family::Proxy).await, Err(CoreError::Invalid(_))));
+            assert!(Arc::ptr_eq(host.dev.as_ref().unwrap(),&dev));
+            assert_eq!(host.connection.status,ConnStatus::Connected);
+        }
+        host.live.heating=false;
+        host.pending_start=None;
+        host.live.state=OpState::Idle;
+        host.drop_device(ConnStatus::Disconnected,"fixture".into()).await;
+    }
+
+    #[tokio::test]
+    async fn newly_connected_state_waits_for_first_mandatory_poll() {
+        let (tx,rx) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())),tx,mpsc::unbounded_channel().0);
+        let dev=PuffcoDevice::open(virtual_link(Family::Proxy,"connection fixture")).await.unwrap();
+        host.finish_connect(dev.clone(),true).await.unwrap();
+        host.publish();
+        assert_eq!(rx.borrow().connection.status,ConnStatus::Connected);
+        assert_eq!(rx.borrow().live.state,OpState::Unknown);
+        assert!(rx.borrow().live.stale);
+        assert_eq!(rx.borrow().live.updated_ms,0);
+        host.read_live(&dev,&||false).await.unwrap();
+        host.publish();
+        assert_eq!(rx.borrow().live.state,OpState::Idle);
+        assert!(!rx.borrow().live.stale);
+        assert!(rx.borrow().live.updated_ms>0);
+        host.drop_device(ConnStatus::Disconnected,"fixture".into()).await;
+    }
+
+    #[test]
+    fn unreadable_storage_warning_remains_in_snapshot_activity() {
+        let p = std::env::temp_dir().join(format!("dewpoint-store-warning-{}.json", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&p).unwrap();
+        let mut host = Host::new(
+            Arc::new(StdMutex::new(Store::load(&p))),
+            watch::channel(Arc::new(Snapshot::default())).0,
+            mpsc::unbounded_channel().0,
+        );
+        for i in 0..70 {
+            host.activity("fixture", i.to_string());
+        }
+        let snapshot = host.build_snapshot();
+        assert_eq!(snapshot.activity[0].kind, "storage");
+        assert!(snapshot.activity[0].message.contains("Saving disabled"));
+        assert_eq!(snapshot.activity.iter().filter(|entry| entry.kind == "storage").count(), 1);
+        std::fs::remove_dir(&p).unwrap();
+    }
+
     #[tokio::test]
     async fn daily_commands_credit_and_persist_without_device() {
         let today = chrono::Local::now().date_naive();
@@ -5194,6 +5563,114 @@ mod tests {
         let profile = dev.read_profile_verified(3).await.unwrap();
         assert!(host.op_save_profile(profile).await.is_err());
         host.with_store(|s| { s.data.curve_vault = None; s.mark_dirty(); });
+        host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
+    }
+
+    #[tokio::test]
+    async fn conditional_flash_save_rejects_stale_baseline_then_accepts_exact_readback() {
+        for family in [Family::Peak, Family::Proxy] {
+            let store = Store::load_in_memory();
+            let (tx, rx) = watch::channel(Arc::new(base_snapshot(&store)));
+            let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+            let dev = PuffcoDevice::open(virtual_link(family, "Conditional flash save fixture")).await.unwrap();
+            host.dev = Some(dev.clone());
+            dev.select_slot(0).await.unwrap();
+            host.active_slot = Some(0);
+            let slot = 2;
+            let before = dev.read_profile_verified(slot).await.unwrap();
+            host.profiles[slot as usize] = before.clone();
+            let mut user_draft = before.clone();
+            user_draft.name = "Old draft".into();
+            let mut external_edit = before.clone();
+            external_edit.name = "Other editor".into();
+            dev.write_profile(&external_edit).await.unwrap();
+            let observed = dev.read_profile_verified(slot).await.unwrap();
+            assert_ne!(observed, before);
+
+            let before_count = host.with_store(|s| s.data.counters.profiles_saved);
+            let err = host.op_save_profile_checked(user_draft.clone(), Some(before.clone())).await.unwrap_err();
+            assert!(friendly_error(&err).contains("Nothing was written"));
+            assert_eq!(dev.read_profile_verified(slot).await.unwrap(), observed);
+            assert_eq!(host.profiles[slot as usize], observed);
+            assert_eq!(rx.borrow().profiles[slot as usize], observed);
+            assert_eq!(host.active_slot, Some(0));
+            assert_eq!(host.with_store(|s| s.data.counters.profiles_saved), before_count);
+
+            // Unscoped dispatch never accepts the internal conditional variant,
+            // even with a matching observed slot.
+            assert!(host.handle_op(Op::SaveProfileIfCurrent {
+                profile: user_draft.clone(), expected: observed.clone(),
+            }).await.is_err());
+            assert_eq!(dev.read_profile_verified(slot).await.unwrap(), observed);
+            assert!(host.op_save_profile_checked(user_draft.clone(), Some(
+                dev.read_profile_verified(1).await.unwrap(),
+            )).await.is_err());
+            assert_eq!(dev.read_profile_verified(slot).await.unwrap(), observed);
+
+            host.op_save_profile_checked(user_draft, Some(observed)).await.unwrap();
+            assert_eq!(dev.read_profile_verified(slot).await.unwrap().name, "Old draft");
+            assert_eq!(host.profiles[slot as usize].name, "Old draft");
+            assert_eq!(host.active_slot, Some(0));
+            assert_eq!(host.with_store(|s| s.data.counters.profiles_saved), before_count + 1);
+            host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
+        }
+    }
+
+    struct ConditionalSaveStateLink {
+        inner: Arc<dyn crate::link::Link>,
+        states: AtomicU32,
+        writes: AtomicU32,
+        reply: StdMutex<Option<Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::link::Link for ConditionalSaveStateLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            use crate::protocol::{OP_READ_SHORT, OP_WRITE_SHORT, OP_FILE_WRITE};
+            if matches!(packet.get(2), Some(&OP_WRITE_SHORT) | Some(&OP_FILE_WRITE)) {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+            }
+            if packet.get(2) == Some(&OP_READ_SHORT)
+                && packet.get(7..) == Some(b"/p/app/stat/id".as_slice())
+                && self.states.fetch_add(1, Ordering::Relaxed) == 1
+            {
+                // In-process response only: report a session started by an
+                // external owner during the multi-read profile verification.
+                // No start command is issued even to the virtual device.
+                *self.reply.lock().unwrap() = Some(vec![packet[0], packet[1], 0, 8]);
+                return Ok(());
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> {
+            if let Some(reply) = self.reply.lock().unwrap().take() { return Ok(reply) }
+            self.inner.recv().await
+        }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn conditional_flash_save_rechecks_idle_after_profile_readback() {
+        let link = Arc::new(ConditionalSaveStateLink {
+            inner: virtual_link(Family::Peak, "Conditional idle fixture"),
+            states: AtomicU32::new(0), writes: AtomicU32::new(0), reply: StdMutex::default(),
+        });
+        let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+        let store = Store::load_in_memory();
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        host.dev = Some(dev.clone());
+        let before = dev.read_profile_verified(2).await.unwrap();
+        let mut draft = before.clone();
+        draft.name = "Should not write".into();
+        link.states.store(0, Ordering::Relaxed);
+        link.writes.store(0, Ordering::Relaxed);
+        let err = host.op_save_profile_checked(draft, Some(before.clone())).await.unwrap_err();
+        assert!(friendly_error(&err).contains("no longer idle"));
+        assert_eq!(link.states.load(Ordering::Relaxed), 2);
+        assert_eq!(link.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(dev.read_profile_verified(2).await.unwrap(), before);
+        assert_eq!(host.with_store(|s| s.data.counters.profiles_saved), 0);
         host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
     }
 
@@ -5310,6 +5787,62 @@ mod tests {
                 assert_eq!(host.live.target_f, profile.temp_f);
                 assert_eq!(host.live.planned_s, profile.duration_s);
             }
+            host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
+        }
+    }
+
+    struct SlotFeedbackRecordingLink {
+        inner: Arc<dyn crate::link::Link>,
+        writes: StdMutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::link::Link for SlotFeedbackRecordingLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            use crate::protocol::{OP_WRITE_SHORT, OP_FILE_WRITE, OP_UNLINK};
+            if matches!(packet.get(2), Some(&OP_WRITE_SHORT) | Some(&OP_FILE_WRITE) | Some(&OP_UNLINK)) {
+                self.writes.lock().unwrap().push(packet.clone());
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn confirmed_slot_change_does_not_duplicate_unverified_firmware_feedback() {
+        use crate::protocol::{write_short_payload, OP_WRITE_SHORT};
+        for family in [Family::Peak, Family::Proxy] {
+            let store = Store::load_in_memory();
+            let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+            let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+            let link = Arc::new(SlotFeedbackRecordingLink {
+                inner: virtual_link(family, "Slot feedback fixture"),
+                writes: StdMutex::new(Vec::new()),
+            });
+            let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+            host.dev = Some(dev.clone());
+            host.profiles = host.load_profiles(&dev).await;
+            dev.select_slot(0).await.unwrap();
+            host.active_slot = Some(0);
+            host.read_live(&dev, &|| false).await.unwrap();
+            link.writes.lock().unwrap().clear();
+
+            host.handle_op(Op::SelectSlot { slot: 1 }).await.unwrap();
+            assert_eq!(host.active_slot, Some(1));
+            let writes = std::mem::take(&mut *link.writes.lock().unwrap());
+            assert_eq!(writes.len(), 1, "one slot write, no mode, preview, lantern or profile mutation");
+            assert_eq!(writes[0][2], OP_WRITE_SHORT);
+            assert_eq!(&writes[0][3..], write_short_payload("/p/app/hcs", 0, &[1]).as_slice());
+
+            // A physical-side selection is an observation, never a command to
+            // repeat the device's own feedback or mutate its active lights.
+            dev.select_slot(2).await.unwrap();
+            link.writes.lock().unwrap().clear();
+            host.last_slot_observation_at = None;
+            host.read_live(&dev, &|| false).await.unwrap();
+            assert_eq!(host.active_slot, Some(2));
+            assert!(link.writes.lock().unwrap().is_empty());
             host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
         }
     }
@@ -6958,7 +7491,7 @@ mod curve_scope_tests {
         s.connection.status=ConnStatus::Connected;s.connection.device_id=Some("scope-fixture-id".into());
         s.device=Some(DeviceInfo{serial:"scope-fixture-serial".into(),family:Family::Peak,chamber:ChamberType::Xl,..Default::default()});
         s.active_slot=Some(0);s.live.temp_display_epoch=Some(1);s.live.updated_ms=NOW;s.live.state=OpState::Idle;
-        s.live.temp_f=74.0;s.live.heater_raw_f=80.0;s.live.battery_pct=82.0;
+        s.live.temp_f=74.0;s.live.heater_raw_f=Some(80.0);s.live.heater_raw_status=HeaterRawStatus::Measured;s.live.battery_pct=82.0;
         s.profiles=(0..4).map(Profile::default_slot).collect();
         let data=StoreData::default();let curve=data.all_curves()[0].clone();
         s.curves=data.all_curves();(s,data,curve)

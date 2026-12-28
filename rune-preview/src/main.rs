@@ -47,6 +47,7 @@ mod rune_gpu_policy;
 mod scored_result_fixture;
 mod service_controls;
 mod service_lifecycle;
+mod voice_lighting;
 mod settings_view_model;
 mod simulator_picker;
 mod simulator_picker_view;
@@ -140,6 +141,7 @@ struct State {
     setpoint_draft: Option<control_intents::SetpointDraft>,
     physical_pending: std::collections::BTreeSet<core_bridge::ActionId>,
     tray_lifecycle: tray_lifecycle_candidate::TrayLifecycle,
+    primary_voice_window: main_window_spec::PrimaryVoiceWindow,
     navigation: navigation_model::Navigation,
     profile_model: profile_view_model::ProfileViewModel,
     profile_text: profile_text_input_candidate::ProfileTextEditor,
@@ -232,6 +234,7 @@ impl State {
             setpoint_draft: None,
             physical_pending: Default::default(),
             tray_lifecycle: tray_lifecycle_candidate::TrayLifecycle::default(),
+            primary_voice_window:main_window_spec::PrimaryVoiceWindow::default(),
             navigation: navigation_model::Navigation {
                 page: 7,
                 ..Default::default()
@@ -450,6 +453,7 @@ impl State {
         expected: physical_control_render::RenderControl,
         intent: control_intents::ControlAction,
     ) {
+        self.cancel_pending_voice_start("A manual physical control was selected.");
         let snapshot = self.bridge.snapshot();
         let result = expected.plan(
             self.bridge.owned_mode(),
@@ -480,6 +484,7 @@ impl State {
         expected: physical_control_render::RenderControl,
         edit: physical_control_render::TargetEdit,
     ) {
+        self.cancel_pending_voice_start("A manual target edit was selected.");
         let snap = self.bridge.snapshot();
         match expected.edit_target(
             self.bridge.owned_mode(),
@@ -532,6 +537,15 @@ impl State {
             }
         }
     }
+    pub(crate) fn voice_surface_visible(&self)->bool {
+        self.live_launch && (self.primary_voice_window.visible() || self.hud_lifecycle.voice_surface_visible())
+    }
+    pub(crate) fn voice_primary_focused(&self)->bool {
+        self.live_launch && self.primary_voice_window.focused()
+    }
+    pub(crate) fn voice_open_primary(&self)->bool {
+        self.live_launch && !self.tray_lifecycle.quitting() && self.primary_voice_window.request_open()
+    }
     fn toggle_hud(&mut self, tx: &mut rune::Tx) {
         if self.action_note.as_ref().is_some_and(|note| note.starts_with("HUD could not open:")) {
             self.action_note = None;
@@ -550,15 +564,19 @@ impl State {
         }
     }
     pub(crate) fn request_ai_cancel(&mut self) {
+        if self.voice_auto_setup_pending() { self.cancel_default_voice_setup(); return; }
         if let Some(ai) = &mut self.ai { ai.cancel_install(); }
     }
     pub(crate) fn request_ai_uninstall(&mut self) {
+        if self.local_whisper_voice_owned() { return; }
         if let Some(ai) = &mut self.ai { ai.request_uninstall(); }
     }
     pub(crate) fn toggle_ai_enabled(&mut self) {
+        if self.local_whisper_voice_owned() { return; }
         if let Some(ai) = &mut self.ai { ai.toggle_enabled(); }
     }
     pub(crate) fn ai_service(&mut self) -> Option<&mut ai_controls::AiService> {
+        if self.local_whisper_voice_owned() { return None; }
         self.ai.as_mut()
     }
     pub(crate) fn request_update_check(&mut self) {
@@ -716,6 +734,7 @@ impl State {
             changed = true;
         }
         let prompt = if self.live_launch
+            && self.bridge.pending_count() == 0
             && !self.remember_flow.holds_prompt(&next)
             && crate::device_picker_model::remember_prompt_condition(&next)
         { dewpoint_core::engine::PhysicalDeviceScope::from_snapshot(&next) } else { None };
@@ -770,6 +789,7 @@ impl State {
         changed
     }
     fn page(&mut self, i: usize) {
+        self.cancel_pending_voice_start("The current page changed.");
         if i!=6 {
             if let Some(ai)=&mut self.ai { ai.cancel_recording(); ai.discard_hud_caption(); }
             self.clear_ai_reply();
@@ -793,7 +813,20 @@ impl State {
     fn remember_device_choice(&mut self, expected: &dewpoint_core::engine::PhysicalDeviceScope, enabled: bool) {
         if self.remember_device_prompt.as_ref() == Some(expected) {
             let snap = self.bridge.snapshot();
-            let Some(id) = snap.connection.device_id.clone() else { return };
+            // Not now is honored locally against the exact rendered identity,
+            // even if the connection disappears before the scoped disk save.
+            // Never treat this as permission to touch a new connection.
+            let declined = !enabled && (
+                self.remember_flow.record_decline(expected, &self.last_snapshot)
+                || self.remember_flow.record_decline(expected, &snap)
+            );
+            if declined { self.remember_device_prompt = None; }
+            let Some(id) = snap.connection.device_id.clone() else {
+                if declined {
+                    self.action_note = Some("Not now honored for this run. The device disconnected before the preference could be saved.".into());
+                }
+                return;
+            };
             let choice = crate::device_picker_model::DeviceChoice::Remember {
                 current_id: id,
                 enabled,
@@ -802,7 +835,11 @@ impl State {
                 expected, self.bridge.owned_mode(), &snap, self.bridge.pending_count(), choice)
             {
                 Ok(_) => self.submit_remember(expected.clone(), enabled),
-                Err(e) => self.action_note = Some(format!("Remember decision not applied: {e:?}")),
+                Err(e) => self.action_note = Some(if declined {
+                    format!("Not now honored for this run; preference not saved: {e:?}")
+                } else {
+                    format!("Remember decision not applied: {e:?}")
+                }),
             }
         }
     }
@@ -817,7 +854,11 @@ impl State {
             }
             Err(e) => {
                 self.remember_flow.clear_pending();
-                self.action_note = Some(format!("Remember decision not applied: {e}"));
+                self.action_note = Some(if !enabled && self.remember_flow.holds_prompt(&self.bridge.snapshot()) {
+                    format!("Not now honored for this run; preference not saved: {e}")
+                } else {
+                    format!("Remember decision not applied: {e}")
+                });
             }
         }
     }
@@ -1341,6 +1382,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     } else {
         subtitle.to_string()
     };
+    let storage_warning = snap.activity.iter().any(|entry| entry.kind == "storage");
     let compact = content_width(cx.window_size().0) < 1100.0;
     use navigation_model::Overlay;
     let action = |key: &str, title: &str, color: u32, overlay: Overlay| {
@@ -1455,7 +1497,14 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                             .min_w(0.0)
                             .gap(3.0)
                             .child(label(title, 24.0, 600.0, TEXT).truncate())
-                            .child(label(subtitle, 12.0, 400.0, MUTED).truncate()),
+                            .child(if storage_warning {
+                                label("Storage warning - see Settings", 12.0, 550.0, 0xffbd71)
+                                    .key("storage-warning-header")
+                                    .role("status")
+                                    .truncate()
+                            } else {
+                                label(subtitle, 12.0, 400.0, MUTED).truncate()
+                            }),
                     ),
             )
             .child(controls),
@@ -1714,8 +1763,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.bridge.pending_count() != 0,
                                 s.setpoint_draft.as_ref(),
                             ).map(|controls| controls.with_pending_device(s.bridge.pending_device().map(|(_, action)| action)));
-                            bound_pages::dashboard::view(p, &snapshot, &deck, controls.as_ref(), page_size)
-                                .key("dashboard-page")
+                            let page=bound_pages::dashboard::view(p,&snapshot,&deck,controls.as_ref(),page_size).key("dashboard-page");
+                            if let Some(confirmation)=service_controls::voice_start_confirmation_card(p,s) {
+                                col().grow(1.).min_h(0.).w_full().gap(6.).child(confirmation).child(page)
+                            } else {page}
                         } else if s.page == 1 {
                             bound_pages::curves::view(
                                 p,
@@ -2131,6 +2182,7 @@ fn main() {
     // waits for us to exit, swaps the install folder, and relaunches. Must run before any
     // argument handling, child-process policy, or window creation so the helper never boots the UI.
     rune_update::windows::run_if_asked_with(|| rune_update::windows::supervisor::SupervisorConfig {
+        before_publish: Some(std::sync::Arc::new(updater::admit_publish)),
         on_post_publish_refresh: Some(std::sync::Arc::new(
             dewpoint_rune_preview::update_shell_icons::refresh_published_icons,
         )),
@@ -3520,10 +3572,20 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        // Explicit user press on the existing Settings start control admits capture.
-        let (_, y) = rt.find("service-voice-toggle").expect("voice start visible from setup navigation");
+        // The default Whisper action needs an AI setup job. Exercise a
+        // completed synthetic setup receipt with the fake host only.
+        rt.update(|s, tx| { s.poll_service_runtime(tx); });
+        let until = Instant::now() + Duration::from_secs(2);
+        while rt.state.bridge.service_pending() || rt.state.service_ui.status.is_none() {
+            rt.update(|s,_| { s.refresh(); });
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.frame(0.0);
+        assert!(rt.find("service-voice-windows-fallback").is_none());
+        let (_, y) = rt.find("service-voice-toggle").expect("Whisper voice entry visible from setup navigation");
         assert!(y < 760. && y >= 0.);
-        rt.click("service-voice-toggle");
+        rt.update(|s, tx| { s.install_voice_setup_fixture_for_header_test(); s.poll_service_runtime(tx); });
         wait(&mut rt, VoiceState::Listening);
         assert_eq!(observed(), ["voice-start"]);
         assert_eq!(voice_header(&rt.state, true).action, VoiceHeaderAction::Mute(true));

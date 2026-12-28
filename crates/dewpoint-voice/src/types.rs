@@ -15,6 +15,17 @@ pub fn clamp_dab_duration(requested_s: u32) -> u32 {
     requested_s.clamp(DAB_MIN_DURATION_S, DAB_MAX_DURATION_S)
 }
 
+/// Read-only questions answered from the current observed app/device snapshot.
+/// These never request a device command, mutation, or synthetic telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceStatusQuery {
+    Battery,
+    Temperature,
+    Session,
+    Device,
+    Profile,
+}
+
 /// A control command recognized from a spoken phrase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VoiceCommand {
@@ -23,6 +34,9 @@ pub enum VoiceCommand {
     /// (temperature stays the profile's own). `duration_s` is the requested length; use
     /// [`clamp_dab_duration`] for the effective device-range value.
     StartDabTimed { duration_s: u32 },
+    /// Review-only request specifying both temperature (Fahrenheit) and time.
+    /// Host must not execute or persist it via a generic command route.
+    StartDabSpecified { temp_f: f64, duration_s: u32 },
     StopSession,
     Boost,
     /// Temperature delta in degrees Fahrenheit (may be negative).
@@ -73,6 +87,7 @@ pub enum VoiceCommand {
     /// Return the HUD to its default anchor and clear any pixel offset.
     ResetHudPosition,
     ShowScores,
+    ReadStatus(VoiceStatusQuery),
     PowerOff,
     Sleep,
     Mute,
@@ -170,12 +185,26 @@ pub const HUD_ANCHORS: &[&str] = &["top_left", "top_center", "top_right", "middl
 /// Largest HUD pixel offset magnitude kept in preferences; the window is clamped to the work area.
 pub const MAX_HUD_OFFSET_PX: i32 = 10_000;
 
+/// Local start review policy. Fresh voice preferences default to Direct but
+/// capture itself still requires explicit enable. The enum's serde default
+/// preserves Confirmation for an older saved record missing this field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceStartMode {
+    #[default]
+    Confirm,
+    Direct,
+}
+
 /// User-adjustable voice options. Persisted as JSON by the host; applied live to a running engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePrefs {
     /// Require the wake word before any command is accepted. Default on.
     #[serde(default = "default_wake_enabled")]
     pub wake_enabled: bool,
+    /// Missing field in old serialized preferences migrates conservatively.
+    #[serde(default)]
+    pub start_mode: VoiceStartMode,
     /// Wake word id from [`crate::parser::WAKE_WORDS`].
     #[serde(default = "default_wake_word")]
     pub wake_word: String,
@@ -199,6 +228,7 @@ impl Default for VoicePrefs {
     fn default() -> Self {
         Self {
             wake_enabled: true,
+            start_mode: VoiceStartMode::Direct,
             wake_word: default_wake_word(),
             puffco_wake_word: None,
             carta_wake_word: None,
@@ -235,6 +265,17 @@ impl VoicePrefs {
         true
     }
 
+    /// Compare only the active recognition policy. Call on resolved preferences
+    /// (after `for_family`) when applying a connected-device family selection.
+    /// HUD placement and inactive-family overrides must not consume a wake or
+    /// retire queued commands.
+    pub fn same_recognition_options(&self, other: &Self) -> bool {
+        self.wake_enabled == other.wake_enabled
+            && self.start_mode == other.start_mode
+            && self.wake_word == other.wake_word
+            && self.phrase_window_ms == other.phrase_window_ms
+    }
+
     /// Clamps the phrase window to the supported range and step, and replaces unknown wake words.
     pub fn sanitized(mut self) -> Self {
         let clamped = self.phrase_window_ms.clamp(MIN_PHRASE_WINDOW_MS, MAX_PHRASE_WINDOW_MS);
@@ -262,13 +303,15 @@ impl VoicePrefs {
         std::time::Duration::from_millis(self.phrase_window_ms)
     }
 
-    /// Loads preferences from a JSON file, falling back to defaults when it is missing or unreacartale.
+    /// A missing file represents fresh preferences. An existing but invalid or
+    /// unreadable file fails closed to confirmation (never silently Direct).
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<VoicePrefs>(&bytes).ok())
-            .map(VoicePrefs::sanitized)
-            .unwrap_or_default()
+        let fallback = || Self { start_mode: VoiceStartMode::Confirm, ..Self::default() };
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<VoicePrefs>(&bytes).map(VoicePrefs::sanitized).unwrap_or_else(|_| fallback()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(_) => fallback(),
+        }
     }
 
     /// Writes preferences atomically (temp file in the same folder, then rename).
@@ -307,6 +350,20 @@ mod family_wake_tests {
         assert!(back.set_family_wake(true, "carta"));
         assert_eq!(back.effective_wake(true), "carta");
         assert_eq!(back.effective_wake(false), "opal assistant");
+    }
+    #[test]
+    fn fresh_start_mode_is_direct_but_legacy_and_explicit_confirm_are_preserved() {
+        let old: VoicePrefs = serde_json::from_str(r#"{"wake_word":"puffco"}"#).unwrap();
+        assert_eq!(old.start_mode, VoiceStartMode::Confirm);
+        let new = VoicePrefs::default();
+        assert_eq!(new.start_mode, VoiceStartMode::Direct);
+        assert_eq!(VoiceStartMode::default(), VoiceStartMode::Confirm, "serde migration default");
+        assert!(!old.same_recognition_options(&new));
+        for prefs in [old, new] {
+            assert_eq!(serde_json::from_str::<VoicePrefs>(&serde_json::to_string(&prefs).unwrap()).unwrap(), prefs);
+        }
+        let explicit: VoicePrefs = serde_json::from_str(r#"{"start_mode":"confirm"}"#).unwrap();
+        assert_eq!(explicit.start_mode, VoiceStartMode::Confirm);
     }
     #[test]
     fn legacy_default_selects_family_but_custom_is_preserved() {
@@ -355,6 +412,60 @@ pub struct VoiceEvent {
     pub phrase: String,
 }
 
+/// Exact lexical evidence for an explicitly selected direct-start mode.
+/// Even ExactLiteral is a proposal, not a command or execution authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceStartEvidence {
+    ExactLiteral,
+    ReviewOnly,
+}
+
+/// Evidence for a stop request. A follow-up can only target the host's
+/// still-current scope from a preceding admitted Start; never a new device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceStopEvidence {
+    Addressed,
+    FollowupAfterStart,
+    NotStop,
+}
+
+/// Local recognizer proposal for explicit manual review only. Never submit it
+/// to an ordinary voice command dispatcher or device-control route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceReviewEvent {
+    pub command: VoiceCommand,
+    pub start_evidence: VoiceStartEvidence,
+    pub stop_evidence: VoiceStopEvidence,
+    /// Recognition policy captured before publication; cannot be promoted by a later toggle.
+    pub start_mode: VoiceStartMode,
+    pub phrase: String,
+    /// Conservative host-side earliest capture estimate, not decode completion.
+    pub utterance_started_at: std::time::Instant,
+    pub emitted_at: std::time::Instant,
+}
+
+/// An exact explicitly addressed decision on a previously reviewed start.
+/// The host owns proposal identity, expiry, physical admission and execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceReviewDecision {
+    ConfirmStart,
+    CancelStart,
+    /// A later non-command utterance invalidates a pending proposal.
+    Invalidate,
+}
+
+/// Distinct from ordinary commands or review proposals. This is never proof
+/// that a start is admitted or has taken place; it is only the spoken decision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceReviewDecisionEvent {
+    pub decision: VoiceReviewDecision,
+    pub phrase: String,
+    /// Conservative host-side earliest capture estimate, including buffered
+    /// PCM and pre-roll; distinct from the later inference/publication time.
+    pub utterance_started_at: std::time::Instant,
+    pub emitted_at: std::time::Instant,
+}
+
 /// Reacartale one-line label for a command (used for last_command and logs).
 pub fn command_label(command: &VoiceCommand) -> String {
     match command {
@@ -367,6 +478,7 @@ pub fn command_label(command: &VoiceCommand) -> String {
                 format!("Start dab for {effective} s (clamped from {duration_s} s)")
             }
         }
+        VoiceCommand::StartDabSpecified { temp_f, duration_s } => format!("Review dab at {} F for {duration_s} s", format_delta(*temp_f)),
         VoiceCommand::StopSession => "Stop session".to_string(),
         VoiceCommand::Boost => "Boost".to_string(),
         VoiceCommand::AddTemp(d) if *d >= 0.0 => format!("Add {} F", format_delta(*d)),
@@ -402,6 +514,13 @@ pub fn command_label(command: &VoiceCommand) -> String {
         VoiceCommand::NudgeHud { dx, dy } => format!("Move HUD {}", hud_delta_label(*dx, *dy)),
         VoiceCommand::ResetHudPosition => "Reset HUD position".to_string(),
         VoiceCommand::ShowScores => "Show live score".to_string(),
+        VoiceCommand::ReadStatus(query) => match query {
+            VoiceStatusQuery::Battery => "Read battery status",
+            VoiceStatusQuery::Temperature => "Read temperature",
+            VoiceStatusQuery::Session => "Read session status",
+            VoiceStatusQuery::Device => "Read device status",
+            VoiceStatusQuery::Profile => "Read active profile",
+        }.to_string(),
         VoiceCommand::PowerOff => "Power off".to_string(),
         VoiceCommand::Sleep => "Sleep".to_string(),
         VoiceCommand::Mute => "Mute".to_string(),
@@ -559,10 +678,11 @@ mod tests {
         assert_eq!(VoicePrefs::load(&path), wanted);
         assert!(!dir.join("voice.json.tmp").exists());
         std::fs::write(&path, b"{ not json").unwrap();
-        assert_eq!(VoicePrefs::load(&path), VoicePrefs::default());
+        assert_eq!(VoicePrefs::load(&path).start_mode, VoiceStartMode::Confirm);
         std::fs::write(&path, b"{\"phrase_window_ms\": 20000}").unwrap();
         let partial = VoicePrefs::load(&path);
         assert!(partial.wake_enabled);
+        assert_eq!(partial.start_mode, VoiceStartMode::Confirm);
         assert_eq!(partial.wake_word, "puffco");
         assert_eq!(partial.phrase_window_ms, MAX_PHRASE_WINDOW_MS);
         let moved = VoicePrefs { hud_anchor: "bottom_left".into(), hud_offset: [-12, 34], ..VoicePrefs::default() }.sanitized();

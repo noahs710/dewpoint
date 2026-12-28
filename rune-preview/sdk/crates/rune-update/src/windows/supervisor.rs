@@ -71,6 +71,9 @@ pub const QUICK_TRIES: u32 = 50;
 /// Host hook invoked after a Windows update swap succeeds to refresh install metadata
 /// (Apps & features `DisplayVersion`, shortcuts, toast CLSIDs).
 pub type PostPublishRefreshFn = Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
+/// Optional final host admission of the existing installation directory.
+/// Runs under the install lock after the old process has exited.
+pub type BeforePublishFn = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
 /// Optional host configuration passed into [`run_apply_args`] or [`run_if_asked_with`].
 #[derive(Clone, Default)]
@@ -85,6 +88,9 @@ pub struct SupervisorConfig {
     pub registry_base: Option<String>,
     /// Optional host callback overriding `win_install::refresh` after publish succeeds.
     pub on_post_publish_refresh: Option<PostPublishRefreshFn>,
+    /// Host-specific final admission before a whole-directory publish.
+    /// An error rejects the swap as unchanged.
+    pub before_publish: Option<BeforePublishFn>,
     /// Optional persistent store for receipt/sweep coordination.
     pub store: Option<Arc<dyn UpdateStore>>,
     /// Override exit-wait budget in milliseconds (`None` uses [`EXIT_WAIT_MS`] or `FaultPlan`).
@@ -290,6 +296,18 @@ pub(crate) fn run_apply_args_inner(
                             };
                             continue;
                         }
+                    }
+                }
+                if let Some(admit) = &effective_cfg.before_publish {
+                    if let Err(error) = admit(&args.root, &args.exe) {
+                        let reason = format!("host rejected update directory before publish: {error}");
+                        log.line(&reason);
+                        failure_kind = ApplyFailureKind::MechanismBlocked;
+                        event = HandoffEvent::PublishFailed {
+                            reason,
+                            status: PublishFailure::Unchanged,
+                        };
+                        continue;
                     }
                 }
                 let dll = effective_cfg.companion_dll.as_deref();

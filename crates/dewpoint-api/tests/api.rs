@@ -1977,3 +1977,59 @@ async fn lantern_start_accepts_hex_color_and_params() {
     assert_eq!(s, StatusCode::OK);
     wait_snapshot(&app, 4, |s| s["lantern"]["active"] == false).await;
 }
+
+#[tokio::test]
+async fn local_api_authority_and_origin_are_strict_and_unambiguous() {
+    use axum::http::{header, HeaderValue};
+    let app = test_app(test_engine());
+    for (host, origin) in [
+        ("localhost:8137", "http://localhost:3000"),
+        ("127.0.0.1:8137", "https://127.0.0.1"),
+        ("[::1]:8137", "http://[::1]:5500"),
+        ("LOCALHOST", "http://LOCALHOST"),
+    ] {
+        let req = Request::builder().uri("/api/health").header(header::HOST, host)
+            .header(header::ORIGIN, origin).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+    // Rebinding-style same-origin HTTP requests can omit Origin. Malformed,
+    // duplicate, and non-loopback authorities must fail before any handler.
+    for host in ["example.invalid", "localhost:bad", "localhost:65536", "localhost:0",
+        "localhost:80@example.invalid", "127.0.0.1:1/query", "[::1]extra"] {
+        let req = Request::builder().uri("/api/health").header(header::HOST, host)
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "{host}");
+    }
+    for origin in ["http://localhost:bad", "http://localhost:80@example.invalid",
+        "http://localhost/path", "http://127.0.0.1:0", "http://[::1]:65536", "null"] {
+        let req = Request::builder().uri("/api/health").header(header::ORIGIN, origin)
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "{origin}");
+    }
+    let mut req = Request::builder().uri("/api/health").body(Body::empty()).unwrap();
+    req.headers_mut().insert(header::ORIGIN, HeaderValue::from_bytes(&[0xff]).unwrap());
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let req = Request::builder().uri("/api/health").header(header::ORIGIN, "http://localhost")
+        .header(header::ORIGIN, "https://example.invalid").body(Body::empty()).unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let req = Request::builder().uri("/api/health").header(header::HOST, "localhost")
+        .header(header::HOST, "example.invalid").body(Body::empty()).unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let req = Request::builder().uri("http://example.invalid/api/health")
+        .header(header::HOST, "localhost").body(Body::empty()).unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    // Existing native/in-process clients remain supported.
+    let (status, _) = call(&app, Method::GET, "/api/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn absent_secondary_heater_telemetry_is_not_zero_in_rest_or_snapshot() {
+    let app = test_app(test_engine());
+    for path in ["/api/telemetry", "/api/snapshot"] {
+        let (status, body) = call(&app, Method::GET, path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["live"]["heater_raw_f"].is_null());
+        assert_eq!(body["live"]["heater_raw_status"], "unobserved");
+    }
+}

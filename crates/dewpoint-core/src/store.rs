@@ -362,15 +362,29 @@ pub fn default_store_path() -> PathBuf {
 }
 
 #[derive(Debug, Clone)]
+struct StoreLoadWarning {
+    message: String,
+    write_blocked: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
     pub data: StoreData,
     dirty: bool,
+    load_warning: Option<StoreLoadWarning>,
 }
 
 impl Store {
     pub fn load(path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
+        Self::load_with_backup(path.into(), backup_corrupt_store)
+    }
+
+    fn load_with_backup(
+        path: PathBuf,
+        backup: impl FnOnce(&Path, &[u8]) -> std::io::Result<PathBuf>,
+    ) -> Self {
+        let mut load_warning = None;
         let data = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<StoreData>(&bytes) {
                 Ok(mut d) => {
@@ -378,14 +392,36 @@ impl Store {
                     d
                 }
                 Err(e) => {
-                    tracing::warn!("store at {} is corrupt ({e}); keeping a backup as .corrupt and starting fresh", path.display());
-                    let _ = std::fs::copy(&path, path.with_extension("json.corrupt"));
+                    let warning = match backup(&path, &bytes) {
+                        Ok(backup_path) => StoreLoadWarning {
+                            message: format!("Store could not be parsed ({e}); original bytes saved to {}. Starting with empty local data.", backup_path.display()),
+                            write_blocked: false,
+                        },
+                        Err(backup_error) => StoreLoadWarning {
+                            message: format!("Store could not be parsed ({e}) and backup failed ({backup_error}). Saving disabled to preserve history; fix access and restart Dewpoint."),
+                            write_blocked: true,
+                        },
+                    };
+                    tracing::warn!("{}", warning.message);
+                    load_warning = Some(warning);
                     StoreData::default()
                 }
             },
-            Err(_) => StoreData::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreData::default(),
+            Err(e) => {
+                // A temporary lock or access failure is not evidence of an
+                // absent store. A later successful write would replace unread
+                // history with defaults, so fail closed for this owner.
+                let warning = StoreLoadWarning {
+                    message: format!("Store could not be read ({e}). Saving disabled to preserve history; fix access and restart Dewpoint."),
+                    write_blocked: true,
+                };
+                tracing::warn!("{}", warning.message);
+                load_warning = Some(warning);
+                StoreData::default()
+            }
         };
-        Self { path, data, dirty: false }
+        Self { path, data, dirty: false, load_warning }
     }
 
     pub fn load_default() -> Self {
@@ -393,7 +429,12 @@ impl Store {
     }
 
     pub fn load_in_memory() -> Self {
-        Self { path: PathBuf::new(), data: StoreData::default(), dirty: false }
+        Self { path: PathBuf::new(), data: StoreData::default(), dirty: false, load_warning: None }
+    }
+
+    /// Explain startup recovery to the owner without exposing any stored data.
+    pub(crate) fn load_warning(&self) -> Option<&str> {
+        self.load_warning.as_ref().map(|warning| warning.message.as_str())
     }
 
     pub fn path(&self) -> &Path {
@@ -409,6 +450,9 @@ impl Store {
     }
 
     pub fn save(&mut self) -> Result<(), CoreError> {
+        if let Some(warning) = self.load_warning.as_ref().filter(|warning| warning.write_blocked) {
+            return Err(CoreError::Storage(warning.message.clone()));
+        }
         if self.path.as_os_str().is_empty() {
             self.dirty = false;
             return Ok(());
@@ -432,24 +476,66 @@ impl Store {
     }
 }
 
+/// Preserve the exact bytes we tried to parse. Never overwrite an earlier
+/// recovery backup; if the familiar name already exists, keep a separate one.
+fn backup_corrupt_store(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let mut backup = path.with_extension("json.corrupt");
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            backup = path.with_extension(format!("json.{}.corrupt", uuid::Uuid::new_v4()));
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&backup)?
+        }
+        Err(e) => return Err(e),
+    };
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&backup);
+        return Err(e);
+    }
+    Ok(backup)
+}
+
 pub fn write_atomic(path: &Path, data: &StoreData) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
+    write_atomic_with(path, data, |tmp, dest| std::fs::rename(tmp, dest))
+}
+
+/// A failed replacement must leave the previous committed store intact. Never
+/// copy bytes over it: a locked destination or interrupted copy may otherwise
+/// truncate a valid store. The temp file is owned by this save and stays on the
+/// same filesystem, so rename/replace is the only commit operation.
+fn write_atomic_with(
+    path: &Path,
+    data: &StoreData,
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| CoreError::Storage(format!("create dir {}: {e}", parent.display())))?;
     }
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(data).map_err(|e| CoreError::Storage(e.to_string()))?;
-    {
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    // create_new prevents truncating a temp file owned by another writer, even
+    // in the unlikely event of a random-name collision.
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+        .map_err(|e| CoreError::Storage(format!("create temp store: {e}")))?;
+    let result = (|| {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp).map_err(|e| CoreError::Storage(format!("create temp store: {e}")))?;
         f.write_all(&bytes).map_err(|e| CoreError::Storage(format!("write temp store: {e}")))?;
-        f.sync_all().ok();
-    }
-    if std::fs::rename(&tmp, path).is_err() {
-        // Windows can fail a rename over an existing/locked file; fall back to copy.
-        std::fs::copy(&tmp, path).map_err(|e| CoreError::Storage(format!("replace store: {e}")))?;
+        f.sync_all().map_err(|e| CoreError::Storage(format!("sync temp store: {e}")))?;
+        Ok(())
+    })();
+    // Close before replacing, particularly on Windows.
+    drop(f);
+    let result = result.and_then(|()| {
+        replace(&tmp, path).map_err(|e| CoreError::Storage(format!("replace store: {e}")))
+    });
+    if result.is_err() {
+        // Only remove our own file. A failed save remains dirty and can retry.
         let _ = std::fs::remove_file(&tmp);
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -459,6 +545,112 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("dewpoint-store-test-{}-{name}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn failed_atomic_replace_preserves_committed_store_and_removes_only_owned_temp() {
+        let p = temp_path("replace-failure");
+        let stale = p.with_extension("json.tmp");
+        let mut committed = StoreData::default();
+        committed.settings.api_port = 8137;
+        write_atomic(&p, &committed).unwrap();
+        let old_bytes = std::fs::read(&p).unwrap();
+        std::fs::write(&stale, b"unrelated old temp").unwrap();
+
+        let mut new = committed.clone();
+        new.settings.api_port = 9001;
+        let mut attempted = None;
+        let err = write_atomic_with(&p, &new, |temp, dest| {
+            assert_eq!(temp.parent(), p.parent());
+            assert_ne!(temp, stale);
+            assert_eq!(dest, p);
+            let candidate: StoreData = serde_json::from_slice(&std::fs::read(temp).unwrap()).unwrap();
+            assert_eq!(candidate.settings.api_port, 9001);
+            attempted = Some(temp.to_path_buf());
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fixture lock"))
+        }).unwrap_err();
+        assert!(matches!(err, CoreError::Storage(_)));
+        assert_eq!(std::fs::read(&p).unwrap(), old_bytes);
+        assert!(!attempted.unwrap().exists());
+        assert_eq!(std::fs::read(&stale).unwrap(), b"unrelated old temp");
+
+        // Real replacement over an existing destination must still work.
+        write_atomic(&p, &new).unwrap();
+        assert_eq!(Store::load(&p).data.settings.api_port, 9001);
+        assert_eq!(std::fs::read(&stale).unwrap(), b"unrelated old temp");
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(&stale).unwrap();
+    }
+
+    #[test]
+    fn failed_save_stays_dirty_for_retry() {
+        let p = temp_path("dirty-retry");
+        let mut store = Store::load(&p);
+        std::fs::create_dir(&p).unwrap();
+        store.mutate(|data| data.settings.api_port = 9002);
+        assert!(store.save_if_dirty().is_err());
+        assert!(store.is_dirty());
+        assert!(p.is_dir());
+        std::fs::remove_dir(&p).unwrap();
+        store.save_if_dirty().unwrap();
+        assert!(!store.is_dirty());
+        assert_eq!(Store::load(&p).data.settings.api_port, 9002);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn unreadable_store_cannot_later_replace_valid_data() {
+        let p = temp_path("unreadable");
+        std::fs::create_dir(&p).unwrap();
+        let mut store = Store::load(&p);
+        assert!(store.load_warning().unwrap().contains("Saving disabled"));
+        // A temporary I/O failure disappears. This owner must not overwrite
+        // the newly accessible existing history with its in-memory defaults.
+        std::fs::remove_dir(&p).unwrap();
+        let mut valid = StoreData::default();
+        valid.settings.api_port = 9003;
+        write_atomic(&p, &valid).unwrap();
+        let old_bytes = std::fs::read(&p).unwrap();
+        store.mutate(|data| data.settings.api_port = 9004);
+        assert!(store.save_if_dirty().is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), old_bytes);
+        assert!(store.is_dirty());
+        // A fresh owner can read and use the valid store again.
+        let mut reopened = Store::load(&p);
+        assert!(reopened.load_warning().is_none());
+        assert_eq!(reopened.data.settings.api_port, 9003);
+        reopened.mutate(|data| data.settings.api_port = 9005);
+        reopened.save_if_dirty().unwrap();
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn corrupt_store_backup_failure_blocks_later_writes() {
+        let p = temp_path("backup-failure");
+        let raw = b"malformed original bytes";
+        std::fs::write(&p, raw).unwrap();
+        let mut store = Store::load_with_backup(p.clone(), |dest, bytes| {
+            assert_eq!(dest, p);
+            assert_eq!(bytes, raw);
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "fixture backup denied"))
+        });
+        assert!(store.load_warning().unwrap().contains("backup failed"));
+        store.mark_dirty();
+        assert!(store.save_if_dirty().is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), raw);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn repeated_corruption_backup_never_replaces_prior_evidence() {
+        let p = temp_path("repeated-corruption");
+        let first = backup_corrupt_store(&p, b"first malformed file").unwrap();
+        let second = backup_corrupt_store(&p, b"second malformed file").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"first malformed file");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second malformed file");
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
     }
 
     #[test]

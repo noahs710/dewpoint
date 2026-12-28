@@ -782,9 +782,17 @@ pub fn encode(kind: Kind, family: Family, value: &Value) -> Result<Vec<u8>, Core
                 Family::Proxy => ((c * if div > 0.0 { div as f64 } else { 10.0 }).round() as i32).to_le_bytes().to_vec(),
             }
         }
-        Kind::Intensity { div } => match family {
-            Family::Peak => (num as f32).to_le_bytes().to_vec(),
-            Family::Proxy => ((num * if div > 0.0 { div as f64 } else { 1.0 }).round() as i32).to_le_bytes().to_vec(),
+        Kind::Intensity { div } => {
+            // Preserve the exact observed Peak XL level while refusing
+            // unsupported authoring or quantization into an accepted value.
+            // Device/profile admission separately verifies chamber eligibility.
+            if !family.supports_profile_intensity(num) {
+                return Err(CoreError::Invalid("unsupported family profile intensity".into()));
+            }
+            match family {
+                Family::Peak => (num as f32).to_le_bytes().to_vec(),
+                Family::Proxy => ((num * if div > 0.0 { div as f64 } else { 1.0 }).round() as i32).to_le_bytes().to_vec(),
+            }
         },
         Kind::Str => {
             let s = value.as_str().ok_or_else(|| CoreError::Invalid("expected a string".into()))?;
@@ -885,6 +893,28 @@ mod tests {
         for leaf in ["btmp", "intn"] {
             assert!(decode(profile_kind(leaf, Family::Peak).unwrap(), Family::Peak, &nan).is_err());
         }
+    }
+
+    #[test]
+    fn peak_exact_xl_wire_value_round_trips_without_expanding_proxy_or_other_levels() {
+        use crate::fields::{profile_kind, PEAK_XL_INTENSITY};
+        let peak = profile_kind("intn", Family::Peak).unwrap();
+        let proxy = profile_kind("intn", Family::Proxy).unwrap();
+        let observed = [0, 0, 192, 63];
+        let xl = decode(peak, Family::Peak, &observed).unwrap();
+        assert_eq!(xl.as_f64(), Some(PEAK_XL_INTENSITY));
+        assert_eq!(encode(peak, Family::Peak, &xl).unwrap(), observed);
+        assert!(encode(proxy, Family::Proxy, &xl).is_err());
+        for raw in [1.0001, 1.49999, 1.50001, 2.0, -0.001, f64::INFINITY, f64::NAN] {
+            for (family, kind) in [(Family::Peak, peak), (Family::Proxy, proxy)] {
+                assert!(encode(kind, family, &Value::F(raw)).is_err());
+            }
+        }
+        // Preserve finite observed values (even unsupported ones) for explicit
+        // validation at the profile layer, rather than fabricating a safe default.
+        assert_eq!(decode(peak, Family::Peak, &1.75_f32.to_le_bytes()).unwrap().as_f64(), Some(1.75));
+        assert_eq!(decode(proxy, Family::Proxy, &384_i32.to_le_bytes()).unwrap().as_f64(), Some(1.5));
+        assert_eq!(encode(proxy, Family::Proxy, &Value::F(0.5)).unwrap(), 128_i32.to_le_bytes());
     }
     use super::*;
 

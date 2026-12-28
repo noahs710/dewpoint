@@ -149,7 +149,11 @@ pub fn recheck(expected: &ControlKey, current: Context<'_>) -> Result<(), Denied
 }
 
 pub fn profile_operation(op: &Op) -> bool {
-    matches!(op, Op::SaveProfile { .. } | Op::SelectSlot { .. })
+    match op {
+        Op::SaveProfileIfCurrent { profile, expected } => profile.slot == expected.slot,
+        Op::SelectSlot { .. } => true,
+        _ => false,
+    }
 }
 pub fn lighting_operation(op: &Op) -> bool {
     matches!(
@@ -307,6 +311,25 @@ mod tests {
             Err(Denied::Closed)
         );
     }
+    #[test]
+    fn live_profile_gate_requires_conditional_same_slot_save() {
+        let s = physical();
+        let key = capture(ctx(&s, Owner::ExplicitLive)).unwrap();
+        let expected = s.profiles[0].clone();
+        let mut profile = expected.clone();
+        profile.name = "Draft".into();
+        assert!(authorize(&key, ctx(&s, Owner::ExplicitLive), &Op::SaveProfileIfCurrent {
+            profile: profile.clone(), expected: expected.clone()
+        }).is_ok());
+        assert_eq!(authorize(&key, ctx(&s, Owner::ExplicitLive), &Op::SaveProfile {
+            profile: profile.clone()
+        }), Err(Denied::UnsupportedOperation));
+        let wrong = s.profiles[1].clone();
+        assert_eq!(authorize(&key, ctx(&s, Owner::ExplicitLive), &Op::SaveProfileIfCurrent {
+            profile, expected: wrong
+        }), Err(Denied::UnsupportedOperation));
+    }
+
     #[test]
     fn operation_allowlist_cannot_start_or_change_heater_or_connect() {
         let s = physical();

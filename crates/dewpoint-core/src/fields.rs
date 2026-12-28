@@ -71,7 +71,23 @@ impl Family {
             Family::Peak
         }
     }
+
+    /// Numeric values observed in flash profiles. The Peak XL value is an exact
+    /// f32 level observed on real Peak Pro firmware; this is not authorization
+    /// to heat or author XL without a verified compatible chamber.
+    pub fn supports_profile_intensity(self, intensity: f64) -> bool {
+        (0.0..=1.0).contains(&intensity)
+            || (self == Self::Peak && intensity == PEAK_XL_INTENSITY)
+    }
 }
+
+/// Exact saved Peak Pro XL intensity on firmware 0.0.39/0.0.40 (f32 1.5).
+/// Also confirmed by official Puffco web bundle index-f296f3f31006d636657b0f51640db143,
+/// SHA-256 8316721efe15e9bcca290039430d63538bed4e449041f36e61dab23799d95376:
+/// module 1396 maps the XL level to 1.5; module 3420 requires a Peak/XL chamber.
+/// Puffco specifies the XL mode is available with a 3DXL chamber:
+/// https://puffco.zendesk.com/hc/en-us/articles/45235375805083-What-is-XL-Vapor-Mode
+pub const PEAK_XL_INTENSITY: f64 = 1.5;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -89,7 +105,8 @@ pub enum Kind {
     Percent,
     /// Temperature delta, returned in °F delta.
     TempDelta { div: f32 },
-    /// 0..1 intensity.
+    /// 0..1 intensity, plus the exact observed Peak XL value (1.5).
+    /// Chamber-specific authorization remains with profile/engine admission.
     Intensity { div: f32 },
     Str,
     Mac,

@@ -128,7 +128,7 @@ impl PendingDevice {
     fn from_op(op: &Op) -> Option<Self> {
         Some(match op {
             Op::SelectSlot { slot } => Self::SelectSlot(*slot),
-            Op::SaveProfile { profile } => Self::SaveSlot(profile.slot),
+            Op::SaveProfile { profile } | Op::SaveProfileIfCurrent { profile, .. } => Self::SaveSlot(profile.slot),
             Op::Start { .. } => Self::Start,
             Op::StartTimed { .. } => Self::StartTimed,
             Op::Stop => Self::Stop,
@@ -400,6 +400,9 @@ impl CoreBridge {
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
+    /// Monotonic admitted-action sequence, used only to invalidate a pending
+    /// voice confirmation if any intervening UI operation was queued.
+    pub(crate) fn action_revision(&self)->u64 { self.next_id }
     pub(crate) fn pending_device(&self) -> Option<(ActionId, PendingDevice)> {
         // Stop remains visible if requested behind a normal action; this does
         // not change the submission order or claim it has reached hardware.
@@ -506,6 +509,9 @@ impl CoreBridge {
         }
         if matches!(&op, Op::StartupScan) {
             return Err(DispatchError::AutomaticStartupForbidden);
+        }
+        if matches!(&op, Op::SaveProfileIfCurrent { .. }) && !matches!(&scope, Some(Scope::Device(_))) {
+            return Err(DispatchError::PhysicalScopeRequiresOwnedLive);
         }
         self.dispatch_admitted(op, scope)
     }
@@ -637,6 +643,17 @@ mod tests {
     use super::*;
     use dewpoint_core::{engine::SettingsPatch, store::Store};
     use std::time::Duration;
+
+    #[test]
+    fn conditional_profile_save_requires_device_scope_and_retains_pending_feedback() {
+        let mut bridge = CoreBridge::preview();
+        let profile = dewpoint_core::profile::Profile::default_slot(2);
+        let op = Op::SaveProfileIfCurrent { profile: profile.clone(), expected: profile };
+        assert_eq!(PendingDevice::from_op(&op), Some(PendingDevice::SaveSlot(2)));
+        assert_eq!(bridge.dispatch(op), Err(DispatchError::PhysicalScopeRequiresOwnedLive));
+        assert_eq!(bridge.pending_count(), 0);
+        assert!(bridge.poll_completions().is_empty());
+    }
 
     #[test]
     fn device_pending_feedback_tracks_exact_admitted_action_and_receipt() {

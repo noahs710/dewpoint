@@ -59,6 +59,15 @@ pub fn snapshot_run_denial(s: &Snapshot) -> Option<&'static str> {
         return Some("Run requires the device to report idle or profile selection.");
     }
     if s.active_slot.is_none() { return Some("Run unavailable: current flash slot is unconfirmed."); }
+    if s.settings.emergency_cutoff {
+        let cutoff = s.settings.emergency_cutoff_f;
+        if !cutoff.is_finite() { return Some("Run unavailable: invalid emergency cutoff."); }
+        let limit = if cutoff > 400.0 { cutoff } else { dewpoint_core::fields::EMERGENCY_TEMP_F };
+        if !s.live.temp_f.is_finite() || s.live.temp_f >= limit ||
+            crate::control_intents::secondary_thermal_guard(s, limit).is_err() {
+            return Some("Run unavailable: safe thermal readings not verified.");
+        }
+    }
     None
 }
 fn basis_matches(a:&Snapshot,b:&Snapshot)->bool{
@@ -74,7 +83,7 @@ fn basis_matches(a:&Snapshot,b:&Snapshot)->bool{
 /// UI-only render condition; core owns final admission and actual wire reads.
 pub fn can_request(mode:Option<SessionMode>,live_launch:bool,closed:bool,pending:usize,s:&Snapshot)->bool{
     mode==Some(SessionMode::CallerOwnedStore)&&live_launch&&!closed&&pending==0
-        &&PhysicalDeviceScope::from_snapshot(s).is_some()&&ready(s)&&s.active_slot.is_some()
+        &&PhysicalDeviceScope::from_snapshot(s).is_some()&&ready(s)&&snapshot_run_denial(s).is_none()
 }
 impl CurveRunConfirmation {
     pub fn request<B:ScopedCurveBackend>(&mut self,b:&B,live_launch:bool,displayed:&Snapshot,curve:&Curve,now:Instant)->Result<CurveRunReview,String>{
@@ -131,7 +140,7 @@ impl CurveRunConfirmation {
         let engine=Engine::spawn(Store::load_in_memory()); // no connect or dispatch
         let mut s=Snapshot::default();s.curves=engine.store_data().all_curves();s.connection.status=ConnStatus::Connected;
         s.connection.device_id=Some("synthetic-test".into());s.device=Some(DeviceInfo{serial:"synthetic".into(),family:Family::Peak,chamber:ChamberType::Xl,..Default::default()});
-        s.active_slot=Some(0);s.live.temp_display_epoch=Some(1);s.live.updated_ms=now_ms();s.live.state=OpState::Idle;s.live.temp_f=74.;s.live.heater_raw_f=80.;s.live.battery_pct=82.;
+        s.active_slot=Some(0);s.live.temp_display_epoch=Some(1);s.live.updated_ms=now_ms();s.live.state=OpState::Idle;s.live.temp_f=74.;s.live.heater_raw_f=Some(80.);s.live.heater_raw_status=dewpoint_core::snapshot::HeaterRawStatus::Measured;s.live.battery_pct=82.;
         Fake{engine,snapshot:Arc::new(s),mode:Some(SessionMode::CallerOwnedStore),closed:false,queued:None,captures:std::cell::Cell::new(0),pending:0}
     }
     fn open(m:&mut CurveRunConfirmation,b:&Fake,t:Instant)->CurveRunReview{m.request(b,true,&b.snapshot,&b.snapshot.curves[0],t).unwrap()}

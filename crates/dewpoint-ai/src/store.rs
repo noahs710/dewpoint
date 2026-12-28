@@ -309,6 +309,81 @@ fn component_state(dir: &Path, comp: &Component, manifest: &Value) -> (bool, Str
     }
 }
 
+/// Held by the explicitly started live local speech worker. On Windows these
+/// verified read handles deny write/delete sharing on the exact files until the
+/// worker is released, so the app need not hash every utterance again.
+pub struct VerifiedWhisperFiles {
+    _files: Vec<File>,
+}
+
+fn plain_whisper_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| "Whisper file or directory missing. Reinstall it.")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 { return Err("Unexpected linked Whisper file. Reinstall the pinned component.".into()); }
+    }
+    if metadata.file_type().is_symlink() { return Err("Unexpected linked Whisper file. Reinstall the pinned component.".into()); }
+    Ok(metadata)
+}
+
+fn verified_whisper_file(path: &Path, size: u64, sha256: &str, cancel: &dyn Fn() -> bool) -> Result<File, String> {
+    if cancel() { return Err("Local AI request cancelled.".into()); }
+    if !plain_whisper_metadata(path)?.is_file() { return Err("Whisper component is not a regular file.".into()); }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ: other readers (including the decoder) are allowed;
+        // a writer/deleter must wait until this owned live worker is released.
+        options.share_mode(1);
+    }
+    let mut file = options.open(path).map_err(|_| "Cannot open the pinned Whisper component for verification.")?;
+    if file.metadata().map_err(|_| "Cannot inspect Whisper component.")?.len() != size {
+        return Err("Whisper component size mismatch. Reinstall it.".into());
+    }
+    let checksum = Checksum::from_hex_sha256(sha256).map_err(|_| "Invalid Whisper component pin.")?;
+    let cancelled = Cell::new(false);
+    let mut reader = CancelReader { inner: &mut file, cancel, cancelled: &cancelled };
+    copy_verified(&mut reader, &mut io::sink(), size, checksum, |_, _| {}).map_err(|_| {
+        if cancelled.get() || cancel() { "Local AI request cancelled.".into() }
+        else { format!("Whisper component {} failed verification. Reinstall it.", path.file_name().unwrap_or_default().to_string_lossy()) }
+    })?;
+    Ok(file)
+}
+
+/// Explicit local speech activation gate. Never downloads, opens a microphone,
+/// or changes the selected model. Verify all required runtime files plus the
+/// selected model's independent catalog SHA-256; reject unexpected DLLs.
+/// Keeping these file handles is a local update lock, not a sandbox for
+/// hostile modification of parent directory paths.
+pub fn verify_whisper_runtime_and_model(dir: &Path, model: SpeechModel, cancel: &dyn Fn() -> bool) -> Result<VerifiedWhisperFiles, String> {
+    let runtime = catalog::component(catalog::WHISPER_RUNTIME).ok_or("Whisper runtime pin missing.")?;
+    let model = catalog::component(model.model_id()).ok_or("Whisper model pin missing.")?;
+    let base = dir.join(runtime.dest);
+    if !plain_whisper_metadata(&base)?.is_dir() { return Err("Whisper runtime is not a regular directory.".into()); }
+    let mut seen = 0;
+    for entry in fs::read_dir(&base).map_err(|_| "Cannot list Whisper runtime files.")? {
+        if cancel() { return Err("Local AI request cancelled.".into()); }
+        let entry = entry.map_err(|_| "Cannot inspect Whisper runtime file.")?;
+        if !runtime.members.iter().any(|m| entry.file_name() == std::ffi::OsStr::new(m.installed_name))
+            || !plain_whisper_metadata(&entry.path())?.is_file() {
+            return Err("Unexpected Whisper runtime file. Reinstall the pinned runtime.".into());
+        }
+        seen += 1;
+    }
+    if seen != runtime.members.len() { return Err("Whisper runtime is incomplete. Reinstall it.".into()); }
+    let mut files = Vec::with_capacity(seen + 1);
+    for member in runtime.members {
+        let (_, hash) = catalog::WHISPER_MEMBER_HASHES.iter().find(|(name, _)| *name == member.installed_name)
+            .ok_or("Whisper runtime member pin missing.")?;
+        files.push(verified_whisper_file(&base.join(member.installed_name), member.installed_size, hash, cancel)?);
+    }
+    files.push(verified_whisper_file(&dir.join(model.dest), model.size, model.sha256, cancel)?);
+    Ok(VerifiedWhisperFiles { _files: files })
+}
+
 /// Verify the complete Vulkan executable/DLL set from immutable member pins
 /// immediately before device discovery and inference. No automatic repair or
 /// CPU substitution; changed or extra members require explicit reinstallation.
@@ -345,6 +420,9 @@ fn load_manifest(dir: &Path) -> Value {
     fs::read_to_string(dir.join(MANIFEST_FILE))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        // Valid JSON is not necessarily a valid manifest. A malformed
+        // components map is treated as unverified, never as installed.
+        .filter(|value| value.get("components").and_then(Value::as_object).is_some())
         .unwrap_or_else(|| json!({ "version": 1, "components": {} }))
 }
 
@@ -353,21 +431,36 @@ fn save_manifest(dir: &Path, manifest: &Value) -> Result<(), String> {
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_with(dest, bytes, |tmp, target| fs::rename(tmp, target))
+}
+
+/// The staged file is created next to the destination so rename remains
+/// same-volume. Never unlink an existing configuration first: if replacement
+/// fails, readers must still see the last committed data.
+fn write_atomic_with(
+    dest: &Path, bytes: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
     }
-    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
-    let mut file = File::create(&tmp).map_err(|e| format!("creating {}: {e}", tmp.display()))?;
-    file.write_all(bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    file.sync_all().ok();
+    let (tmp, mut file) = (0..64).find_map(|_| {
+        let tmp = dest.with_extension(format!("tmp-{}-{}", std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => Some(Ok((tmp, file))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(e) => Some(Err(format!("creating {}: {e}", tmp.display()))),
+        }
+    }).unwrap_or_else(|| Err("Could not reserve local AI save staging file.".into()))?;
+    let staged = file.write_all(bytes).and_then(|()| file.sync_all());
+    // Windows must close the staging handle before attempting replacement.
     drop(file);
-    if dest.exists() {
-        fs::remove_file(dest).map_err(|e| format!("replacing {}: {e}", dest.display()))?;
-    }
-    fs::rename(&tmp, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("renaming {}: {e}", dest.display())
-    })
+    let result = staged.map_err(|e| format!("writing {}: {e}", tmp.display()))
+        .and_then(|()| replace(&tmp, dest).map_err(|e| format!("replacing {}: {e}", dest.display())));
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,6 +724,10 @@ fn install_pending(
             return Err(InstallError::Failed(format!("{} failed verification: {e}", comp.label)));
         }
         drop(file);
+        // Honour cancellation before modifying any installed component.
+        // After placement starts, finish the matching manifest commit before
+        // reporting cancellation, otherwise a verified component is orphaned.
+        if cancel() { return Err(InstallError::Cancelled); }
         downloaded += comp.size;
         match comp.kind {
             ComponentKind::Model => {
@@ -640,10 +737,8 @@ fn install_pending(
                     fs::create_dir_all(parent)
                         .map_err(|e| InstallError::Failed(format!("creating {}: {e}", parent.display())))?;
                 }
-                if dest.exists() {
-                    fs::remove_file(&dest)
-                        .map_err(|e| InstallError::Failed(format!("replacing {}: {e}", dest.display())))?;
-                }
+                // Replace the model in one filesystem operation; a failed
+                // rename must not discard the previously installed model.
                 fs::rename(&part, &dest)
                     .map_err(|e| InstallError::Failed(format!("placing {}: {e}", dest.display())))?;
             }
@@ -653,18 +748,16 @@ fn install_pending(
                 let _ = fs::remove_file(&part);
             }
         }
-        if cancel() {
-            return Err(InstallError::Cancelled);
-        }
         emit(progress, InstallPhase::Placing, comp.size, overall_base + comp.size);
         let components = manifest
             .get_mut("components")
             .and_then(Value::as_object_mut)
-            .expect("manifest object");
+            .ok_or_else(|| InstallError::Failed("Local AI manifest is invalid.".into()))?;
         components.insert(comp.id.to_owned(), json!({ "sha256": comp.sha256, "size": comp.size }));
         save_manifest(dir, &manifest).map_err(InstallError::Failed)?;
         overall_base += comp.size;
         installed.push(comp.id);
+        if cancel() { return Err(InstallError::Cancelled); }
     }
     let done = InstallProgress {
         component_index: pending.len(),
@@ -794,6 +887,44 @@ pub fn uninstall() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires an isolated verified Tiny model/runtime and synthetic PCM path"]
+    fn pinned_whisper_files_remain_readable_by_real_decoder_during_live_guard() {
+        use std::{fs, path::PathBuf};
+        let dir = PathBuf::from(std::env::var_os("DEWPOINT_TEST_WHISPER_DIR").expect("isolated AI fixture"));
+        let pcm = PathBuf::from(std::env::var_os("DEWPOINT_TEST_WHISPER_PCM").expect("synthetic PCM"));
+        let bytes = fs::read(pcm).unwrap();
+        assert!(bytes.len() % 2 == 0 && bytes.len() <= 16_000 * 2 * 8);
+        let samples: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let tier = super::SpeechModel::TinyFast;
+        let guard = super::verify_whisper_runtime_and_model(&dir, tier, &|| false).unwrap();
+        let text = crate::speech::transcribe_pcm_for_model_cancellable_in(&dir, tier, &samples, 16_000, &|| false).unwrap();
+        println!("synthetic guarded transcribe: {text}");
+        assert!(text.to_ascii_lowercase().contains("puffco"));
+        assert!(text.to_ascii_lowercase().contains("settings"));
+        drop(guard);
+    }
+
+    #[test]
+    fn local_whisper_verification_rejects_same_size_substitution_and_holds_file() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("dewpoint-whisper-integrity-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _ = fs::remove_file(self.0.join("test.bin")); let _ = fs::remove_dir(&self.0); } }
+        let _cleanup = Cleanup(root.clone());
+        let path = root.join("test.bin");
+        fs::write(&path, b"abc").unwrap();
+        let pin = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let guard = super::verified_whisper_file(&path, 3, pin, &|| false).unwrap();
+        #[cfg(windows)]
+        assert!(fs::write(&path, b"abd").is_err(), "verified live files cannot be changed by another writer");
+        drop(guard);
+        fs::write(&path, b"abd").unwrap();
+        assert!(super::verified_whisper_file(&path, 3, pin, &|| false).is_err());
+        assert!(super::verified_whisper_file(&path, 3, pin, &|| true).is_err());
+    }
+
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -801,6 +932,42 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn failed_atomic_save_preserves_previous_commit_and_cleans_staging() {
+        let dir = scratch("atomic-replace");
+        let dest = dir.join(CONFIG_FILE);
+        write_atomic(&dest, b"previous").unwrap();
+        let error = write_atomic_with(&dest, b"new", |tmp, target| {
+            // At the only replacement boundary the prior version must still
+            // be visible and the new version must already be fully staged.
+            assert_eq!(fs::read(target).unwrap(), b"previous");
+            assert_eq!(fs::read(tmp).unwrap(), b"new");
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "fixture replacement denied"))
+        }).unwrap_err();
+        assert!(error.contains("fixture replacement denied"));
+        assert_eq!(fs::read(&dest).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        write_atomic(&dest, b"new").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_manifest_shape_is_unverified_instead_of_panicking() {
+        let dir = scratch("manifest-shape");
+        for invalid in ["[]", "{}", r#"{"components":null}"#, r#"{"components":[]}"#] {
+            fs::write(dir.join(MANIFEST_FILE), invalid).unwrap();
+            let manifest = load_manifest(&dir);
+            assert!(manifest["components"].as_object().unwrap().is_empty());
+            assert_eq!(status_in(&dir).ok_count, 0);
+        }
+        let valid = json!({"version":1,"components":{"fixture":{"sha256":"fixture"}}});
+        save_manifest(&dir, &valid).unwrap();
+        assert_eq!(load_manifest(&dir), valid);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

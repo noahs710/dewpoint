@@ -5,6 +5,44 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-27
+
+- Correct malformed HUD temperature/battery/trend symbols and reserve caption height for wrapped transcripts and replies without redundant top padding.
+- Flash Profiles numbered slot clicks now use the verified selection path; show confirmed active slot and explicit unavailable reasons rather than only focusing a draft.
+- Include the exact temperature register or saved slot in decode errors. No battery, thermal, or profile safety limits are relaxed.
+- Explain missing wake words and unrecognized commands; keep voice command feedback visible across background polling, route supported navigation (including Appearance), and explain when a physical action must use manual controls.
+- Make local AI installation, mode, explicit recording, early Finish, transcript review and status visible without scrolling past model tiers. Local AI mode is not automatic microphone capture.
+- Verified previously completed isolated signed 0.9.0 to 1.0.2 update: correct manifest sequence and replacement package contents; visible GUI and user-install update remain separate checks.
+
+- Hardened atomic history/settings saves and AI config/manifest commits: failed replacement never copies over the previous known file, and failed unreadable/corrupt-store recovery blocks saves rather than destroying original data. Show persistent recovery warnings in app.
+- Prevent stale Flash Profile drafts from being silently rebased; preserve compact Proxy animation on hex color edits and require explicit review after conflicting changes.
+- Persist last HUD position through Escape and close during resize; coalesce rapid spoken placement preferences without disarming recognition.
+- Reduce observed active Windows voice poll cadence from 350 ms to 100 ms while listening; inactive/service-only behavior unchanged. This is scheduling, not measured end-to-end speech latency.
+- Enforce the same 240-character AI prompt limit in app, CLI and native runtime, refuse silent truncation, avoid misleading successful-command fallback, and preserve installed model/config data across replacement failures.
+- Require literal loopback HTTP and WebSocket authorities/origins when present; reject malformed or duplicate authority/origin headers.
+- Installer refuses unrelated destinations and preexisting transaction folders, preserves changed/unknown files in a reported previous-installation backup, and leaves an identical reinstall untouched.
+
+- Correct Peak Pro saved XL intensity: exact manufacturer 1.5 is preserved, selectable and displayed as XL; a newly authored XL setting or activation requires a verified compatible 3DXL chamber. Proxy bounds remain unchanged.
+- Report the raw secondary heater sample accurately as measured/null plus explicit status. The exact reserved Proxy sentinel is distinct from malformed or failed telemetry; fresh primary chamber telemetry remains required, and measured secondary readings remain subject to the configured cutoff. No guessed temperature is produced.
+- Remember-device decline survives same-device reconnect during the current app run without replaying a write across connection epochs; another device still prompts.
+
+- Voice is exclusively local Whisper, prepared only on explicit Enable voice; remove Windows speech and online dictation from live admission and settings. Pinned model/runtime and requested endpoint verified before capture, exact wake gating, bounded UI-only follow-ups, typed device-command review, scoped direct Stop and idle slot selection, optional Confirm confirmation, stale/cancelled transcript rejection.
+- Make the live microphone list recoverable during capture failures; enumerate active WASAPI endpoints with verified Windows default and preserve compatible saved SAPI identities.
+- Fresh installs default to Direct start, while explicit Confirm remains optional. Direct mode accepts a bounded clear wake + Start request (leading hey/hi/ok/okay/yo/please, start/begin, optional a/the/my/new/fresh, dab/sesh/session/dab session, trailing now/please/thanks/thank you) through the same device, profile, thermal, duplicate-start and visible-surface admission with no countdown or second phrase. Corrected, negated, quoted, partial, timed/numeric, mixed Start/Stop, hesitation-filled or uncertain phrases never heat; mixed Stop takes priority. An eight-second one-use Stop grace is scoped to the admitted start.
+- Expand natural voice aliases, read-only status answers, numeric/unit parsing, and explicit temperature/duration request review; repair the custom wake editor so its centered empty placeholder and draft survive background service polling.
+- Polish HUD subtitles and responses with layered glass, accent rails and dots, stronger title/body hierarchy and clearer distinction between heard text and route responses while keeping captions fully inside the card and viewport.
+- Voice settings now show plain-language next steps in every preview, setup, listening, muted, and capture-failure state, wake-aware phrase examples for Direct and Confirm modes, and live custom-wake validation; muted/off/failed states no longer show misleading "Say" captions, and Confirm offers an exact cancel-start phrase.
+- Observe local Whisper child completion through the Windows process handle instead of a fixed sleep. Synthetic pinned-runtime Tiny runs improved from 310 ms to 285 ms median across five fixtures; this is a synthetic benchmark, not a claimed live-microphone latency.
+- Reduce scoped command path overhead: admission reads each profile leaf once (7 BLE reads for Start and slot selection instead of 10-12), engine timer ticks publish at most one snapshot, and accepted loopback API sockets disable Nagle. Verified with virtual/loopback tests only; no hardware timing is claimed.
+- Speed up release packaging with single-pass ZIP verification, streamed final ZIP hashing, and level-4 deflate. Synthetic packaging benchmark improved from 1.258 s to 0.991 s (~21%) with a 1.26% larger ZIP.
+- Fix dashboard profile tiles and daily streak badge overflow in resized windows; isolate AI configuration/model data in portable test launchers.
+- Tune local speech domain prompt for Puffco/CARTA, preserve timestamped text and numerical signs, reject constant-offset silence. Cap Windows audio gain on transient peaks and reject low-confidence built-in wake substitutions.
+- Hydrate voice preferences once before editing, show HUD heard/result separately and reset captions with the worker generation. Reject legacy live provider requests instead of falling back.
+- Publish connection errors and require fresh first-poll state; block device switches during active/pending sessions.
+- Require a complete dedicated update root and recheck after prior app exit under the updater lock. Store CARTA test reports outside the replaceable directory.
+
+Automated and owner-supervised checks cover the device-free paths and the recorded synthetic benchmarks above. Real microphone recognition, live command-to-device timing and every hardware/speech combination still require owner-controlled acceptance; no new live hardware heating claim is made by this release.
+
 ## [1.0.2] - 2026-12-27
 
 ### Added and improved

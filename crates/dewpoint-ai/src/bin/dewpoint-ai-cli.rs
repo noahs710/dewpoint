@@ -475,9 +475,7 @@ fn parse_ask(args: &[String]) -> Result<AskRequest, &'static str> {
         return Err("--image and --no-image cannot be combined.");
     }
     let text = text.join(" ");
-    if text.trim().is_empty() || text.chars().count() > 500 {
-        return Err("ask requires 1–500 characters of text.");
-    }
+    vision::validate_prompt(&text)?;
     Ok(AskRequest {
         text,
         image,
@@ -551,6 +549,15 @@ mod tests {
     use super::*;
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn ask_rejects_prompts_the_runtime_would_truncate() {
+        let within = "x".repeat(vision::MAX_PROMPT_CHARS);
+        assert!(parse_ask(&[within.clone()]).is_ok());
+        let beyond = format!("{within}y");
+        assert!(parse_ask(&[beyond.clone()]).is_err());
+        assert!(parse_ask(&[beyond, "--image".into(), "never-opened.png".into()]).is_err());
     }
 
     #[test]

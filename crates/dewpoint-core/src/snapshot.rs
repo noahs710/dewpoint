@@ -161,13 +161,31 @@ pub struct TemperatureCadence {
     pub poll_cycle_ms: Option<u64>,
 }
 
+/// Fresh secondary heater observation from the last accepted poll. Missing
+/// readings are not measured zero Fahrenheit and are never filled from cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaterRawStatus {
+    #[default]
+    Unobserved,
+    Measured,
+    /// The device explicitly returned its documented unavailable sentinel.
+    Unavailable,
+    /// Transport, length, decoding or mandatory poll error.
+    ReadFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveTelemetry {
     pub temp_f: f64,
     /// Effective target: curve setpoint while a curve runs, otherwise the device target.
     pub target_f: f64,
     pub heater_cmd_f: f64,
-    pub heater_raw_f: f64,
+    /// Fresh measurement only; JSON null means unavailable, not zero.
+    #[serde(default)]
+    pub heater_raw_f: Option<f64>,
+    #[serde(default)]
+    pub heater_raw_status: HeaterRawStatus,
     pub heater_power: f64,
     pub state: OpState,
     pub elapsed_s: f64,
@@ -207,7 +225,8 @@ impl Default for LiveTelemetry {
             temp_f: 0.0,
             target_f: 0.0,
             heater_cmd_f: 0.0,
-            heater_raw_f: 0.0,
+            heater_raw_f: None,
+            heater_raw_status: HeaterRawStatus::Unobserved,
             heater_power: 0.0,
             state: OpState::Unknown,
             elapsed_s: 0.0,

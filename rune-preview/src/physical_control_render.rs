@@ -137,12 +137,8 @@ impl RenderControl {
                 } else {
                     EMERGENCY_TEMP_F
                 };
-                if !current.live.heater_raw_f.is_finite()
-                    || current.live.heater_raw_f >= limit
-                    || current.live.temp_f >= limit
-                {
-                    return Err(Denied::ChamberTooHot);
-                }
+                if current.live.temp_f >= limit { return Err(Denied::ChamberTooHot); }
+                crate::control_intents::secondary_thermal_guard(current, limit)?;
             }
         }
         let guard = match plan.guard {
@@ -268,7 +264,8 @@ mod tests {
         s.live.temp_display_epoch = Some(3);
         s.live.updated_ms = T;
         s.live.temp_f = 70.;
-        s.live.heater_raw_f = 70.;
+        s.live.heater_raw_f = Some(70.);
+        s.live.heater_raw_status = dewpoint_core::snapshot::HeaterRawStatus::Measured;
         s.live.battery_pct = 100.;
         s
     }

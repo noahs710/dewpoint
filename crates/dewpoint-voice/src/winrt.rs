@@ -183,16 +183,24 @@ pub(crate) const OFFLINE_PHRASES: &[&str] = &[
     "rescan",
     "disconnect",
     "open dashboard",
+    "open control deck",
     "open profiles",
+    "open flash profiles",
     "open curves",
+    "open heat curve studio",
     "open curve studio",
     "open lantern",
+    "open mood lights",
     "open sessions",
+    "open history",
     "open achievements",
     "open settings",
     "open appearance",
+    "show appearance",
     "open themes",
+    "show settings",
     "show hud",
+    "show heads up display",
     "hide hud",
     "close hud",
     "open hud",
@@ -305,11 +313,23 @@ pub(crate) fn grammar_phrases_for(wake: &str) -> Vec<String> {
     grammar_phrases_with_wakes(&[wake])
 }
 
+/// Recognizers need lexical alternatives for uncommon brand names, not only
+/// parser aliases after recognition. Exact split-word forms use common words
+/// the Windows engines can pronounce; custom wake phrases remain unchanged.
+fn grammar_wake_forms(wake: &str) -> Vec<&str> {
+    match wake.to_ascii_lowercase().as_str() {
+        "puffco" => vec![wake, "puff co"],
+        "carta" => vec![wake, "car ta", "car tah"],
+        _ => vec![wake],
+    }
+}
+
 fn grammar_phrases_with_wakes(wakes: &[&str]) -> Vec<String> {
+    let forms: Vec<&str> = wakes.iter().flat_map(|wake| grammar_wake_forms(wake)).collect();
     let mut phrases =
-        Vec::with_capacity(2 * wakes.len() + OFFLINE_PHRASES.len() * (2 * wakes.len() + 1));
-    for wake in wakes {
-        phrases.push((*wake).to_string());
+        Vec::with_capacity(2 * forms.len() + OFFLINE_PHRASES.len() * (2 * forms.len() + 1));
+    for wake in forms {
+        phrases.push(wake.to_string());
         phrases.push(format!("hey {wake}"));
         for phrase in OFFLINE_PHRASES {
             phrases.push(format!("{wake}, {phrase}"));
@@ -894,6 +914,33 @@ mod tests {
             // The same spoken phrase is rejected under a different selected wake word.
             let other = if wake.1 == "puffco" { "carta" } else { "puffco" };
             assert_eq!(parse_wake_phrase(&format!("{}, boost", wake.0), other), WakePhrase::NoWake);
+        }
+    }
+
+    #[test]
+    fn brand_wake_grammar_supplies_exact_split_forms_and_real_page_names() {
+        use crate::{parse_wake_phrase, VoiceCommand, WakePhrase};
+        for (wake, forms) in [("puffco", &["puffco", "puff co"][..]),
+            ("carta", &["carta", "car ta", "car tah"][..])] {
+            let phrases = grammar_phrases_for(wake);
+            for form in forms {
+                assert!(phrases.contains(&form.to_string()), "{form}");
+                assert!(phrases.contains(&format!("{form}, open hud")));
+                assert!(phrases.contains(&format!("hey {form}, open control deck")));
+                assert_eq!(parse_wake_phrase(form, wake), WakePhrase::WakeOnly);
+                assert_eq!(parse_wake_phrase(&format!("hey {form}, open control deck"), wake),
+                    WakePhrase::Command(VoiceCommand::OpenTab("dashboard".into())));
+            }
+            for (spoken, page) in [("open heat curve studio", "curves"),
+                ("open flash profiles", "profiles"), ("open mood lights", "lantern"),
+                ("open history", "sessions"), ("show settings", "settings"),
+                ("show appearance", "appearance")] {
+                assert!(phrases.contains(&format!("{wake}, {spoken}")));
+                assert_eq!(parse_wake_phrase(&format!("{wake}, {spoken}"), wake),
+                    WakePhrase::Command(VoiceCommand::OpenTab(page.into())));
+            }
+            assert!(!phrases.contains(&"puff company".to_string()));
+            assert!(!phrases.contains(&"car talk".to_string()));
         }
     }
 

@@ -17,7 +17,8 @@ whose executable path is inside the current run directory.
 Manual test steps (what this script automates):
   1. cd rune-preview; set DEWPOINT_BUILD_VERSION=0.9.0; cargo build --release
      copy C:\xb\release\dewpoint.exe to work/e2e/old/dewpoint.exe (before a 1.0.0 build clobbers it)
-  2. mkdir work/e2e/runs/r1/app; copy old exe to app\dewpoint.exe
+  2. mkdir work/e2e/runs/r1/app; seed the isolated complete package-layout fixture
+     with the old exe and its exact SHA256 receipt (the harness does this).
   3. set DEWPOINT_DATA_DIR=<workspace>\work\e2e\runs\r1\data and DEWPOINT_UPDATE_E2E=1
   4. start work\e2e\runs\r1\app\dewpoint.exe (no args = live mode; updater runs on Windows release)
   5. watch: <run>\.app-updates\apply.log, apply-timing.json, <data>\updates.json,
@@ -621,17 +622,62 @@ def build_old_exe(args: argparse.Namespace, checks: Checks | None = None) -> dic
 
 
 # ----------------------------------------------------------------------------- run environment
+def seed_isolated_old_bundle(app_dir: Path, old_exe: Path) -> None:
+    """Build a complete synthetic old-bundle layout around the local test executable.
+
+    The real old binary still performs the online signed update; these inert
+    test-only metadata/notice files let the whole-directory ownership gate
+    exercise the same admission as the production portable package.
+    """
+    if not app_dir.is_dir() or any(app_dir.iterdir()):
+        raise HarnessError("Old update fixture requires a new empty application directory")
+    exe = app_dir / "dewpoint.exe"
+    shutil.copy2(old_exe, exe)
+    (app_dir / "SHA256.txt").write_text(f"{sha256_file(exe)}  dewpoint.exe\n", encoding="ascii")
+    (app_dir / "README.txt").write_text("Isolated updater fixture; never distribute.", encoding="ascii")
+    for launcher in ["Dewpoint.cmd", "Dewpoint-Isolated-Data.cmd", "Device-Free-Preview.cmd",
+                     "Simulator.cmd", "CARTA Test.cmd"]:
+        (app_dir / launcher).write_text("@rem Isolated fixture. Never launched.\n", encoding="ascii")
+    licenses = app_dir / "Licenses"
+    licenses.mkdir()
+    expected = [
+        "Dewpoint-fonts/Inter-OFL.txt", "Dewpoint-fonts/JetBrainsMono-OFL.txt",
+        "Dewpoint-fonts/Phosphor-LICENSE-APACHE", "Dewpoint-fonts/Phosphor-LICENSE-MIT",
+        "Dewpoint-fonts/SpaceGrotesk-OFL.txt", "Rune-embedded-assets/THIRD_PARTY_NOTICES.md",
+        "Rune-embedded-assets/rune/IBMPlexMono-LICENSE.txt", "Rune-embedded-assets/rune/Inter-LICENSE.txt",
+        "fixture-0/LICENSE",
+    ]
+    for relative in expected:
+        file = licenses / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("Synthetic updater fixture, not release notices.", encoding="ascii")
+    (licenses / "index.json").write_text(json.dumps({"packages": [
+        {"name": "fixture", "version": "0", "notice_files": ["LICENSE"]}]}), encoding="utf-8")
+
+
 def build_run_env(data_dir: Path, extra: dict[str, str]) -> dict[str, str]:
-    drop_exact = {"DEWPOINT_DATA_DIR", "DABAI_DATA_DIR", "DEWPOINT_BUILD_VERSION", "RUNE_READY_DIR"}
+    drop_exact = {"DEWPOINT_DATA_DIR", "DABAI_DATA_DIR", "DEWPOINT_BUILD_VERSION", "RUNE_READY_DIR",
+                  "DEWPOINT_AI_DIR", "DEWPOINT_CARTA_LOG", "DEWPOINT_SHOW_ALL_BLE",
+                  "DEWPOINT_NO_API", "DEWPOINT_NO_VOICE", "DEWPOINT_NO_TRAY"}
     env: dict[str, str] = {}
     for k, v in os.environ.items():
         ku = k.upper()
-        if k in drop_exact or ku.startswith("RUNE_UPDATE_") or ku == "RUNE_DIRS_ROOT":
+        if ku in drop_exact or ku.startswith("RUNE_UPDATE_") or ku == "RUNE_DIRS_ROOT":
             continue
         env[k] = v
+    # Windows environment names are case-insensitive, including user-provided
+    # test overrides. Do not construct ambiguous mixed-case duplicate keys.
+    env.update({k: v for k, v in extra.items() if k.upper() not in drop_exact})
+    # Fixture authority never includes the installed Store, AI cache, services or
+    # CARTA logging. Apply these after optional test overrides as well.
     env["DEWPOINT_DATA_DIR"] = str(data_dir)
     env["DABAI_DATA_DIR"] = str(data_dir)
-    env.update(extra)
+    env["DEWPOINT_AI_DIR"] = str(data_dir / "ai")
+    env["DEWPOINT_NO_API"] = "1"
+    env["DEWPOINT_NO_VOICE"] = "1"
+    env["DEWPOINT_NO_TRAY"] = "1"
+    for key in ("DEWPOINT_CARTA_LOG", "DEWPOINT_SHOW_ALL_BLE"):
+        env.pop(key, None)
     return env
 
 
@@ -887,7 +933,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             if data_dir.exists() and any(data_dir.iterdir()):
                 raise HarnessError(f"--data-dir must be empty or nonexistent: {data_dir}")
         data_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(old["path"], app_exe)
+        seed_isolated_old_bundle(app_dir, Path(old["path"]))
         receipt["launch"] = {
             "app_exe": str(app_exe), "updates_dir": str(updates_dir), "data_dir": str(data_dir),
             "initial_exe_sha256": sha256_file(app_exe), "started_at": now_iso(),
@@ -1124,7 +1170,7 @@ def cmd_offline(args: argparse.Namespace) -> int:
             raise HarnessError("Dewpoint single-instance mutex is held")
         app_dir.mkdir(parents=True)
         data_dir.mkdir(parents=True)
-        shutil.copy2(old["path"], app_exe)
+        seed_isolated_old_bundle(app_dir, Path(old["path"]))
         port = pick_closed_port()
         proxy = f"http://127.0.0.1:{port}"
         extra = e2e_env_pairs(args)

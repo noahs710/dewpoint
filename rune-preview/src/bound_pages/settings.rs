@@ -564,7 +564,7 @@ pub fn view(
                 }))
             .child(prose("Registers this copy of Dewpoint. Windows Startup Apps may separately disable it.", 11.0, 400.0, DIM))
     };
-    let storage = card(p, "DATA & STORAGE")
+    let mut storage = card(p, "DATA & STORAGE")
         .child(prose(
             if carta_family { "Local app data and history saved from supported recording devices; CARTA is read only." } else { "Local session history, settings and stored profiles" },
             12.5,
@@ -593,6 +593,13 @@ pub fn view(
                         .on_press(|s: &mut crate::State| s.request_history_confirmation(true)),
                 ),
         );
+    if let Some(warning) = snap.activity.iter().find(|entry| entry.kind == "storage") {
+        storage = storage.child(
+            prose(&warning.message, 12.0, 550.0, 0xffbd71)
+                .key("settings-storage-warning")
+                .role("status"),
+        );
+    }
     let api = card(p, "REST API SERVER")
         .child(pill(
             if model.api_running && live {
@@ -1050,4 +1057,21 @@ mod family_language_tests {
             }
         }
     }
+    #[test]
+    fn persistent_storage_warning_is_visible_on_header_and_settings() {
+        let mut snap = Snapshot::default();
+        snap.activity.push(dewpoint_core::snapshot::ActivityEntry {
+            kind: "storage".into(),
+            message: "Storage could not be read. Saving disabled to preserve history.".into(),
+            ..Default::default()
+        });
+        let mut state = crate::State::from_preview_snapshot(snap);
+        state.page(6);
+        let mut rt = rune::Runtime::new(state, crate::view, (1440., 1400.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        assert!(rt.find("storage-warning-header").is_some());
+        assert!(rt.find("settings-storage-warning").is_some());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+
 }
