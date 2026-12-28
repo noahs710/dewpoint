@@ -54,6 +54,10 @@ fn inset_shadow(x: f32, y: f32, blur: f32, color: rune::Color) -> rune::Shadow {
     }
 }
 
+fn atmospheric_alpha(p: Palette, alpha: f32) -> f32 {
+    alpha * (p.atmosphere as f32 / 100.).clamp(0., 2.)
+}
+
 pub fn panel(p: Palette) -> El {
     let g = p.glass;
     let l = g.light();
@@ -73,10 +77,10 @@ pub fn panel(p: Palette) -> El {
             [
                 (0., ca(pearl, 0.08 + 0.20 * l)),
                 (0.07, ca(pearl, 0.04 + 0.08 * l)),
-                (0.18, ca(p.tint, 0.05 + 0.07 * l)),
+                (0.18, ca(p.tint, atmospheric_alpha(p, 0.05 + 0.07 * l))),
                 (0.42, ca(mix(p.base, 0x060914, 0.50), 0.05)),
-                (0.70, ca(p.blooms[0], 0.03 + 0.02 * l)),
-                (0.89, ca(p.secondary, 0.035 + 0.03 * l)),
+                (0.70, ca(p.blooms[0], atmospheric_alpha(p, 0.03 + 0.02 * l))),
+                (0.89, ca(p.secondary, atmospheric_alpha(p, 0.035 + 0.03 * l))),
                 (1., ca(pearl, 0.05 + 0.13 * l)),
             ],
         )
@@ -86,9 +90,9 @@ pub fn panel(p: Palette) -> El {
             [
                 (0., ca(pearl, 0.14 + 0.34 * l)),
                 (0.14, ca(pearl, 0.08 + 0.10 * l)),
-                (0.34, ca(p.tint, 0.06)),
-                (0.58, ca(p.secondary, 0.08 + 0.06 * l)),
-                (0.82, ca(p.primary, 0.05 + 0.05 * l)),
+                (0.34, ca(p.tint, atmospheric_alpha(p, 0.06))),
+                (0.58, ca(p.secondary, atmospheric_alpha(p, 0.08 + 0.06 * l))),
+                (0.82, ca(p.primary, atmospheric_alpha(p, 0.05 + 0.05 * l))),
                 (1., ca(pearl, 0.10 + 0.22 * l)),
             ],
         )
@@ -222,6 +226,16 @@ pub fn native_hud_leaf(glass:HudGlass, base:u32, size:(f32,f32), radius:f32, opa
 #[cfg(test)]
 mod hud_glass_tests {
     use super::*;
+    #[test]
+    fn atmosphere_scales_only_authored_glass_gradient_alpha() {
+        let mut p = crate::palette::THEMES[0];
+        assert_eq!(atmospheric_alpha(p, 0.1), 0.1);
+        p.atmosphere = 0;
+        assert_eq!(atmospheric_alpha(p, 0.1), 0.);
+        p.atmosphere = 200;
+        assert_eq!(atmospheric_alpha(p, 0.1), 0.2);
+        assert_eq!(p.base, crate::palette::THEMES[0].base);
+    }
     #[test]
     fn hud_glass_presets_are_distinct_and_clear_is_transparent() {
         assert!(HudGlass::CLEAR.alpha() < HudGlass::ACRYLIC.alpha());

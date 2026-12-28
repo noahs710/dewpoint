@@ -77,7 +77,7 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
         .child(row().gap(6.).child(choice(p,x,"preset","Preset",&["A","B","C"]))
         .child(chip(p,"Save look").on_press(|s:&mut State|{
             let x=&mut s.experience;let slot=format!("saved{}",x.setting("preset"));
-            let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"accent":x.profile()["accent"],"look":x.setting("look")});
+            let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"atmosphere":x.setting("atmosphere"),"accent":x.profile()["accent"],"look":x.setting("look")});
             x.set(&slot,value,s.live_launch)
         })).child(chip(p,"Apply look").on_press(|s:&mut State|{
             let slot=format!("saved{}",s.experience.setting("preset"));
@@ -87,6 +87,7 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
                 let level=rank(s.bridge.snapshot().achievements.iter().filter(|a|a.unlocked).count());
                 let x=&mut s.experience;
                 for k in ["gradient","density","accent"]{x.prefs[&x.key][k]=v[k].clone()}
+                x.prefs[&x.key]["atmosphere"]=json!(v["atmosphere"].as_u64().filter(|n|*n<=200).unwrap_or(100));
                 if let Some(n)=v["look"].as_u64().filter(|n|*n<=level as u64){x.prefs[&x.key]["look"]=json!(n)}
                 x.accent=None;x.save(s.live_launch);
             }else{s.experience.note="Save a look in this slot first.".into()}
@@ -134,6 +135,7 @@ pub fn colors(mut p: Palette, x: &Experience) -> Palette {
     if let n @ 1..=3 = x.setting("density") {
         p.glass.0[1] = n as u8 - 1
     }
+    p.atmosphere = x.setting("atmosphere") as u8;
     p
 }
 pub fn pin(s: &Snapshot, x: &Experience) -> Option<String> {

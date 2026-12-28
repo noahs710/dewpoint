@@ -10,6 +10,7 @@ use std::{
 #[derive(Default, Debug)]
 pub struct Experience {
     pub layout: Option<Value>,
+    pub(crate) atmosphere_drag_start: Option<u64>,
     pub moving_card: Option<usize>,
     pub section: Option<usize>,
     pub(crate) coach: crate::flow::Coach,
@@ -73,6 +74,9 @@ impl Experience {
     }
     pub fn setting(&self, name: &str) -> u64 {
         if name=="mini" && self.routine_mini_set{return 1;}
+        if name == "atmosphere" {
+            return self.layout_value(name).as_u64().filter(|v| *v <= 200).unwrap_or(100);
+        }
         self.layout_value(name).as_u64().unwrap_or_default()
     }
     pub(crate) fn save(&mut self, live: bool) {
@@ -605,7 +609,8 @@ fn widget_editor(p: Palette, x: &Experience) -> El {
 }
 
 pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
-    let wallpaper = crate::background::wallpaper(p);
+    let atmosphere = s.experience.setting("atmosphere").min(200) as u8;
+    let wallpaper = crate::background::wallpaper(p, atmosphere);
     if s.experience.setting("ambient") != 1 || s.experience.setting("a11y_motion") == 1 {
         return wallpaper;
     }
@@ -624,8 +629,8 @@ pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
                 .w_full()
                 .h_full()
                 .gradient(
-                    ca(if hot { 0xff7438 } else { p.primary }, 0.18),
-                    ca(p.secondary, 0.03),
+                    ca(if hot { 0xff7438 } else { p.primary }, 0.18 * atmosphere as f32 / 100.),
+                    ca(p.secondary, 0.03 * atmosphere as f32 / 100.),
                 )
                 .looping(rune::LoopSpec::opacity(
                     if hot { 3. } else { 8. },
@@ -818,6 +823,21 @@ mod tests {
         assert_eq!(x.setting("voice"), 0);
         x.key = "device:A".into();
         assert_eq!(x.setting("voice"), 1);
+    }
+    #[test]
+    fn atmosphere_defaults_bounds_and_keeps_readable_palette_colors() {
+        let mut x = Experience::default();
+        x.key = "default".into();
+        let theme = crate::THEMES[0];
+        assert_eq!(x.setting("atmosphere"), 100);
+        x.prefs["default"]["atmosphere"] = json!(0);
+        let low = x.palette(theme, &Snapshot::default());
+        x.prefs["default"]["atmosphere"] = json!(200);
+        let high = x.palette(theme, &Snapshot::default());
+        assert_eq!((low.atmosphere, high.atmosphere), (0, 200));
+        assert_eq!((low.base, low.bottom, low.primary), (high.base, high.bottom, high.primary));
+        x.prefs["default"]["atmosphere"] = json!(201);
+        assert_eq!(x.setting("atmosphere"), 100);
     }
     #[test]
     fn diagnostics_and_earned_palette_follow_the_device() {

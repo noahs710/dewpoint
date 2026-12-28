@@ -1852,6 +1852,7 @@ pub fn theme_presets_json(
         "theme": theme_id,
         "gradient": x.setting("gradient"),
         "density": x.setting("density"),
+        "atmosphere": x.setting("atmosphere"),
         "look": x.setting("look"),
         "ambient": x.setting("ambient"),
         "type_size": x.setting("type_size"),
@@ -1866,6 +1867,7 @@ pub fn theme_presets_json(
                 "theme": crate::THEMES.get(saved["theme"].as_u64().unwrap_or(0) as usize).map_or("aurora", |p| p.id),
                 "gradient": saved["gradient"],
                 "density": saved["density"],
+                "atmosphere": saved["atmosphere"].as_u64().filter(|v| *v <= 200).unwrap_or(100),
                 "look": saved["look"],
             }));
         }
@@ -1911,10 +1913,11 @@ pub fn import_theme_presets(
             .as_u64()
             .filter(|v| *v <= 3)
             .ok_or("Preset density is invalid.")?;
+        let atmosphere = p["atmosphere"].as_u64().filter(|v| *v <= 200).unwrap_or(100);
         let look = p["look"].as_u64().filter(|v| *v <= 4).unwrap_or(0);
         let ambient = p["ambient"].as_u64().filter(|v| *v <= 1).unwrap_or(0);
         let type_size = p["type_size"].as_u64().filter(|v| *v <= 2).unwrap_or(0);
-        saved.push(json!({"name": name, "theme": theme, "gradient": gradient, "density": density, "look": look, "ambient": ambient, "type_size": type_size}));
+        saved.push(json!({"name": name, "theme": theme, "gradient": gradient, "density": density, "atmosphere": atmosphere, "look": look, "ambient": ambient, "type_size": type_size}));
     }
     x.prefs["studio"]["theme_presets"] = json!(saved);
     x.prefs[&x.key]["theme_preset"] = json!(0);
@@ -1932,6 +1935,7 @@ pub fn apply_theme_preset(x: &mut crate::experience::Experience, live: bool) -> 
     let id = crate::THEMES.get(theme)?.id.to_string();
     x.prefs[&x.key]["gradient"] = p["gradient"].clone();
     x.prefs[&x.key]["density"] = p["density"].clone();
+    x.prefs[&x.key]["atmosphere"] = json!(p["atmosphere"].as_u64().filter(|v| *v <= 200).unwrap_or(100));
     x.prefs[&x.key]["look"] = p["look"].clone();
     x.prefs[&x.key]["ambient"] = p["ambient"].clone();
     x.prefs[&x.key]["type_size"] = p["type_size"].clone();
@@ -4501,14 +4505,17 @@ mod tests {
         x.key = "device:A".into();
         let raw = theme_presets_json(&x, "aurora").unwrap();
         assert!(raw.contains("dewpoint-theme-v1"));
-        let good = json!({"schema":"dewpoint-theme-v1","version":1,"presets":[{"name":"Mint","theme":"nord","gradient":1,"density":2,"look":1,"ambient":1,"type_size":2}]});
+        let good = json!({"schema":"dewpoint-theme-v1","version":1,"presets":[{"name":"Mint","theme":"nord","gradient":1,"density":2,"atmosphere":170,"look":1,"ambient":1,"type_size":2}]});
         assert_eq!(
             import_theme_presets(&mut x, &good.to_string(), false).unwrap(),
             1
         );
         assert_eq!(apply_theme_preset(&mut x, false).as_deref(), Some("nord"));
         assert_eq!(x.setting("gradient"), 1);
+        assert_eq!(x.setting("atmosphere"), 170);
         assert_eq!(x.setting("type_size"), 2);
+        let exported: Value = serde_json::from_str(&theme_presets_json(&x, "nord").unwrap()).unwrap();
+        assert_eq!(exported["presets"][0]["atmosphere"], json!(170));
         assert!(import_theme_presets(&mut x, "not json", false).is_err());
         let bad = json!({"schema":"dewpoint-theme-v1","version":1,"presets":[{"name":"Bad","theme":"unknown","gradient":9,"density":0}]});
         assert!(import_theme_presets(&mut x, &bad.to_string(), false).is_err());

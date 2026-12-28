@@ -131,7 +131,7 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
             }
         })
 }
-const FIELDS: [&str; 13] = [
+const FIELDS: [&str; 14] = [
     "column_percent",
     "scale",
     "spacing",
@@ -139,6 +139,7 @@ const FIELDS: [&str; 13] = [
     "plot",
     "gradient",
     "density",
+    "atmosphere",
     "ambient",
     "order",
     "profiles_size",
@@ -161,6 +162,7 @@ impl Experience {
     }
     pub fn finish_layout(&mut self, save: bool, live: bool) {
         self.moving_card = None;
+        self.atmosphere_drag_start = None;
         if let Some(Value::Object(values)) = self.layout.take()
             && save
         {
@@ -291,6 +293,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
             &["Classic", "Close", "Balanced"],
         ))
         .child(heading("Atmosphere"))
+        .child(crate::appearance_controls::atmosphere_slider(p, x, true, 196.))
         .child(swatches(p, x, s.theme))
         .child(option(
             p,
@@ -341,6 +344,8 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                             field,
                             if field == "order" {
                                 json!([0, 1, 2, 3])
+                            } else if field == "atmosphere" {
+                                json!(100)
                             } else {
                                 json!(0)
                             },
@@ -384,6 +389,54 @@ mod tests {
     use super::*;
     use dewpoint_core::snapshot::{ConnStatus, Snapshot};
     use rune::{Env, Runtime};
+
+    fn click(rt: &mut Runtime<State>, key: &str, time: &mut f64) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        *time += 0.1;
+        rt.frame(*time);
+    }
+
+    fn drag(rt: &mut Runtime<State>, key: &str, dx: f32, time: &mut f64) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + dx, y);
+        *time += 0.05;
+        rt.frame(*time);
+        rt.pointer_up(x + dx, y);
+        *time += 0.05;
+        rt.frame(*time);
+    }
+
+    #[test]
+    fn atmosphere_slider_previews_and_saves_or_discards_with_layout() {
+        let mut state = State::from_preview_snapshot(Snapshot::default());
+        state.page(0);
+        let mut rt = Runtime::new(state, crate::view, (1440., 900.), Env::new(true, 1.));
+        rt.frame(0.);
+        let initial = rt.state.experience.prefs.clone();
+        let mut time = 0.;
+
+        click(&mut rt, "edit-layout", &mut time);
+        assert!(rt.find("layout-atmosphere-slider").is_some());
+        drag(&mut rt, "layout-atmosphere-slider", 49., &mut time);
+        assert!(rt.state.experience.setting("atmosphere") > 100);
+        assert_eq!(rt.state.experience.prefs, initial);
+        click(&mut rt, "layout-cancel", &mut time);
+        assert_eq!(rt.state.experience.setting("atmosphere"), 100);
+        assert_eq!(rt.state.experience.prefs, initial);
+
+        click(&mut rt, "edit-layout", &mut time);
+        drag(&mut rt, "layout-atmosphere-slider", 88., &mut time);
+        let saved = rt.state.experience.setting("atmosphere");
+        assert!(saved > 180);
+        assert_eq!(rt.state.experience.prefs, initial);
+        click(&mut rt, "layout-save", &mut time);
+        assert_eq!(rt.state.experience.setting("atmosphere"), saved);
+        let key = rt.state.experience.key.clone();
+        assert_eq!(rt.state.experience.prefs[&key]["atmosphere"], json!(saved));
+    }
 
     #[test]
     fn editor_previews_without_writing_and_can_save_or_cancel_on_any_page() {

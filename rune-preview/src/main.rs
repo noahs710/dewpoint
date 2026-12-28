@@ -1839,6 +1839,7 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
     let half = (width - 12.) * 0.5;
     col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).gap(12.)
         .child(intro)
+        .child(appearance_controls::atmosphere(p, &s.experience, width))
         .child(row().w_full().gap(12.)
             .child(appearance_controls::material(s, p).w(half))
             .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half)))

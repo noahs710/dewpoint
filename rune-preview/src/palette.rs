@@ -15,6 +15,7 @@ pub struct Palette {
     pub bottom: u32,
     pub tint: u32,
     pub blooms: [u32; 3],
+    pub atmosphere: u8,
 }
 macro_rules! palette {
     ($id:literal, $name:literal, $detail:literal, $p:expr, $s:expr, $i:expr,
@@ -32,6 +33,7 @@ macro_rules! palette {
             bottom: $bottom,
             tint: $tint,
             blooms: [$b1, $b2, $b3],
+            atmosphere: 100,
         }
     };
 }
