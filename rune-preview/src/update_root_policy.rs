@@ -23,7 +23,7 @@ fn reparse(m: &Metadata) -> bool {
 #[cfg(not(windows))]
 fn reparse(m: &Metadata) -> bool { m.file_type().is_symlink() }
 
-fn plain(path: &Path, dir: bool) -> Result<Metadata, String> {
+pub(super) fn plain(path: &Path, dir: bool) -> Result<Metadata, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if reparse(&meta) || (if dir { !meta.is_dir() } else { !meta.is_file() }) {
         return Err(format!("Not a regular package {}: {}", if dir { "directory" } else { "file" }, path.display()));

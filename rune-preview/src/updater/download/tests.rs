@@ -255,12 +255,7 @@ fn published_release_resumes_package_and_delta_with_signature_checks() {
         first.body.read_exact(&mut prefix).unwrap();
         drop(first);
         let resumed = source.get(&req).unwrap();
-        assert_eq!(
-            source
-                .resumed_at
-                .swap(0, std::sync::atomic::Ordering::Relaxed),
-            65536
-        );
+        assert_eq!(source.resumed_bytes(), 65536);
         assert_eq!(resumed.status, 200);
         let count =
             copy_verified(resumed.body, &mut io::sink(), size, checksum, |_, _| {}).unwrap();

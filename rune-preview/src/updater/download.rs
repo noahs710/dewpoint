@@ -24,18 +24,19 @@ pub(super) struct ReleaseSource {
     http: UreqTransport,
     dir: PathBuf,
     assets: Mutex<Vec<(String, Asset)>>,
-    #[cfg(test)]
     resumed_at: std::sync::atomic::AtomicU64,
 }
 
 impl ReleaseSource {
+    pub(super) fn resumed_bytes(&self) -> u64 {
+        self.resumed_at.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub(super) fn new(feed: GitHubReleasesFeed, data: PathBuf) -> Self {
         Self {
             feed,
             http: UreqTransport::new(),
             dir: data.join("update-cache"),
             assets: Mutex::default(),
-            #[cfg(test)]
             resumed_at: Default::default(),
         }
     }
@@ -84,6 +85,8 @@ impl Feed for ReleaseSource {
 
 impl Transport for ReleaseSource {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.resumed_at
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let asset = self.assets.lock().ok().and_then(|assets| {
             assets
                 .iter()
@@ -99,7 +102,7 @@ impl Transport for ReleaseSource {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("range"))
             || fs::create_dir_all(&self.dir).is_err()
-            || !fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir())
+            || super::update_root_policy::plain(&self.dir, true).is_err()
         {
             return self.http.get(req);
         }
@@ -122,7 +125,6 @@ impl Transport for ReleaseSource {
         let mut response = self.http.get(&request)?;
         match (response.status, prefix) {
             (206, Some((offset, file))) if valid_range(&response, offset, asset.size) => {
-                #[cfg(test)]
                 self.resumed_at
                     .store(offset, std::sync::atomic::Ordering::Relaxed);
                 response.status = 200;
@@ -176,9 +178,7 @@ fn valid_range(response: &HttpResponse, offset: u64, total: u64) -> bool {
 
 impl Asset {
     fn prefix(self, path: &Path) -> Option<(u64, File)> {
-        if !fs::symlink_metadata(path).ok()?.is_file() {
-            return None;
-        }
+        super::update_root_policy::plain(path, false).ok()?;
         let mut file = File::open(path).ok()?;
         let expected = self.checksum.as_bytes();
         let size = file
