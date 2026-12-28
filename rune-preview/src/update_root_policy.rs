@@ -12,6 +12,7 @@ pub(super) const STATIC_LICENSE_FILES: &[&str] = &[
     "Dewpoint-fonts/Phosphor-LICENSE-APACHE", "Dewpoint-fonts/Phosphor-LICENSE-MIT",
     "Dewpoint-fonts/SpaceGrotesk-OFL.txt", "Rune-embedded-assets/THIRD_PARTY_NOTICES.md",
     "Rune-embedded-assets/rune/IBMPlexMono-LICENSE.txt", "Rune-embedded-assets/rune/Inter-LICENSE.txt",
+    "whisper.cpp-LICENSE.txt",
 ];
 
 #[cfg(windows)]
@@ -193,6 +194,8 @@ mod tests {
     fn dedicated_complete_package_is_admitted_from_arbitrary_portable_name() {
         let f = Fixture::new("valid");
         let exe = f.package();
+        assert!(STATIC_LICENSE_FILES.contains(&"whisper.cpp-LICENSE.txt"));
+        assert!(exe.parent().unwrap().join("Licenses/whisper.cpp-LICENSE.txt").is_file());
         assert!(verify(&exe, &[f.0.join("data")]).is_ok());
     }
     #[test]

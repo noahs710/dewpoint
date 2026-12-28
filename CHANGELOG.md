@@ -5,6 +5,11 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-28
+
+- Fix update admission on 1.1.0 packages: the bundled whisper.cpp license notice is now an expected static package file instead of being rejected as an unlisted file, which had blocked the updater before it could check or install an update.
+- Verified complete package admission with the whisper.cpp notice and preserved all existing path, receipt, notice-tree and protected-data checks. 1.1.0 installations still need the 1.1.1 installer once, because the already-installed 1.1.0 binary rejects its own package before checking updates; future updates use the fixed policy.
+
 ## [1.1.0] - 2026-12-28
 
 - Add Session DNA insights and explainable tuning advice, flavor/clouds/smoothness/overall ratings, personal sweet-spot and profile recommendations, and same-family personal baseline comparisons in the result modal and history.
