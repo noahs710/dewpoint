@@ -190,6 +190,7 @@ fn parse_tokens(tokens: &[String]) -> Option<VoiceCommand> {
         .or_else(|| parse_run_curve(&tokens))
         .or_else(|| parse_open_tab(&tokens))
         .or_else(|| parse_boost(&tokens))
+        .or_else(|| parse_quick_alias(&tokens))
         .or_else(|| parse_set_temp(&tokens))
         .or_else(|| parse_add_temp(&tokens))
         .or_else(|| parse_set_time(&tokens))
@@ -1512,6 +1513,19 @@ fn parse_set_temp(s: &[String]) -> Option<VoiceCommand> {
     }
 }
 
+/// Bare quick corrections: "cooler", "shorter" and polite variants.
+/// They stay bounded and review-only through the normal voice review path.
+fn parse_quick_alias(s: &[String]) -> Option<VoiceCommand> {
+    let words = s.iter().map(String::as_str).filter(|w| !matches!(*w, "make" | "it" | "a" | "little" | "bit" | "slightly" | "just" | "please" | "now" | "the" | "temp" | "temperature" | "time" | "timer")).collect::<Vec<_>>();
+    match words.as_slice() {
+        ["cooler"] | ["cool"] | ["colder"] => Some(VoiceCommand::AddTemp(-5.0)),
+        ["hotter"] | ["warmer"] => Some(VoiceCommand::AddTemp(5.0)),
+        ["shorter"] => Some(VoiceCommand::AddTime(-DEFAULT_TIME_STEP)),
+        ["longer"] => Some(VoiceCommand::AddTime(DEFAULT_TIME_STEP)),
+        _ => None,
+    }
+}
+
 fn parse_add_temp(s: &[String]) -> Option<VoiceCommand> {
     const NEUTRAL: &[&str] = &[
         "the", "a", "an", "by", "to", "of", "it", "now", "turn", "some", "bit", "little", "just", "heat", "temp", "temperature", "degrees",
@@ -2793,4 +2807,14 @@ mod tests {
             "start a dab for 0 seconds",
         ]);
     }
+    #[test]
+    fn bare_quick_corrections_parse_as_bounded_review_deltas() {
+        assert_eq!(parse_command("cooler"), Some(VoiceCommand::AddTemp(-5.0)));
+        assert_eq!(parse_command("make it a little cooler"), Some(VoiceCommand::AddTemp(-5.0)));
+        assert_eq!(parse_command("shorter"), Some(VoiceCommand::AddTime(-DEFAULT_TIME_STEP)));
+        assert_eq!(parse_command("make it shorter"), Some(VoiceCommand::AddTime(-DEFAULT_TIME_STEP)));
+        assert_eq!(parse_command("use the second profile"), Some(VoiceCommand::SelectSlot(1)));
+        assert_eq!(parse_command("cooler please"), Some(VoiceCommand::AddTemp(-5.0)));
+    }
+
 }

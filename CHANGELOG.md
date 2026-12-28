@@ -5,6 +5,17 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-28
+
+- Add Dewpoint 1.2 "Flow & Story": optional Voice Coach with calm or playful cues, breathing pace, HUD captions and strict freshness, fault, mute and speaking guards.
+- Add local Session Journal notes, tags, mood, effects and strain/concentrate labels, taste guide, Cloud Lab comparisons with sample/peer/range evidence, trends, personal records, profile collections and editable factory curve presets with Reset presets restoring factory defaults while keeping custom curves.
+- Add local animated SVG and PNG share cards in square, widescreen and story sizes with optional graph, tags, custom background, privacy preview and no automatic uploads; add non-consumption challenge paths, inert reviewed profile recipes, theme studio presets, backup/restore center with preview and deferred restore, diagnostic snapshot with private-field exclusion, and update history/blocked reasons.
+- Add chamber care, owner-confirmed maintenance history, battery estimates with run counts, thermal guardrail explanations, Connection Doctor timings and copyable report, filterable device timeline, multi-device workspace, conversation memory, quick correction previews, per-device voice profiles and vocabulary sync, and accessible hit targets and keyboard dashboard reorder controls.
+- Simplify Settings into task-based sections with plain-language labels, readable Control Deck dial and current-profile card, reliable drag and keyboard reorder controls, and clearer voice setup wording.
+- Improve liquid-glass styling across panels, lenses, HUD and subtitles, Curve Studio visuals and chart readability, and simplify onboarding and settings copy.
+- Improve long-session BLE stability: enable the Windows GATT keep-alive before bonding with background retry, request balanced connection parameters, recover the same connection and subscriptions in place after a link hiccup or PC resume, let writes wait briefly for recovery, and grant transient failures a bounded grace window before dropping the device session.
+- Speed up release automation with stable SDK-keyed Cargo caches, idempotent SDK compatibility patching, prebuilt signing and delta helpers, and parallel build, regression test and publish jobs.
+- Device-free verification: Rune 9 library and 418 application tests passed with 1 ignored; core 306, voice 143 with 6 ignored, API 30, installer 8; AI 64 library and 5 CLI tests passed with 1 ignored; Python release tests 16 passed. Real microphone, Bluetooth long-session, device heating and installed-update acceptance remain owner-supervised checks.
 ## [1.1.1] - 2026-12-28
 
 - Fix update admission on 1.1.0 packages: the bundled whisper.cpp license notice is now an expected static package file instead of being rejected as an unlisted file, which had blocked the updater before it could check or install an update.

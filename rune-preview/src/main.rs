@@ -24,6 +24,7 @@ mod experience;
 mod insights;
 mod monitor;
 mod studio;
+mod flow;
 mod updater;
 #[cfg(test)]
 mod history_actions;
@@ -73,7 +74,7 @@ const NAV: [(&str, &str, &str, &str); 8] = [
     (
         "dashboard",
         "Control Deck",
-        "Device readings and daily progress",
+        "Connect a device or check its temperature",
         "\u{E628}",
     ),
     (
@@ -85,7 +86,7 @@ const NAV: [(&str, &str, &str, &str); 8] = [
     (
         "profiles",
         "Flash Profiles",
-        "Tune the four on-device heating profiles",
+        "Edit temperature and time for each saved profile",
         "\u{E432}",
     ),
     (
@@ -109,7 +110,7 @@ const NAV: [(&str, &str, &str, &str); 8] = [
     (
         "settings",
         "Settings",
-        "Device, API server, recording and data",
+        "Bluetooth, voice, recording and backups",
         "\u{E272}",
     ),
     (
@@ -2459,7 +2460,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            insights::tick(s,tx) | s.poll_experience(tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+            insights::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),
@@ -2642,6 +2643,10 @@ fn main() {
             let init = match mode {
                 LaunchMode::SimulatorMemory => engine_session::EngineSession::temporary_in_memory(),
                 LaunchMode::CallerOwnedLive => {
+                    if let Err(e)=flow::apply_pending_restore(&dewpoint_core::store::data_dir()){
+                        dewpoint_rune_preview::show_startup_error(&format!("Restore paused: {e}. Check the backups folder before retrying."));
+                        std::process::exit(1);
+                    }
                     engine_session::EngineSession::from_explicit_live_store(
                         dewpoint_core::store::Store::load_default(),
                     )

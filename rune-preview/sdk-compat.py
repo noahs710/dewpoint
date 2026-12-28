@@ -7,4 +7,9 @@ def scan(obj):
   scan(v)
 for f in pathlib.Path('.').rglob('Cargo.toml'):
  if '.git' not in f.parts and f!=p: scan(tomllib.loads(f.read_text()))
-print(sorted(bad));t=p.read_text();t=re.sub(r'(?m)^('+'|'.join(re.escape(x) for x in bad)+r') = \{([^}]+)\}',lambda m:m.group(0) if 'default-features' in m[2] else m[1]+' = {'+m[2].rstrip()+', default-features = false }',t);p.write_text(t)
+print(sorted(bad))
+if bad:
+ t=p.read_text()
+ new=re.sub(r'(?m)^('+'|'.join(re.escape(x) for x in bad)+r') = \{([^}]+)\}',lambda m:m.group(0) if 'default-features' in m[2] else m[1]+' = {'+m[2].rstrip()+', default-features = false }',t)
+ if new!=t:
+  p.write_text(new)

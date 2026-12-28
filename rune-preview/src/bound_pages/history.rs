@@ -556,7 +556,7 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
                         let next=(s.experience.setting("card_bg")+1)%crate::insights::CARD_BACKGROUNDS.len() as u64;
                         s.experience.set("card_bg",serde_json::json!(next),s.live_launch)
                     }))
-                    .child(crate::experience::chip(p,"Save SVG score card").key("score-image").disabled(!owned_storage).on_press(move|s:&mut crate::State|crate::insights::save_image(p,s,&bg_id)))
+                    .child(crate::experience::chip(p,"Journal & share cards").key("score-image").disabled(!owned_storage).on_press(move|s:&mut crate::State|{if s.selected_session.as_ref()==Some(&bg_id){s.page(6);s.experience.section=Some(1);s.experience.expanded=false;}}))
                     .child(crate::experience::chip(p,"Save report card").key("save-report").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
                         if !s.can_curve_persist(){return}
                         if let Some(r)=s.selected_session_detail.as_ref().filter(|r|r.id==id){

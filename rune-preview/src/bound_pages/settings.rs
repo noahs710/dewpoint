@@ -464,7 +464,7 @@ pub fn view(
         (
             "No Proxy connected".into(),
             if live {
-                "Last connected: Proxy · open the device picker to scan or connect.".into()
+                "Select Open device picker, then Scan to find your Proxy.".into()
             } else if simulated {
                 "Open the device picker to choose an in-memory simulator.".into()
             } else {
@@ -475,7 +475,7 @@ pub fn view(
         (
             "No Peak Pro connected".into(),
             if live {
-                "Last connected: Peak Pro · open the device picker to scan or connect.".into()
+                "Select Open device picker, then Scan to find your Peak Pro.".into()
             } else if simulated {
                 "Open the device picker to choose an in-memory simulator.".into()
             } else {
@@ -516,9 +516,9 @@ pub fn view(
             .child(prose("CARTA monitoring is read only. Dewpoint does not control heating, provide a thermal cutoff or governor, record CARTA sessions, or calculate live scores.", 11.0, 400.0, DIM))
     } else {
         card(p, "RECORDING & SAFETY")
-            .child(prose("Device safeguards are automatic; thermal cutoff and governor remain read only.", 11.0, 400.0, DIM))
+            .child(prose("Overheating protection is always on.", 11.0, 400.0, DIM))
             .child(setting(
-                p, "●", "Auto-record sessions", "Score sessions from the live telemetry trace.",
+                p, "●", "Auto-record sessions", "Save temperature readings and scores automatically.",
                 model.toggle_value(Toggle::AutoRecord), Some(Toggle::AutoRecord), state,
             ))
             .child(rule())
@@ -538,7 +538,7 @@ pub fn view(
         ))
         .child(rule())
         .child(setting(
-            p, "–", "Minimize to tray when closed", "Retain the connection while the window is hidden.",
+            p, "–", "Minimize to tray when closed", "Keep Dewpoint connected in the background.",
             model.toggle_value(Toggle::MinimizeToTray), Some(Toggle::MinimizeToTray), state,
         ));
     let startup = {
@@ -648,7 +648,7 @@ pub fn view(
             TEXT,
         ))
         .child(prose(
-            if live { "Voice capture is controlled explicitly below; status is reported by the owned service." } else { "Preview/simulator does not open a microphone." },
+            if live { "Choose your microphone, then turn on voice control." } else { "Preview/simulator does not open a microphone." },
             12.0,
             400.0,
             MUTED,

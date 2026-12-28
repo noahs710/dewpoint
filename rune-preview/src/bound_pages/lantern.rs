@@ -1168,9 +1168,9 @@ fn editor_controls(
     )
     .child(label(
         if key.is_some() {
-            "Save validates the whole sequence and waits for catalogue readback."
+            "Save waits for the device to confirm the new light show."
         } else {
-            "Connect an owned idle device/simulator to save. Preview never writes."
+            "Connect an idle device to save. Preview never changes it."
         },
         10.0,
         400.0,

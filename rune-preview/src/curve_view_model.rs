@@ -131,14 +131,17 @@ fn geometry_valid(curve: &Curve) -> Result<(), Denied> {
     probe.validate().map_err(|e| Denied::Invalid(e.to_string()))
 }
 fn matches_save(expected: &Curve, actual: &Curve) -> bool {
-    if actual.builtin || actual.created_at.trim().is_empty() {
+    if actual.builtin != expected.builtin {
+        return false;
+    }
+    if !actual.builtin && actual.created_at.trim().is_empty() {
         return false;
     }
     let mut copy = actual.clone();
     if expected.created_at.trim().is_empty() {
         copy.created_at.clear();
     }
-    &copy == expected
+    copy == *expected
 }
 impl CurveViewModel {
     pub fn sync(&mut self, s: &Snapshot) {
@@ -243,9 +246,7 @@ impl CurveViewModel {
     fn edit_base<'a>(&self, s: &'a Snapshot) -> Result<&'a Curve, Denied> {
         self.open_guard()?;
         let base = self.selected(s).ok_or(Denied::MissingCurve)?;
-        if base.builtin || builtin_id(&base.id) {
-            return Err(Denied::Builtin);
-        }
+        if base.builtin != builtin_id(&base.id) { return Err(Denied::Builtin); }
         if running(s, &base.id) {
             return Err(Denied::Running);
         }
@@ -393,9 +394,6 @@ impl CurveViewModel {
         let mut c = self.validate_draft()?;
         let d = self.draft.as_ref().ok_or(Denied::NoDraft)?;
         if let Some(base) = &d.base {
-            if base.builtin || builtin_id(&base.id) {
-                return Err(Denied::Builtin);
-            }
             if running(s, &base.id) {
                 return Err(Denied::Running);
             }
@@ -411,7 +409,7 @@ impl CurveViewModel {
         if name_taken(s, &c.name, &c.id) {
             return Err(Denied::DuplicateName);
         }
-        c.builtin = false;
+        c.builtin = d.base.as_ref().is_some_and(|b| b.builtin);
         c = canonical(&c)?;
         let token = self.token()?;
         self.pending = Some(Pending {
@@ -504,12 +502,18 @@ mod tests {
         }
     }
     #[test]
-    fn builtin_not_editable_or_deletable_but_duplicate_is_separate() {
+    fn builtin_editable_but_not_deletable_but_duplicate_is_separate() {
         let s = fixture();
         let mut vm = CurveViewModel::default();
         vm.sync(&s);
-        assert_eq!(vm.edit_denial(&s), Some(Denied::Builtin));
-        assert_eq!(vm.begin_edit(&s), Err(Denied::Builtin));
+        assert_eq!(vm.edit_denial(&s), None);
+        vm.begin_edit(&s).unwrap();
+        vm.set_name("Edited".into()).unwrap();
+        let (token,op)=vm.request_save(&s).unwrap();
+        let mut saved=s.clone();
+        saved.curves[0]=wanted(op);
+        assert!(saved.curves[0].builtin);
+        assert_eq!(vm.finish(token,Ok(()),&saved),Receipt::Saved(s.curves[0].id.clone()));
         assert!(matches!(vm.request_delete(&s), Err(Denied::Builtin)));
         vm.begin_duplicate(&s).unwrap();
         assert!(vm.draft().unwrap().id.is_empty());

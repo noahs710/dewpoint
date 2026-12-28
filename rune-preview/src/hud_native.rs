@@ -369,12 +369,16 @@ impl HudGeometry {
 pub const HUD_SUBTITLE_MIN_RESERVE: f32 = 44.;
 
 /// Space reserved below the original telemetry; conservative width-based wrapping.
-pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
+pub fn subtitle_space_scaled(width: f32, subtitle: &HudSubtitle, scale: f32) -> f32 {
     if !width.is_finite() || width < MIN_SIZE.0 { return 0.; }
+    let scale = if scale.is_finite() { scale.clamp(0.85, 1.35) } else { 1.0 };
     let chars = subtitle.text.chars().count() + if subtitle.partial {3} else {0};
-    let per_line = ((width - 58.) / 13.).floor().max(1.) as usize;
+    let per_line = ((width - 58.) / (13. * scale)).floor().max(1.) as usize;
     let lines = chars.div_ceil(per_line).clamp(1, 6);
-    HUD_SUBTITLE_MIN_RESERVE + (lines - 1) as f32 * 18.
+    HUD_SUBTITLE_MIN_RESERVE * scale + (lines - 1) as f32 * 18. * scale
+}
+pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
+    subtitle_space_scaled(width, subtitle, 1.0)
 }
 
 /// Native coordinates are converted only from a valid current monitor and DPI.
@@ -760,6 +764,9 @@ impl HudLifecycle {
     /// Run only on the UI thread. Native growth is temporary; every subsequent
     /// observed manual move/resize updates the original logical base geometry.
     pub fn poll_subtitle(&mut self, now: Instant, subtitle: Option<HudSubtitle>) -> bool {
+        self.poll_subtitle_scaled(now, subtitle, 1.0)
+    }
+    pub fn poll_subtitle_scaled(&mut self, now: Instant, subtitle: Option<HudSubtitle>, scale: f32) -> bool {
         let changed=self.shown_subtitle!=subtitle;
         let old_reserve=self.subtitle_reserve();
         self.shown_subtitle=subtitle;
@@ -789,7 +796,7 @@ impl HudLifecycle {
             }
             let Some(base)=self.expansion.map(|e|e.base).or_else(||frame.without_caption(0.,GrowthAnchor::Top)) else { return changed; };
             let (w,h)=base.size();
-            let wanted=subtitle_space(w,subtitle);
+            let wanted=subtitle_space_scaled(w,subtitle,scale);
             let anchor=self.expansion.map_or_else(||GrowthAnchor::choose(frame,base,wanted),|e|e.anchor);
             let reserve=wanted.min(MAX_RESIZE_SIZE.1-h).min(frame.available(base,anchor));
             // If the monitor cannot fit even one caption line, don't risk
@@ -974,6 +981,8 @@ pub enum HudSubtitleKind {
     AiReply,
     /// Explicit local speech transcription, unverified and never a command.
     AiTranscript,
+    /// Short voice coach cue with reply-style emphasis.
+    Coach,
 }
 
 /// One subtitle line shown inside the HUD card.
@@ -1091,12 +1100,16 @@ impl HudSubtitleState {
     pub fn set_ai_transcript(&mut self,text:impl AsRef<str>,now:Instant) {
         self.set_ai_caption(HudSubtitleKind::AiTranscript,text.as_ref(),now);
     }
+    /// Display-only voice coach cue with reply-style emphasis.
+    pub fn set_coach(&mut self,text:String,now:Instant) {
+        self.set_ai_caption(HudSubtitleKind::Coach,text.as_str(),now);
+    }
     fn set_ai_caption(&mut self,kind:HudSubtitleKind,text:&str,now:Instant) {
         let text=bounded_line(text);
         self.ai=(!text.is_empty()).then_some((kind,TimedLine{text,at:now}));
     }
 
-    /// Clears either kind of local-AI caption immediately (normal voice subtitle
+    /// Clears any local-AI or coach caption immediately (normal voice subtitle
     /// can remain visible if it is still fresh).
     pub fn clear_ai_reply(&mut self) { self.ai=None; }
 
@@ -1815,6 +1828,31 @@ mod hud_geometry_observation_tests {
         assert_eq!(state.current(now).unwrap().kind,HudSubtitleKind::AiReply);
         state.clear_ai_reply();
         assert!(state.current(now).is_none());
+    }
+
+    #[test]
+    fn coach_caption_shares_reply_slot_bounds_expiry_and_clear() {
+        let t=Instant::now();
+        let mut state=HudSubtitleState::default();
+        state.set_ai_reply("Old response",t);
+        state.set_coach("  Breathe slowly\nand sip evenly. ".to_string(),t+Duration::from_millis(1));
+        let now=t+Duration::from_millis(1);
+        assert_eq!(state.current(now),Some(HudSubtitle{
+            kind:HudSubtitleKind::Coach,text:"Breathe slowly and sip evenly.".into(),partial:false,
+        }));
+        assert!(state.current(t).is_none(),"future coach cue must not be shown");
+        assert!(state.current(now+HUD_SUBTITLE_HOLD).is_none());
+        state.clear_ai_reply();
+        assert!(state.current(now).is_none(),"old response must not reappear");
+        state.set_coach("  ".to_string(),now);
+        assert!(state.current(now).is_none());
+        state.set_coach("word ".repeat(60),now);
+        let line=state.current(now).unwrap();
+        assert_eq!(line.kind,HudSubtitleKind::Coach);
+        assert!(line.text.chars().count()<=MAX_SUBTITLE_CHARS);
+        assert!(!line.text.contains('\n') && line.text.ends_with('…'));
+        state.set_ai_reply("New reply",now);
+        assert_eq!(state.current(now).unwrap().kind,HudSubtitleKind::AiReply);
     }
 
     #[test]

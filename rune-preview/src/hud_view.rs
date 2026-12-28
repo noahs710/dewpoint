@@ -1022,13 +1022,11 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
         return el().key("hud-too-small");
     }
     let layout = HudLayout::from_size(w, base_h);
-    let border = ca(p.tint, 0.19 * d.opacity);
+    let pearl = p.pearl();
     let base = mix(p.bottom, p.tint, 0.035);
-    let rim = if let Some(led) = d.led {
-        ca(mix(p.tint, led, 0.45), 0.33 * d.opacity)
-    } else {
-        border
-    };
+    let led_tone = d.led.unwrap_or(p.secondary);
+    let rim_tint = mix(p.tint, d.led.unwrap_or(p.tint), 0.50);
+    let rim_strength = 0.24 + 0.14 * glass.light();
     let content = if d.source == Source::Offline {
         col()
             .w_full()
@@ -1059,7 +1057,41 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
         .size(cw, ch)
         .radius(CARD_RADIUS)
         .fill(if native_leaf.is_some() {rune::Color::TRANSPARENT} else {ca(base,glass.alpha()*d.opacity)})
-        .border_gradient(1., ca(0xffffff, (0.16 + 0.34 * glass.light()) * d.opacity), rim);
+        .border_linear_gradient(
+            1.,
+            2.25,
+            [
+                (0., ca(pearl, (0.20 + 0.38 * glass.light()) * d.opacity)),
+                (0.16, ca(pearl, (0.10 + 0.16 * glass.light()) * d.opacity)),
+                (0.40, ca(p.tint, 0.09 * d.opacity)),
+                (0.66, ca(led_tone, (0.12 + 0.08 * glass.light()) * d.opacity)),
+                (0.86, ca(rim_tint, rim_strength * d.opacity)),
+                (1., ca(pearl, (0.12 + 0.22 * glass.light()) * d.opacity)),
+            ],
+        )
+        .box_shadow(rune::Shadow {
+            inset: true,
+            y: 1.2,
+            blur: 1.4,
+            color: ca(pearl, (0.11 + 0.24 * glass.light()) * d.opacity),
+            ..Default::default()
+        })
+        .box_shadow(rune::Shadow {
+            inset: true,
+            y: 2.,
+            blur: 7.,
+            color: ca(0x02040c, 0.16 * d.opacity),
+            ..Default::default()
+        })
+        .box_shadow(rune::Shadow {
+            inset: true,
+            y: -1.4,
+            blur: 2.6,
+            color: ca(led_tone, (0.05 + 0.07 * glass.light()) * d.opacity),
+            ..Default::default()
+        })
+        .shadow(2., 8., ca(0x010208, 0.26 * d.opacity))
+        .shadow_outside();
     if let Some(leaf)=native_leaf { card=card.child(leaf); }
     if let Some(led) = d.led {
         card = card.child(
@@ -1067,14 +1099,29 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
                 .w_full()
                 .h_full()
                 .radius(CARD_RADIUS)
-                .fill(ca(led, 0.04 * d.opacity)),
+                .fill(ca(led, 0.045 * d.opacity)),
         );
     }
     card = card.child(
         el().absolute(1., 1.)
-            .size((cw - 2.).max(1.), (ch * 0.44).clamp(14., 72.))
-            .radius(21.)
-            .gradient(ca(0xffffff, 0.13 * glass.light() * d.opacity), rune::Color::TRANSPARENT),
+            .size((cw - 2.).max(1.), (ch * 0.46).clamp(14., 74.))
+            .radius((CARD_RADIUS - 3.).max(1.))
+            .gradient(ca(pearl, (0.07 + 0.12 * glass.light()) * d.opacity), rune::Color::TRANSPARENT),
+    );
+    card = card.child(
+        el().absolute(1., 1.)
+            .size((cw - 2.).max(1.), (ch - 2.).max(1.))
+            .radius((CARD_RADIUS - 1.).max(1.))
+            .border(1., ca(pearl, (0.05 + 0.07 * glass.light()) * d.opacity)),
+    );
+    card = card.child(
+        el().absolute(1., (ch * 0.60).min((ch - 1.).max(0.)))
+            .size((cw - 2.).max(1.), (ch * 0.40 - 1.).max(1.))
+            .radius((CARD_RADIUS - 2.).max(1.))
+            .gradient(
+                rune::Color::TRANSPARENT,
+                ca(led_tone, (0.03 + 0.04 * glass.light()) * d.opacity),
+            ),
     );
     let inset = (cw * 0.09).clamp(12., 26.);
     if cw > inset * 2. + 8. {
@@ -1082,7 +1129,7 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
             el().absolute(inset, 1.)
                 .size(cw - 2. * inset, 1.)
                 .radius(1.)
-                .fill(ca(d.led.unwrap_or(0xffffff), 0.10 * d.opacity)),
+                .fill(ca(d.led.unwrap_or(pearl), (0.10 + 0.05 * glass.light()) * d.opacity)),
         );
     }
     let mut hint = Shape::new();
@@ -1104,7 +1151,7 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
         )
         .child(content.key("hud-telemetry").absolute(0.,0.).size(cw, (base_h - 2.*CARD_MARGIN).max(1.)));
     if reserve > 0. {
-        if let Some(layer) = subtitle.and_then(|s| subtitle_layer(p, s, cw, base_h-2.*CARD_MARGIN, reserve)) {
+        if let Some(layer) = subtitle.and_then(|s| subtitle_layer(p, s, cw, base_h-2.*CARD_MARGIN, reserve, prefs)) {
             card = card.child(layer);
         }
     }
@@ -1138,42 +1185,98 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
 }
 fn subtitle_layer(
     p:Palette, subtitle:&HudSubtitle, cw:f32, top:f32, reserved:f32,
+    prefs: Option<&crate::experience::Experience>,
 ) -> Option<El> {
     let inset=8.;
     if cw-2.*inset<40. || reserved<HUD_SUBTITLE_MIN_RESERVE { return None; }
-    let (accent, title, reply)=match subtitle.kind {
-        HudSubtitleKind::Heard => (p.primary, "HEARD", false),
-        HudSubtitleKind::VoiceResult => (p.secondary, "VOICE RESULT", true),
-        HudSubtitleKind::AiReply => (p.secondary, "AI RESPONSE", true),
-        HudSubtitleKind::AiTranscript => (p.primary,"TRANSCRIPT / NOT A COMMAND", false),
+    if subtitle.kind!=HudSubtitleKind::Coach && prefs.is_some_and(|x| x.setting("a11y_captions") == 1) { return None; }
+    let large = prefs.is_some_and(|x| x.setting("a11y_large") == 1 || x.setting("type_size") == 2);
+    let compact = prefs.is_some_and(|x| x.setting("type_size") == 1 && x.setting("a11y_large") == 0);
+    let title_px = if large { 10.0 } else if compact { 7.8 } else { 8.5 };
+    let body_px = if large { 14.8 } else if compact { 11.4 } else { 12.5 };
+    let body_lh = if large { 20.0 } else if compact { 15.5 } else { 17.0 };
+    let (accent, title, reply, notice)=match (subtitle.kind, subtitle.partial) {
+        (HudSubtitleKind::Heard, true) => (mix(p.primary, p.secondary, 0.50), "HEARD", false, false),
+        (HudSubtitleKind::Heard, false) => (p.primary, "HEARD", false, false),
+        (HudSubtitleKind::VoiceResult, _) => (p.secondary, "VOICE RESULT", true, false),
+        (HudSubtitleKind::AiReply, _) => (p.iris, "AI RESPONSE", true, false),
+        (HudSubtitleKind::AiTranscript, _) => (mix(p.primary, GOLD, 0.30),"TRANSCRIPT / NOT A COMMAND", false, true),
+        (HudSubtitleKind::Coach, _) => (p.primary, "VOICE COACH", true, false),
     };
     let raw=if subtitle.partial { format!("{}...",subtitle.text) } else { subtitle.text.clone() };
-    let base=mix(mix(0x090f1a,accent,if reply {0.12} else {0.07}),accent,if reply {0.05} else {0.0});
-    let title_color=mix(accent,0xffffff,if reply {0.18} else {0.08});
-    let body_color=if subtitle.partial {mix(TEXT,accent,0.16)} else if reply {mix(TEXT,accent,0.05)} else {TEXT};
+    let ink=TEXT;
+    let pearl=p.pearl();
+    let wash=if reply {0.16} else if notice {0.10} else {0.08};
+    let base=mix(mix(0x080d18,accent,wash),accent,if reply {0.05} else if notice {0.03} else {0.0});
+    let fill_alpha=if reply {0.88} else if notice {0.84} else if subtitle.partial {0.78} else {0.80};
+    let title_color=mix(accent,0xffffff,if reply {0.26} else {0.12});
+    let body_color=if subtitle.partial {mix(ink,accent,0.10)} else if reply {mix(ink,accent,0.04)} else {ink};
     let card_h=(reserved-3.).max(1.);
     let rail_h=(card_h-14.).max(4.);
+    let rail_w=if reply {3.} else if notice {2.25} else {2.5};
+    let border_alpha=if reply {0.72} else if notice {0.56} else {0.46};
     // The reserve is measured from the telemetry bottom. Keep the title at the
-    // top edge (no redundant top padding) while using a darker glass panel,
+    // top edge (no redundant top padding) while using layered dark glass,
     // accent rail and a clear title/body hierarchy for captions and responses.
     Some(col().key("hud-subtitle")
         .absolute(inset,top).size(cw-2.*inset,card_h)
         .radius(12.).px(10.).pt(0.).pb(5.).gap(2.).no_window_drag()
-        .fill(ca(base,0.78))
-        .border_gradient(1.,ca(accent,if reply {0.62} else {0.42}),ca(accent,if reply {0.24} else {0.16}))
+        .fill(ca(base,fill_alpha))
+        .linear_gradient(
+            2.35,
+            [
+                (0., ca(pearl, if reply {0.16} else {0.10})),
+                (0.16, ca(pearl, 0.03)),
+                (0.55, ca(accent, if reply {0.055} else {0.025})),
+                (1., ca(accent, if reply {0.10} else if notice {0.07} else {0.05})),
+            ],
+        )
+        .border_linear_gradient(
+            1.,
+            2.15,
+            [
+                (0., ca(pearl, if reply {0.42} else {0.28})),
+                (0.22, ca(accent, border_alpha)),
+                (0.58, ca(accent, if reply {0.36} else {0.20})),
+                (0.86, ca(pearl, 0.16)),
+                (1., ca(accent, if reply {0.55} else {0.30})),
+            ],
+        )
+        .box_shadow(rune::Shadow {
+            inset: true,
+            y: 1.,
+            blur: 1.4,
+            color: ca(pearl, if reply {0.24} else {0.14}),
+            ..Default::default()
+        })
+        .box_shadow(rune::Shadow {
+            inset: true,
+            y: 2.,
+            blur: 6.,
+            color: ca(0x02040c, 0.22),
+            ..Default::default()
+        })
+        .box_shadow(rune::Shadow {
+            inset: true,
+            y: -1.2,
+            blur: 2.4,
+            color: ca(accent, if reply {0.26} else {0.16}),
+            ..Default::default()
+        })
+        .shadow(3., 10., ca(0x01030a, 0.24))
         .role("status").label(raw.clone())
-        .child(el().key("hud-subtitle-rail").absolute(0.,7.).size(2.5,rail_h)
-            .radius(1.25).fill(ca(accent,if reply {0.95} else {0.80})))
+        .child(el().key("hud-subtitle-rail").absolute(0.,7.).size(rail_w,rail_h)
+            .radius(rail_w/2.).fill(ca(accent,if reply {0.95} else if notice {0.72} else {0.80})))
         .child(row().key("hud-subtitle-title-row").w_full().gap(5.).center_y()
             .child(el().key("hud-subtitle-dot").size(5.,5.).radius(2.5)
                 .fill(ca(accent,if subtitle.partial {0.95} else {0.78})))
-            .child(text(title).font(TextStyle::new(8.5,700.).tracking(0.85))
+            .child(text(title).font(TextStyle::new(title_px,700.).tracking(0.85))
                 .color(c(title_color)).key("hud-subtitle-title")))
         // If display bounds constrain growth, keep the newest words visible
         // and let the user scroll back through the preceding transcript.
         .child(col().key("hud-subtitle-viewport").w_full().grow(1.).min_h(0.)
             .scroll(rune::ScrollSpec::stick_bottom())
-            .child(text(raw).reveal_graphemes(0.08).font(TextStyle::new(12.5,600.).lh(17.).tracking(0.05))
+            .child(text(raw).reveal_graphemes(if prefs.is_some_and(|x|x.setting("a11y_motion")==1){0.}else{0.08}).font(TextStyle::new(body_px,600.).lh(body_lh).tracking(0.05))
                 .color(c(body_color)).key("hud-subtitle-text")
                 .w_full().wrap_anywhere().min_w(0.))))
 }
@@ -1657,6 +1760,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn coach_caption_is_reply_styled_distinct_and_fits_all_widths() {
+        use crate::glass_surface_candidate::HudGlass;
+        struct Fixture { base_h:f32, reserve:f32, subtitle:HudSubtitle }
+        fn view(f:&Fixture,cx:&mut rune::Cx<Fixture>)->El {
+            let snapshot=physical_fixture();
+            view_with_hud_glass(THEMES[0],&snapshot,&Default::default(),cx.window_size(),
+                Instant::now(),None,Some(&f.subtitle),HudGlass::CLEAR,
+                Some((f.base_h,f.reserve)),None)
+        }
+        for (width,base_h) in [(300.,72.),(470.,88.),(640.,190.)] {
+            for scale in [1.,1.25] {
+                let subtitle=HudSubtitle{kind:HudSubtitleKind::Coach,text:"Keep the inhale slow and steady.".into(),partial:false};
+                let reserve=crate::hud_native::subtitle_space(width,&subtitle);
+                let mut rt=rune::Runtime::new(Fixture{base_h,reserve,subtitle},view,
+                    (width,base_h+reserve),rune::Env::new(true,scale));
+                rt.frame(0.);
+                let elements=rt.elements();
+                let get=|key:&str| elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key);
+                let telemetry=get("hud-telemetry");
+                let card=get("hud-subtitle");
+                let title=get("hud-subtitle-title");
+                let viewport=get("hud-subtitle-viewport");
+                let body=get("hud-subtitle-text");
+                assert_eq!(title.text.as_deref(),Some("VOICE COACH"));
+                assert_eq!(body.text.as_deref(),Some("Keep the inhale slow and steady."));
+                assert!(card.rect[1]>=telemetry.rect[1]+telemetry.rect[3]-1.);
+                assert!(title.rect[1]-card.rect[1]<=2.);
+                let text_height=body.text_size.expect("laid-out coach text")[1];
+                assert!(viewport.rect[3]+1.>=text_height);
+                assert!(body.visible[3]+1.>=text_height);
+                assert!(body.rect[1]+text_height<=card.rect[1]+card.rect[3]+1.);
+                assert!(card.rect[0]+card.rect[2]<=width+0.5);
+            }
+        }
+        let render=|subtitle:HudSubtitle| {
+            let reserve=crate::hud_native::subtitle_space(470.,&subtitle);
+            let mut rt=rune::Runtime::new(
+                Fixture{base_h:88.,reserve,subtitle},
+                view,(470.,88.+reserve),rune::Env::new(true,1.));
+            rt.frame(0.);
+            let els=rt.elements();
+            let card=els.iter().find(|e|e.key.as_deref()==Some("hud-subtitle")).unwrap();
+            let title=els.iter().find(|e|e.key.as_deref()==Some("hud-subtitle-title")).unwrap();
+            let rail=els.iter().find(|e|e.key.as_deref()==Some("hud-subtitle-rail")).unwrap();
+            (card.fill, (rail.fill.r,rail.fill.g,rail.fill.b), title.text.clone().unwrap_or_default())
+        };
+        let heard=render(HudSubtitle{kind:HudSubtitleKind::Heard,text:"Heard line".into(),partial:false});
+        let partial=render(HudSubtitle{kind:HudSubtitleKind::Heard,text:"Partial words".into(),partial:true});
+        let result=render(HudSubtitle{kind:HudSubtitleKind::VoiceResult,text:"Result".into(),partial:false});
+        let reply=render(HudSubtitle{kind:HudSubtitleKind::AiReply,text:"Reply".into(),partial:false});
+        let transcript=render(HudSubtitle{kind:HudSubtitleKind::AiTranscript,text:"Transcript".into(),partial:false});
+        let coach=render(HudSubtitle{kind:HudSubtitleKind::Coach,text:"Coach".into(),partial:false});
+        assert_eq!(heard.2,"HEARD");
+        assert_eq!(partial.2,"HEARD");
+        assert_eq!(result.2,"VOICE RESULT");
+        assert_eq!(reply.2,"AI RESPONSE");
+        assert!(transcript.2.contains("TRANSCRIPT"));
+        assert_eq!(coach.2,"VOICE COACH");
+        assert!(coach.0.a>heard.0.a+0.05,"coach reply emphasis");
+        assert!(reply.0.a>heard.0.a+0.05,"AI reply emphasis");
+        assert_ne!(result.1,reply.1,"voice result and AI reply accents differ");
+        assert_ne!(partial.1,heard.1,"partial heard styling differs");
     }
 
 }

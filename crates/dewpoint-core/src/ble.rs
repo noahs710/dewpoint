@@ -8,29 +8,43 @@ use crate::protocol::{
 };
 use async_trait::async_trait;
 use btleplug::api::{
-    Central, CentralEvent, CentralState, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
-    PeripheralProperties, ScanFilter, WriteType,
+    Central, CentralEvent, CentralState, CharPropFlags, Characteristic, ConnectionParameterPreset, Manager as _,
+    Peripheral as _, PeripheralProperties, ScanFilter, ValueNotification, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures::StreamExt;
 use std::collections::HashMap;
-use std::sync::{Mutex as StdMutex, OnceLock};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
-
 const CONNECT_ATTEMPTS: u32 = 3;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(700);
 const BOND_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const BOND_MAX_POLLS: u32 = 24;
 const BOND_FAIL_AFTER: u32 = 8;
+/// Link health is checked while idle; a short radio hiccup must recover in place.
+const LINK_CHECK_MS: u64 = 1500;
+const LINK_MISSES_BEFORE_RECOVERY: u32 = 2;
+const LINK_RECONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const SEND_WAIT_FOR_LINK: Duration = Duration::from_millis(3500);
 /// Minimum spacing between streamed (non-Puffco / RSSI) scan updates.
 const EMIT_INTERVAL: Duration = Duration::from_millis(150);
 /// Poll cadence if the adapter event stream ever ends mid-scan.
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// RSSI change (dB) that counts as a visible update worth streaming.
 const RSSI_REPORT_DELTA: i16 = 6;
+
+type NotificationStream = Pin<Box<dyn futures::Stream<Item = ValueNotification> + Send>>;
+
+fn recovery_backoff(failures: u32) -> Duration {
+    const STEPS: [u64; 5] = [250, 600, 1200, 2000, 3000];
+    Duration::from_millis(STEPS[(failures.saturating_sub(1) as usize).min(STEPS.len() - 1)])
+}
+
 
 /// Devices found by the last scan, keyed by platform peripheral id.
 fn registry() -> &'static StdMutex<HashMap<String, Peripheral>> {
@@ -616,12 +630,119 @@ async fn open_gatt_keepalive(_address: u64) -> Option<GattKeepAlive> {
     None
 }
 
+#[cfg(windows)]
+type KeepAliveSlot = Arc<StdMutex<Option<GattKeepAlive>>>;
+#[cfg(not(windows))]
+type KeepAliveSlot = Arc<StdMutex<Option<()>>>;
+
+fn keepalive_present(slot: &KeepAliveSlot) -> bool {
+    slot.lock().map(|slot| slot.is_some()).unwrap_or(true)
+}
+
+/// Retry the OS keep-alive without blocking the notification pump.
+fn schedule_keepalive(slot: &KeepAliveSlot, retrying: &Arc<AtomicBool>, address: u64, stop: &Arc<AtomicBool>) {
+    #[cfg(not(windows))]
+    let _ = (slot, retrying, address, stop);
+    #[cfg(windows)]
+    {
+        if stop.load(Ordering::Acquire) || keepalive_present(slot) || retrying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slot = slot.clone();
+        let retrying = retrying.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let keep_alive = open_gatt_keepalive(address).await;
+            if let Ok(mut current) = slot.lock() {
+                if !stop.load(Ordering::Acquire) && current.is_none() {
+                    *current = keep_alive;
+                }
+            }
+            retrying.store(false, Ordering::Release);
+        });
+    }
+}
+
+async fn subscribe_reply_stream(
+    peripheral: &Peripheral,
+    reply: &Characteristic,
+    event: &Characteristic,
+) -> Result<NotificationStream, btleplug::Error> {
+    peripheral.connect().await?;
+    peripheral.discover_services().await?;
+    if let Err(error) = peripheral
+        .request_connection_parameters(ConnectionParameterPreset::Balanced)
+        .await
+    {
+        tracing::debug!("balanced BLE connection parameters unavailable: {error}");
+    }
+    let mut stream = peripheral.notifications().await?;
+    peripheral.subscribe(reply).await?;
+    if let Err(error) = peripheral.subscribe(event).await {
+        tracing::warn!("subscribing to event characteristic failed: {error}");
+    }
+    Ok(stream)
+}
+
+async fn recover_link(
+    peripheral: &Peripheral,
+    reply: &Characteristic,
+    event: &Characteristic,
+    notifications: &mpsc::Sender<Vec<u8>>,
+    stop: &Arc<AtomicBool>,
+    ready: &watch::Sender<bool>,
+    keep_alive: &KeepAliveSlot,
+    address: u64,
+) -> Option<NotificationStream> {
+    let _ = ready.send_replace(false);
+    let mut failures = 0u32;
+    loop {
+        if stop.load(Ordering::Acquire) || notifications.is_closed() {
+            return None;
+        }
+        let attempt = tokio::time::timeout(LINK_RECONNECT_TIMEOUT, async {
+            let stream = subscribe_reply_stream(peripheral, reply, event)
+                .await
+                .map_err(|error| error.to_string())?;
+            if !keepalive_present(keep_alive) {
+                let keep_alive_retry = Arc::new(AtomicBool::new(false));
+                schedule_keepalive(keep_alive, &keep_alive_retry, address, stop);
+            }
+            Ok::<_, String>(stream)
+        })
+        .await;
+        match attempt {
+            Ok(Ok(stream)) => {
+                let _ = ready.send_replace(true);
+                tracing::info!("Bluetooth link restored in place without a reconnect scan");
+                return Some(stream);
+            }
+            Ok(Err(error)) => {
+                failures = failures.saturating_add(1);
+                tracing::debug!("in-place Bluetooth recovery attempt {failures} failed: {error}");
+            }
+            Err(_) => {
+                failures = failures.saturating_add(1);
+                tracing::debug!("in-place Bluetooth recovery attempt {failures} timed out");
+            }
+        }
+        tokio::select! {
+            _ = notifications.closed() => return None,
+            _ = tokio::time::sleep(recovery_backoff(failures)) => {}
+        }
+    }
+}
+
 pub struct BleLink {
     peripheral: Peripheral,
     cmd_char: Characteristic,
     write_without_response: bool,
     rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
-    keep_alive: StdMutex<Option<GattKeepAlive>>,
+    keep_alive: KeepAliveSlot,
+    ready: watch::Receiver<bool>,
+    force_reconnect: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+    stop: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for BleLink {
@@ -630,12 +751,44 @@ impl std::fmt::Debug for BleLink {
     }
 }
 
+async fn wait_for_link_ready(mut ready: watch::Receiver<bool>, wait: Duration) -> Result<(), CoreError> {
+    if *ready.borrow() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let is_ready = *ready.borrow();
+        if is_ready {
+            return Ok(());
+        }
+        match tokio::time::timeout_at(deadline, ready.changed()).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) => return Err(CoreError::NotConnected),
+            Err(_) => return Err(CoreError::Timeout),
+        }
+    }
+}
+
+impl BleLink {
+    async fn wait_until_ready(&self) -> Result<(), CoreError> {
+        wait_for_link_ready(self.ready.clone(), SEND_WAIT_FOR_LINK).await
+    }
+}
+
 #[async_trait]
 impl Link for BleLink {
     fn mtu(&self) -> Option<u16> { Some(self.peripheral.mtu()) }
     async fn send(&self, data: Vec<u8>) -> Result<(), CoreError> {
+        self.wait_until_ready().await?;
         let wt = if self.write_without_response { WriteType::WithoutResponse } else { WriteType::WithResponse };
-        self.peripheral.write(&self.cmd_char, &data, wt).await.map_err(map_ble_error)
+        match self.peripheral.write(&self.cmd_char, &data, wt).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.force_reconnect.store(true, Ordering::Release);
+                self.wake.notify_one();
+                Err(map_ble_error(error))
+            }
+        }
     }
 
     async fn recv(&self) -> Result<Vec<u8>, CoreError> {
@@ -647,6 +800,8 @@ impl Link for BleLink {
     }
 
     async fn disconnect(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake.notify_one();
         if let Ok(mut keep_alive) = self.keep_alive.lock() {
             keep_alive.take();
         }
@@ -691,14 +846,30 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         return Err(CoreError::Unsupported("CARTA requires the read-only monitor".into()));
     }
     connect_and_discover(&p).await?;
+    let address = u64::from(p.address());
+    let stop = Arc::new(AtomicBool::new(false));
+    let keep_alive: KeepAliveSlot = Arc::new(StdMutex::new(None));
+    // Install the OS keep-alive before bonding/subscription so a long setup cannot idle the link out.
+    let initial_keepalive = open_gatt_keepalive(address).await;
+    if let Ok(mut slot) = keep_alive.lock() {
+        #[cfg(windows)]
+        { *slot = initial_keepalive; }
+        #[cfg(not(windows))]
+        { let _ = initial_keepalive; *slot = None; }
+    }
+    if let Err(error) = p.request_connection_parameters(ConnectionParameterPreset::Balanced).await {
+        tracing::debug!("balanced BLE connection parameters unavailable: {error}");
+    }
 
     let mut chars: Vec<Characteristic> = p.characteristics().into_iter().collect();
     if has_service(&p, carta_protocol::SERVICE_UUID) {
+        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
         let _ = p.disconnect().await;
         return Err(CoreError::Unsupported("CARTA requires the read-only monitor".into()));
     }
     if !has_service(&p, SVC_LORAX) {
         let legacy = has_service(&p, SVC_LEGACY);
+        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
         let _ = p.disconnect().await;
         if legacy {
             return Err(CoreError::Unsupported(
@@ -711,7 +882,6 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
 
     ensure_bonded(&p, &chars).await?;
 
-    // After bonding, the GATT table or subscriptions can go stale; re-read the characteristic list.
     let mut cmd = find_char(&chars, CHAR_CMD);
     let mut reply = find_char(&chars, CHAR_REPLY);
     let mut event = find_char(&chars, CHAR_EVENT);
@@ -723,12 +893,14 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         event = find_char(&chars, CHAR_EVENT);
     }
     let (Some(cmd_char), Some(reply_char), Some(event_char)) = (cmd, reply, event) else {
+        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
         let _ = p.disconnect().await;
         return Err(CoreError::Ble("Lorax characteristics are missing on this device".into()));
     };
 
     let mut stream = p.notifications().await.map_err(map_ble_error)?;
     if let Err(e) = p.subscribe(&reply_char).await {
+        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
         let _ = p.disconnect().await;
         return Err(map_ble_error(e));
     }
@@ -736,29 +908,60 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         tracing::warn!("subscribing to event characteristic failed: {e}");
     }
 
-    let keep_alive = open_gatt_keepalive(u64::from(p.address())).await;
-
     let (tx, rx) = mpsc::channel::<Vec<u8>>(128);
     let reply_uuid = crate::protocol::uuid(CHAR_REPLY);
     let event_uuid = crate::protocol::uuid(CHAR_EVENT);
+    let (ready_tx, ready_rx) = watch::channel(true);
+    let force_reconnect = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new(tokio::sync::Notify::new());
     let supervisor = p.clone();
+    let keep_alive_bg = keep_alive.clone();
+    let stop_bg = stop.clone();
+    let force_bg = force_reconnect.clone();
+    let wake_bg = wake.clone();
+    let reply_bg = reply_char.clone();
+    let event_bg = event_char.clone();
     tokio::spawn(async move {
-        let mut check = tokio::time::interval(Duration::from_millis(1500));
+        let mut check = tokio::time::interval(Duration::from_millis(LINK_CHECK_MS));
         check.tick().await;
-        let mut misses = 0;
+        let mut misses = 0u32;
+        let keepalive_retry = Arc::new(AtomicBool::new(false));
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
+                _ = wake_bg.notified() => {
+                    if stop_bg.load(Ordering::Acquire) { break; }
+                    if force_bg.swap(false, Ordering::AcqRel) {
+                        match recover_link(&supervisor,&reply_bg,&event_bg,&tx,&stop_bg,&ready_tx,&keep_alive_bg,address).await {
+                            Some(next) => { stream = next; misses = 0; }
+                            None => break,
+                        }
+                    }
+                }
                 _ = check.tick() => {
-                    if matches!(supervisor.is_connected().await, Ok(false)) {
-                        misses += 1;
-                        if misses >= 2 { break; }
-                    } else {
+                    if stop_bg.load(Ordering::Acquire) { break; }
+                    if matches!(supervisor.is_connected().await, Ok(true)) {
                         misses = 0;
+                        schedule_keepalive(&keep_alive_bg, &keepalive_retry, address, &stop_bg);
+                    } else {
+                        misses += 1;
+                        if misses >= LINK_MISSES_BEFORE_RECOVERY {
+                            misses = 0;
+                            match recover_link(&supervisor,&reply_bg,&event_bg,&tx,&stop_bg,&ready_tx,&keep_alive_bg,address).await {
+                                Some(next) => { stream = next; force_bg.store(false, Ordering::Release); }
+                                None => break,
+                            }
+                        }
                     }
                 }
                 notification = stream.next() => {
-                    let Some(n) = notification else { break };
+                    let Some(n) = notification else {
+                        if stop_bg.load(Ordering::Acquire) { break; }
+                        match recover_link(&supervisor,&reply_bg,&event_bg,&tx,&stop_bg,&ready_tx,&keep_alive_bg,address).await {
+                            Some(next) => { stream = next; misses = 0; continue; }
+                            None => break,
+                        }
+                    };
                     if n.uuid == reply_uuid || n.uuid == event_uuid {
                         misses = 0;
                         if tx.send(n.value).await.is_err() { break; }
@@ -774,7 +977,11 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         cmd_char,
         write_without_response,
         rx: AsyncMutex::new(rx),
-        keep_alive: StdMutex::new(keep_alive),
+        keep_alive,
+        ready: ready_rx,
+        force_reconnect,
+        wake,
+        stop,
     };
     Ok((std::sync::Arc::new(link), Vec::new()))
 }
@@ -793,6 +1000,31 @@ pub async fn read_version_char(id: &str) -> Result<Vec<u8>, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_send_wait_ends_when_link_returns_times_out_or_closes() {
+        let (tx, rx) = watch::channel(false);
+        let waiting = tokio::spawn(wait_for_link_ready(rx, Duration::from_secs(1)));
+        tokio::task::yield_now().await;
+        tx.send_replace(true);
+        assert!(waiting.await.unwrap().is_ok());
+        let (_tx, rx) = watch::channel(false);
+        assert!(matches!(wait_for_link_ready(rx, Duration::from_millis(20)).await, Err(CoreError::Timeout)));
+        let (tx, rx) = watch::channel(false);
+        drop(tx);
+        assert!(matches!(wait_for_link_ready(rx, Duration::from_secs(1)).await, Err(CoreError::NotConnected)));
+        let (_tx, rx) = watch::channel(true);
+        assert!(wait_for_link_ready(rx, Duration::from_millis(1)).await.is_ok());
+    }
+
+    #[test]
+    fn recovery_backoff_grows_and_stays_bounded() {
+        let delays = (1..=8).map(recovery_backoff).collect::<Vec<_>>();
+        assert_eq!(delays[0], Duration::from_millis(250));
+        assert!(delays.windows(2).all(|pair| pair[1] >= pair[0]) || delays[3] == delays[4]);
+        assert_eq!(delays[4], Duration::from_millis(3000));
+        assert_eq!(delays[7], Duration::from_millis(3000));
+    }
 
     #[test]
     fn classification_rules() {

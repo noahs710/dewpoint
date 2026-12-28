@@ -1,3 +1,5 @@
+use crate::mix;
+
 // Exact Dewpoint palette values copied from original theme.rs for isolated frontend parity.
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -30,6 +32,29 @@ macro_rules! palette {
             blooms: [$b1, $b2, $b3],
         }
     };
+}
+impl Palette {
+    /// Whether the theme's base surface is light, so glass text can adapt if a light theme is added.
+    pub fn is_light(&self) -> bool {
+        fn channel(v: u32) -> f32 {
+            let s = (v & 0xff) as f32 / 255.;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        }
+        0.2126 * channel(self.base >> 16)
+            + 0.7152 * channel(self.base >> 8)
+            + 0.0722 * channel(self.base)
+            > 0.42
+    }
+
+    /// Primary readable ink over this palette's glass surfaces.
+    pub fn ink(&self) -> u32 {
+        if self.is_light() { 0x11151f } else { 0xf7f7fc }
+    }
+
+    /// Shared pearl specular highlight for glass rims and top sheen.
+    pub fn pearl(&self) -> u32 {
+        mix(self.tint, 0xffffff, 0.82)
+    }
 }
 pub const THEMES: [Palette; 16] = [
     palette!(

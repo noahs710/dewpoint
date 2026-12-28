@@ -667,9 +667,11 @@ impl State {
         }
         // Poll once after actual route dispositions, so the HUD can display
         // confirmed navigation or explicit review/denial in this same frame.
-        let subtitle_after = self.hud_subtitle.current(now);
+        let subtitle_after = self.hud_subtitle.current(now).filter(|v|v.kind==crate::hud_native::HudSubtitleKind::Coach || self.experience.setting("a11y_captions")==0);
+        let subtitle_scale = if self.experience.setting("a11y_large") == 1 || self.experience.setting("type_size") == 2 { 1.2 }
+            else if self.experience.setting("type_size") == 1 { 0.92 } else { 1.0 };
         let subtitle_live = subtitle_after.is_some();
-        changed |= self.hud_lifecycle.poll_subtitle(now, subtitle_after);
+        changed |= self.hud_lifecycle.poll_subtitle_scaled(now, subtitle_after, subtitle_scale);
         if subtitle_live || self.hud_lifecycle.wants_open() {
             tx.wake_after(Duration::from_millis(200));
         }
@@ -1149,9 +1151,15 @@ impl State {
                 let message=if active {self.dispatch_voice_physical(review.generation,&snapshot,crate::control_intents::ControlAction::Stop,"Stop",None)}
                     else {"No active session to stop.".into()};
                 self.action_note=Some(message.clone());return message;
-            } else if let V::SelectSlot(slot)=review.command {
-                let message=self.dispatch_voice_physical(review.generation,&snapshot,crate::control_intents::ControlAction::SelectSlot(slot),"Select profile",None);
-                self.action_note=Some(message.clone());return message;
+            } else if matches!(review.command, V::SelectSlot(_) | V::AddTemp(_) | V::AddTime(_) | V::SetTime(_)) {
+                if let Ok(preview)=crate::flow::quick_correction_command(&review.command,&snapshot) {
+                    let denial=self.local_review_control_denial(&review.command,&snapshot);
+                    let message=format!("Quick correction preview. {} Not executed.{}", preview.message, denial.map(|d|format!(" Not ready: {d}")).unwrap_or_default());
+                    let page=if matches!(review.command,V::SelectSlot(_)) || !snapshot.live.heating {2}else{0};
+                    self.experience.correction_preview=Some(preview);
+                    if self.voice_primary_focused(){self.page(page);}
+                    self.action_note=Some(message.clone());return message;
+                }
             }
         }
         let note=match context {
@@ -1277,7 +1285,7 @@ fn voice_next_step(
     if !eligible {
         return ("Finishing the current change. Enable voice becomes available when it completes.".into(), GuidanceTone::Attention);
     }
-    ("Voice is off. Select Enable voice (Whisper) to prepare local speech and start listening.".into(), GuidanceTone::Note)
+    ("Voice control is off. Select Turn on voice control to get started.".into(), GuidanceTone::Note)
 }
 /// Exact phrase examples use the active wake label and saved Start mode.
 fn voice_examples(wake_label: &str, mode: VoiceStartMode) -> String {
@@ -1365,11 +1373,11 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         .child(label(next_step, 11.5, 550., next_color).role("status").key("service-voice-next-step"))
         .child(label(
             if local_owned {
-                "Live voice: local Whisper. Navigation/HUD/mute, scoped Stop and idle profile selection are direct; active-profile Start follows the saved Confirm or Direct choice. Other device requests open manual controls. Stop the microphone before changing the speech model."
+                "Voice control works on this PC. Say the wake phrase and a command. Commands stay on this device and never start heating until confirmed. Stop voice control before changing the speech model."
             } else if running {
-                "Voice service requires restart. Stop the current worker, then enable Whisper."
+                "Voice control needs a restart. Stop it, then turn it on again."
             } else {
-                "Whisper prepares and installs the selected speech model automatically without a vision model, then opens the exact saved microphone or verified system default if none was saved."
+                "Turn on voice control to prepare speech recognition on this PC. The microphone opens only after setup finishes."
             },
             11.5,
             400.,
@@ -1382,7 +1390,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                     button(
                         p,
                         "service-voice-toggle",
-                        if running && capture_failed { "Stop and choose input" } else if running { "Stop microphone" } else if setting_up { "Preparing Whisper..." } else { "Enable voice (Whisper)" },
+                        if running && capture_failed { "Stop and choose input" } else if running { "Stop microphone" } else if setting_up { "Preparing Whisper..." } else { "Turn on voice control" },
                         (enabled && running) || (default_eligible && s.ai.is_some()),
                     )
                     .on_press(|s: &mut State| s.toggle_voice_service()),
@@ -1415,7 +1423,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             _ => "Local Whisper | release not yet confirmed".into(),
         };
         body = body.child(label(name, 12., 600., p.primary))
-            .child(label("Local voice processes short speech locally. Say the wake phrase and your command in one utterance; a wake-only phrase allows a short UI-command follow-up. Device requests require the same-utterance wake; Start uses the saved Confirm or Direct mode. Stop and safe idle slot selection use scoped controls; other requests remain manual. An exact stop-only follow-up is available briefly after a wake Start.", 11.5, 400., MUTED));
+            .child(label("Local voice processes short speech locally. Say the wake phrase and your command in one utterance; a wake-only phrase allows a short UI-command follow-up. Device requests require the same-utterance wake; Start uses the saved Confirm or Direct mode. Stop uses scoped controls; profile changes require review; other requests remain manual. An exact stop-only follow-up is available briefly after a wake Start.", 11.5, 400., MUTED));
     } else if let Some(setup) = &s.service_ui.voice_auto_setup {
         let progress = s.ai.as_ref().and_then(|ai| ai.voice_auto_setup_progress(setup.ticket));
         let caption = progress.map(|p| format!("Preparing {} | {}%", p.label, p.percent()))
@@ -1513,26 +1521,26 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         body = body.child(button(p, "voice-check-service-status", "Check service status", eligible)
             .on_press(|s: &mut State| s.request_live_service(HostRequest::Poll)));
     }
-    body = body.child(label("Voice options (saved and applied live)", 11., 600., MUTED));
+    body = body.child(label("Voice tuning (optional)", 11., 600., MUTED));
     // New preferences default to Direct; migrated or explicitly saved Confirm is
     // retained. This UI reflects the acknowledged preference, never a guessed mode.
     // The saved choice is acknowledged through the ordinary VoicePrefs host
     // write; changing it invalidates any old recognition or start lease.
-    body=body.child(label("Local Whisper Start behavior",12.,600.,TEXT))
-        .child(label("Direct Start is the default: one addressed start phrase heats the unchanged active flash profile immediately when safety checks pass, with no countdown. Confirm Start asks for a second phrase. Previously saved settings stay selected, and Stop is always available.",11.5,450.,MUTED))
+    body=body.child(label("Starting a session by voice",12.,600.,TEXT))
+        .child(label("Start right away uses your current profile as soon as safety checks pass. Ask me first repeats the request before anything starts. Stop always works.",11.5,450.,MUTED))
         .child(col().gap(5.)
-            .child(choice_chip(p,"service-voice-start-confirm","Confirm Start",prefs_eligible,prefs.start_mode==VoiceStartMode::Confirm,|s:&mut State|{
+            .child(choice_chip(p,"service-voice-start-confirm","Ask me first",prefs_eligible,prefs.start_mode==VoiceStartMode::Confirm,|s:&mut State|{
                 let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Confirm;
                 s.request_live_service(HostRequest::VoicePrefs(next));
             }))
-            .child(choice_chip(p,"service-voice-start-direct","Direct Start (default, immediate heat)",prefs_eligible,prefs.start_mode==VoiceStartMode::Direct,|s:&mut State|{
+            .child(choice_chip(p,"service-voice-start-direct","Start right away",prefs_eligible,prefs.start_mode==VoiceStartMode::Direct,|s:&mut State|{
                 let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Direct;next.wake_enabled=true;
                 s.request_live_service(HostRequest::VoicePrefs(next));
             })))
-        .child(label(format!("Saved Start behavior: {}",if prefs.start_mode==VoiceStartMode::Direct {"Direct (immediate active-profile start)"} else {"Confirm (two exact phrases)"}),11.5,550.,p.primary).role("status"));
+        .child(label(format!("Session start by voice: {}",if prefs.start_mode==VoiceStartMode::Direct {"Start right away"} else {"Ask me first"}),11.5,550.,p.primary).role("status"));
     body = body.child(row().w_full().min_w(0.).gap(6.).center_y()
-        .child(pill("Wake phrase required",p.primary).key("service-voice-wake-required"))
-        .child(label("Say the wake phrase before every command. Device actions like start, stop and lights must include it in the same sentence.",11.,400.,MUTED).grow(1.)));
+        .child(pill("Wake phrase needed",p.primary).key("service-voice-wake-required"))
+        .child(label("Start with the wake phrase, then say what you want. For example: start, stop or change lights.",11.,400.,MUTED).grow(1.)));
     let default_wake = VoicePrefs::family_default(carta);
     let default_label = if carta { "Carta" } else { "Puffco" };
     let default_key = if carta { "service-voice-wake-carta" } else { "service-voice-wake-puffco" };
@@ -1547,7 +1555,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             if next.set_family_wake(carta, default_wake) { next.wake_enabled=true; s.request_live_service(HostRequest::VoicePrefs(next)); }
             s.service_ui.wake_editor = None;
         }))
-        .child(button(p, "service-voice-wake-custom", "Custom phrase", draft_eligible).on_press(move |s: &mut State| {
+        .child(button(p, "service-voice-wake-custom", "Choose your own words", draft_eligible).on_press(move |s: &mut State| {
             if s.service_ui.wake_editor.as_ref().is_some_and(|e|e.carta==carta) { return; }
             s.service_ui.wake_editor = Some(WakeEditor { carta, edit: TextEdit::new(""), pending:None });
         })));
@@ -1557,7 +1565,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         let edit_ready = draft_eligible && editor.pending.is_none();
         let (editor_hint, editor_hint_color) = wake_editor_status(&editor.edit.text, valid, editor.pending.is_some());
         body = body.child(text_input(&editor.edit, TextStyle::new(12., 500.))
-            .key("service-voice-wake-input").label("Custom wake phrase").single_line().max_len(40).w_full().h(37.).px(10.).radius(8.)
+            .key("service-voice-wake-input").label("Your wake phrase").single_line().max_len(40).w_full().h(37.).px(10.).radius(8.)
             .fill(ca(p.base, 0.5)).border(1., ca(p.tint, 0.3)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
             .align(rune::Align::Center).align_y(rune::Align::Center)
             .placeholder("Type a new wake phrase",crate::c(DIM))
@@ -1585,8 +1593,8 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let target=targets[s.service_ui.alias_target%targets.len()];
     let phrase=alias.text.trim().to_ascii_lowercase();
     let valid=VoicePrefs::valid_alias(&phrase,target)&&prefs.aliases.len()<12;
-    body=body.child(label("Personal vocabulary · say your wake phrase, then a shortcut. Local display and status only.",11.,500.,MUTED).w_full().wrap())
-        .child(text_input(alias,TextStyle::new(13.,500.)).key("alias-input").label("Voice shortcut").single_line().max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
+    body=body.child(label("Shortcuts (optional). Say your wake phrase, then a phrase you choose. They only show local status and never control heating.",11.,500.,MUTED).w_full().wrap())
+        .child(text_input(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").single_line().max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).child(button(p,"alias-target",target,true).on_press(|s:&mut State|s.service_ui.alias_target=(s.service_ui.alias_target+1)%10))
         .child(button(p,"alias-add","Save shortcut",prefs_eligible&&valid).on_press(move|s:&mut State|{
             let mut next=current_voice_prefs(s);
@@ -1604,12 +1612,15 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     }
     let vocab=s.service_ui.vocab.as_ref().unwrap_or(&empty);
     let words=VoicePrefs::vocabulary_words(&vocab.text);
-    body=body.child(label("Recognition words · names or nicknames Whisper should hear more clearly. These are hints only, never commands.",11.,500.,MUTED).w_full().wrap())
+    body=body.child(label("Words to recognize (optional). Add names or nicknames you say often. These are hints only, never commands.",11.,500.,MUTED).w_full().wrap())
         .child(text_input(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").single_line().max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).center_y()
             .child(label(if prefs.vocabulary.is_empty(){"No saved words.".into()}else{prefs.vocabulary.join(" · ")},11.,500.,MUTED).grow(1.).wrap())
             .child(button(p,"vocab-save","Save words",prefs_eligible).on_press(move|s:&mut State|{
                 let mut next=current_voice_prefs(s);
+                let key=s.experience.key.clone();
+                s.experience.prefs[&key]["voice_profile"]["vocabulary"]=serde_json::json!(words);
+                s.experience.save(s.live_launch);
                 if next.vocabulary!=words {next.vocabulary=words.clone();s.request_live_service(HostRequest::VoicePrefs(next));}
             })));
     let dec_enabled = prefs_eligible && prefs.phrase_window_ms > MIN_PHRASE_WINDOW_MS;
@@ -1627,7 +1638,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                     s.request_live_service(HostRequest::VoicePrefs(next));
                 }),
             )
-            .child(label(format!("Phrase window: {window_s:.1} s"), 11.5, 600., TEXT).key("service-voice-window"))
+            .child(label(format!("Wait after wake phrase: {window_s:.1} s"), 11.5, 600., TEXT).key("service-voice-window"))
             .child(
                 button(p, "service-voice-window-inc", "+0.5 s", inc_enabled).on_press(|s: &mut State| {
                     let mut next = current_voice_prefs(s);
@@ -1637,7 +1648,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                     s.request_live_service(HostRequest::VoicePrefs(next));
                 }),
             )
-            .child(label("How long a wake-only phrase waits for a UI command (1.5-10 s). Device commands still need the wake in the same sentence.", 11., 400., MUTED).grow(1.)),
+            .child(label("How long Dewpoint waits after the wake phrase for a command. Start and Stop still need the wake phrase in the same sentence.", 11., 400., MUTED).grow(1.)),
     );
     if let Some(disposition) = &s.service_ui.voice_route_note {
         body = body.child(label(format!("Last voice result: {disposition}"), 12., 550., TEXT).role("status").key("service-voice-route-result"));
@@ -2172,7 +2183,7 @@ mod tests {
         assert!(rt.find("service-voice-windows-fallback").is_none());
         assert!(rt.find("service-voice-wake-toggle").is_none());
         assert!(rt.find("service-voice-window-inc").is_some());
-        assert!(rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t=="Enable voice (Whisper)"));
+        assert!(rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t=="Turn on voice control"));
         assert!(!rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t.contains("Windows offline")));
     }
 
@@ -2617,7 +2628,7 @@ mod tests {
         let loading = voice_next_step(true, false, false, false, None, false, None, true, false);
         assert!(loading.0.contains("Checking saved voice options") && loading.1 == Attention, "{loading:?}");
         let off = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, true, true);
-        assert!(off.0.contains("Enable voice (Whisper)") && off.1 == Note, "{off:?}");
+        assert!(off.0.contains("Turn on voice control") && off.1 == Note, "{off:?}");
         let no_ai = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, false, true);
         assert!(no_ai.0.contains("Whisper is not ready") && no_ai.1 == Attention, "{no_ai:?}");
         let held = voice_next_step(true, true, false, true, Some(&Phase::Off), false, None, true, false);

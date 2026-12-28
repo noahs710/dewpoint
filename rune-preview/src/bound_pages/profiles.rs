@@ -1264,7 +1264,7 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
         .child(row().center_y().gap(12.0).child(tile("i", p.secondary, 40.0))
             .child(col().gap(4.0)
                 .child(label("CARTA monitor", 18.0, 650.0, TEXT))
-                .child(label("Heat profiles and presets stay on your CARTA. Dewpoint only shows the status CARTA reports over Bluetooth LE.", 12.0, 400.0, MUTED)))
+                .child(label("Profiles live on your CARTA. Dewpoint only shows the status CARTA reports.", 12.0, 400.0, MUTED)))
             .child(el().grow(1.0)).child(pill("READ ONLY", p.secondary)));
     let read_only_note = "Dewpoint writes only the UTC clock sync handshake when a CARTA session starts; heat, profile, preset and LED settings are never written.";
     let Some(c) = &snap.carta else {
@@ -1273,7 +1273,7 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
                 .fill(ca(TEXT, 0.025)).border(1.0, ca(TEXT, 0.08))
                 .child(label("CARTA not connected", 23.0, 650.0, TEXT))
                 .child(label("Last connected device: CARTA", 13.0, 500.0, MUTED))
-                .child(label("Open the device picker and choose Monitor to resume read-only CARTA status.", 13.0, 450.0, MUTED).wrap())
+                .child(label("Select Open device picker, then choose Monitor.", 13.0, 450.0, MUTED).wrap())
                 .child(label(read_only_note, 11.0, 400.0, DIM).wrap())
         );
     };
@@ -1351,7 +1351,7 @@ pub fn view(
                     .child(label(title,18.0,650.0,TEXT))
                     .child(label(lead,12.0,400.0,MUTED)))
                 .child(el().grow(1.0)).child(pill("4 FLASH SLOTS",p.secondary)))
-            .child(label(if live_key.is_some() {"Tap a slot number or Select saved to activate it. Save writes draft changes separately to this verified device."} else if simulator_enabled {"Only this temporary simulator can select/save. No physical device or user store."} else {"Only local draft edits are enabled. Device select and save remain disabled."},12.0,400.0,DIM)))
+            .child(label(if live_key.is_some() {"Select a slot to use it. Tap Save to store your edits on this device."} else if simulator_enabled {"Changes apply only to this temporary simulator."} else {"You can edit a draft here. Connect a device to select or save."},12.0,400.0,DIM)))
         ;
     let card = |i| profile_card(p,i,snap,model,simulator_enabled,editor,live_key,pending);
     // The detailed slot editor has an approximately 518 point intrinsic minimum.

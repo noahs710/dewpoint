@@ -3,29 +3,88 @@ use crate::State;
 use crate::curve_text_input_candidate::{CurveTextEditor, fields};
 use crate::curve_view_model::CurveViewModel;
 use crate::palette::Palette;
-use crate::{DIM, MUTED, TEXT, c, ca, label, mono, panel, pill};
+use crate::{DIM, MUTED, TEXT, c, ca, label, mix, mono, panel, pill};
 use dewpoint_core::{
     curve::{Curve, Interp, fmt_duration},
     fields::{SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F, UI_DURATION_MAX_S, UI_DURATION_MIN_S},
     snapshot::{ConnStatus, Snapshot},
 };
 use rune::{El, Path, ScrollSpec, Shape, col, el, row};
+
+impl State {
+    /// Reset edited factory presets locally through the owned Store. Custom
+    /// curves are kept and nothing is sent to a device.
+    pub(crate) fn request_curve_preset_reset(&mut self) {
+        if !self.can_curve_persist() || self.bridge.pending_count() != 0
+            || self.curve_model.is_pending() || self.curve_model.draft().is_some()
+        {
+            self.action_note = Some("Finish or cancel the current curve edit before resetting presets.".into());
+            return;
+        }
+        if self.bridge.snapshot().curve_run.is_some() {
+            self.action_note = Some("Stop the active curve before resetting presets.".into());
+            return;
+        }
+        match self.bridge.dispatch(dewpoint_core::engine::Op::ResetCurvePresets) {
+            Ok(_) => {
+                self.action_note = Some("Restoring factory presets…".into());
+                self.last_action = None;
+                self.last_tracked = None;
+                self.refresh();
+            }
+            Err(e) => self.action_note = Some(format!("Preset reset unavailable: {e}")),
+        }
+    }
+}
+
+pub(crate) fn preset_edited(_snap: &Snapshot, curve: &Curve) -> bool {
+    if !curve.builtin { return false; }
+    Curve::builtin_presets().into_iter().find(|b| b.id == curve.id).is_some_and(|factory| factory != *curve)
+}
+fn presets_modified(snap: &Snapshot) -> bool {
+    snap.curves.iter().filter(|c| c.builtin).any(|c| preset_edited(snap, c))
+}
+fn glass_panel(p: Palette) -> El {
+    panel(p).radius(22.)
+        .linear_gradient(2.35, [
+            (0., ca(p.pearl(), 0.10)),
+            (0.28, ca(p.tint, 0.035)),
+            (0.72, ca(p.blooms[0], 0.035)),
+            (1., ca(p.secondary, 0.055)),
+        ])
+        .border_linear_gradient(1., 2.1, [
+            (0., ca(p.pearl(), 0.30)),
+            (0.34, ca(p.tint, 0.12)),
+            (0.70, ca(p.secondary, 0.14)),
+            (1., ca(p.pearl(), 0.20)),
+        ])
+}
 fn control(p: Palette, title: &str, primary: bool, w: f32) -> El {
+    let accent = if primary { p.primary } else { p.tint };
     el().w(w)
-        .h(40.0)
-        .radius(20.0)
+        .h(38.0)
+        .radius(14.0)
         .center()
-        .fill(if primary {
-            ca(p.primary, 0.18)
-        } else {
-            ca(p.tint, 0.10)
-        })
-        .border(1.0, ca(if primary { p.primary } else { p.tint }, 0.18))
+        .linear_gradient(2.4, [
+            (0., ca(if primary { p.primary } else { p.pearl() }, if primary { 0.26 } else { 0.13 })),
+            (0.55, ca(accent, 0.09)),
+            (1., ca(p.secondary, if primary { 0.14 } else { 0.06 })),
+        ])
+        .border_linear_gradient(1.0, 2.1, [
+            (0., ca(if primary { p.primary } else { p.pearl() }, if primary { 0.72 } else { 0.30 })),
+            (0.55, ca(accent, 0.22)),
+            (1., ca(p.secondary, if primary { 0.42 } else { 0.18 })),
+        ])
+        .hover_brightness(1.06)
+        .hover_border(ca(accent, if primary { 0.85 } else { 0.48 }))
+        .hover_motion(rune::Curve::tween(0.14, rune::Easing::EASE_OUT), rune::Curve::tween(0.22, rune::Easing::EASE_IN_OUT))
+        .box_shadow(rune::Shadow { inset: true, y: 1., blur: 1.4, color: ca(p.pearl(), if primary { 0.26 } else { 0.14 }), ..Default::default() })
+        .shadow(2., 6., ca(0x02040c, 0.18))
         .child(label(
             title,
-            13.0,
-            600.0,
-            if primary { p.primary } else { MUTED },
+            12.5,
+            700.0,
+            if primary { mix(p.primary, 0xffffff, 0.18) } else { mix(TEXT, p.tint, 0.12) },
         ))
 }
 fn local_control(
@@ -236,26 +295,40 @@ fn summary(curve: &Curve) -> String {
     format!("{text} / {:.0}s", curve.duration_s)
 }
 fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
-    let card = col()
+    let kind = if c.builtin {
+        let edited = Curve::builtin_presets().into_iter().find(|b| b.id == c.id).is_some_and(|factory| factory != *c);
+        if edited { "EDITED PRESET" } else { "PRESET" }
+    } else { "CUSTOM" };
+    let accent = if c.builtin { p.primary } else { p.secondary };
+    let card = row()
         .w_full()
-        .h(50.0)
-        .radius(13.0)
-        .px(12.0)
+        .min_h(60.0)
+        .gap(9.0)
+        .center_y()
+        .radius(15.0)
+        .px(10.0)
         .py(8.0)
-        .gap(4.0)
-        .fill(if selected {
-            ca(p.primary, 0.10)
-        } else {
-            ca(p.tint, 0.025)
-        })
-        .border(if selected { 1.0 } else { 0.0 }, ca(p.primary, 0.45))
-        .child(label(
-            &c.name,
-            13.0,
-            600.0,
-            if selected { p.primary } else { TEXT },
-        ))
-        .child(mono(summary(c), 9.0, DIM))
+        .linear_gradient(2.35, [
+            (0., ca(if selected { accent } else { p.pearl() }, if selected { 0.22 } else { 0.07 })),
+            (0.55, ca(p.tint, if selected { 0.08 } else { 0.025 })),
+            (1., ca(p.secondary, if selected { 0.12 } else { 0.04 })),
+        ])
+        .border_linear_gradient(if selected { 1.4 } else { 1.0 }, 2.15, [
+            (0., ca(if selected { accent } else { p.pearl() }, if selected { 0.78 } else { 0.20 })),
+            (0.55, ca(p.tint, if selected { 0.36 } else { 0.10 })),
+            (1., ca(p.secondary, if selected { 0.48 } else { 0.14 })),
+        ])
+        .hover_brightness(1.045)
+        .hover_border(ca(accent, if selected { 0.82 } else { 0.42 }))
+        .hover_motion(rune::Curve::tween(0.14, rune::Easing::EASE_OUT), rune::Curve::tween(0.22, rune::Easing::EASE_IN_OUT))
+        .box_shadow(rune::Shadow { inset: true, y: 1., blur: 1.3, color: ca(p.pearl(), if selected { 0.22 } else { 0.10 }), ..Default::default() })
+        .child(el().w(4.).h(34.).radius(2.).fill(ca(accent, if selected { 0.95 } else { 0.62 })))
+        .child(col().grow(1.).gap(2.).min_w(0.)
+            .child(label(&c.name, 12.5, 700.0, if selected { mix(TEXT, accent, 0.14) } else { TEXT }).wrap())
+            .child(mono(summary(c), 8.8, if selected { mix(DIM, accent, 0.22) } else { DIM }))
+            .child(row().gap(5.)
+                .child(pill(kind, if c.builtin { p.iris } else { p.secondary }))
+                .child(label(format!("{} pts", c.keyframes.len()), 9.0, 600.0, DIM))))
         .key(format!("curve-card-{}", c.id))
         .role("button")
         .label(&c.name)
@@ -264,7 +337,7 @@ fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
     if enabled {
         let id = c.id.clone();
         card.focusable(true)
-            .with_feedback(p.primary, true)
+            .with_feedback(accent, true)
             .on_press(move |state: &mut State| {
                 let snapshot = state.bridge.snapshot();
                 let _ = state.curve_model.select(&snapshot, &id);
@@ -276,8 +349,10 @@ fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
 fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel) -> El {
     let mut cards = col()
         .w_full()
-        .gap(5.0)
-        .child(label("BUILT-IN PRESETS", 11.0, 700.0, MUTED).pl(3.0));
+        .gap(6.0)
+        .child(row().w_full().center_y().gap(6.)
+            .child(label("PRESET LIBRARY", 10.5, 700., p.primary).grow(1.))
+            .child(pill(if presets_modified(s) { "EDITED" } else { "FACTORY" }, if presets_modified(s) { p.primary } else { DIM })));
     for c in s.curves.iter().filter(|c| c.builtin) {
         cards = cards.child(curve_card(
             p,
@@ -289,7 +364,7 @@ fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel) -> El {
     if !s.curves.iter().any(|c| c.builtin) {
         cards = cards.child(label("No presets loaded", 11.0, 400.0, DIM));
     }
-    cards = cards.child(label("MY CURVES", 11.0, 700.0, MUTED).pl(3.0));
+    cards = cards.child(label("MY CURVES", 10.5, 700., p.secondary).pl(3.0).pt(4.));
     for c in s.curves.iter().filter(|c| !c.builtin) {
         cards = cards.child(curve_card(
             p,
@@ -299,9 +374,10 @@ fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel) -> El {
         ));
     }
     if !s.curves.iter().any(|c| !c.builtin) {
-        cards = cards.child(label("No saved custom curves", 11.0, 400.0, DIM));
+        cards = cards.child(panel(p).radius(13.).padding(10.).child(label("No saved custom curves yet. Use + New Curve to build one.", 10.5, 450., DIM).wrap()));
     }
-    panel(p).w(235.0).padding(12.0).gap(12.0).child(cards)
+    cards = cards.child(label("Choose a curve, then select Edit.", 9.5, 450., DIM).wrap().pt(4.));
+    glass_panel(p).w(248.0).padding(13.0).gap(10.0).key("curve-catalogue").child(cards)
 }
 fn fresh(s: &Snapshot) -> bool {
     s.connection.status == ConnStatus::Connected
@@ -336,36 +412,58 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
     let x = |t: f64| inset + (t / duration) as f32 * plot_w;
     let y = |v: f64| inset + plot_h * ((600.0 - v) / 250.0) as f32;
     let mut grid = Shape::new();
+    // Soft plotting field with a baseline band so the trace reads as a glass surface.
+    grid = grid.fill_path(
+        &Path::new().polygon(vec![[inset, inset], [inset + plot_w, inset], [inset + plot_w, inset + plot_h], [inset, inset + plot_h]]),
+        ca(mix(p.base, p.tint, 0.08), 0.55),
+    );
     for i in 0..=6 {
         let t = duration * i as f64 / 6.0;
-        grid = grid.stroke(vec![[x(t), inset], [x(t), inset + plot_h]], 0.8, ca(p.tint, 0.12));
+        let major = i == 0 || i == 6;
+        grid = grid.stroke(vec![[x(t), inset], [x(t), inset + plot_h]], if major { 1.0 } else { 0.8 }, ca(p.tint, if major { 0.18 } else { 0.10 }));
     }
     for v in [350.0, 400.0, 450.0, 500.0, 550.0, 600.0] {
-        grid = grid.stroke(vec![[inset, y(v)], [inset + plot_w, y(v)]], 0.8, ca(p.tint, 0.14));
+        let major = v == 600.0 || v == 350.0;
+        grid = grid.stroke(vec![[inset, y(v)], [inset + plot_w, y(v)]], if major { 1.0 } else { 0.8 }, ca(p.tint, if major { 0.20 } else { 0.11 }));
     }
     if let Ok(samples) = m.preview_samples(s, 192) {
         let path = samples
             .into_iter()
             .map(|(t, v)| [x(t), y(v)])
             .collect::<Vec<_>>();
-        let mut fill = path.clone();
-        fill.extend([[inset + plot_w, inset + plot_h], [inset, inset + plot_h]]);
+        if path.len() >= 2 {
+            let mut fill = path.clone();
+            fill.extend([[inset + plot_w, inset + plot_h], [inset, inset + plot_h]]);
+            let mut lower = vec![[inset + plot_w, inset + plot_h], [inset, inset + plot_h]];
+            lower.extend(path.iter().copied());
+            grid = grid
+                .fill_path(&Path::new().polygon(fill.clone()), ca(p.primary, 0.14))
+                .fill_path(&Path::new().polygon(lower), ca(p.secondary, 0.045));
+        }
         grid = grid
-            .fill_path(&Path::new().polygon(fill), ca(p.primary, 0.08))
-            .stroke(path.clone(), 6.0, ca(p.primary, 0.10))
-            .stroke(path, 2.0, c(p.primary));
+            .stroke(path.clone(), 9.0, ca(p.primary, 0.08))
+            .stroke(path.clone(), 5.0, ca(p.primary, 0.14))
+            .stroke(path, 2.2, ca(mix(p.primary, 0xffffff, 0.12), 0.98));
         if let Some(curve) = m.preview_curve(s) {
-            for k in curve.sorted() {
+            let selected = m.selected_keyframe();
+            for (index, k) in curve.sorted().into_iter().enumerate() {
                 let pt = [x(k.t), y(k.temp_f)];
-                let circle = (0..=24)
+                let active = selected == Some(index);
+                let radius = if active { 6.5 } else { 4.8 };
+                let circle = |r: f32| (0..=24)
                     .map(|i| {
                         let a = std::f32::consts::TAU * i as f32 / 24.0;
-                        [pt[0] + 5.0 * a.cos(), pt[1] + 5.0 * a.sin()]
+                        [pt[0] + r * a.cos(), pt[1] + r * a.sin()]
                     })
                     .collect::<Vec<_>>();
+                if active {
+                    grid = grid
+                        .fill_path(&Path::new().polygon(circle(radius + 4.0)), ca(p.primary, 0.16))
+                        .stroke(circle(radius + 2.2), 1.4, ca(p.primary, 0.70));
+                }
                 grid = grid
-                    .fill_path(&Path::new().polygon(circle.clone()), c(p.base))
-                    .stroke(circle, 1.6, c(TEXT));
+                    .fill_path(&Path::new().polygon(circle(radius)), c(if active { p.primary } else { p.base }))
+                    .stroke(circle(radius), if active { 2.0 } else { 1.5 }, c(if active { mix(p.primary, 0xffffff, 0.55) } else { TEXT }));
             }
         }
     }
@@ -376,8 +474,6 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
             .all(|v| v.t.is_finite() && v.actual_f.is_finite())
         && s.trace.windows(2).all(|w| w[0].t <= w[1].t)
     {
-        // Clip out-of-range segments without connecting lines across the omitted
-        // samples (e.g. room-temperature readings while preheating).
         for segment in s
             .trace
             .split(|v| !(0.0..=duration).contains(&v.t) || !(350.0..=600.0).contains(&v.actual_f))
@@ -398,7 +494,9 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
                 }
             }
             if actual.len() >= 2 {
-                grid = grid.stroke(actual, 1.6, c(p.secondary));
+                grid = grid
+                    .stroke(actual.clone(), 5.0, ca(p.secondary, 0.16))
+                    .stroke(actual, 1.8, ca(mix(p.secondary, 0xffffff, 0.15), 0.98));
             }
         }
     }
@@ -407,10 +505,10 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
 fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> El {
     // 24pt padding, 35pt label column, 4pt row gap; reserve two points for
     // the border. Height reserves the x-axis caption, gap and padding.
-    let plot_size = ((size.0 - 65.0).max(40.0), (size.1 - 47.0).max(40.0));
+    let plot_size = ((size.0 - 65.0).max(40.0), (size.1 - 66.0).max(40.0));
     let mut ys = col().w(35.0).h(plot_size.1).justify_between();
     for v in [600, 550, 500, 450, 400, 350] {
-        ys = ys.child(mono(v.to_string(), 10.0, DIM));
+        ys = ys.child(mono(v.to_string(), 10.0, if v == 600 || v == 350 { mix(p.primary, DIM, 0.35) } else { DIM }));
     }
     let mut ts = row().w(plot_size.0).h(16.0).justify_between();
     let duration = m
@@ -423,18 +521,38 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> El {
                 .map(|d| format!("{:.0}s", d * i as f64 / 6.0))
                 .unwrap_or_else(|| "--".into()),
             10.0,
-            DIM,
+            if i == 0 || i == 6 { mix(p.primary, DIM, 0.35) } else { DIM },
         ));
     }
+    let curve = m.preview_curve(s);
+    let live = current_run(s, m);
     col().key("curve-chart")
         .w_full()
         .h(size.1)
         .min_h(size.1)
         .padding(12.0)
         .gap(5.0)
-        .radius(14.0)
-        .fill(ca(p.base, 0.70))
-        .border(1.0, ca(p.tint, 0.10))
+        .radius(18.0)
+        .fill(ca(mix(p.base, 0x050914, 0.35), 0.78))
+        .linear_gradient(2.3, [
+            (0., ca(p.pearl(), 0.10)),
+            (0.22, ca(p.tint, 0.035)),
+            (0.78, ca(p.blooms[0], 0.035)),
+            (1., ca(p.primary, 0.06)),
+        ])
+        .border_linear_gradient(1.0, 2.15, [
+            (0., ca(p.pearl(), 0.34)),
+            (0.40, ca(p.tint, 0.14)),
+            (0.78, ca(p.secondary, 0.14)),
+            (1., ca(p.pearl(), 0.22)),
+        ])
+        .box_shadow(rune::Shadow { inset: true, y: 1.2, blur: 1.5, color: ca(p.pearl(), 0.20), ..Default::default() })
+        .shadow(4., 14., ca(0x02040c, 0.22))
+        .child(row().w_full().center_y().gap(8.)
+            .child(el().w(3.).h(12.).radius(1.5).fill(ca(if live.is_some() { p.secondary } else { p.primary }, 0.92)))
+            .child(label(if live.is_some() { "LIVE CURVE TELEMETRY" } else { "CURVE PREVIEW" }, 9.5, 700., mix(TEXT, p.primary, 0.10)))
+            .child(el().grow(1.))
+            .child(label(curve.map(|c| format!("{} pts", c.keyframes.len())).unwrap_or_else(|| "no curve".into()), 9.5, 600., DIM)))
         .child(
             row().h(plot_size.1)
                 .gap(4.0)
@@ -445,12 +563,15 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> El {
         .child(row().gap(4.0).child(el().w(35.0)).child(ts))
 }
 fn stat(p: Palette, name: &str, value: &str, color: u32) -> El {
-    panel(p)
+    glass_panel(p)
         .grow(1.0)
-        .radius(11.0)
+        .radius(14.0)
         .padding(10.0)
         .gap(5.0)
-        .child(label(name, 10.0, 600.0, DIM))
+        .box_shadow(rune::Shadow { inset: true, y: 1., blur: 1.2, color: ca(p.pearl(), 0.16), ..Default::default() })
+        .child(row().gap(5.).center_y()
+            .child(el().size(5., 5.).radius(2.5).fill(ca(color, 0.92)))
+            .child(label(name, 9.0, 700., DIM)))
         .child(mono(value, 20.0, color))
 }
 fn temp(value: Option<f64>) -> String {
@@ -466,13 +587,13 @@ fn duration(value: Option<f64>) -> String {
         .unwrap_or_else(|| "--".into())
 }
 // Keep the curve plot readable on short ultrawide windows, including edit mode.
-// Chart padding/axes consume 65pt horizontal and 47pt vertical in chart().
+// Chart padding/axes consume 65pt horizontal and 66pt vertical in chart().
 // If this exceeds the viewport budget, the page's existing vertical scroll
 // exposes the entire editor rather than compressing the graph into a strip.
 fn chart_dimensions(size: (f32, f32), reserve: f32, min_chart: f32) -> (f32, f32) {
     let width = (size.0 - 32.0).max(1.0);
-    let aspect_height = (width - 65.0).max(40.0) / 3.5 + 47.0;
-    (width, (size.1 - reserve).max(min_chart).max(aspect_height))
+    let aspect_height = (width - 65.0).max(40.0) / 3.5 + 66.0;
+    (width, (size.1 - reserve).max(min_chart + 19.).max(aspect_height))
 }
 
 fn stage(
@@ -500,8 +621,8 @@ fn stage(
         } else {
             "DRAFT"
         }
-    } else if curve.is_some_and(|c| c.builtin) {
-        "PRESET"
+    } else if let Some(c) = curve.filter(|c| c.builtin) {
+        if preset_edited(s, c) { "EDITED PRESET" } else { "PRESET" }
     } else if curve.is_some() {
         "SAVED"
     } else {
@@ -517,7 +638,8 @@ fn stage(
     let reserve = if m.draft().is_some() { 570.0 } else { 336.0 };
     let min_chart = if m.draft().is_some() { 220.0 } else { 260.0 };
     let chart_size = chart_dimensions(size, reserve, min_chart);
-    let mut body = panel(p).key("curve-stage")
+    let edited = curve.is_some_and(|c| c.builtin && preset_edited(s, c));
+    let mut body = glass_panel(p).key("curve-stage")
         .w(size.0)
         .min_w(0.0)
         .min_h(size.1)
@@ -526,11 +648,18 @@ fn stage(
         .child(
             row()
                 .w_full()
+                .gap(11.0)
                 .center_y()
-                .justify_between()
-                .child(label(title, 23.0, 700.0, TEXT))
+                .child(el().w(4.).h(42.).radius(2.).fill(ca(if edited { p.secondary } else { p.primary }, 0.92)))
+                .child(col().grow(1.).gap(3.).min_w(0.)
+                    .child(label(title, 23.0, 700.0, TEXT).wrap())
+                    .child(if m.draft().is_some() {
+                        label("Editing draft", 11.0, 500.0, mix(MUTED, p.primary, 0.25))
+                    } else {
+                        label(desc, 12.0, 400.0, MUTED).wrap()
+                    }))
                 .child(
-                    row().gap(5.0).child(pill(kind, p.iris)).child(pill(
+                    row().gap(5.0).child(pill(kind, if edited { p.secondary } else { p.iris })).child(pill(
                         curve
                             .map(|c| format!("{:.0}s", c.duration_s))
                             .unwrap_or_else(|| "--".into()),
@@ -538,19 +667,19 @@ fn stage(
                     )),
                 ),
         )
-        .child(if m.draft().is_some() {
-            fields(
-                p,
-                editor,
-                m.is_pending(),
-                |s: &mut State, g, f| s.curve_text.edit_mut(&s.curve_model, g, f),
-                |s: &mut State, g, f| {
-                    let _ = s.curve_text.changed(&mut s.curve_model, g, f);
-                },
-            )
-        } else {
-            label(desc, 12.0, 400.0, MUTED)
-        })
+        ;
+    if m.draft().is_some() {
+        body = body.child(fields(
+            p,
+            editor,
+            m.is_pending(),
+            |s: &mut State, g, f| s.curve_text.edit_mut(&s.curve_model, g, f),
+            |s: &mut State, g, f| {
+                let _ = s.curve_text.changed(&mut s.curve_model, g, f);
+            },
+        ));
+    }
+    body = body
         .child(chart(p, s, m, chart_size))
         .child(
             row()
@@ -682,7 +811,7 @@ fn stage(
                 .child(local_control(
                     p,
                     "curve-edit",
-                    if matches!(m.edit_denial(s), Some(crate::curve_view_model::Denied::Builtin)) { "Read-only" } else { "Edit" },
+                    "Edit",
                     false,
                     75.0,
                     m.edit_denial(s).is_none(),
@@ -691,7 +820,7 @@ fn stage(
                 .child(local_control(
                     p,
                     "curve-duplicate",
-                    if matches!(m.edit_denial(s), Some(crate::curve_view_model::Denied::Builtin)) { "Copy to edit" } else { "Duplicate" },
+                    "Duplicate",
                     false,
                     105.0,
                     !m.is_pending() && m.selected(s).is_some(),
@@ -744,9 +873,10 @@ fn stage(
     if let Some(curve) = curve {
         let keyframes = curve.sorted();
         for (group, chunk) in keyframes.chunks(4).enumerate() {
-            let mut r = row().gap(4.0);
+            let mut r = row().w_full().gap(6.0);
             for (i, k) in chunk.iter().enumerate() {
                 let n = group * 4 + i;
+                let active = m.selected_keyframe() == Some(n);
                 let title = format!(
                     "#{} / {:.1}s / {:.0}F / {}",
                     n + 1,
@@ -754,26 +884,41 @@ fn stage(
                     k.temp_f,
                     k.interp.label()
                 );
-                let chip = pill(
-                    title.clone(),
-                    if m.selected_keyframe() == Some(n) {
-                        p.primary
-                    } else {
-                        DIM
-                    },
-                )
-                .key(format!("curve-keyframe-{n}"));
+                let chip = row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(7.0)
+                    .center_y()
+                    .radius(12.0)
+                    .px(9.0)
+                    .py(6.0)
+                    .linear_gradient(2.4, [
+                        (0., ca(if active { p.primary } else { p.pearl() }, if active { 0.24 } else { 0.07 })),
+                        (0.6, ca(p.tint, if active { 0.08 } else { 0.03 })),
+                        (1., ca(p.secondary, if active { 0.12 } else { 0.04 })),
+                    ])
+                    .border_linear_gradient(if active { 1.25 } else { 1.0 }, 2.2, [
+                        (0., ca(if active { p.primary } else { p.pearl() }, if active { 0.78 } else { 0.18 })),
+                        (0.55, ca(p.tint, if active { 0.34 } else { 0.09 })),
+                        (1., ca(p.secondary, if active { 0.42 } else { 0.13 })),
+                    ])
+                    .child(el().size(6., 6.).radius(3.).fill(ca(if active { p.primary } else { DIM }, if active { 0.95 } else { 0.55 })))
+                    .child(mono(format!("#{}", n + 1), 9.5, if active { mix(TEXT, p.primary, 0.25) } else { DIM }))
+                    .child(col().grow(1.).gap(1.).min_w(0.)
+                        .child(mono(format!("{:.1}s", k.t), 10.5, if active { TEXT } else { mix(TEXT, DIM, 0.25) }))
+                        .child(label(format!("{:.0}F / {}", k.temp_f, k.interp.label()), 9.0, 500.0, DIM)))
+                    .key(format!("curve-keyframe-{n}"));
                 r = r.child(if m.draft().is_some() && !m.is_pending() {
                     chip.role("button")
                         .label(title)
-                        .checked(m.selected_keyframe() == Some(n))
+                        .checked(active)
                         .focusable(true)
                         .with_feedback(p.primary, true)
                         .on_press(move |state: &mut State| {
                             let _ = state.curve_model.select_keyframe(n);
                         })
                 } else {
-                    chip
+                    chip.label(title).checked(active)
                 });
             }
             body = body.child(r);
@@ -802,7 +947,8 @@ pub fn view(
     } else {
         "Idle"
     };
-    let stage_size = ((viewport.0 - 247.0).max(1.0), (viewport.1 - 52.0).max(1.0));
+    let stage_size = ((viewport.0 - 260.0).max(1.0), (viewport.1 - 52.0).max(1.0));
+    let edited = presets_modified(snap);
     col()
         .w_full()
         .grow(1.0)
@@ -813,15 +959,33 @@ pub fn view(
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(label(
-                    format!("{builtin} presets / {custom} custom / {status}"),
-                    12.0,
-                    500.0,
-                    MUTED,
-                ))
+                .child(col().gap(3.).min_w(0.)
+                    .child(row().gap(8.).center_y()
+                        .child(label(
+                            format!("{builtin} presets / {custom} custom / {status}"),
+                            12.0,
+                            500.0,
+                            MUTED,
+                        ))
+                        .child(pill(if edited { "PRESETS EDITED" } else { "PRESETS FACTORY" }, if edited { p.secondary } else { DIM })))
+                    .child(label(
+                        "Reset restores all presets and keeps your custom curves.",
+                        10.0,
+                        400.0,
+                        DIM,
+                    )))
                 .child(
                     row()
                         .gap(8.0)
+                        .child(local_control(
+                            p,
+                            "curve-reset-presets",
+                            "Reset presets",
+                            false,
+                            126.0,
+                            can_persist && model.draft().is_none() && !model.is_pending() && edited && snap.curve_run.is_none(),
+                            |s| s.request_curve_preset_reset(),
+                        ))
                         .child(local_control(
                             p,
                             "curve-new",
@@ -861,6 +1025,19 @@ mod interaction_tests {
     use super::*;
     use crate::{State, view};
     use rune::Runtime;
+
+    #[test]
+    fn edited_factory_preset_is_detected_without_touching_custom_curves() {
+        let mut snap = Snapshot::default();
+        snap.curves = Curve::builtin_presets();
+        snap.curves.push(Curve::new("mine", "Mine", snap.curves[0].keyframes.clone(), 60.0));
+        assert!(!presets_modified(&snap));
+        assert!(!preset_edited(&snap, &snap.curves[0]));
+        snap.curves[0].keyframes[0].temp_f -= 5.0;
+        assert!(preset_edited(&snap, &snap.curves[0]));
+        assert!(presets_modified(&snap));
+        assert!(!preset_edited(&snap, snap.curves.last().unwrap()));
+    }
 
     #[test]
     fn curve_draft_plot_is_responsive_and_stays_readable() {
@@ -981,7 +1158,10 @@ mod interaction_tests {
         click(&mut rt, "curve-cancel");
         click(&mut rt, &format!("curve-card-{}", original.id));
         click(&mut rt, "curve-edit");
-        assert!(rt.state.curve_model.draft().is_none());
+        let preset_draft = rt.state.curve_model.draft().unwrap();
+        assert_eq!(preset_draft.id, original.id);
+        assert!(preset_draft.builtin);
+        click(&mut rt, "curve-cancel");
         click(&mut rt, "curve-duplicate");
         let draft = rt.state.curve_model.draft().unwrap();
         assert!(!draft.builtin && draft.id.is_empty());

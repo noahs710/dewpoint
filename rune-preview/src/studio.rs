@@ -206,7 +206,7 @@ pub fn deck(p: Palette, x: &Experience) -> El {
                         move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
                             if d.phase == rune::Phase::Up && !d.cancelled() {
                                 let mut ids = order(&s.experience);
-                                let to = (i as i32 + ((d.y - 14.) / 32.).round() as i32).clamp(0, 3)
+                                let to = (i as i32 + (d.dy / 32.).round() as i32).clamp(0, 3)
                                     as usize;
                                 if ids[i] == id {
                                     ids.remove(i);

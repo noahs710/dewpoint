@@ -26,6 +26,8 @@ const CURVE_VAULT_LEAVES: [&str; 7] = ["name", "temp", "time", "colr", "btmp", "
 const POLL_HEATING_MS: u64 = 280;
 const POLL_IDLE_MS: u64 = 600;
 const SLOW_REFRESH_MS: u64 = 30_000;
+const POLL_FAIL_HEATING_GRACE_MS: u64 = 6_000;
+const POLL_FAIL_IDLE_GRACE_MS: u64 = 15_000;
 const TELEMETRY_STALE_MS: u64 = 4_000;
 const TRACE_MIN_DT_MS: u64 = 150;
 // Retain start context during the existing 20-second observation window, but
@@ -79,6 +81,10 @@ fn temp_cadence_observation(
 /// toward the existing nominal interval. Retain at least half that interval
 /// as wire-quiet time and the full legacy cooldown after a slow/failed batch.
 /// Never catch up missed polls or alter an active control loop's cadence.
+fn poll_link_lost(poll_fails: u32, fail_since: Option<Instant>, now: Instant, grace_ms: u64) -> bool {
+    poll_fails >= 3 && fail_since.is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(grace_ms))
+}
+
 fn idle_poll_delay(interval: Duration, elapsed: Duration, eligible: bool) -> Duration {
     if !eligible || elapsed >= interval {
         return interval;
@@ -136,6 +142,7 @@ pub enum Op {
     SaveProfileIfCurrent { profile: Profile, expected: Profile },
     ReloadProfiles,
     SaveCurve { curve: Curve },
+    ResetCurvePresets,
     DeleteCurve { id: String },
     ImportCurve { code: String },
     MarkCurveShared { id: String },
@@ -1098,6 +1105,7 @@ struct Host {
     recovery: Option<(String, u8)>,
     intentional_sleep: bool,
     poll_fails: u32,
+    poll_fail_since: Option<Instant>,
     poll_due: Instant,
     rec: Option<Recording>,
     pending_start: Option<StartHint>,
@@ -1168,6 +1176,7 @@ impl Host {
             recovery: None,
             intentional_sleep: false,
             poll_fails: 0,
+            poll_fail_since: None,
             poll_due: Instant::now() + Duration::from_secs(3600),
             rec: None,
             pending_start: None,
@@ -1596,6 +1605,17 @@ impl Host {
 
     fn wake_poll(&mut self) {
         self.poll_due = Instant::now();
+    }
+
+    /// Give the in-place BLE link recovery time to restore a dropped transport before
+    /// tearing down the device session and falling back to a scan. Heating and curve
+    /// sessions keep a short safety grace and keep requesting a stop on every failure.
+    fn poll_failure_grace_ms(&self) -> u64 {
+        if self.live.heating || self.curve_run.is_some() || self.rec.is_some() || self.pending_start.is_some() {
+            POLL_FAIL_HEATING_GRACE_MS
+        } else {
+            POLL_FAIL_IDLE_GRACE_MS
+        }
     }
 
     // ---------------------------------------------------------------- commands
@@ -2073,6 +2093,7 @@ impl Host {
                 Ok(())
             }
             Op::SaveCurve { curve } => self.op_save_curve(curve),
+            Op::ResetCurvePresets => self.op_reset_curve_presets(),
             Op::DeleteCurve { id } => self.op_delete_curve(&id),
             Op::ImportCurve { code } => self.op_import_curve(&code),
             Op::MarkCurveShared { id } => {
@@ -2546,6 +2567,7 @@ impl Host {
         self.last_slow_ms = 0;
         self.intentional_sleep = false;
         self.poll_fails = 0;
+        self.poll_fail_since = None;
         self.emergency_tripped_ms = 0;
         self.set_connection(
             ConnStatus::Connected,
@@ -2855,17 +2877,28 @@ impl Host {
 
     fn op_save_curve(&mut self, curve: Curve) -> Result<(), CoreError> {
         let now = now_rfc3339();
+        let preset_id = curve.builtin && Curve::builtin_presets().iter().any(|b| b.id == curve.id);
+        if preset_id && self.curve_run.as_ref().is_some_and(|r| r.curve.id == curve.id) {
+            return Err(CoreError::Invalid("This preset is running. Stop the curve before editing it.".into()));
+        }
         let saved = self.with_store(|s| -> Result<Curve, CoreError> {
             let mut c = curve.clone();
+            if preset_id {
+                c.builtin = true;
+                c.name = s.data.unique_curve_name(&c.name, Some(&c.id));
+                let saved = s.data.upsert_curve_preset(c)?;
+                s.mark_dirty();
+                return Ok(saved);
+            }
             c.builtin = false;
             if c.created_at.trim().is_empty() {
                 c.created_at = now.clone();
             }
-            if c.id.trim().is_empty() || s.data.find_curve(&c.id).map(|x| x.builtin).unwrap_or(false) {
+            if c.id.trim().is_empty() || Curve::builtin_presets().iter().any(|b| b.id == c.id) {
                 let base = crate::curve::slug(&c.name);
                 let mut id = base.clone();
                 let mut n = 2;
-                while s.data.curves.iter().any(|x| x.id == id) || Curve::builtin_presets().iter().any(|b| b.id == id) {
+                while s.data.all_curves().iter().any(|b| b.id == id) {
                     id = format!("{base}-{n}");
                     n += 1;
                 }
@@ -2882,6 +2915,21 @@ impl Host {
         })?;
         self.refresh_unlocks();
         self.activity("curve", format!("Curve saved: '{}'", saved.name));
+        Ok(())
+    }
+
+    fn op_reset_curve_presets(&mut self) -> Result<(), CoreError> {
+        if self.curve_run.is_some() {
+            return Err(CoreError::Invalid("Stop the active curve before resetting presets to factory defaults.".into()));
+        }
+        let changed = self.with_store(|s| {
+            let changed = s.data.reset_curve_presets();
+            if changed { s.mark_dirty(); }
+            changed
+        });
+        if changed {
+            self.activity("curve", "Factory curve presets restored");
+        }
         Ok(())
     }
 
@@ -3603,6 +3651,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         self.pending_start = None;
         self.timed_plan_s = None;
         self.poll_fails = 0;
+        self.poll_fail_since = None;
         self.poll_due = Instant::now() + Duration::from_secs(3600);
         self.lantern.active = false;
         self.lantern_active = false;
@@ -4449,6 +4498,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             Ok(()) => {
                 let now = now_ms();
                 self.poll_fails = 0;
+                self.poll_fail_since = None;
                 self.last_ok_ms = now;
                 if self.live.heating { self.intentional_sleep = false; }
                 self.live.updated_ms = now;
@@ -4499,13 +4549,15 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 self.poll_fails += 1;
                 tracing::debug!("poll failed ({}): {e}", self.poll_fails);
                 let now = now_ms();
+                let fail_since = *self.poll_fail_since.get_or_insert_with(Instant::now);
                 self.live.stale = true;
                 self.live.heater_raw_f = None;
                 self.live.heater_raw_status = HeaterRawStatus::ReadFailed;
                 if self.settings.emergency_cutoff && (self.live.heating || self.pending_start.is_some()) {
                     self.request_thermal_stop(&dev, "fresh primary thermal telemetry could not be verified", now).await;
                 }
-                if self.poll_fails >= 3 || dev.client.is_dead() {
+                let grace = self.poll_failure_grace_ms();
+                if poll_link_lost(self.poll_fails, Some(fail_since), Instant::now(), grace) {
                     let reason = format!("Connection lost: {}", friendly_error(&e));
                     self.activity("error", reason.clone());
                     let lost = self.connection.device_id.clone().filter(|_| !self.intentional_sleep);
@@ -5689,6 +5741,22 @@ mod tests {
         assert_eq!(observation.poll_cycle_ms, None);
         let first = temp_cadence_observation(None, start, received, end, 555);
         assert_eq!(first.sample_interval_ms, None);
+    }
+
+    #[test]
+    fn poll_link_lost_waits_for_grace_then_reports_lost() {
+        let start = Instant::now();
+        assert!(!poll_link_lost(2, Some(start), start + Duration::from_secs(60), POLL_FAIL_IDLE_GRACE_MS));
+        assert!(!poll_link_lost(3, Some(start), start + Duration::from_secs(14), POLL_FAIL_IDLE_GRACE_MS));
+        assert!(poll_link_lost(3, Some(start), start + Duration::from_secs(15), POLL_FAIL_IDLE_GRACE_MS));
+        assert!(poll_link_lost(3, None, start, POLL_FAIL_IDLE_GRACE_MS) == false);
+        let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())), watch::channel(Arc::new(Snapshot::default())).0, mpsc::unbounded_channel().0);
+        assert_eq!(host.poll_failure_grace_ms(), POLL_FAIL_IDLE_GRACE_MS);
+        host.live.heating = true;
+        assert_eq!(host.poll_failure_grace_ms(), POLL_FAIL_HEATING_GRACE_MS);
+        host.live.heating = false;
+        host.pending_start = Some(StartHint { slot: 0, profile_name: "fixture".into(), planned_s: 45., curve: None, at_ms: 0 });
+        assert_eq!(host.poll_failure_grace_ms(), POLL_FAIL_HEATING_GRACE_MS);
     }
 
     #[test]
@@ -6882,6 +6950,27 @@ mod tests {
         assert!(engine.store_data().curve_vault.is_none());
     }
 
+    #[tokio::test]
+    async fn preset_edit_roundtrip_and_factory_reset_preserve_custom() {
+        let engine=Engine::spawn(test_store());
+        let factory=Curve::builtin_presets().remove(0);
+        let mut edited=factory.clone();
+        edited.keyframes[0].temp_f-=5.;
+        let mut custom=edited.clone();
+        custom.builtin=false;
+        custom.id="custom-test".into();
+        custom.name="My own".into();
+        engine.call(Op::SaveCurve{curve:custom.clone()}).await.unwrap();
+        engine.call(Op::SaveCurve{curve:edited.clone()}).await.unwrap();
+        let data:StoreData=serde_json::from_slice(&serde_json::to_vec(&engine.store_data()).unwrap()).unwrap();
+        assert_eq!(data.find_curve(&factory.id),Some(edited.clone()));
+        assert_eq!(data.all_curves()[0],edited);
+        assert!(engine.call(Op::DeleteCurve{id:factory.id.clone()}).await.is_err());
+        engine.call(Op::ResetCurvePresets).await.unwrap();
+        let restored=engine.store_data();
+        assert_eq!(restored.all_curves()[0],factory);
+        assert_eq!(restored.find_curve(&custom.id).unwrap().name,custom.name);
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn curve_run_guards_reject_invalid_commands() {
         let engine = Engine::spawn(test_store());

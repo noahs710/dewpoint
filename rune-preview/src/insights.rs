@@ -273,6 +273,12 @@ pub fn history_answer(
             prior
                 .filter(|(_, time)| now.saturating_duration_since(*time) <= Duration::from_secs(5))
                 .and_then(|(id, _)| rows.iter().find(|r| r.id == id))
+                .or_else(||{
+                    let (topic,at)=x.conversation.as_ref()?;
+                    if now.saturating_duration_since(*at)>crate::flow::CONVERSATION_WINDOW{return None;}
+                    let (id,_)=topic.strip_prefix("session:")?.split_once('|')?;
+                    rows.iter().find(|r|r.id==id)
+                })
                 .map_or_else(
                     || "Ask for your best session first.".into(),
                     |r| format!("That was {} at {:.0} F.", r.title, r.target_temp_f),

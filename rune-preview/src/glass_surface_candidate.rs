@@ -43,53 +43,62 @@ impl Glass {
     }
 }
 
+fn inset_shadow(x: f32, y: f32, blur: f32, color: rune::Color) -> rune::Shadow {
+    rune::Shadow {
+        x,
+        y,
+        blur,
+        color,
+        inset: true,
+        ..Default::default()
+    }
+}
+
 pub fn panel(p: Palette) -> El {
     let g = p.glass;
     let l = g.light();
-    let pearl = mix(p.tint, 0xffffff, 0.80);
+    let pearl = p.pearl();
+    let hover_enter = rune::Curve::tween(0.16, rune::Easing::EASE_OUT);
+    let hover_exit = rune::Curve::tween(0.26, rune::Easing::EASE_IN_OUT);
     let surface = col()
-        .hover_border(ca(pearl,0.20+0.35*l))
-        .hover_brightness(1.035)
-        .hover_scale(1.003)
-        .hover_motion(
-            rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
-            rune::Curve::tween(0.28, rune::Easing::EASE_IN_OUT),
-        )
+        .hover_border(ca(mix(pearl, p.primary, 0.15), 0.30 + 0.42 * l))
+        .hover_brightness(1.045)
+        .hover_scale(1.0035)
+        .hover_motion(hover_enter, hover_exit)
+        .hover_motion_within(hover_enter, hover_exit)
         .radius(24.)
         .fill(ca(mix(p.base, 0x060914, 0.70), g.tint()))
         .linear_gradient(
             2.45,
             [
-                (0., ca(pearl, 0.07 + 0.17 * l)),
-                (0.09, ca(p.tint, 0.05 + 0.072 * l)),
-                (0.35, ca(p.tint, 0.035)),
-                (0.68, ca(p.blooms[0], 0.028)),
-                (0.94, ca(p.tint, 0.046 + 0.026 * l)),
-                (1., ca(pearl, 0.05 + 0.12 * l)),
+                (0., ca(pearl, 0.08 + 0.20 * l)),
+                (0.07, ca(pearl, 0.04 + 0.08 * l)),
+                (0.18, ca(p.tint, 0.05 + 0.07 * l)),
+                (0.42, ca(mix(p.base, 0x060914, 0.50), 0.05)),
+                (0.70, ca(p.blooms[0], 0.03 + 0.02 * l)),
+                (0.89, ca(p.secondary, 0.035 + 0.03 * l)),
+                (1., ca(pearl, 0.05 + 0.13 * l)),
             ],
         )
         .border_linear_gradient(
             1.,
             2.2,
             [
-                (0., ca(pearl, 0.10 + 0.29 * l)),
-                (0.17, ca(pearl, 0.08 + 0.08 * l)),
-                (0.38, ca(p.tint, 0.055)),
-                (0.63, ca(p.secondary, 0.07)),
-                (0.88, ca(pearl, 0.07 + 0.09 * l)),
-                (1., ca(pearl, 0.08 + 0.22 * l)),
+                (0., ca(pearl, 0.14 + 0.34 * l)),
+                (0.14, ca(pearl, 0.08 + 0.10 * l)),
+                (0.34, ca(p.tint, 0.06)),
+                (0.58, ca(p.secondary, 0.08 + 0.06 * l)),
+                (0.82, ca(p.primary, 0.05 + 0.05 * l)),
+                (1., ca(pearl, 0.10 + 0.22 * l)),
             ],
         )
-        .box_shadow(rune::Shadow {
-            inset: true,
-            y: 1.5,
-            blur: 5.,
-            color: ca(pearl, 0.085 * l),
-            ..Default::default()
-        })
-        .shadow(7., 24., ca(0x030512, 0.22));
+        .box_shadow(inset_shadow(0., 1.2, 1.4, ca(pearl, 0.10 + 0.28 * l)))
+        .box_shadow(inset_shadow(0., 2., 6., ca(0x030512, 0.08 + 0.06 * l)))
+        .box_shadow(inset_shadow(0., -1.2, 2.6, ca(p.primary, 0.05 + 0.10 * l)))
+        .shadow(2., 6., ca(0x02040c, 0.15 + 0.05 * l))
+        .shadow(11., 30., ca(0x02040c, 0.18 + 0.06 * l));
     if g.sigma() > 0. {
-        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.28))
+        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.34).contrast(1.018))
     } else {
         surface
     }
@@ -97,43 +106,44 @@ pub fn panel(p: Palette) -> El {
 
 pub fn lens(node: El, p: Palette) -> El {
     let l = p.glass.light();
-    let pearl = mix(p.tint, 0xffffff, 0.82);
-    let edge = |x, y, blur, color| rune::Shadow {
-        x,
-        y,
-        blur,
-        color,
-        inset: true,
-        ..Default::default()
-    };
+    let pearl = p.pearl();
+    let hover_enter = rune::Curve::tween(0.15, rune::Easing::EASE_OUT);
+    let hover_exit = rune::Curve::tween(0.24, rune::Easing::EASE_IN_OUT);
     let node = node
-        .fill(ca(p.primary, 0.125))
+        .fill(ca(p.primary, 0.125 + 0.035 * l))
         .linear_gradient(
-            2.82,
+            2.75,
             [
-                (0., ca(pearl, 0.045 + 0.17 * l)),
-                (0.27, ca(p.tint, 0.055 + 0.05 * l)),
-                (0.63, ca(p.tint, 0.014)),
-                (1., ca(p.primary, 0.13 * l)),
+                (0., ca(pearl, 0.06 + 0.20 * l)),
+                (0.18, ca(p.primary, 0.07 + 0.08 * l)),
+                (0.48, ca(p.tint, 0.045 + 0.03 * l)),
+                (0.80, ca(p.secondary, 0.035 + 0.04 * l)),
+                (1., ca(p.primary, 0.12 + 0.10 * l)),
             ],
         )
         .border_linear_gradient(
             1.,
             2.10,
             [
-                (0., ca(pearl, 0.15 + 0.42 * l)),
-                (0.18, ca(pearl, 0.12 + 0.18 * l)),
-                (0.43, ca(p.tint, 0.08)),
-                (0.68, ca(p.primary, 0.12)),
-                (0.93, ca(pearl, 0.09 + 0.30 * l)),
-                (1., ca(pearl, 0.13 + 0.34 * l)),
+                (0., ca(pearl, 0.18 + 0.48 * l)),
+                (0.16, ca(pearl, 0.12 + 0.22 * l)),
+                (0.40, ca(p.tint, 0.08)),
+                (0.66, ca(p.primary, 0.12 + 0.06 * l)),
+                (0.88, ca(pearl, 0.10 + 0.28 * l)),
+                (1., ca(pearl, 0.14 + 0.34 * l)),
             ],
         )
-        .box_shadow(edge(1., 1.5, 4., ca(pearl, 0.16 * l)))
-        .box_shadow(edge(-1., -1., 3., ca(p.primary, 0.14 * l)))
-        .shadow(3., 9., ca(0x030615, 0.19));
+        .box_shadow(inset_shadow(0.5, 1.2, 1.4, ca(pearl, 0.12 + 0.30 * l)))
+        .box_shadow(inset_shadow(0., 2.5, 7., ca(0x030512, 0.08 + 0.05 * l)))
+        .box_shadow(inset_shadow(-0.8, -1.4, 3., ca(p.primary, 0.10 + 0.14 * l)))
+        .shadow(2., 7., ca(0x030615, 0.20 + 0.06 * l))
+        .hover_border(ca(pearl, 0.32 + 0.42 * l))
+        .hover_brightness(1.05)
+        .hover_scale(1.012)
+        .hover_motion(hover_enter, hover_exit)
+        .hover_motion_within(hover_enter, hover_exit);
     if p.glass.sigma() > 0. {
-        node.backdrop_blur(BackdropBlur::new(p.glass.sigma() * 0.55).saturate(1.38))
+        node.backdrop_blur(BackdropBlur::new(p.glass.sigma() * 0.55).saturate(1.42).contrast(1.02))
     } else {
         node
     }

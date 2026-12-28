@@ -194,6 +194,9 @@ pub struct StoreData {
     /// User-created curves only; built-in presets come from Curve::builtin_presets().
     #[serde(default)]
     pub curves: Vec<Curve>,
+    /// Owner-edited copies of factory presets keyed by preset id. Reset clears this list.
+    #[serde(default)]
+    pub curve_presets: Vec<Curve>,
     #[serde(default)]
     pub unlocked: BTreeMap<String, String>,
     #[serde(default)]
@@ -219,6 +222,7 @@ impl Default for StoreData {
             version: STORE_VERSION,
             sessions: Vec::new(),
             curves: Vec::new(),
+            curve_presets: Vec::new(),
             unlocked: BTreeMap::new(),
             counters: Counters::default(),
             settings: Settings::default(),
@@ -233,6 +237,13 @@ impl StoreData {
     /// Built-in presets followed by custom curves.
     pub fn all_curves(&self) -> Vec<Curve> {
         let mut v = Curve::builtin_presets();
+        for edited in &self.curve_presets {
+            if let Some(pos) = v.iter().position(|b| b.id == edited.id) {
+                let mut c = edited.clone();
+                c.builtin = true;
+                v[pos] = c;
+            }
+        }
         v.extend(self.curves.iter().cloned());
         v
     }
@@ -242,7 +253,31 @@ impl StoreData {
             .iter()
             .find(|c| c.id == id)
             .cloned()
+            .or_else(|| self.curve_presets.iter().find(|c| c.id == id).map(|c| { let mut c = c.clone(); c.builtin = true; c }))
             .or_else(|| Curve::builtin_presets().into_iter().find(|c| c.id == id))
+    }
+
+    /// Save an owner-edited factory preset under its stable preset id.
+    pub fn upsert_curve_preset(&mut self, curve: Curve) -> Result<Curve, CoreError> {
+        if !Curve::builtin_presets().iter().any(|b| b.id == curve.id) {
+            return Err(CoreError::Invalid("only factory preset ids can be edited as presets".into()));
+        }
+        let mut c = curve.validate_and_fix()?;
+        c.builtin = true;
+        c.id = Curve::builtin_presets().into_iter().find(|b| b.id == c.id).map(|b| b.id).unwrap_or_default();
+        if let Some(existing) = self.curve_presets.iter_mut().find(|e| e.id == c.id) {
+            *existing = c.clone();
+        } else {
+            self.curve_presets.push(c.clone());
+        }
+        Ok(c)
+    }
+
+    /// Restore factory presets; custom curves are untouched.
+    pub fn reset_curve_presets(&mut self) -> bool {
+        let changed = !self.curve_presets.is_empty();
+        self.curve_presets.clear();
+        changed
     }
 
     /// Insert or replace a custom curve. Built-in ids cannot be overwritten; pass a new id.

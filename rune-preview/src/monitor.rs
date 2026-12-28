@@ -29,6 +29,7 @@ pub struct Monitor {
     online: Option<bool>,
 }
 impl Monitor {
+    pub fn history(&self) -> &std::collections::VecDeque<String> { &self.samples }
     pub fn restore_history(&mut self, saved: &[String]) {
         for entry in saved {
             if !self.samples.contains(entry) && self.samples.len() < 12 {

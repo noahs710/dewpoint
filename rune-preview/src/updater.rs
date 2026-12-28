@@ -32,6 +32,30 @@ pub(crate) struct Updater {
     pub(crate) service: UpdaterService,
     blocked: Arc<Mutex<Option<String>>>,
 }
+impl Updater {
+    pub(crate) fn blocked_reason(&self) -> Option<String> {
+        self.blocked.lock().ok().and_then(|v| v.clone())
+    }
+    pub(crate) fn history_label(&self) -> String {
+        if let Some(reason) = self.blocked_reason() { return format!("Blocked: {reason}"); }
+        let snapshot = self.service.snapshot();
+        let progress = download_label(snapshot.progress);
+        use rune_update::machine::View::*;
+        match &snapshot.state {
+            Starting => "Starting update check".into(),
+            Disabled => "Updates disabled for this installation".into(),
+            Idle => "Idle; check for updates".into(),
+            Checking => "Checking for updates".into(),
+            Downloading(_) => format!("Downloading and verifying: {progress}"),
+            UpToDate => "Up to date".into(),
+            Installed(version) => format!("Installed {version}; waiting for restart"),
+            Ready(version) => format!("Update {version} verified and ready to install"),
+            DownloadRequired(version) => format!("Update {version} available to download"),
+            Installing(version) => format!("Installing {version}; restart pending"),
+            Error(error) => format!("Last check failed: {error}"),
+        }
+    }
+}
 impl std::fmt::Debug for Updater {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Updater").field("snapshot", self.service.snapshot()).finish()

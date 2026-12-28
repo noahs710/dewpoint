@@ -9,6 +9,24 @@ use std::{
 
 #[derive(Default, Debug)]
 pub struct Experience {
+    pub moving_card: Option<usize>,
+    pub section: Option<usize>,
+    pub(crate) coach: crate::flow::Coach,
+    pub(crate) last_coach: Option<(String, Instant)>,
+    pub(crate) journal: Option<TextEdit>,
+    pub(crate) journal_for: String,
+    pub(crate) journal_label: Option<TextEdit>,
+    pub(crate) journal_label_for: String,
+    pub(crate) collection_search: Option<TextEdit>,
+    pub(crate) share_ready: Option<String>,
+    pub(crate) correction_preview: Option<crate::flow::CorrectionPreview>,
+    pub(crate) pending_recipe: Option<crate::flow::RecipePreview>,
+    pub(crate) pending_backup: Option<crate::flow::BackupPreview>,
+    pub(crate) diagnostic_preview: Option<String>,
+    pub(crate) conversation: Option<(String, Instant)>,
+    pub(crate) routine_launch_done: bool,
+    pub(crate) routine_mini_set: bool,
+    pub(crate) voice_profile_key: Option<String>,
     pub prefs: Value,
     pub key: String,
     pub monitor:crate::monitor::Monitor,
@@ -23,7 +41,7 @@ pub struct Experience {
     wait_release: bool,
     device_changed: bool,
     was_online: bool,
-    expanded: bool,
+    pub(crate) expanded: bool,
     writable: bool,
     connected: Option<Instant>,
     start_charge: Option<f64>,
@@ -53,6 +71,7 @@ impl Experience {
         &self.prefs[&self.key]
     }
     pub fn setting(&self, name: &str) -> u64 {
+        if name=="mini" && self.routine_mini_set{return 1;}
         self.profile()[name].as_u64().unwrap_or_default()
     }
     pub(crate) fn save(&mut self, live: bool) {
@@ -84,8 +103,9 @@ impl Experience {
         if let Some(accent) = self.profile()["accent"].as_u64().filter(|v| *v <= 0xffffff) {
             p.primary = accent as u32;
         }
-        crate::studio::colors(p,self)
+        crate::flow::palette(crate::studio::colors(p,self),self,snap)
     }
+    pub(crate) fn drop_count(&self) -> usize { self.drops.len() }
     fn observe(&mut self, s: &Snapshot, now: Instant, live: bool) -> bool {
         let serial = s.device.as_ref().filter(|d| !d.serial.trim().is_empty() && !d.is_demo).map(|d| d.serial.as_str());
         let mut changed = match serial {
@@ -111,6 +131,13 @@ impl Experience {
                 dirty = true;
             }
             self.device_changed = true;
+            self.coach.reset();
+            self.last_coach=None;
+            self.conversation=None;
+            self.last_question=None;
+            self.correction_preview=None;
+            self.pending_recipe=None;
+            self.share_ready=None;
             self.key = serial.map_or_else(|| "default".into(), |id| format!("device:{id}"));
             self.accent = None;
             self.start_charge = None;
@@ -267,7 +294,6 @@ impl State {
         if show {
             x.prefs["version"] = json!(VERSION);
             x.save(true);
-            self.show_error_popup(crate::ErrorPopupKind::News,format!("Dewpoint {VERSION} · New session scoring, voice practice and device health. Open Settings to customize your HUD and spoken replies."));
         }
     }
     pub fn poll_experience(&mut self, tx: &mut Tx) -> bool {
@@ -346,6 +372,7 @@ pub fn choice(
 fn line(value: impl Into<String>) -> El {
     label(value, 12., 450., MUTED).w_full().wrap()
 }
+const SECTIONS: [(&str,&str);6]=[("Coach & display","breathing accessibility contrast motion captions keyboard forecast"),("Journal & cards","session notes mood flavor share exports png svg cloud lab taste"),("Profiles & themes","recipes collections colors edit correction"),("Progress","trends records challenges"),("Device care","maintenance battery thermal link connection doctor timeline firmware workspace"),("Backup & updates","restore diagnostics troubleshooting routines automation")];
 pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
     let x = &s.experience;
     let mut card = panel(p).w_full().padding(14.).gap(8.).key("experience");
@@ -398,28 +425,47 @@ pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
                 card = card.child(chip(p, title).key(format!("search-{id}")).on_press(
                     move |s: &mut State, tx: &mut Tx| {
                         if id == "personalization" {
-                            s.experience.expanded = true;
+                            s.experience.section=None; s.experience.expanded = true;
                         }
                         tx.scroll_center_in_instant("settings-page", id)
                     },
                 ));
             }
         }
-        if !found {
+        if !found && !SECTIONS.iter().any(|(a,b)|format!("{a} {b}").to_lowercase().contains(&q)) && !q.contains("coach") {
             card = card.child(line("No matching section"));
         }
+    }
+    let mut shortcuts=row().w_full().flex_wrap().gap(6.);
+    for (name,target) in [("Bluetooth","section-bluetooth"),("Microphone & voice","section-voice"),("Safety","section-safety"),("Storage","section-storage"),("Startup","section-startup"),("API","section-api")] {
+        shortcuts=shortcuts.child(chip(p,name).key(format!("jump-{target}")).on_press(move |_:&mut State,tx:&mut Tx|tx.scroll_center_in_instant("settings-page",target)));
+    }
+    card=card.child(shortcuts);
+    let mut tools=row().w_full().flex_wrap().gap(6.)
+        .child(choice(p,x,"coach","Voice coach",&["Off","On"]));
+    for (i,(name,terms)) in SECTIONS.iter().enumerate() {
+        if !q.is_empty() && !format!("{name} {terms}").to_lowercase().contains(&q){continue}
+        let active=x.section==Some(i);
+        tools=tools.child(chip(p,if active{format!("Close {name}")}else{name.to_string()})
+            .key(format!("tools-{i}")).checked(active)
+            .on_press(move |s:&mut State|{s.experience.expanded=false;s.experience.section=(!active).then_some(i);}));
+    }
+    card=card.child(tools);
+    if x.section.is_some() {
+        card=card.child(crate::flow::flow_panel(p,s));
+        if !x.note.is_empty(){card=card.child(line(&x.note).role("status"));}
     }
     card = card.child(
         chip(
             p,
             if x.expanded {
-                "Hide device health and personalization"
+                "Close customization"
             } else {
-                "Device health and personalization"
+                "Customize dashboard & HUD"
             },
         )
         .key("experience-expand")
-        .on_press(|s: &mut State| s.experience.expanded = !s.experience.expanded),
+        .on_press(|s: &mut State| {s.experience.section=None;s.experience.expanded = !s.experience.expanded;}),
     );
     if !x.expanded {
         return card;
@@ -494,7 +540,8 @@ pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
     } else {
         colors = colors.child(line("Solar unlocks with your first badge").w(220.));
     }
-    card.child(colors).child(widget_editor(p, x))
+    let widget = widget_editor(p, x);
+    card.child(colors).child(widget)
 }
 fn widget_editor(p: Palette, x: &Experience) -> El {
     let mut area=col().gap(6.).child(line("Full HUD · drag across each track to resize. Swap the temperature and score positions using Order."));
@@ -557,7 +604,7 @@ fn widget_editor(p: Palette, x: &Experience) -> El {
 
 pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
     let wallpaper = crate::background::wallpaper(p);
-    if s.experience.setting("ambient") != 1 {
+    if s.experience.setting("ambient") != 1 || s.experience.setting("a11y_motion") == 1 {
         return wallpaper;
     }
     let hot = snap.live.heating && !snap.live.stale;
@@ -822,6 +869,25 @@ mod tests {
         assert!(rt.state.experience.expanded);
         assert!(rt.find("custom-accent").is_some());
         assert!(rt.find("search-section-voice").is_none());
+    }
+    #[test]
+    fn settings_tools_show_one_task_without_dispatching() {
+        for size in [(1080.,700.),(1440.,900.)] {
+            let mut state=State::default();
+            state.page(6);
+            let mut rt=rune::Runtime::new(state,crate::view,size,rune::Env::new(true,1.));
+            rt.frame(0.);
+            assert!(rt.find("flow-panel").is_none());
+            for (i,key) in ["flow-accessibility","flow-journal","flow-collections","flow-trends","flow-device-care","flow-backup"].iter().enumerate(){
+                let (x,y)=rt.find(&format!("tools-{i}")).unwrap();
+                rt.pointer_down(x,y);
+                rt.pointer_up(x,y);
+                rt.frame((i+1) as f64);
+                assert_eq!(rt.state.experience.section,Some(i));
+                assert!(rt.elements().iter().any(|e|!e.exiting && e.key.as_deref()==Some(*key)),"{key}");
+                assert_eq!(rt.state.bridge.pending_count(),0);
+            }
+        }
     }
     #[test]
     fn open_personalization_and_change_hud() {
