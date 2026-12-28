@@ -3,7 +3,7 @@ use crate::{
     experience::{Experience, chip},
     label,
 };
-use dewpoint_core::{scoring::TracePoint, session::SessionRecord, snapshot::SessionSummary};
+use dewpoint_core::{session::SessionRecord, snapshot::SessionSummary};
 use rune::{El, col, row};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -186,78 +186,6 @@ pub fn ratings(
         400.,
         MUTED,
     ))
-}
-
-pub fn playback<'a>(p: Palette, x: &Experience, r: &'a SessionRecord) -> (El, &'a [TracePoint]) {
-    let mut panel = row().gap(8.).center_y();
-    let id = r.id.clone();
-    let trace = &r.trace[..];
-    if trace.len() < 2 {
-        return (panel, trace);
-    }
-    let pos = x
-        .replay
-        .as_ref()
-        .filter(|(key, _)| key == &id)
-        .map(|(_, at)| at.elapsed().as_secs_f64() * 4.);
-    let visible = pos.map_or(trace.len(), |t| trace.partition_point(|v| v.t <= t).max(1));
-    let point = trace[visible - 1];
-    panel = panel.child(
-        chip(
-            p,
-            if pos.is_some() {
-                "End replay"
-            } else {
-                "Replay 4×"
-            },
-        )
-        .key("session-replay")
-        .on_press(move |s: &mut State| {
-            if s.selected_session_detail
-                .as_ref()
-                .is_some_and(|a| a.id == id)
-            {
-                s.experience.replay = if s.experience.replay.as_ref().is_some_and(|(k, _)| k == &id)
-                {
-                    None
-                } else {
-                    Some((id.clone(), Instant::now()))
-                };
-            }
-        }),
-    );
-    if pos.is_some() {
-        let mut readout = format!("{:.1}s · {:.0}°F", point.t, point.actual_f);
-        if let Some(power) = r.heater_power.get(visible - 1).copied().flatten() {
-            readout += &format!(" · heater {power:.1}");
-        }
-        if let Some(d) = dewpoint_core::scoring::estimate_draw(
-            &trace[..visible],
-            &r.heater_power[..visible.min(r.heater_power.len())],
-        ) {
-            readout += &format!(" · ~{} draws", d.events);
-        }
-        panel = panel.child(label(readout, 12., 500., p.primary));
-    }
-    (panel, &trace[..visible])
-}
-
-pub fn tick(s: &mut State, tx: &mut rune::Tx) -> bool {
-    let Some((id, at)) = &s.experience.replay else {
-        return false;
-    };
-    if s.page != 4
-        || s.selected_session_detail
-            .as_ref()
-            .filter(|r| r.id == *id)
-            .and_then(|r| r.trace.last())
-            .is_none_or(|v| at.elapsed().as_secs_f64() * 4. >= v.t)
-    {
-        s.experience.replay = None;
-    } else {
-        tx.wake_after(Duration::from_millis(50));
-    }
-    true
 }
 
 pub fn history_answer(

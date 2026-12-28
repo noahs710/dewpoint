@@ -22,6 +22,7 @@ mod frontend_wake;
 mod glass_surface_candidate;
 mod experience;
 mod insights;
+mod session_replay;
 mod monitor;
 mod studio;
 mod layout_editor;
@@ -2510,7 +2511,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            insights::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+            crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),

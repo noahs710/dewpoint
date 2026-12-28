@@ -37,7 +37,7 @@ pub struct Experience {
     pub note: String,
     pub ptt: bool,
     pub last_question:Option<(String,Instant)>,
-    pub replay: Option<(String, Instant)>,
+    pub replay: Option<crate::session_replay::ReplayState>,
     held: bool,
     shortcut_key: u64,
     wait_release: bool,

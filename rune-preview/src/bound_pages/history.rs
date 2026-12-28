@@ -3,9 +3,9 @@ use crate::bound_pages::PageFeedback;
 use crate::palette::Palette;
 use crate::read_views::{self, HistoryRow, HistoryView, SelectedDetail, SessionFilter};
 use crate::{DIM, MUTED, TEXT, c, ca, label, mono, panel, pill, tile};
-use dewpoint_core::scoring::{ScoreBreakdown, SessionKind, TracePoint};
+use dewpoint_core::scoring::{ScoreBreakdown, SessionKind};
 use dewpoint_core::snapshot::SessionSummary;
-use rune::{El, Path, ScrollSpec, Shape, col, el, row};
+use rune::{El, ScrollSpec, col, el, row};
 
 fn scalar(v: f64, precision: usize) -> String {
     if v.is_finite() {
@@ -240,141 +240,6 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
                 .child(mono(format!("+{} XP", s.xp), 11.0, MUTED)),
         )
 }
-fn chart_shape(p: Palette, trace: &[TracePoint], planned: f64, accent: u32) -> Option<Shape> {
-    // Invalid time, telemetry or ordering rejects the full chart rather than drawing a bridge
-    // across missing points. Use actual recorded historical samples, never Snapshot::trace.
-    if trace.is_empty()
-        || !planned.is_finite()
-        || planned < 0.
-        || trace.iter().any(|v| {
-            !v.t.is_finite() || v.t < 0. || !v.actual_f.is_finite() || !v.target_f.is_finite()
-        })
-        || trace.windows(2).any(|w| w[1].t < w[0].t)
-    {
-        return None;
-    }
-    let w = 600.0;
-    let h = 200.0;
-    let max_t = planned.max(trace.last()?.t).max(20.);
-    let x = |t: f64| (t / max_t).clamp(0.0, 1.0) as f32 * w;
-    let y = |v: f64| h * (1.0 - ((v - 70.) / (644. - 70.)).clamp(0.0, 1.0) as f32);
-    let mut sh = Shape::new();
-    for v in [100., 200., 300., 400., 500., 600.] {
-        sh = sh.stroke(vec![[0., y(v)], [w, y(v)]], 0.8, ca(0xffffff, 24.0 / 255.0));
-    }
-    let step = [5., 10., 15., 20., 30., 40., 60.]
-        .into_iter()
-        .find(|step| max_t / step <= 7.)
-        .unwrap_or(60.);
-    // A bounded number of valid chart grid lines; pathological timestamps are never looped over.
-    for i in 1..=7 {
-        let t = step * i as f64;
-        if t >= max_t {
-            break;
-        }
-        sh = sh.stroke(vec![[x(t), 0.], [x(t), h]], 0.8, ca(0xffffff, 12.0 / 255.0));
-    }
-    let actual: Vec<_> = trace.iter().map(|v| [x(v.t), y(v.actual_f)]).collect();
-    let target: Vec<_> = trace.iter().map(|v| [x(v.t), y(v.target_f)]).collect();
-    // Dash target segments uniformly by path distance. Bound operations to trace size + 1px minimum.
-    let mut phase = 0.0_f32;
-    for pair in target.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-        if len <= 0.0 {
-            continue;
-        }
-        let mut offset = 0.0_f32;
-        while offset < len {
-            let on = phase < 5.;
-            let limit = if on { 5. - phase } else { 9. - phase };
-            let d = limit.min(len - offset);
-            if d <= 0. {
-                phase = 0.;
-                continue;
-            }
-            let point = |o: f32| {
-                [
-                    a[0] + (b[0] - a[0]) * (o / len),
-                    a[1] + (b[1] - a[1]) * (o / len),
-                ]
-            };
-            if on {
-                sh = sh.stroke(
-                    vec![point(offset), point(offset + d)],
-                    1.5,
-                    ca(p.primary, 0.83),
-                );
-            }
-            if offset + d <= offset {
-                break;
-            }
-            offset += d;
-            phase = (phase + d) % 9.;
-        }
-    }
-    if actual.len() >= 2 {
-        let mut area = actual.clone();
-        area.push([actual.last()?[0], h]);
-        area.push([actual.first()?[0], h]);
-        sh = sh
-            .fill_path(&Path::new().polygon(area), ca(accent, 0.12))
-            .stroke(actual.clone(), 6.0, ca(accent, 0.10))
-            .stroke(actual.clone(), 2.5, c(accent));
-    }
-    let last = *actual.last()?;
-    let disc = |r: f32| {
-        (0..=18)
-            .map(|i| {
-                let a = std::f32::consts::TAU * i as f32 / 18.;
-                [last[0] + a.cos() * r, last[1] + a.sin() * r]
-            })
-            .collect::<Vec<_>>()
-    };
-    sh = sh
-        .fill_path(&Path::new().polygon(disc(5.5)), ca(accent, 0.20))
-        .fill_path(&Path::new().polygon(disc(3.4)), ca(0xffffff, 0.94))
-        .fill_path(&Path::new().polygon(disc(1.8)), c(accent));
-    Some(sh.view_box(w, h))
-}
-fn chart(p: Palette, trace: &[TracePoint], planned: f64, accent: u32) -> El {
-    let mut plot = col()
-        .w_full()
-        .h(240.0)
-        .padding(12.0)
-        .radius(14.0)
-        .gap(4.0)
-        .fill(ca(p.base, 0.65))
-        .border(1.0, ca(p.tint, 0.12));
-    if let Some(shape) = chart_shape(p, trace, planned, accent) {
-        plot = plot.child(el().grow(1.0).w_full().h_full().shape(shape));
-        let max = planned
-            .max(trace.last().map(|v| v.t).unwrap_or(0.))
-            .max(20.);
-        let step = [5., 10., 15., 20., 30., 40., 60.]
-            .into_iter()
-            .find(|step| max / step <= 7.)
-            .unwrap_or(60.);
-        // Scale legend stays truthful at any pane size. Precise in-plot text placement
-        // remains a renderer parity task; evenly spaced flex labels misstate tick positions.
-        plot = plot.child(
-            row()
-                .w_full()
-                .justify_between()
-                .child(mono("70–644°F • 100°F grid", 10.0, DIM))
-                .child(mono(format!("0–{max:.0}s • {step:.0}s grid"), 10.0, DIM)),
-        );
-    } else {
-        plot = plot.child(el().grow(1.0).center().child(label(
-            "Recorded temperature trace unavailable",
-            12.5,
-            400.0,
-            DIM,
-        )));
-    }
-    plot
-}
 fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
     let valid = raw.is_finite() && max > 0.;
     let t = if valid {
@@ -551,16 +416,9 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
             record,
             trace: _, score,
         } => {
-            let (controls,trace)=crate::insights::playback(p,x,record);
             d = d
                 .child(detail_header(p, summary))
-                .child(label("Recorded heat curve", 13.0, 600.0, TEXT)).child(controls)
-                .child(chart(
-                    p,
-                    trace,
-                    record.planned_duration_s,
-                    grade_color(p, &summary.grade),
-                ));
+                .child(crate::session_replay::view(p, x, record, grade_color(p, &summary.grade)));
             d=d.child(crate::insights::ratings(p,x,record,rows,owned_storage));
             if record.score.is_some(){
                 let id=record.id.clone();
