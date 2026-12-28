@@ -49,7 +49,7 @@ impl DashboardControls {
                 draft,
                 draft
                     .map(|d| TargetEdit::Preset(d.value_f()))
-                    .unwrap_or(TargetEdit::Reset),
+                    .unwrap_or(TargetEdit::Current),
             )
             .ok();
         Some(Self {
@@ -157,6 +157,7 @@ fn draft_chip(
         TargetEdit::Minus => "physical-target-minus".into(),
         TargetEdit::Plus => "physical-target-plus".into(),
         TargetEdit::Preset(value) => format!("physical-target-preset-{value:.0}"),
+        TargetEdit::Current => "physical-target-current".into(),
         TargetEdit::Reset => "physical-target-reset".into(),
     };
     let Some(g) = controls.filter(|g| g.allows_edit(s, edit)) else {
@@ -1071,7 +1072,7 @@ fn reorder_module(s: &mut State, id: usize, dir: i32) {
                 .child(apply_target(p, s, controls))
                 .child(label(
                     if controls.is_some() {
-                        "Scoped physical controls; edits stay local until Apply."
+                        if s.reset_target_f.is_some() { "Reset restores the original setpoint. Select Apply to save." } else { "Edits stay local until Apply." }
                     } else {
                         "Physical controls require an explicit owned live session."
                     },
