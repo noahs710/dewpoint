@@ -1003,6 +1003,7 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
     glass: crate::glass_surface_candidate::HudGlass, expansion:Option<(f32,f32)>,
     observer:Option<&crate::display_observer::DisplayObserver>,
 ) -> El {
+    let p=crate::studio::hud(p,s,prefs);
     let (w, h) = size;
     let (base_h, reserve) = subtitle
         .and(expansion)
@@ -1036,6 +1037,7 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
             .child(label("Offline, please connect", 24., 700., DIM))
     } else {
         match layout.tier {
+            HudTier::Full if prefs.is_some_and(|x|x.setting("mini")==1) => compact(p,&d,layout,w,base_h,gate),
             HudTier::Full if prefs.is_some_and(|x|x.setting("adaptive")==1) && !s.live.heating && !d.hot => {
                 if let Some(summary)=prefs.and_then(|x|x.summary.as_ref()){
                     col().w_full().h_full().center().child(label("SESSION COMPLETE",11.,600.,p.primary)).child(label(summary,18.,600.,TEXT))

@@ -238,12 +238,8 @@ impl std::fmt::Debug for AiService {
             .finish()
     }
 }
-pub(crate) fn start(waker: rune::Waker) -> Option<AiService> {
-    // Read-only initial snapshot; not an install, capture, or inference request.
-    Some(AiService::new(dewpoint_ai::status(), Some(waker)))
-}
 impl AiService {
-    fn new(status: Status, waker: Option<rune::Waker>) -> Self {
+    pub(crate) fn new(status: Status, waker: Option<rune::Waker>) -> Self {
         Self {
             status,
             running: None,

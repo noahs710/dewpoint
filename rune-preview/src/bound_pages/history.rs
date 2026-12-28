@@ -505,7 +505,7 @@ fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
                 .child(metric("SAMPLES", m.samples.to_string())),
         )
 }
-fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::SessionSummary],owned_storage:bool) -> El {
+fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::SessionSummary],x:&crate::experience::Experience,owned_storage:bool) -> El {
     let mut d = panel(p).grow(1.25).padding(18.0).radius(24.0).gap(8.0);
     match &model.detail {
         SelectedDetail::NoSelection => {
@@ -534,21 +534,29 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
         SelectedDetail::Complete {
             summary,
             record,
-            trace,
-            score,
+            trace: _, score,
         } => {
+            let (controls,trace)=crate::insights::playback(p,x,record);
             d = d
                 .child(detail_header(p, summary))
-                .child(label("Recorded heat curve", 13.0, 600.0, TEXT))
+                .child(label("Recorded heat curve", 13.0, 600.0, TEXT)).child(controls)
                 .child(chart(
                     p,
                     trace,
                     record.planned_duration_s,
                     grade_color(p, &summary.grade),
                 ));
+            d=d.child(crate::insights::ratings(p,x,record,rows,owned_storage));
             if record.score.is_some(){
                 let id=record.id.clone();
+                let bg = (x.setting("card_bg") as usize) % crate::insights::CARD_BACKGROUNDS.len();
+                let bg_id = record.id.clone();
                 d=d.child(label(crate::experience::comparison(rows,record),12.,500.,MUTED).w_full().wrap())
+                    .child(crate::experience::chip(p,format!("Card background · {}",crate::insights::CARD_BACKGROUNDS[bg])).key("score-background").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
+                        let next=(s.experience.setting("card_bg")+1)%crate::insights::CARD_BACKGROUNDS.len() as u64;
+                        s.experience.set("card_bg",serde_json::json!(next),s.live_launch)
+                    }))
+                    .child(crate::experience::chip(p,"Save SVG score card").key("score-image").disabled(!owned_storage).on_press(move|s:&mut crate::State|crate::insights::save_image(p,s,&bg_id)))
                     .child(crate::experience::chip(p,"Save report card").key("save-report").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
                         if !s.can_curve_persist(){return}
                         if let Some(r)=s.selected_session_detail.as_ref().filter(|r|r.id==id){
@@ -569,11 +577,29 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
         }
     }
 }
-pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot::SessionSummary], can_delete: bool, owned_storage: bool) -> El {
+pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot::SessionSummary], x:&crate::experience::Experience, can_delete: bool, owned_storage: bool) -> El {
     let s = model.stats;
     let f = model.filter;
+    let mut devices = std::collections::BTreeSet::new();
+    for r in rows {
+        devices.insert(format!("{:?} · {}", r.family, r.device_name));
+    }
+    let devices = devices.into_iter().collect::<Vec<_>>();
+    let saved_device = x.profile()["history_device"].as_str().unwrap_or("");
+    let device = devices.iter().find(|d| d.as_str() == saved_device).cloned().unwrap_or_default();
+    let device_count = devices.len();
+    let visible = model
+        .rows
+        .iter()
+        .filter(|r| device.is_empty() || format!("{:?} · {}", r.summary.family, r.summary.device_name) == device)
+        .collect::<Vec<_>>();
+    let visible_sessions = rows
+        .iter()
+        .filter(|r| device.is_empty() || format!("{:?} · {}", r.family, r.device_name) == device)
+        .cloned()
+        .collect::<Vec<_>>();
     let mut page = col()
-        .key("history-page").child(label(crate::experience::recap(rows,chrono::Utc::now()),12.,550.,p.primary).w_full().wrap())
+        .key("history-page").child(label(crate::experience::recap(&visible_sessions,chrono::Utc::now()),12.,550.,p.primary).w_full().wrap())
         .grow(1.0)
         .w_full()
         .gap(12.0)
@@ -680,12 +706,17 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     SessionFilter::Curve,
                 ))
                 .child(el().grow(1.0))
-                .child(label(
-                    "Session scores use recorded device telemetry.",
-                    11.5,
-                    400.0,
-                    DIM,
-                )),
+                .child(el().key("history-device-filter").role("button").label("Filter history by device").focusable(true).h(30.).px(12.).center().radius(15.).fill(ca(p.secondary,0.10)).border(1.,ca(p.secondary,0.28)).with_feedback(p.primary,true).on_press(move |s:&mut crate::State|{
+                    let current=s.experience.profile()["history_device"].as_str().unwrap_or("").to_string();
+                    let snap=s.bridge.snapshot();
+                    let mut names=std::collections::BTreeSet::new();
+                    for r in &snap.sessions { names.insert(format!("{:?} · {}",r.family,r.device_name)); }
+                    let names=names.into_iter().collect::<Vec<_>>();
+                    let pos=names.iter().position(|d|d==&current).map_or(0,|i|i+1);
+                    let next=if pos>=names.len(){String::new()}else{names[pos].clone()};
+                    s.experience.set("history_device",serde_json::json!(next),s.live_launch);
+                    s.selected_session=None; s.selected_session_detail=None;
+                }).child(label(if device.is_empty(){format!("Device · All ({})",device_count)}else{format!("Device · {device} · {} shown",visible.len())},11.5,500.,p.secondary))),
         );
     if model.empty {
         return page.child(
@@ -732,12 +763,15 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
         );
     }
     let mut list = col().grow(1.0).gap(8.0);
-    for r in &model.rows {
+    for r in &visible {
         list = list.child(session_row(p, r));
+    }
+    if visible.is_empty() && !device.is_empty() {
+        list = list.child(label("No matching sessions for this device.", 12.0, 400.0, MUTED));
     }
     if model.truncated {
         list = list.child(label("Showing first 80 matching records", 11.0, 400.0, DIM));
     }
-    page = page.child(row().w_full().gap(12.0).child(list).child(detail(p, model,rows,owned_storage)));
+    page = page.child(row().w_full().gap(12.0).child(list).child(detail(p, model,rows,x,owned_storage)));
     page
 }

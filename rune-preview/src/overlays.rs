@@ -464,7 +464,15 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64) -> Option<El> {
                 MUTED,
             ));
         }
-        modal = modal.child(el().h(8.0)).child(metrics);
+        modal = modal
+            .child(el().h(8.0))
+            .child(label(
+                crate::experience::comparison(&s.sessions, result),
+                11.5,
+                500.0,
+                p.secondary,
+            ))
+            .child(metrics);
         if let Some(draw) = score.draw_estimate {
             modal = modal.child(label(
                 format!(

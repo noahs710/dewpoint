@@ -1,10 +1,11 @@
 [package]
 name = "dewpoint-rune-preview"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2024"
 publish = false
 
 [build-dependencies]
+cc = "1"
 embed-resource = "3.0"
 
 [workspace]
@@ -24,6 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"
 rune-update = { path = "sdk/crates/rune-update", features = ["net", "in-app", "tar-zst", "ed25519", "win-install"] }
 
 [features]
+release-delta = ["rune-update/diff"]
 default = ["native-tray"]
 native-tray = ["rune/desktop-shell"]
 # Opt-in build; Windows 11 native per-element blur is experimental until the owned DWM gate passes.
@@ -42,3 +44,7 @@ strip = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Media_Speech","Win32_System_Com"] }
+
+[[example]]
+name = "release_delta"
+required-features = ["release-delta"]

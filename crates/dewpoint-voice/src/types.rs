@@ -19,6 +19,7 @@ pub fn clamp_dab_duration(requested_s: u32) -> u32 {
 /// These never request a device command, mutation, or synthetic telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceStatusQuery {
+    WeekBest, PreviousProfile, LatestScore, SavedSlot(u8),
     Battery,
     Temperature,
     Session,
@@ -199,6 +200,12 @@ pub enum VoiceStartMode {
 /// User-adjustable voice options. Persisted as JSON by the host; applied live to a running engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePrefs {
+    #[serde(default)]
+    pub aliases:std::collections::BTreeMap<String,String>,
+    /// Optional personal vocabulary words passed to the local recognizer as a
+    /// bounded hint. Never interpreted as commands; independent parser decides.
+    #[serde(default)]
+    pub vocabulary:Vec<String>,
     /// Require the wake word before any command is accepted. Default on.
     #[serde(default = "default_wake_enabled")]
     pub wake_enabled: bool,
@@ -227,6 +234,8 @@ pub struct VoicePrefs {
 impl Default for VoicePrefs {
     fn default() -> Self {
         Self {
+            aliases:Default::default(),
+            vocabulary:Default::default(),
             wake_enabled: true,
             start_mode: VoiceStartMode::Direct,
             wake_word: default_wake_word(),
@@ -240,6 +249,13 @@ impl Default for VoicePrefs {
 }
 
 impl VoicePrefs {
+    pub fn valid_alias(phrase:&str, target:&str)->bool {
+        phrase.len()<=40 && (1..=5).contains(&phrase.split_whitespace().count()) &&
+        phrase.split_whitespace().all(|w|w.bytes().all(|c|c.is_ascii_lowercase()) && !matches!(w,"start"|"stop"|"begin"|"heat"|"confirm"|"cancel"|"never"|"not"|"no"|"mute"|"unmute")) &&
+        phrase.split_whitespace().collect::<Vec<_>>().join(" ")==phrase &&
+        crate::parse_command(phrase).is_none() &&
+        matches!(target,"battery"|"temperature"|"open history"|"open settings"|"open hud"|"best session this week"|"slot one"|"slot two"|"slot three"|"slot four")
+    }
     pub fn family_default(carta: bool) -> &'static str { if carta { "carta" } else { "puffco" } }
 
     pub fn effective_wake(&self, carta: bool) -> String {
@@ -269,8 +285,20 @@ impl VoicePrefs {
     /// (after `for_family`) when applying a connected-device family selection.
     /// HUD placement and inactive-family overrides must not consume a wake or
     /// retire queued commands.
+    pub fn valid_vocabulary_word(word: &str) -> bool {
+        (2..=16).contains(&word.len()) && word.bytes().all(|c| c.is_ascii_lowercase())
+            && !matches!(word, "start"|"stop"|"begin"|"heat"|"confirm"|"cancel"|"never"|"not"|"no"|"mute"|"unmute"|"open"|"close"|"set"|"run"|"scan"|"power"|"sleep"|"turn"|"move"|"add"|"show"|"launch"|"abort"|"resume"|"dab"|"session"|"sesh")
+    }
+    pub fn vocabulary_words(text: &str) -> Vec<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        text.split(|ch: char| !ch.is_ascii_alphabetic())
+            .map(str::to_ascii_lowercase)
+            .filter(|word| Self::valid_vocabulary_word(word) && seen.insert(word.clone()))
+            .take(12)
+            .collect()
+    }
     pub fn same_recognition_options(&self, other: &Self) -> bool {
-        self.wake_enabled == other.wake_enabled
+        self.aliases==other.aliases && self.vocabulary == other.vocabulary && self.wake_enabled == other.wake_enabled
             && self.start_mode == other.start_mode
             && self.wake_word == other.wake_word
             && self.phrase_window_ms == other.phrase_window_ms
@@ -278,6 +306,11 @@ impl VoicePrefs {
 
     /// Clamps the phrase window to the supported range and step, and replaces unknown wake words.
     pub fn sanitized(mut self) -> Self {
+        self.aliases.retain(|name,target|Self::valid_alias(name,target));
+        self.aliases = std::mem::take(&mut self.aliases).into_iter().take(12).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        self.vocabulary.retain(|word| Self::valid_vocabulary_word(word) && seen.insert(word.clone()));
+        self.vocabulary.truncate(12);
         let clamped = self.phrase_window_ms.clamp(MIN_PHRASE_WINDOW_MS, MAX_PHRASE_WINDOW_MS);
         let rounded = ((clamped + PHRASE_WINDOW_STEP_MS / 2) / PHRASE_WINDOW_STEP_MS)
             * PHRASE_WINDOW_STEP_MS;
@@ -520,6 +553,8 @@ pub fn command_label(command: &VoiceCommand) -> String {
             VoiceStatusQuery::Session => "Read session status",
             VoiceStatusQuery::Device => "Read device status",
             VoiceStatusQuery::Profile => "Read active profile",
+            VoiceStatusQuery::SavedSlot(_)=>"Read saved profile",
+            VoiceStatusQuery::WeekBest | VoiceStatusQuery::PreviousProfile | VoiceStatusQuery::LatestScore => "Read session history",
         }.to_string(),
         VoiceCommand::PowerOff => "Power off".to_string(),
         VoiceCommand::Sleep => "Sleep".to_string(),
@@ -694,5 +729,22 @@ mod tests {
         assert_eq!(VoicePrefs { hud_anchor: "nope".into(), ..VoicePrefs::default() }.sanitized().hud_anchor, DEFAULT_HUD_ANCHOR);
         assert_eq!(VoicePrefs { hud_offset: [99_999, 0], ..VoicePrefs::default() }.sanitized().hud_offset, [MAX_HUD_OFFSET_PX, 0]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_alias_map_is_bounded_not_wiped() {
+        let words = ["alpha","bravo","charlie","delta","echo","foxtrot","golf","hotel","india","juliet","kilo","lima","mike","november"];
+        let mut prefs = VoicePrefs::default();
+        for word in words { assert!(VoicePrefs::valid_alias(word, "battery")); prefs.aliases.insert(word.into(), "battery".into()); }
+        let clean = prefs.sanitized();
+        assert_eq!(clean.aliases.len(), 12);
+        assert!(clean.aliases.contains_key("alpha") && clean.aliases.contains_key("lima"));
+        assert!(!clean.aliases.contains_key("mike"));
+        let words = VoicePrefs {
+            vocabulary: vec!["Citrus".into(), "start".into(), "jesse".into(), "jesse".into(), "x".into()],
+            ..VoicePrefs::default()
+        }.sanitized();
+        assert_eq!(words.vocabulary, vec!["jesse"]);
+        assert_eq!(VoicePrefs::vocabulary_words("Citrus, start, Jesse 710"), vec!["citrus", "jesse"]);
     }
 }

@@ -22,7 +22,7 @@ const INITIAL_PROMPT: &str = "Dewpoint is the companion app for Puffco Peak Pro,
 /// Never accept punctuation, control characters, unbounded text, or command
 /// examples in the model prompt. Invalid hints leave the verified default
 /// transcription route available rather than guessing a different wake phrase.
-fn prompt_for_wake(wake: Option<&str>) -> Cow<'static, str> {
+pub fn prompt_for_wake(wake: Option<&str>) -> Cow<'static, str> {
     let Some(wake) = wake.filter(|text| (2..=40).contains(&text.len())
         && text.bytes().all(|b|b.is_ascii_alphabetic() || b == b' ')) else {
         return Cow::Borrowed(INITIAL_PROMPT);
@@ -56,6 +56,45 @@ fn prompt_for_wake(wake: Option<&str>) -> Cow<'static, str> {
     }
     prompt.push_str(INITIAL_PROMPT);
     Cow::Owned(prompt)
+}
+
+/// Bias Whisper toward saved profile names and harmless shortcut nouns.
+/// Only short ASCII alphabetic words are included; action verbs and command
+/// examples are dropped so vocabulary never becomes a command instruction.
+pub fn vocabulary_hint<'a>(terms: impl IntoIterator<Item = &'a str>) -> String {
+    let mut words = Vec::new();
+    for raw in terms {
+        for word in raw.split(|ch: char| !ch.is_ascii_alphabetic()) {
+            let word = word.to_ascii_lowercase();
+            if !(2..=16).contains(&word.len())
+                || matches!(word.as_str(),
+                    "start"|"stop"|"boost"|"open"|"close"|"move"|"set"|"select"|"run"|"heat"|
+                    "turn"|"scan"|"disconnect"|"sleep"|"power"|"mute"|"unmute"|"reset"|
+                    "add"|"increase"|"decrease"|"show"|"launch"|"begin"|"abort"|"resume"|
+                    "cancel"|"confirm"|"never"|"not"|"no"|"dab"|"session"|"sesh"|"delete"|
+                    "save"|"create"|"edit"|"clear"|"remove"|"write"|"execute")
+                || words.contains(&word)
+            {
+                continue;
+            }
+            words.push(word);
+            if words.len() == 10 {
+                return words.join(" ");
+            }
+        }
+    }
+    words.join(" ")
+}
+
+/// Wake hint plus a bounded vocabulary list. The parser still decides whether
+/// any transcript is addressed or can change the device.
+pub fn prompt_for_wake_and_vocabulary(wake: Option<&str>, vocabulary: &str) -> Cow<'static, str> {
+    let clean = vocabulary_hint([vocabulary]);
+    if clean.is_empty() {
+        return prompt_for_wake(wake);
+    }
+    let base = prompt_for_wake(wake);
+    Cow::Owned(format!("Saved profile words: {clean}. {base}"))
 }
 
 fn thread_budget(available: usize, physical: Option<usize>) -> usize {
@@ -583,6 +622,23 @@ mod selected_wav_tests {
         let value=args.windows(2).find(|pair|pair[0]=="--prompt").unwrap();
         assert_eq!(value[1].as_ref(),jarvis.as_str());
         assert!(args.windows(2).any(|p|p[0]=="-t" && p[1]=="2"));
+    }
+
+    #[test]
+    fn personal_vocabulary_is_bounded_and_never_commands() {
+        assert_eq!(
+            vocabulary_hint(["Start dab Citrus, Jesse James; 710 stop boost"]),
+            "citrus jesse james"
+        );
+        let prompt = prompt_for_wake_and_vocabulary(Some("Jarvis"), "Citrus Jesse James");
+        assert!(prompt.starts_with("Saved profile words: citrus jesse james. Dewpoint and Jarvis are names."));
+        assert!(prompt.len() <= 400);
+        let many = (0..40).map(|i| format!("name{}", (b'a' + (i % 26) as u8) as char)).collect::<Vec<_>>().join(" ");
+        assert_eq!(vocabulary_hint([many.as_str()]).split_whitespace().count(), 10);
+        assert_eq!(vocabulary_hint(["Citrus710"]), "citrus");
+        for bad in ["start", "stop", "confirm", "cancel", "dab", "session", "sesh", "a"] {
+            assert_eq!(vocabulary_hint([bad]), "", "unsafe hint: {bad}");
+        }
     }
 
     #[test]

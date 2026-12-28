@@ -274,3 +274,16 @@ pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
             }
         })
 }
+
+#[test]
+fn failed_update_swap_requires_restoration_before_reopen() {
+    use rune_update::handoff::windows::{step_plain_swap, PlainSwapState as State, PlainSwapEffect as Effect, PlainSwapEvent as Event};
+    let mut state = State::Staged;
+    assert_eq!(step_plain_swap(&mut state, Event::Begin), Effect::MoveOldAside);
+    assert_eq!(step_plain_swap(&mut state, Event::OldMovedAside), Effect::PlaceNew);
+    assert_eq!(step_plain_swap(&mut state, Event::PlaceNewFailed("locked".into())), Effect::RestoreOld);
+    let mut failed = state.clone();
+    assert!(matches!(step_plain_swap(&mut failed, Event::RestoreFailed("locked".into())), Effect::DoneFailed { rollback_error: Some(_), .. }));
+    assert!(matches!(step_plain_swap(&mut state, Event::OldRestored), Effect::DoneRolledBack { .. }));
+    assert_eq!(state, State::RolledBack);
+}

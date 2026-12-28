@@ -299,6 +299,14 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     while body.first().is_some_and(|s| ADDRESS.contains(&s.as_str())) { body = &body[1..]; }
     while body.last().is_some_and(|s| matches!(s.as_str(), "please" | "kindly" | "thanks" | "um" | "uh")) { body = &body[..body.len()-1]; }
     if body.ends_with(&["thank".to_string(), "you".to_string()]) { body = &body[..body.len()-2]; }
+    let phrase=body.join(" ");
+    if let Some(target)=prefs.aliases.get(&phrase).filter(|t|VoicePrefs::valid_alias(&phrase,t)){
+        if let Some(i)=["slot one","slot two","slot three","slot four"].iter().position(|s|s==target){
+            return LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::SavedSlot(i as u8)))
+        }
+        if let Some(cmd @ (VoiceCommand::ReadStatus(_)|VoiceCommand::OpenTab(_)|VoiceCommand::OpenHud))=crate::parse_command(target){return LocalIntent::Ui(cmd)}
+        return LocalIntent::Unsupported;
+    }
     let mut command_words = body.iter().map(|s| if s == "sesh" { "session" } else { s.as_str() }).collect::<Vec<_>>();
     // Natural spoken profile selection, without broadening unrelated "switch"
     // commands or interpreting a mention of cannabis as a device operation.
@@ -949,4 +957,22 @@ mod tests {
         }
         assert!(recovered);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn custom_shortcuts_and_history_are_read_only(){
+    use crate::VoiceStatusQuery::*;
+    let mut p=VoicePrefs::default(); p.wake_word="puffco".into();
+    for (word,target) in [("power report","battery"),("purple haze","slot two"),("my score","best session this week")]{
+        assert!(VoicePrefs::valid_alias(word,target));
+        p.aliases.insert(word.into(),target.into());
+        assert!(matches!(local_intent(&format!("Puffco {word}"),&p),LocalIntent::Ui(_)));
+        assert_eq!(local_intent(word,&p),LocalIntent::NoWake);
+    }
+    for (phrase,q) in [("what was my best session this week",WeekBest),("what profile was that",PreviousProfile)]{
+        assert_eq!(local_intent(&format!("Puffco, {phrase}?"),&p),LocalIntent::Ui(VoiceCommand::ReadStatus(q)));
+    }
+    assert!(!VoicePrefs::valid_alias("stop","battery"));
+    assert!(!VoicePrefs::valid_alias("power report","start"));
 }

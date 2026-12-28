@@ -48,6 +48,13 @@ pub fn panel(p: Palette) -> El {
     let l = g.light();
     let pearl = mix(p.tint, 0xffffff, 0.80);
     let surface = col()
+        .hover_border(ca(pearl,0.20+0.35*l))
+        .hover_brightness(1.035)
+        .hover_scale(1.003)
+        .hover_motion(
+            rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.28, rune::Easing::EASE_IN_OUT),
+        )
         .radius(24.)
         .fill(ca(mix(p.base, 0x060914, 0.70), g.tint()))
         .linear_gradient(

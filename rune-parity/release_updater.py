@@ -14,7 +14,7 @@ The Ed25519 signing seed is read by the rune-update-sign child process either fr
 --key-file or from the DEWPOINT_UPDATE_SIGNING_KEY environment variable. This script never
 prints, logs or copies the seed. Never commit the seed file.
 """
-import argparse, base64, hashlib, json, os, pathlib, re, shutil, struct, subprocess, sys, tomllib
+import argparse, base64, hashlib, json, os, pathlib, re, shutil, struct, subprocess, sys, tomllib, tempfile, zipfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 PACKAGER = REPO / "rune-parity" / "package_rune_release.py"
@@ -259,6 +259,37 @@ def validate_pe(path, require_gui):
     return len(data)
 
 
+def build_delta(previous, expected, current, generator):
+    if not re.fullmatch("[a-f0-9]{64}", expected) or sha256_file(previous) != expected:
+        raise SystemExit("Previous release ZIP hash mismatch")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        for archive, name in ((previous, "old"), (current, "new")):
+            with zipfile.ZipFile(archive) as z:
+                if sum(i.file_size for i in z.infolist()) > 512 * 1024 * 1024:
+                    raise SystemExit("Oversized release archive")
+                for member in z.namelist():
+                    if not member.startswith("Dewpoint/") or ".." in member.split("/") or "\\" in member or ":" in member:
+                        raise SystemExit("Invalid release archive member")
+                z.extractall(root / name)
+        old, new = (root / name / "Dewpoint" for name in ("old", "new"))
+        patch, checked = root / "update.rnpatch", root / "verified"
+        if not all((d / "dewpoint.exe").is_file() for d in (old, new)):
+            raise SystemExit("Missing release executable")
+        subprocess.run([generator, old, new, patch, checked, expected, sha256_file(current)],
+                       check=True, timeout=600, env={k: v for k, v in os.environ.items() if k.upper() != DEFAULT_KEY_ENV})
+        def inventory(folder):
+            return {p.relative_to(folder): sha256_file(p) for p in folder.rglob("*") if p.is_file()}
+        if inventory(checked) != inventory(new):
+            raise SystemExit("Delta round-trip mismatch")
+        if patch.stat().st_size < current.stat().st_size:
+            dest = current.with_suffix(".rnpatch")
+            with patch.open("rb") as source, dest.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            return dest
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--exe", type=pathlib.Path, help="Built dewpoint.exe (GUI x64 PE)")
@@ -270,6 +301,9 @@ def main():
     parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT, help="Output directory (default: work/release)")
     parser.add_argument("--installer", type=pathlib.Path, help="Built dewpoint-setup.exe to attach as Dewpoint-Setup.exe")
     parser.add_argument("--max-installer-mb", type=float, default=MAX_INSTALLER_BYTES / (1024 * 1024), help="Installer size limit in MiB (default 5)")
+    parser.add_argument("--previous", type=pathlib.Path)
+    parser.add_argument("--previous-sha")
+    parser.add_argument("--delta-tool", type=pathlib.Path)
     parser.add_argument("--signer", type=pathlib.Path, help="Path to rune-update-sign.exe (default: find or build)")
     parser.add_argument("--rollout", type=int, default=100, help="Manifest rollout_percent (default 100)")
     parser.add_argument("--required", action="store_true", help="Mark the manifest release as required")
@@ -378,6 +412,13 @@ def main():
         "--target", f"{TARGET_KEY}={zip_path}@{zip_name}",
         "--out", str(manifest_path),
     ]
+    patch = None
+    if args.previous:
+        if not args.previous_sha or not args.delta_tool:
+            raise SystemExit("Previous SHA and delta tool required")
+        patch = build_delta(args.previous, args.previous_sha, zip_path, args.delta_tool)
+        if patch:
+            cmd += ["--patch", f"{TARGET_KEY}:rnpatch-v1:{args.previous_sha}={patch}@{patch.name}"]
     if args.required:
         cmd.append("--required")
     if args.notes:
@@ -417,6 +458,14 @@ def main():
 
     # 5. Checksums + receipt.
     sums_lines = [f"{zip_sha}  {zip_name}"]
+    if patch:
+        patches = target.get("patches", [])
+        if len(patches) != 1 or patches[0].get("from_sha256") != args.previous_sha or \
+                patches[0].get("format") != "rnpatch-v1" or patches[0].get("url") != patch.name or \
+                patches[0].get("size") != patch.stat().st_size or patches[0].get("sha256") != sha256_file(patch) or \
+                len(base64.b64decode(patches[0].get("signature", ""), validate=True)) != 64:
+            raise SystemExit("Signed patch metadata mismatch")
+        sums_lines.append(f"{sha256_file(patch)}  {patch.name}")
     if installer_receipt:
         sums_lines.append(f"{installer_receipt['sha256']}  {installer_name}")
     sums_lines.append(f"{sha256_file(manifest_path)}  {manifest_name}")

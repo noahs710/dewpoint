@@ -340,6 +340,7 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
             MUTED,
         )));
     }
+    page=page.child(label(format!("Prestige {} · HUD collectibles in Settings",crate::studio::rank(model.unlocked)),12.,600.,p.primary));
     for group in &model.groups {
         if group.heading.is_some() {
             let h = group.category.label();
@@ -353,7 +354,11 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
         for chunk in group.cards.chunks(3) {
             let mut line = row().w_full().gap(12.0);
             for d in chunk {
-                line = line.child(card(d, p, model.carta));
+                let id=d.achievement.id.clone();
+                line = line.child(card(d, p, model.carta).child(crate::experience::chip(p,"Pin / unpin").key(format!("pin-{id}")).on_press(move|s:&mut crate::State|{
+                    let value=if s.experience.profile()["pin"]==id {serde_json::Value::Null}else{serde_json::json!(id)};
+                    s.experience.set("pin",value,s.live_launch)
+                })));
             }
             for _ in chunk.len()..3 {
                 line = line.child(el().grow(1.0));

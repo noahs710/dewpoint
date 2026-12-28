@@ -21,6 +21,9 @@ mod engine_session;
 mod frontend_wake;
 mod glass_surface_candidate;
 mod experience;
+mod insights;
+mod monitor;
+mod studio;
 mod updater;
 #[cfg(test)]
 mod history_actions;
@@ -132,6 +135,7 @@ struct State {
     updater: Option<updater::Updater>,
     windows_startup: Option<Result<dewpoint_rune_preview::windows_startup::Status, String>>,
     ai: Option<ai_controls::AiService>,
+    ai_loading: Option<std::sync::mpsc::Receiver<(dewpoint_ai::Status, rune::Waker)>>,
     ai_install_progress: Option<dewpoint_ai::InstallProgress>,
     ai_status: Option<dewpoint_ai::Status>,
     update_handoff: bool,
@@ -216,6 +220,25 @@ impl ErrorPopupKind {
 struct ErrorPopup {
     kind: ErrorPopupKind,
     message: String,
+    guidance: String,
+}
+fn error_guidance(kind: ErrorPopupKind, message: &str) -> String {
+    let issue = message.to_ascii_lowercase();
+    if kind != ErrorPopupKind::Device {
+        return kind.guidance().into();
+    }
+    let steps: &[(&[&str], &str)] = &[
+        (&["chamber", "atomizer", "contacts"], "Let the device cool completely. Check the chamber is seated and contacts are clean and dry. If the fault returns, stop use and follow the manufacturer's guide."),
+        (&["battery", "charge", "low power"], "Connect a compatible charger while the device is cool. Wait for a fresh battery reading before retrying, and skip heating while charging if the device is warm."),
+        (&["overheat", "too hot", "temperature", "thermal", "580", "hot"], "Stop heating and let the device cool in open air. Do not bypass the temperature limit. Retry only after a fresh reading is in range."),
+        (&["stale", "disconnect", "connection", "bluetooth", "timeout", "link"], "Keep the device nearby, close other Bluetooth apps, and wait for fresh readings. If it stays disconnected, toggle Bluetooth or reconnect from Devices."),
+        (&["firmware", "update"], "Keep the device connected and powered while retrying. If it fails again, restart Dewpoint and the device before changing firmware."),
+        (&["profile", "curve", "boost", "duration", "bounds", "guard"], "Review the active profile and requested settings. Correct the highlighted value, wait for a fresh reading, then try again."),
+    ];
+    if let Some((_, help)) = steps.iter().find(|(keys, _)| keys.iter().any(|key| issue.contains(key))) {
+        return (*help).into();
+    }
+    kind.guidance().into()
 }
 impl Default for State {
     fn default() -> Self {
@@ -256,6 +279,7 @@ impl State {
             updater: None,
             windows_startup: None,
             ai: None,
+            ai_loading: None,
             ai_install_progress: None,
             ai_status: None,
             update_handoff: false,
@@ -330,12 +354,21 @@ impl State {
             return;
         }
         self.action_feedback.dismiss();
-        self.error_popup = Some(ErrorPopup { kind, message: message.to_owned() });
+        let guidance = error_guidance(kind, message);
+        self.error_popup = Some(ErrorPopup { kind, message: message.to_owned(), guidance });
     }
     fn show_device_error(&mut self, message: impl Into<String>) {
         let mut message=message.into();
         if message.to_ascii_lowercase().contains("chamber") {
             message.push_str(" Let the device cool completely. Check that the chamber is seated and the contacts are clean and dry. If the fault persists, stop use and check the manufacturer's guidance.");
+        }
+        let issue = message.to_ascii_lowercase();
+        if issue.contains("battery") {
+            message.push_str(" Check charge level. Let the device cool before charging and wait for a fresh reading.");
+        } else if issue.contains("stale") || issue.contains("disconnect") {
+            message.push_str(" Keep the device nearby. Close other Bluetooth controllers and wait for fresh readings before retrying.");
+        } else if issue.contains("overheat") || issue.contains("too hot") {
+            message.push_str(" Stop use and let the device cool completely. Follow the manufacturer’s safety instructions.");
         }
         self.show_error_popup(ErrorPopupKind::Device, message);
     }
@@ -639,7 +672,17 @@ impl State {
     }
     pub(crate) fn start_ai(&mut self, waker: rune::Waker) {
         if self.live_launch && cfg!(windows) {
-            self.ai = ai_controls::start(waker);
+            let (send, receive) = std::sync::mpsc::channel();
+            let wake = waker.clone();
+            let fallback = waker.clone();
+            if std::thread::Builder::new().name("component-inventory".into()).spawn(move || {
+                let _ = send.send((dewpoint_ai::status(), waker));
+                wake();
+            }).is_ok() {
+                self.ai_loading = Some(receive);
+            } else {
+                self.ai = Some(ai_controls::AiService::new(dewpoint_ai::status(), Some(fallback)));
+            }
         }
     }
     pub(crate) fn request_ai_cancel(&mut self) {
@@ -675,6 +718,21 @@ impl State {
             self.update_handoff |= updater.service.take_handoff_quit();
             changed
         });
+        if let Some(receive) = &self.ai_loading {
+            match receive.try_recv() {
+                Ok((status, wake)) => {
+                    self.ai_loading = None;
+                    self.ai = Some(ai_controls::AiService::new(status, Some(wake)));
+                    self.ai_status = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ai_loading = None;
+                    self.action_note = Some("Could not read local component status.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let ai_ready = self.ai.is_some() && self.ai_status.is_none();
         let (ai_changed,ai_caption)=if let Some(ai)=&mut self.ai {
             if (self.page!=6 && !self.experience.ptt) || !self.live_launch || self.bridge.is_closed() {
                 ai.cancel_recording();
@@ -707,7 +765,7 @@ impl State {
             ));
         }
         self.navigation.hud_open = self.hud_lifecycle.wants_open();
-        let mut changed = update_changed | ai_changed | ai_caption_changed | service_changed
+        let mut changed = update_changed | ai_ready | ai_changed | ai_caption_changed | service_changed
             | self.display_observer.update(
                 &next,
                 &self.bridge.temperature_display(),
@@ -1853,7 +1911,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.bridge.pending_count() != 0,
                                 s.setpoint_draft.as_ref(),
                             ).map(|controls| controls.with_pending_device(s.bridge.pending_device().map(|(_, action)| action)));
-                            let page=bound_pages::dashboard::view(p,&snapshot,&deck,controls.as_ref(),page_size).key("dashboard-page");
+                            let page=bound_pages::dashboard::view(p,&snapshot,&deck,controls.as_ref(),page_size,&s.experience).key("dashboard-page");
                             if let Some(confirmation)=service_controls::voice_start_confirmation_card(p,s) {
                                 col().grow(1.).min_h(0.).w_full().gap(6.).child(confirmation).child(page)
                             } else {page}
@@ -1907,6 +1965,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 p,
                                 &history,
                                 &snapshot.sessions,
+                                &s.experience,
                                 s.can_curve_persist(),
                                 s.can_curve_persist(),
                             )
@@ -2148,7 +2207,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         .min_w(0.0),
                                 )
                                 .child(
-                                    label(popup.kind.guidance(), 11.5, 400.0, MUTED)
+                                    label(&popup.guidance, 11.5, 400.0, MUTED)
                                         .key("error-popup-guidance")
                                         .wrap_anywhere()
                                         .min_w(0.0),
@@ -2353,6 +2412,10 @@ fn prepare_hud_simulator_capture() -> Result<(State, ui_backend::SessionOwner), 
     }
 }
 fn main() {
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--speech-worker") {
+        std::process::exit(if dewpoint_rune_preview::speech_worker::worker().is_ok() { 0 } else { 1 });
+    }
     // Rune's Windows updater spawns this exe as an out-of-process --apply-update helper that
     // waits for us to exit, swaps the install folder, and relaunches. Must run before any
     // argument handling, child-process policy, or window creation so the helper never boots the UI.
@@ -2396,7 +2459,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            s.poll_experience(tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+            insights::tick(s,tx) | s.poll_experience(tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),

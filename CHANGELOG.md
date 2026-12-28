@@ -5,6 +5,17 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-28
+
+- Add Session DNA insights and explainable tuning advice, flavor/clouds/smoothness/overall ratings, personal sweet-spot and profile recommendations, and same-family personal baseline comparisons in the result modal and history.
+- Add read-only natural history questions, five-second contextual follow-ups, validated harmless command aliases, selectable SAPI voices with response length and humor styles, interruptible spoken replies, saved-slot vocabulary, and custom Whisper vocabulary hints without command bias.
+- Add four prestige ranks, collectible Solar style, pinned achievements, four unlockable HUD designs, animated four-times replay with estimated draws, five-background SVG score cards, and technique-focused steady-hand notes.
+- Add eased glass hover reflections, selectable gradient/tint themes, optional ambient particles, an animated cooling ring, direct dashboard drag/size/hide controls, a floating mini-player, and reusable A/B/C theme presets.
+- Add persisted per-device connection quality timelines, battery discharge estimates with learned typical life, chamber inspection reminders and dated history, persisted connection/heating/charging events, multi-device history filtering, and category-specific error troubleshooting.
+- Add an isolated persistent local Whisper worker with bounded PCM/vocabulary frames, verified pinned runtime/model, bounded cancellation and respawn; move AI inventory loading off the UI thread.
+- Add signed incremental update generation with verified round-trip and smaller-only publication, existing full-package fallback and rollback restoration checks, plus Bluetooth GATT keep-alive and native decoder notices.
+- Local verification: Rune 9 library and 387 application tests passed with 1 ignored; core 302, voice 142 plus one doc test with six hardware tests ignored, API 38, installer 8; AI 64 library and 5 CLI tests passed with 1 ignored; Python release tests 16 passed. Real microphone, Bluetooth, device heating and installed-update acceptance remain owner-supervised checks.
+
 ## [1.0.4] - 2026-12-27
 
 - Added voice practice, opt-in spoken status, read-only follow-ups, a hold-to-record shortcut and partial Whisper captions for longer speech.

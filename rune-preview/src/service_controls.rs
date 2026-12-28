@@ -247,6 +247,7 @@ pub struct ServiceUi {
     // remains visible until another voice command or an explicit service change.
     voice_route_note: Option<String>,
     hud_preference_queue: HudPreferenceQueue,
+    alias:Option<TextEdit>, alias_target:usize, vocab:Option<TextEdit>,
     wake_editor: Option<WakeEditor>,
     last_poll: Option<Instant>,
     status_bootstrap_attempted: bool,
@@ -562,6 +563,7 @@ impl State {
         }
         changed|=self.poll_pending_voice_start(now,tx);
         self.poll_voice_stop_grace(now);
+        #[cfg(windows)] if self.live_launch && (self.service_ui.status.as_ref().and_then(|h|h.voice_status.as_ref()).is_some_and(|v|v.partial_phrase.is_some()) || !self.service_ui.routes.is_empty()){dewpoint_rune_preview::interrupt();}
         for route in std::mem::take(&mut self.service_ui.routes) {
             // Any other accepted voice command consumes the old confirmation.
             // A repeated proposal cannot silently extend or re-arm the same lease.
@@ -582,11 +584,12 @@ impl State {
                     format!("Opened {label}.")
                 }
                 VoiceRoute::ReadStatus(query) => {
-                    let answer=voice_status_summary(query,&self.bridge.snapshot(),now_ms());
+                    let snapshot=self.bridge.snapshot();
+                    let answer=crate::insights::history_answer(&mut self.experience,&snapshot.sessions,query,Instant::now()).unwrap_or_else(||voice_status_summary(query,&snapshot,now_ms()));
                     #[cfg(windows)]
-                    if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature) {
+                    if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature|VoiceStatusQuery::WeekBest|VoiceStatusQuery::LatestScore|VoiceStatusQuery::PreviousProfile) {
                         if let Some(text)=crate::experience::spoken(self.experience.setting("voice"),&answer){
-                            dewpoint_rune_preview::speak(text);
+                            dewpoint_rune_preview::speak(self.experience.reply(text), self.experience.setting("speaker"));
                         }
                     }
                     answer
@@ -836,8 +839,8 @@ fn voice_status_summary(query:VoiceStatusQuery,s:&dewpoint_core::snapshot::Snaps
         }
         Session if s.live.heating||s.live.state.is_heating()=> "Device reports heating. Session timing unavailable.".into(),
         Session=> "No active session.".into(),
-        Profile=>{
-            let Some(slot)=s.active_slot else {return "No active flash profile reported.".into();};
+        Profile|SavedSlot(_)=>{
+            let Some(slot)=(if let SavedSlot(i)=query{Some(i)}else{s.active_slot}) else {return "No active flash profile reported.".into();};
             let mut found=s.profiles.iter().filter(|p|p.slot==slot);
             let Some(profile)=found.next().filter(|_|found.next().is_none()) else {return "Active flash profile readback unavailable.".into();};
             if !profile.temp_f.is_finite()||!profile.duration_s.is_finite() {
@@ -1576,6 +1579,39 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                 }))
                 .child(button(p, "service-voice-wake-cancel", "Cancel", editor.pending.is_none()).on_press(|s: &mut State| s.service_ui.wake_editor = None)));
     }
+    let empty=TextEdit::new("");
+    let alias=s.service_ui.alias.as_ref().unwrap_or(&empty);
+    let targets=["battery","temperature","open history","open settings","open hud","best session this week","slot one","slot two","slot three","slot four"];
+    let target=targets[s.service_ui.alias_target%targets.len()];
+    let phrase=alias.text.trim().to_ascii_lowercase();
+    let valid=VoicePrefs::valid_alias(&phrase,target)&&prefs.aliases.len()<12;
+    body=body.child(label("Personal vocabulary · say your wake phrase, then a shortcut. Local display and status only.",11.,500.,MUTED).w_full().wrap())
+        .child(text_input(alias,TextStyle::new(13.,500.)).key("alias-input").label("Voice shortcut").single_line().max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
+        .child(row().gap(6.).child(button(p,"alias-target",target,true).on_press(|s:&mut State|s.service_ui.alias_target=(s.service_ui.alias_target+1)%10))
+        .child(button(p,"alias-add","Save shortcut",prefs_eligible&&valid).on_press(move|s:&mut State|{
+            let mut next=current_voice_prefs(s);
+            if next.aliases.len()<12 && VoicePrefs::valid_alias(&phrase,target){
+                next.aliases.insert(phrase.clone(),target.into());
+                s.request_live_service(HostRequest::VoicePrefs(next));
+            }
+        })));
+    for (index,(name,action)) in prefs.aliases.iter().enumerate(){
+        let name=name.clone();
+        body=body.child(row().gap(6.).child(label(format!("{name} → {action}"),11.,500.,TEXT).grow(1.).wrap())
+            .child(button(p,"alias-remove","Remove",prefs_eligible).key(format!("alias-remove-{index}")).on_press(move|s:&mut State|{
+                let mut next=current_voice_prefs(s);next.aliases.remove(&name);s.request_live_service(HostRequest::VoicePrefs(next));
+            })));
+    }
+    let vocab=s.service_ui.vocab.as_ref().unwrap_or(&empty);
+    let words=VoicePrefs::vocabulary_words(&vocab.text);
+    body=body.child(label("Recognition words · names or nicknames Whisper should hear more clearly. These are hints only, never commands.",11.,500.,MUTED).w_full().wrap())
+        .child(text_input(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").single_line().max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
+        .child(row().gap(6.).center_y()
+            .child(label(if prefs.vocabulary.is_empty(){"No saved words.".into()}else{prefs.vocabulary.join(" · ")},11.,500.,MUTED).grow(1.).wrap())
+            .child(button(p,"vocab-save","Save words",prefs_eligible).on_press(move|s:&mut State|{
+                let mut next=current_voice_prefs(s);
+                if next.vocabulary!=words {next.vocabulary=words.clone();s.request_live_service(HostRequest::VoicePrefs(next));}
+            })));
     let dec_enabled = prefs_eligible && prefs.phrase_window_ms > MIN_PHRASE_WINDOW_MS;
     let inc_enabled = prefs_eligible && prefs.phrase_window_ms < MAX_PHRASE_WINDOW_MS;
     body = body.child(

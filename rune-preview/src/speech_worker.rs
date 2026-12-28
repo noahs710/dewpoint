@@ -1,0 +1,263 @@
+use dewpoint_ai::{
+    catalog::{self, SpeechModel},
+    speech, store,
+};
+use std::{
+    ffi::CString,
+    io::{self, Read, Write},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+unsafe extern "C" {
+    fn decode_pcm(
+        runtime: *const u16,
+        directory: *const i8,
+        model: *const i8,
+        prompt: *const i8,
+        threads: i32,
+        samples: *const f32,
+        count: i32,
+        out: *mut u8,
+        capacity: i32,
+    ) -> i32;
+}
+
+fn frame(input: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let n = u32::from_le_bytes(len) as usize;
+    if n > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = vec![0; n];
+    input.read_exact(&mut data)?;
+    Ok(data)
+}
+fn send(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+    out.write_all(&(data.len() as u32).to_le_bytes())?;
+    out.write_all(data)?;
+    out.flush()
+}
+
+pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
+    let model = SpeechModel::from_id(&std::env::args().nth(2).ok_or("missing tier")?)
+        .ok_or("unknown tier")?;
+    let dir = std::path::absolute(store::ai_dir())?;
+    let _pins = store::verify_whisper_runtime_and_model(&dir, model, &|| false)?;
+    let runtime = catalog::whisper_cli(&dir)
+        .parent()
+        .ok_or("missing path")?
+        .to_owned();
+    let wide: Vec<_> = runtime.as_os_str().encode_wide().chain([0]).collect();
+    let base = CString::new(runtime.to_str().ok_or("runtime path")?)?;
+    let model_path = CString::new(dir.join(model.model_dest()).to_str().ok_or("model path")?)?;
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    let threads = speech::whisper_threads() as i32;
+    loop {
+        let wake = String::from_utf8(frame(&mut input, 256)?)?;
+        let vocabulary = String::from_utf8(frame(&mut input, 256)?)?;
+        let prompt = CString::new(
+            speech::prompt_for_wake_and_vocabulary(Some(&wake), &vocabulary).as_bytes(),
+        )?;
+        let bytes = frame(&mut input, 16000 * 60 * 2)?;
+        if bytes.is_empty() || bytes.len() % 2 != 0 {
+            return Err("invalid PCM".into());
+        }
+        let pcm: Vec<f32> = bytes
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.)
+            .collect();
+        let mut buf = [0u8; 16384];
+        let n = unsafe {
+            decode_pcm(
+                wide.as_ptr(),
+                base.as_ptr(),
+                model_path.as_ptr(),
+                prompt.as_ptr(),
+                threads,
+                pcm.as_ptr(),
+                pcm.len() as i32,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+            )
+        };
+        if n < 0 {
+            return Err("decode failed".into());
+        }
+        send(&mut out, &buf[..n as usize])?;
+    }
+}
+
+struct Process {
+    child: Child,
+    requests: mpsc::Sender<(String, String, Vec<u8>)>,
+    replies: mpsc::Receiver<String>,
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Process {
+    fn spawn(dir: &std::path::Path, model: SpeechModel) -> io::Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--speech-worker", model.id()])
+            .env("DEWPOINT_AI_DIR", std::path::absolute(dir)?)
+            .env_remove("GGML_BACKEND_PATH")
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let (requests, rx) = mpsc::channel::<(String, String, Vec<u8>)>();
+        let (tx, replies) = mpsc::channel();
+        let process = Self {
+            child,
+            requests,
+            replies,
+        };
+        std::thread::Builder::new()
+            .name("speech-pipe".into())
+            .spawn(move || {
+                for (wake, vocabulary, bytes) in rx {
+                    if send(&mut input, wake.as_bytes())
+                        .and_then(|_| send(&mut input, vocabulary.as_bytes()))
+                        .and_then(|_| send(&mut input, &bytes))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let Ok(reply) = frame(&mut output, 16384) else {
+                        break;
+                    };
+                    let Ok(text) = String::from_utf8(reply) else {
+                        break;
+                    };
+                    if tx.send(speech::clean_transcript(&text)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(process)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Decoder {
+    process: Arc<Mutex<Option<Process>>>,
+    vocabulary: Arc<Mutex<String>>,
+}
+impl Decoder {
+    pub fn start(dir: &std::path::Path, model: SpeechModel) -> io::Result<Self> {
+        Ok(Self {
+            process: Arc::new(Mutex::new(Some(Process::spawn(dir, model)?))),
+            vocabulary: Arc::new(Mutex::new(String::new())),
+        })
+    }
+    /// Update bounded profile/shortcut hint words without restarting the worker.
+    pub fn set_vocabulary(&self, terms: &str) {
+        if let Ok(mut current) = self.vocabulary.lock() {
+            *current = speech::vocabulary_hint([terms]);
+        }
+    }
+    pub fn decode(
+        &self,
+        dir: &std::path::Path,
+        model: SpeechModel,
+        pcm: &[i16],
+        rate: u32,
+        wake: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, String> {
+        if rate != 16000 {
+            return speech::transcribe_pcm_for_model_with_wake_cancellable_in(
+                dir,
+                model,
+                pcm,
+                rate,
+                Some(wake),
+                cancel,
+            );
+        }
+        if pcm.is_empty() || pcm.len() > 960000 || wake.len() > 256 {
+            return Err("Invalid speech request.".into());
+        }
+        if cancel() {
+            return Err("Local speech request cancelled.".into());
+        }
+        if pcm.iter().all(|v| *v == pcm[0]) {
+            return Ok(String::new());
+        }
+        let status = store::status_in(dir);
+        if status.speech_model != model || !status.feature_available(store::Feature::Speech) {
+            return Err("Local speech settings changed.".into());
+        }
+        let vocabulary = self
+            .vocabulary
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        let mut cache = self
+            .process
+            .lock()
+            .map_err(|_| "Speech worker unavailable.")?;
+        if cancel() {
+            return Err("Local speech request cancelled.".into());
+        }
+        let start = Instant::now();
+        let process = match cache.take() {
+            Some(p) => p,
+            None => {
+                Process::spawn(dir, model).map_err(|_| "Could not start verified speech worker.")?
+            }
+        };
+        process
+            .requests
+            .send((
+                wake.into(),
+                vocabulary,
+                pcm.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ))
+            .map_err(|_| "Speech worker stopped.")?;
+        loop {
+            let reply = process.replies.recv_timeout(Duration::from_millis(20));
+            if cancel() {
+                return Err("Local speech request cancelled.".into());
+            }
+            if start.elapsed() >= Duration::from_secs(30) {
+                return Err("Speech worker timed out.".into());
+            }
+            match reply {
+                Ok(text) => {
+                    *cache = Some(process);
+                    return Ok(text);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => {
+                    return Err(
+                        "Verified speech decoder stopped. Check local speech components.".into(),
+                    );
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn framing_rejects_oversize_and_truncation() {
+        let mut data = vec![];
+        send(&mut data, b"hello").unwrap();
+        assert_eq!(frame(&mut &data[..], 5).unwrap(), b"hello");
+        assert!(frame(&mut &data[..], 4).is_err());
+        assert!(frame(&mut &data[..8], 5).is_err());
+    }
+}

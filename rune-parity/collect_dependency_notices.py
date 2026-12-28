@@ -66,5 +66,6 @@ for name, copyright in [
     (fonts / (name + "-OFL.txt")).write_text(copyright + "\n\n" + inter.split("\n", 1)[1].lstrip("\n"), encoding="utf-8")
 for f in (project/"rune-preview"/"assets"/"phosphor").glob("LICENSE*"):
     shutil.copyfile(f, fonts/("Phosphor-"+f.name))
+shutil.copyfile(project / "rune-preview/native/LICENSE-whisper.cpp", output / "whisper.cpp-LICENSE.txt")
 (output / "index.json").write_text(json.dumps({"platform": "x86_64-pc-windows-msvc", "packages": index},indent=2),encoding="utf-8")
 print(f"{len(index)} dependency notice groups; {sum(1 for f in output.rglob('*') if f.is_file())} files")

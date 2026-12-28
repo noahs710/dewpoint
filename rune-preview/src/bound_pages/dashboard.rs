@@ -295,7 +295,7 @@ fn heading(_p: Palette, title: &str, trailing: &str) -> El {
 fn dial_fraction(value:Option<f64>)->Option<f32> {
     value.filter(|v|v.is_finite()).map(|v|((v.clamp(400.,640.)-400.)/240.)as f32)
 }
-fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str, carta: bool) -> El {
+fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str, carta: bool, heating: bool) -> El {
     let arc = |start: f32, end: f32, radius: f32| -> Vec<[f32; 2]> {
         (0..=48)
             .map(|i| {
@@ -310,6 +310,11 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
             shape=shape.stroke(arc(0.77,0.77+1.46*fraction,108.),8.,ca(p.primary,0.85));
         }
     }
+    let hot_ring = temperature.filter(|v|v.is_finite()&&*v>90.).map(|v|((v-90.)/550.).clamp(0.,1.) as f32);
+    if let Some(f)=hot_ring {
+        shape=shape.stroke(arc(0.77,0.77+1.46*f,117.),3.,ca(crate::mix(p.secondary,0xff783d,f),0.85));
+    }
+    let cooling = hot_ring.filter(|_| !heating);
     for i in 0..=24 {
         let a = std::f32::consts::PI * (0.77 + 1.46 * (i as f32 / 24.0));
         let a1 = if i % 4 == 0 { 90.0 } else { 94.0 };
@@ -334,6 +339,14 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
                 el().absolute(0.0, 0.0)
                     .size(248.0, 248.0)
                     .shape(shape.view_box(248.0, 248.0)),
+            )
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(248.0, 248.0)
+                    .key("dashboard-cooling-ring")
+                    .looping(rune::LoopSpec::opacity(2.6, 0.0, 0.18, 0.62).essential(true))
+                    .opacity(if cooling.is_some() { 1.0 } else { 0.0 })
+                    .shape(Shape::new().stroke(arc(0.77, 0.77 + 1.46 * cooling.unwrap_or(0.), 122.), 2.0, ca(crate::mix(0x6ad7ff, p.primary, 0.35), 0.9)).view_box(248.0, 248.0)),
             )
             .child(
                 el().size(178.0, 178.0)
@@ -766,7 +779,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         .child(pill(status, p.secondary))
                         .child(label(name, 10.0, 600.0, DIM).min_w(0.0).shrink().wrap_anywhere()),
                 )
-                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,false))
+                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,false,s.live.heating))
                 .child(
                     row()
                         .gap(4.0)
@@ -981,7 +994,7 @@ fn flash_profiles_grid(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<
     }
     grid
 }
-fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, right_w: f32) -> El {
+fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, right_w: f32,x:&crate::experience::Experience) -> El {
     let ready = fresh_puffco(s, m);
     let active = active_profile(s, m);
     let (_, _, _, battery) = device_status(s, m);
@@ -1015,11 +1028,14 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     } else {
         "Device lighting unavailable".into()
     };
-    col()
-        .gap(12.0)
-        .child(flash_profiles_grid(p,s,m,controls,right_w))
-        .child(
-            panel(p)
+    let mut stack=col().gap(12.);
+    if let Some(pin)=crate::studio::pin(s,x){stack=stack.child(label(pin,12.,600.,p.primary).wrap())}
+    for (index,id) in crate::studio::order(x).into_iter().enumerate(){
+        let mode=x.setting(["profiles_size","target_size","battery_size","lights_size"][id]);
+        if mode==3{continue}
+        let card=match id{
+            0=>flash_profiles_grid(p,s,m,controls,right_w),
+1=>panel(p)
                 .padding(15.0)
                 .gap(12.0)
                 .child(heading(p, title, active_name))
@@ -1055,9 +1071,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                     400.0,
                     MUTED,
                 )),
-        )
-        .child(
-            panel(p)
+2=>panel(p)
                 .padding(15.0)
                 .gap(10.0)
                 .child(heading(
@@ -1088,14 +1102,37 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                         .child(mono(number(battery, "%"), 11.0, DIM)),
                 )
                 .child(progress(p, battery.unwrap_or(0.0) / 100.0, p.secondary)),
-        )
-        .child(
-            panel(p)
+_=>panel(p)
                 .padding(15.0)
                 .gap(10.0)
                 .child(heading(p, "MOOD LIGHTS", "Device actions disabled"))
-                .child(label(light, 14.0, 600.0, MUTED)),
-        )
+                .child(label(&light, 14.0, 600.0, MUTED)),
+        };
+        let sized = match mode { 1 => card.py(22.), 2 => card.py(34.), _ => card };
+        let field=["profiles_size","target_size","battery_size","lights_size"][id];
+        let size_label=["Normal","Roomy","Large"][x.setting(field).min(2) as usize];
+        let module=["Profiles","Target","Battery","Lights"][id];
+        let drag_id=id;
+        let handle=row().w_full().gap(6.).center_y()
+            .child(label(format!("⠿ {module} · drag"),10.,500.,MUTED).grow(1.).h(22.).key(format!("dashboard-drag-{id}")).on_drag(move|s:&mut State,d:&mut rune::Drag,_:&mut rune::Tx|{
+                if d.phase==rune::Phase::Up && !d.cancelled() {
+                    let mut ids=crate::studio::order(&s.experience);
+                    if ids.get(index)==Some(&drag_id) && ids.iter().filter(|v|**v==drag_id).count()==1 {
+                        let to=(index as i32+(d.y/95.).round() as i32).clamp(0,ids.len() as i32-1) as usize;
+                        if to!=index {ids.remove(index);ids.insert(to,drag_id);s.experience.set("order",serde_json::json!(ids),s.live_launch);}
+                    }
+                }
+            }))
+            .child(crate::experience::chip(p,format!("Size · {size_label}")).key(format!("dashboard-resize-{id}")).on_press(move|s:&mut State|{
+                let next=(s.experience.setting(field)+1)%3;
+                s.experience.set(field,serde_json::json!(next),s.live_launch);
+            }))
+            .child(crate::experience::chip(p,"Hide").key(format!("dashboard-hide-{id}")).on_press(move|s:&mut State|{
+                s.experience.set(field,serde_json::json!(3),s.live_launch);
+            }));
+        stack = stack.child(col().w_full().gap(2.).key(format!("dashboard-module-{id}")).child(handle).child(sized));
+    }
+    stack
 }
 fn landing_step(p: Palette, n: usize, body: &str) -> El {
     let strong = n == 1;
@@ -1246,7 +1283,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> E
     };
     let dial = panel(p).grow(1.).gap(12.).padding(16.)
         .child(row().center_y().child(pill(status, p.secondary)))
-        .child(gauge(p,temperature,temperature,subtitle,true));
+        .child(gauge(p,temperature,temperature,subtitle,true,false));
     col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default())
         .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)))
         .child(daily_card(p, model, width))
@@ -1257,7 +1294,7 @@ pub fn view(
     snap: &Snapshot,
     model: &DeckView,
     controls: Option<&DashboardControls>,
-    viewport: (f32, f32),
+    viewport: (f32, f32),x:&crate::experience::Experience,
 ) -> El {
     if matches!(model.device, DeviceView::CartaReadOnly { .. }) {
         return carta_monitor(p, snap, model, viewport.0);
@@ -1281,7 +1318,7 @@ pub fn view(
                 // inverse and collapses the explicit column widths. Do not
                 // use grow() after resolving this row's exact width budget.
                 .child(left(p, snap, model, controls, (left_w, viewport.1)).w(left_w).min_w(0.0))
-                .child(right(p, snap, model, controls, right_w).key("dashboard-right").w(right_w).min_w(0.0)),
+                .child(right(p, snap, model, controls, right_w,x).key("dashboard-right").w(right_w).min_w(0.0)),
         )
 }
 
@@ -1391,7 +1428,7 @@ mod interaction_tests {
             let snap = state.bridge.snapshot();
             let model = DeckView::from_snapshot(&snap, &Default::default(), std::time::Instant::now());
             let gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
-            super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.))
+            super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.),&Default::default())
         }
         let mut rt = Runtime::new(State::from_preview_snapshot(s.clone()), render,
             (980., 800.), rune::Env::new(true, 1.));
@@ -1453,7 +1490,7 @@ mod interaction_tests {
                 let model = DeckView::from_snapshot(&snap, &Default::default(), std::time::Instant::now());
                 let mut gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
                 if let Some(gate)=&mut gate { gate.now = FIXTURE_NOW; }
-                super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.))
+                super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.),&Default::default())
             }
             let mut rt = Runtime::new(State::from_preview_snapshot(s.clone()), render,
                 (980., 800.), rune::Env::new(true, 1.));

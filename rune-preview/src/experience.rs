@@ -10,15 +10,19 @@ use std::{
 #[derive(Default, Debug)]
 pub struct Experience {
     pub prefs: Value,
-    key: String,
+    pub key: String,
+    pub monitor:crate::monitor::Monitor,
     pub search: Option<TextEdit>,
     pub accent: Option<TextEdit>,
     pub note: String,
     pub ptt: bool,
+    pub last_question:Option<(String,Instant)>,
+    pub replay: Option<(String, Instant)>,
     held: bool,
     shortcut_key: u64,
     wait_release: bool,
     device_changed: bool,
+    was_online: bool,
     expanded: bool,
     writable: bool,
     connected: Option<Instant>,
@@ -35,13 +39,23 @@ fn path() -> std::path::PathBuf {
 }
 
 impl Experience {
-    fn profile(&self) -> &Value {
+    pub fn reply(&self, text:String)->String{
+        let mut response=match self.setting("length"){
+            1=>text.split_once(": ").map_or(text.clone(),|(_,v)|v.to_owned()),
+            2=>format!("{text} This is the most recent device reading."),
+            _=>text
+        };
+        if self.setting("humor")==1{response.push_str(" My crystal ball runs on Bluetooth.")}
+        response
+    }
+    pub fn set(&mut self,field:&str,value:Value,live:bool){ self.prefs[&self.key][field]=value; self.save(live); }
+    pub fn profile(&self) -> &Value {
         &self.prefs[&self.key]
     }
     pub fn setting(&self, name: &str) -> u64 {
         self.profile()[name].as_u64().unwrap_or_default()
     }
-    fn save(&mut self, live: bool) {
+    pub(crate) fn save(&mut self, live: bool) {
         if !live || !self.writable {
             return;
         }
@@ -70,35 +84,86 @@ impl Experience {
         if let Some(accent) = self.profile()["accent"].as_u64().filter(|v| *v <= 0xffffff) {
             p.primary = accent as u32;
         }
-        p
+        crate::studio::colors(p,self)
     }
-    fn observe(&mut self, s: &Snapshot, now: Instant) -> bool {
-        let key = s
-            .device
-            .as_ref()
-            .filter(|d| !d.serial.trim().is_empty() && !d.is_demo)
-            .map(|d| format!("device:{}", d.serial))
-            .unwrap_or_else(|| "default".into());
-        let mut changed = self.key != key;
+    fn observe(&mut self, s: &Snapshot, now: Instant, live: bool) -> bool {
+        let serial = s.device.as_ref().filter(|d| !d.serial.trim().is_empty() && !d.is_demo).map(|d| d.serial.as_str());
+        let mut changed = match serial {
+            Some(id) => self.key.strip_prefix("device:") != Some(id),
+            None => self.key != "default",
+        };
+        let online = s.device.is_some() && s.connection.status == dewpoint_core::snapshot::ConnStatus::Connected;
+        let mut dirty = false;
+        if !changed && self.key != "default" {
+            if online && !self.was_online {
+                self.connected.get_or_insert(now);
+            } else if !online && self.was_online {
+                self.drops.insert(0, format!("{} · {}", chrono::Local::now().format("%H:%M"), s.connection.detail));
+                self.drops.truncate(5);
+                self.connected = None;
+                dirty = true;
+            }
+        }
         if changed {
             if self.connected.take().is_some() {
-                self.drops.insert(
-                    0,
-                    format!(
-                        "{} · {}",
-                        chrono::Local::now().format("%H:%M"),
-                        s.connection.detail
-                    ),
-                );
+                self.drops.insert(0, format!("{} · {}", chrono::Local::now().format("%H:%M"), s.connection.detail));
                 self.drops.truncate(5);
+                dirty = true;
             }
             self.device_changed = true;
-            self.key = key;
+            self.key = serial.map_or_else(|| "default".into(), |id| format!("device:{id}"));
             self.accent = None;
             self.start_charge = None;
-            if self.key != "default" {
+            if self.key != "default" && online {
                 self.connected = Some(now);
             }
+        }
+        self.was_online = online;
+        let update = self.monitor.observe(s, now, changed);
+        if changed {
+            let key = self.key.clone();
+            let saved: Vec<String> = self.prefs[&key]["link_log"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .take(12)
+                .collect();
+            self.monitor.restore_history(&saved);
+        }
+        let key = self.key.clone();
+        let prof = &mut self.prefs[key];
+        if let Some(sample) = update.sample {
+            let mut log = prof["link_log"].as_array().cloned().unwrap_or_default();
+            if log.first().and_then(Value::as_str) != Some(sample.as_str()) {
+                log.insert(0, json!(sample));
+                log.truncate(12);
+                prof["link_log"] = json!(log);
+                dirty = true;
+            }
+        }
+        if let Some(run) = update.run_minutes {
+            let mut runs = prof["battery_runs"].as_array().cloned().unwrap_or_default();
+            if !runs.first().and_then(Value::as_f64).is_some_and(|v| (v - run).abs() < 0.5) {
+                runs.insert(0, json!(run));
+                runs.truncate(20);
+                prof["battery_runs"] = json!(runs);
+                dirty = true;
+            }
+        }
+        if !update.events.is_empty() {
+            let mut events = prof["device_events"].as_array().cloned().unwrap_or_default();
+            for event in update.events {
+                if events.first().and_then(Value::as_str) != Some(event.as_str()) {
+                    events.insert(0, json!(event));
+                }
+            }
+            events.truncate(40);
+            prof["device_events"] = json!(events);
+            dirty = true;
+        }
+        if dirty {
+            self.save(live);
         }
         if self.connected.is_some()
             && !s.live.stale
@@ -199,16 +264,16 @@ impl State {
         x.writable = true;
         x.key = "default".into();
         let show = x.prefs["version"].as_str() != Some(VERSION);
-        x.prefs["version"] = json!(VERSION);
-        x.save(true);
         if show {
+            x.prefs["version"] = json!(VERSION);
+            x.save(true);
             self.show_error_popup(crate::ErrorPopupKind::News,format!("Dewpoint {VERSION} · New session scoring, voice practice and device health. Open Settings to customize your HUD and spoken replies."));
         }
     }
     pub fn poll_experience(&mut self, tx: &mut Tx) -> bool {
         let snap = self.bridge.snapshot();
         let x = &mut self.experience;
-        let mut changed = x.observe(&snap, Instant::now());
+        let mut changed = x.observe(&snap, Instant::now(), self.live_launch);
         if x.summary.is_some() {
             tx.wake_after(Duration::from_millis(if x.reveal < 1. { 32 } else { 250 }));
         }
@@ -263,7 +328,7 @@ pub fn chip(p: Palette, title: impl Into<String>) -> El {
         true,
     )
 }
-fn choice(
+pub fn choice(
     p: Palette,
     x: &Experience,
     field: &'static str,
@@ -361,7 +426,10 @@ pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
     }
     card = card
         .child(label("DEVICE HEALTH", 11., 700., p.primary).key("personalization"))
-        .child(line(x.health(snap)));
+        .child(crate::studio::presets(p,x,snap)).child(crate::studio::deck(p,x)).child(line(x.health(snap))).child(crate::monitor::panel(p,x,snap))
+        .child(row().gap(5.).child(choice(p,x,"speaker","Windows voice",&["Default","1","2","3","4"])).child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"])).child(choice(p,x,"humor","Humor",&["Off","On"])))
+        .child(line("Unavailable voice numbers use the system default."))
+        .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();}));
     for entry in &x.drops {
         card = card.child(line(entry));
     }
@@ -493,10 +561,15 @@ pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
         return wallpaper;
     }
     let hot = snap.live.heating && !snap.live.stale;
+    let mut stars=el().absolute(0.,0.).w_full().h_full().a11y_hidden();
+    for i in 0..24{
+        let size=2.+(i%4) as f32;
+        stars=stars.child(el().absolute(((i*283)%1536) as f32,((i*157)%925) as f32).size(size,size).radius(size/2.).fill(ca(if hot{0xffbc80}else{p.secondary},0.55)).looping(rune::LoopSpec::opacity(2.5+(i%6) as f64,i as f64*0.11,0.05,0.9)));
+    }
     el().absolute(0., 0.)
         .w_full()
         .h_full()
-        .child(wallpaper)
+        .child(wallpaper).child(stars)
         .child(
             el().absolute(0., 0.)
                 .w_full()
@@ -521,6 +594,9 @@ pub fn spoken(style: u64, answer: &str) -> Option<String> {
         4 => "Quick check! ",
         _ => return None,
     };
+    if answer.len() > 180 || answer.chars().any(char::is_control) {
+        return None;
+    }
     if ![
         "Battery: ",
         "Current temperature: ",
@@ -528,6 +604,11 @@ pub fn spoken(style: u64, answer: &str) -> Option<String> {
         "Device readings are stale.",
         "Current device readings are unavailable.",
         "No CARTA connected.",
+        "Best in the last seven days: ",
+        "Latest session: ",
+        "No scored sessions in that period.",
+        "Ask for your best session first.",
+        "That was ",
     ]
     .iter()
     .any(|s| answer.starts_with(s))
@@ -563,22 +644,20 @@ pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> Str
     }
 }
 pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
-    let mut n = 0;
-    let mut sum = 0.;
-    let mut best = 0_f64;
-    for x in rows.iter().filter(|x| x.id != r.id && x.grade != "-") {
-        n += 1;
-        sum += x.total;
-        best = best.max(x.total);
-    }
+    let peers: Vec<_> = rows.iter().filter(|x| x.id != r.id && x.grade != "-" && x.total.is_finite()).collect();
+    let same: Vec<_> = peers.iter().copied().filter(|x| x.family == r.family && x.kind == r.kind).collect();
+    let (chosen, label) = if same.len() >= 2 { (same, "same family and session type") } else { (peers, "all scored sessions") };
+    let n = chosen.len();
     if n == 0 {
-        return "First scored session".into();
+        return "Personal baseline · First scored session. Your next result becomes the baseline.".into();
     }
+    let sum: f64 = chosen.iter().map(|x| x.total).sum();
+    let best = chosen.iter().map(|x| x.total).fold(f64::NEG_INFINITY, f64::max);
+    let avg = sum / n as f64;
     format!(
-        "Other sessions · Best {best:.1} ({:+.1}) · Average {:.1} ({:+.1})",
+        "Personal baseline ({label}, {n} sessions) · Best {best:.1} ({:+.1}) · Average {avg:.1} ({:+.1})",
         r.total() - best,
-        sum / n as f64,
-        r.total() - sum / n as f64
+        r.total() - avg
     )
 }
 fn report(r: &SessionRecord) -> String {
@@ -657,11 +736,11 @@ mod tests {
         assert!(comparison(&rows, r).contains("+20.0"));
         let t = Instant::now();
         let mut x = Experience::default();
-        x.observe(&s, t);
+        x.observe(&s, t, false);
         assert_eq!(x.reveal, 0.);
-        x.observe(&s, t + Duration::from_millis(325));
+        x.observe(&s, t + Duration::from_millis(325), false);
         assert_eq!(x.reveal, 0.5);
-        x.observe(&s, t + Duration::from_secs(7));
+        x.observe(&s, t + Duration::from_secs(7), false);
         assert!(x.summary.is_none() && x.reveal == 1.);
     }
     #[test]
@@ -675,6 +754,9 @@ mod tests {
         }
         assert!(spoken(0, "Battery: 42%.").is_none());
         assert!(spoken(2, "Start session").is_none());
+        assert!(spoken(3, "Best in the last seven days: 92.1 points, grade S.").unwrap().starts_with("Device report."));
+        assert!(spoken(3, "That was Morning Dab at 480 F.").is_some());
+        assert!(spoken(3, "Best in the last seven days: bad\u{7}").is_none());
         let mut x = Experience::default();
         x.key = "device:A".into();
         x.cycle("voice", 5, false);
@@ -702,7 +784,7 @@ mod tests {
         s.live.updated_ms = 1;
         s.live.stale = false;
         s.live.battery_pct = 55.;
-        x.observe(&s, Instant::now());
+        x.observe(&s, Instant::now(), false);
         s.live.battery_pct = 18.;
         let message = x.health(&s);
         assert!(
@@ -721,7 +803,7 @@ mod tests {
         assert_eq!(x.palette(crate::THEMES[0], &s).primary, 0xffdb87);
         s.device = None;
         s.connection.detail = "link lost".into();
-        x.observe(&s, Instant::now());
+        x.observe(&s, Instant::now(), false);
         assert!(x.drops[0].contains("link lost"));
         assert_eq!(x.setting("reward"), 0);
     }

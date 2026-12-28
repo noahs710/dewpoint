@@ -205,7 +205,20 @@ struct VoiceOwned {
     stop_context_changed_at:std::time::Instant,
     lighting_context_changed_at:std::time::Instant,
     local: bool,
+    decoder: Option<dewpoint_rune_preview::speech_worker::Decoder>,
     last_review_snapshot: Option<Arc<Snapshot>>,
+}
+fn vocabulary_terms(snapshot: &Snapshot, prefs: &VoicePrefs) -> String {
+    let mut terms = prefs.vocabulary.clone();
+    terms.extend(prefs.aliases.keys().take(12).cloned());
+    terms.extend(
+        snapshot
+            .profiles
+            .iter()
+            .take(4)
+            .map(|p| p.name.chars().take(64).collect::<String>()),
+    );
+    dewpoint_ai::speech::vocabulary_hint(terms.iter().map(String::as_str))
 }
 impl VoiceOwned {
     fn apply_prefs(&mut self, resolved: VoicePrefs) {
@@ -333,6 +346,7 @@ impl ServiceDriver for LiveDriver {
                 ));
             }
             let snap = self.engine.snapshot();
+            let mut decoder_updates = None;
             let engine = match config.provider {
                 // Independent hard gate: even if a legacy request somehow
                 // reaches this driver, it acquires neither SAPI nor WinRT,
@@ -357,6 +371,8 @@ impl ServiceDriver for LiveDriver {
                     // Verify the pinned runtime and the complete model once,
                     // before capture. Large model hashing is off both UI and
                     // asynchronous device workers; never rehash on a poll.
+                    let decoder = dewpoint_rune_preview::speech_worker::Decoder::start(&dir, model)
+                        .map_err(|_| StartFailure::Absent("Could not launch the local speech worker.".into()))?;
                     let verify_dir = dir.clone();
                     let verified_files = tokio::task::spawn_blocking(move || {
                         dewpoint_ai::store::verify_whisper_runtime_and_model(&verify_dir, model, &|| false)
@@ -372,6 +388,8 @@ impl ServiceDriver for LiveDriver {
                     // The resolved wake options remain device-family specific,
                     // even if the owner connected a different device while hashing.
                     let prefs = self.voice_prefs.for_family(current.device_family() == dewpoint_core::fields::DeviceFamily::Carta);
+                    decoder.set_vocabulary(&vocabulary_terms(&current, &prefs));
+                    decoder_updates = Some(decoder.clone());
                     VoiceEngine::start_local_transcriber(endpoint, prefs, move |pcm, rate, wake, cancel| {
                         let _held_verified_files = &verified_files;
                         // The app prevents model changes while this worker is
@@ -382,7 +400,7 @@ impl ServiceDriver for LiveDriver {
                             c.speech_enabled && c.speech_model == model
                         };
                         if !matches_model() { return Err("Local speech model changed; stop the microphone before changing its tier.".into()); }
-                        let text = dewpoint_ai::speech::transcribe_pcm_for_model_with_wake_cancellable_in(&dir, model, pcm, rate, Some(wake), cancel)?;
+                        let text = decoder.decode(&dir, model, pcm, rate, wake, cancel)?;
                         if !matches_model() { return Err("Local speech model changed during transcription; transcript discarded.".into()); }
                         Ok(text)
                     }).map_err(StartFailure::Absent)?
@@ -398,6 +416,7 @@ impl ServiceDriver for LiveDriver {
                 engine,
                 commands: Some(commands),
                 reviews,decisions,local,
+                decoder: decoder_updates,
                 review_context_changed_at:std::time::Instant::now(),
                 stop_context_changed_at:std::time::Instant::now(),
                 lighting_context_changed_at:std::time::Instant::now(),
@@ -504,8 +523,12 @@ impl ServiceDriver for LiveDriver {
         let review_snapshot=self.engine.snapshot();
         let carta = review_snapshot.device_family() == dewpoint_core::fields::DeviceFamily::Carta;
         let resolved = self.voice_prefs.for_family(carta);
+        let vocabulary = vocabulary_terms(&review_snapshot, &resolved);
         let owned = self.voice.as_mut()?;
         owned.apply_prefs(resolved);
+        if let Some(decoder) = &owned.decoder {
+            decoder.set_vocabulary(&vocabulary);
+        }
         let status = owned.engine.status();
         let mut review_invalidated=false;
         if owned.local {
