@@ -24,6 +24,7 @@ mod experience;
 mod insights;
 mod monitor;
 mod studio;
+mod layout_editor;
 mod flow;
 mod updater;
 #[cfg(test)]
@@ -1080,6 +1081,16 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         }
         return true;
     }
+    if s.navigation.overlay == Overlay::None && !tx.text_focused() {
+        if event.mods.cmd && !event.mods.alt && matches!(event.key, R::Command('e' | 'E')) {
+            if !tx.key_repeat() && s.experience.layout.is_none() { s.experience.begin_layout(); }
+            return true;
+        }
+        if s.experience.layout.is_some() && matches!(event.key, R::Escape) {
+            s.experience.finish_layout(false, false);
+            return true;
+        }
+    }
     s.navigation.page = s.page;
     if s.navigation.overlay == Overlay::None
         && !tx.text_focused()
@@ -1313,6 +1324,9 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         }
         nav = nav.child(item);
     }
+    if s.experience.layout.is_some() {
+        return layout_editor::inspector(s, p, nav);
+    }
     let logo = el().size(36.0, 36.0)
         .radius(12.0)
         .center()
@@ -1345,7 +1359,16 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         .gap(if compact { 8.0 } else { 12.0 })
         .child(brand);
     if !narrow {
-        sidebar = sidebar.child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0));
+        sidebar = sidebar.child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0))
+                .child(layout_editor::enter(p, "edit-layout")),
+        );
+    } else {
+        sidebar = sidebar.child(layout_editor::enter(p, "edit-layout").w_full());
     }
     sidebar = sidebar.child(nav);
     let show_bottom = !narrow && height >= 680.0;
@@ -1758,7 +1781,7 @@ fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
         .child(label(t.detail, 10.8, 400.0, MUTED).pl(2.0))
 }
 fn appearance(s: &State, p: Palette, width: f32) -> El {
-    let columns = catalogue_columns(width);
+    let columns = catalogue_columns(width).min([4, 2, 1][p.arrangement.min(2)]);
     let card_w = ((width - 10.0 * (columns - 1) as f32) / columns as f32)
         .floor()
         .max(1.0);
@@ -1824,8 +1847,9 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
         grid = grid.child(line);
     }
     let half = (width - 12.) * 0.5;
-    col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).gap(12.)
+    col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.).gap(12.)
         .child(intro)
+        .child(appearance_controls::atmosphere(p, &s.experience, width))
         .child(row().w_full().gap(12.)
             .child(appearance_controls::material(s, p).w(half))
             .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half)))
@@ -1867,10 +1891,24 @@ fn content_width(window_width: f32) -> f32 {
     (window_width - 12.0 - if narrow { 12.0 } else { 26.0 } - if narrow { 10.0 } else { 38.0 } - sidebar_width(window_width)).max(1.0)
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = s.experience.palette(Palette { glass: s.glass, ..THEMES[s.theme] },&s.bridge.snapshot());
     let window_width = cx.window_size().0;
     let narrow = is_narrow_window(window_width);
-    let width = content_width(window_width);
+    let default_gap = if narrow { 10.0 } else { 38.0 };
+    let gutter = if narrow && s.experience.setting("spacing") == 0 {
+        default_gap
+    } else {
+        s.experience.gutter()
+    };
+    let p = s.experience.palette(
+        Palette {
+            arrangement: layout_editor::arrangement(&s.experience, s.page),
+            glass: s.glass,
+            ..THEMES[s.theme]
+        },
+        &s.bridge.snapshot(),
+    );
+    cx.zoom(s.experience.zoom());
+    let width = content_width(window_width) + default_gap - gutter;
     // Shell: 12pt top/bottom inset, 72pt header and 8pt inter-row gap.
     // Supply the actual logical viewport, not the physical monitor size.
     let page_size = (width, (cx.window_size().1 - 104.0).max(1.0));
@@ -1889,7 +1927,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .padding(12.0)
                 .pr(if narrow { 12.0 } else { 26.0 })
-                .gap(if narrow { 10.0 } else { 38.0 })
+                .gap(gutter)
                 .child(side(s, p, cx.window_size().1, window_width))
                 .child(
                     col()
@@ -2500,6 +2538,11 @@ fn main() {
             ("graphite-dashboard", |s| {
                 s.theme = THEMES.iter().position(|t| t.id == "graphite").unwrap_or(0);
                 s.page(0);
+            }),
+            ("fixture-editor", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(0);
+                s.experience.begin_layout();
             }),
             ("fixture-dashboard", |s| {
                 *s = State::from_preview_snapshot(synthetic_fixture());

@@ -279,6 +279,7 @@ pub fn view(p: Palette, model: &AchievementsView<'_>, width: f32) -> El {
         .w_full()
         .gap(12.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .child(
             row()
                 .w_full()
@@ -389,7 +390,8 @@ pub fn view(p: Palette, model: &AchievementsView<'_>, width: f32) -> El {
                 MUTED,
             ));
         }
-        for chunk in group.cards.chunks(cols) {
+        let columns = (3 - p.arrangement.min(2)).min(cols);
+        for chunk in group.cards.chunks(columns) {
             let mut line = row().w_full().gap(12.0);
             for d in chunk {
                 let id=d.achievement.id.clone();
@@ -398,7 +400,7 @@ pub fn view(p: Palette, model: &AchievementsView<'_>, width: f32) -> El {
                     s.experience.set("pin",value,s.live_launch)
                 })));
             }
-            for _ in chunk.len()..cols {
+            for _ in chunk.len()..columns {
                 line = line.child(el().grow(1.0));
             }
             page = page.child(line);

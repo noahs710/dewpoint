@@ -948,10 +948,12 @@ pub fn view(
         "Idle"
     };
     let stacked = viewport.0 < 840.0;
+    let library_width = [248_f32, 212., 312.][p.arrangement.min(2)]
+        .min((viewport.0 - 600.0).max(212.0));
     let stage_size = if stacked {
         (viewport.0.max(1.0), (viewport.1 - 52.0).max(1.0))
     } else {
-        ((viewport.0 - 260.0).max(1.0), (viewport.1 - 52.0).max(1.0))
+        ((viewport.0 - library_width - 12.0).max(1.0), (viewport.1 - 52.0).max(1.0))
     };
     let edited = presets_modified(snap);
     let header_left = col().gap(3.).min_w(0.)
@@ -1018,13 +1020,14 @@ pub fn view(
             .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size))
     } else {
         row().w_full().gap(12.0)
-            .child(catalogue(p, snap, model, 248.0).min_h(stage_size.1))
+            .child(catalogue(p, snap, model, library_width).min_h(stage_size.1))
             .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size))
     };
     col()
         .w_full()
         .grow(1.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .gap(12.0)
         .child(header)
         .child(content)

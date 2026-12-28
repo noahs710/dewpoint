@@ -1611,7 +1611,7 @@ pub fn view(
             .w_full()
             .min_w(0.0)
             .gap(12.0)
-            .child(left.grow(1.6))
+            .child(left.grow([1.6, 1.0, 2.0][p.arrangement.min(2)]))
             .child(right.grow(1.0))
     };
     col()
@@ -1621,6 +1621,7 @@ pub fn view(
         .min_w(0.0)
         .gap(12.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .child(hero(
             p,
             snap,

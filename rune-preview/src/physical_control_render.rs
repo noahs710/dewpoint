@@ -24,6 +24,7 @@ pub struct RenderControl {
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TargetEdit {
+    Current,
     Minus,
     Plus,
     Preset(f64),
@@ -220,7 +221,11 @@ impl RenderControl {
             pending_nonstop,
         )?;
         if edit == TargetEdit::Reset {
-            return Ok(baseline);
+            let mut draft = baseline;
+            if let Some(original) = current.reset_target_f {
+                draft.set(original)?;
+            }
+            return Ok(draft);
         }
         let mut draft = if let Some(old) = existing {
             let mut reset = old.clone();
@@ -236,7 +241,7 @@ impl RenderControl {
             TargetEdit::Minus => draft.step(Step::Minus)?,
             TargetEdit::Plus => draft.step(Step::Plus)?,
             TargetEdit::Preset(v) => draft.set(v)?,
-            TargetEdit::Reset => draft.reset(),
+            TargetEdit::Reset | TargetEdit::Current => draft.reset(),
         }
         Ok(draft)
     }
@@ -289,6 +294,19 @@ mod tests {
             key.plan(mode, true, false, &s, T, true, ControlAction::Stop)
                 .is_err()
         );
+    }
+    #[test]
+    fn reset_uses_pre_edit_target_but_requires_explicit_apply() {
+        let mut s = fixture();
+        s.profiles[0].temp_f = 485.00001;
+        s.reset_target_f = Some(460.0);
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let key = RenderControl::capture(mode, true, false, &s).unwrap();
+        let draft = key.edit_target(mode, true, false, &s, T, false, None, TargetEdit::Reset).unwrap();
+        assert_eq!(draft.value_f(), 460.0);
+        assert_eq!(s.profiles[0].temp_f, 485.00001);
+        assert!(matches!(key.plan(mode, true, false, &s, T, false, ControlAction::ApplyTarget(draft)),
+            Ok((_, Op::QuickTemp { temp_f: 460.0 }))));
     }
     #[test]
     fn fresh_start_select_and_target_draft_bind_rendered_identity() {

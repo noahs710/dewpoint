@@ -54,6 +54,10 @@ fn inset_shadow(x: f32, y: f32, blur: f32, color: rune::Color) -> rune::Shadow {
     }
 }
 
+fn atmospheric_alpha(p: Palette, alpha: f32) -> f32 {
+    alpha * (p.atmosphere as f32 / 100.).clamp(0., 2.)
+}
+
 pub fn panel(p: Palette) -> El {
     let g = p.glass;
     let l = g.light();
@@ -64,6 +68,7 @@ pub fn panel(p: Palette) -> El {
         .hover_border(ca(mix(pearl, p.primary, 0.15), 0.30 + 0.42 * l))
         .hover_brightness(1.045)
         .hover_scale(1.0035)
+        .paint_order(1)
         .hover_motion(hover_enter, hover_exit)
         .hover_motion_within(hover_enter, hover_exit)
         .radius(24.)
@@ -73,10 +78,10 @@ pub fn panel(p: Palette) -> El {
             [
                 (0., ca(pearl, 0.08 + 0.20 * l)),
                 (0.07, ca(pearl, 0.04 + 0.08 * l)),
-                (0.18, ca(p.tint, 0.05 + 0.07 * l)),
+                (0.18, ca(p.tint, atmospheric_alpha(p, 0.05 + 0.07 * l))),
                 (0.42, ca(mix(p.base, 0x060914, 0.50), 0.05)),
-                (0.70, ca(p.blooms[0], 0.03 + 0.02 * l)),
-                (0.89, ca(p.secondary, 0.035 + 0.03 * l)),
+                (0.70, ca(p.blooms[0], atmospheric_alpha(p, 0.03 + 0.02 * l))),
+                (0.89, ca(p.secondary, atmospheric_alpha(p, 0.035 + 0.03 * l))),
                 (1., ca(pearl, 0.05 + 0.13 * l)),
             ],
         )
@@ -86,9 +91,9 @@ pub fn panel(p: Palette) -> El {
             [
                 (0., ca(pearl, 0.14 + 0.34 * l)),
                 (0.14, ca(pearl, 0.08 + 0.10 * l)),
-                (0.34, ca(p.tint, 0.06)),
-                (0.58, ca(p.secondary, 0.08 + 0.06 * l)),
-                (0.82, ca(p.primary, 0.05 + 0.05 * l)),
+                (0.34, ca(p.tint, atmospheric_alpha(p, 0.06))),
+                (0.58, ca(p.secondary, atmospheric_alpha(p, 0.08 + 0.06 * l))),
+                (0.82, ca(p.primary, atmospheric_alpha(p, 0.05 + 0.05 * l))),
                 (1., ca(pearl, 0.10 + 0.22 * l)),
             ],
         )
@@ -140,6 +145,7 @@ pub fn lens(node: El, p: Palette) -> El {
         .hover_border(ca(pearl, 0.32 + 0.42 * l))
         .hover_brightness(1.05)
         .hover_scale(1.012)
+        .paint_order(1)
         .hover_motion(hover_enter, hover_exit)
         .hover_motion_within(hover_enter, hover_exit);
     if p.glass.sigma() > 0. {
@@ -223,6 +229,16 @@ pub fn native_hud_leaf(glass:HudGlass, base:u32, size:(f32,f32), radius:f32, opa
 mod hud_glass_tests {
     use super::*;
     #[test]
+    fn atmosphere_scales_only_authored_glass_gradient_alpha() {
+        let mut p = crate::palette::THEMES[0];
+        assert_eq!(atmospheric_alpha(p, 0.1), 0.1);
+        p.atmosphere = 0;
+        assert_eq!(atmospheric_alpha(p, 0.1), 0.);
+        p.atmosphere = 200;
+        assert_eq!(atmospheric_alpha(p, 0.1), 0.2);
+        assert_eq!(p.base, crate::palette::THEMES[0].base);
+    }
+    #[test]
     fn hud_glass_presets_are_distinct_and_clear_is_transparent() {
         assert!(HudGlass::CLEAR.alpha() < HudGlass::ACRYLIC.alpha());
         assert!(HudGlass::ACRYLIC.alpha() < HudGlass::MICA.alpha());
@@ -285,4 +301,44 @@ mod hud_glass_tests {
         assert!(native_hud_leaf(requested.with_drag(true,0.,100.),0,(458.,76.),22.,0.35).is_none());
     }
 
+}
+
+#[cfg(test)]
+mod hover_paint_tests {
+    use super::*;
+    use rune::{Color, Cx, Env, Runtime, el};
+
+    fn card_order(rt: &Runtime<()>, key: &str) -> usize {
+        let rect = rt.elements().into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect;
+        rt.instances().iter().rposition(|instance| {
+            instance.rect.iter().zip(rect).all(|(a, b)| (*a - b).abs() < 0.02)
+        }).unwrap_or_else(|| panic!("missing paint for {key}: {rect:?}"))
+    }
+
+    #[test]
+    fn hovered_glass_card_paints_over_later_sibling() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
+            col().size(180., 100.)
+                .child(panel(p).key("hover-card").absolute(10., 10.).size(100., 80.)
+                    .fill(Color::WHITE).hover_scale(1.1)
+                    .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT))
+                .child(el().key("later-content").absolute(105., 10.).size(60., 80.).fill(Color::BLACK))
+        }
+
+        let mut rt = Runtime::new((), view, (180., 100.), Env::new(true, 1.));
+        rt.frame(0.);
+        let (x, y) = rt.find("hover-card").expect("card hit target");
+        rt.pointer_move(x, y);
+        rt.frame(0.);
+
+        let card = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hover-card")).unwrap();
+        assert!(card.scale > 1., "hover scale is active: {card:?}");
+        assert!(card.rect[0] + card.rect[2] > 105., "hovered card overlaps later content: {:?}", card.rect);
+        assert!(card_order(&rt, "hover-card") > card_order(&rt, "later-content"),
+            "hovered glass card must paint over later sibling content");
+    }
 }

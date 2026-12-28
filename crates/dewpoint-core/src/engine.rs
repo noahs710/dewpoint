@@ -1094,6 +1094,7 @@ struct Host {
     carta_started_at: Option<Instant>,
     device_info: Option<DeviceInfo>,
     profiles: Vec<Profile>,
+    reset_targets: [Option<(f64, f64)>; SLOT_COUNT],
     active_slot: Option<u8>,
     last_slot_observation_at: Option<Instant>,
     live: LiveTelemetry,
@@ -1164,6 +1165,7 @@ impl Host {
             carta_generation: 0,
             carta_started_at: None,
             device_info: None,
+            reset_targets: [None; SLOT_COUNT],
             profiles: (0..SLOT_COUNT as u8).map(Profile::default_slot).collect(),
             active_slot: None,
             last_slot_observation_at: None,
@@ -1419,6 +1421,11 @@ impl Host {
             carta_generation: self.carta_generation,
             live: self.live.clone(),
             profiles: self.profiles.clone(),
+            reset_target_f: self.active_slot.and_then(|id| {
+                let (original, applied) = self.reset_targets.get(id as usize).copied().flatten()?;
+                let p = self.profiles.get(id as usize)?;
+                (p.slot == id && p.temp_f == applied).then_some(original)
+            }),
             active_slot: self.active_slot,
             session,
             trace,
@@ -2789,13 +2796,24 @@ impl Host {
         }
         let slot = self.active_slot.unwrap_or(0).min((SLOT_COUNT - 1) as u8);
         let temp = temp_f.clamp(SAFE_TEMP_MIN_F, SAFE_TEMP_MAX_F);
-        dev.write_leaf_f(slot, "temp", temp).await?;
-        if let Some(p) = self.profiles.get_mut(slot as usize) {
-            p.temp_f = temp;
-        }
-        let _ = dev.select_slot(slot).await;
-        self.activity("profile", format!("Set slot {} to {:.0}°F", slot + 1, temp));
+        let written = dev.write_leaf_f(slot, "temp", temp).await;
+        let observed = dev.verify_profile_number(slot, "temp", temp).await;
         self.wake_poll();
+        if let Ok(actual) = &observed {
+            if let Some(p) = self.profiles.get_mut(slot as usize) {
+                let reset = &mut self.reset_targets[slot as usize];
+                let original = reset.filter(|(_, applied)| *applied == p.temp_f)
+                    .map_or(p.temp_f, |(original, _)| original);
+                *reset = (original != *actual && (UI_TEMP_MIN_F..=SAFE_TEMP_MAX_F).contains(&original))
+                    .then_some((original, *actual));
+                p.temp_f = *actual;
+            }
+            self.live.target_f = *actual;
+        }
+        written?;
+        let actual = observed?;
+        dev.select_slot(slot).await?;
+        self.activity("profile", format!("Set slot {} to {:.0}°F", slot + 1, actual));
         Ok(())
     }
 
@@ -2851,6 +2869,7 @@ impl Host {
         }
         // A flash save is not slot selection. Read back the actual device even if
         // an operation partially fails; never publish the requested draft as fact.
+        self.reset_targets[slot as usize] = None;
         let written = dev.write_profile(&profile).await;
         let observed = dev.read_profile_verified(slot).await;
         if let Ok(actual) = &observed {
@@ -3645,6 +3664,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         self.device_info = None;
         self.live = LiveTelemetry::default();
         self.last_temp_sample_at = None;
+        self.reset_targets.fill(None);
         self.profiles = (0..SLOT_COUNT as u8).map(Profile::default_slot).collect();
         self.active_slot = None;
         self.last_slot_observation_at = None;
@@ -5171,6 +5191,57 @@ mod physical_control_scope_tests {
         host.connection=observed.connection.clone();let next=(*host.temp_display_tx.borrow()).cut();host.temp_display_tx.send_replace(next);host.live.temp_display_epoch=next.epoch();
         assert!(host.admit_control_scope(&scope,&Op::Stop).await.is_err());
         assert!(host.pending_start.is_some(),"predicate must not execute Stop handler");
+    }
+
+    #[tokio::test]
+    async fn quick_temp_keeps_scoped_start_reset_and_reselection_usable() {
+        for family in [Family::Peak, Family::Proxy] {
+            let dev = PuffcoDevice::open(virtual_link(family, "Setpoint readback")).await.unwrap();
+            let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
+            let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())), snap_tx, mpsc::unbounded_channel().0);
+            let mut observed = fixture();
+            let info = observed.device.as_mut().unwrap();
+            info.family = family;
+            info.serial = dev.identity.serial.clone();
+            info.chamber = dev.read_chamber_type().await.unwrap();
+            let original = dev.read_profile_verified(0).await.unwrap();
+            let epoch = (*host.temp_display_tx.borrow()).cut();
+            host.temp_display_tx.send_replace(epoch);
+            observed.live.temp_display_epoch = epoch.epoch();
+            observed.live.updated_ms = now_ms();
+            host.dev = Some(dev.clone());
+            host.connection = observed.connection.clone();
+            host.device_info = observed.device.clone();
+            host.active_slot = Some(0);
+            host.live = observed.live.clone();
+            host.profiles[0] = original.clone();
+            let first = idle_scope(&observed, original.clone());
+            host.admit_control_scope(&first, &Op::QuickTemp { temp_f: 485.0 }).await.unwrap();
+            host.op_quick_temp(485.0).await.unwrap();
+            assert_eq!(host.build_snapshot().reset_target_f, Some(original.temp_f));
+            let edited = idle_scope(&observed, host.profiles[0].clone());
+            for op in [Op::Start { slot: Some(0) }, Op::QuickTemp { temp_f: original.temp_f }] {
+                host.admit_control_scope(&edited, &op).await.unwrap_or_else(|e| panic!("{family:?} {op:?}: {e}"));
+            }
+            dev.select_slot(1).await.unwrap();
+            host.active_slot = Some(1);
+            observed.active_slot = Some(1);
+            let reselect = idle_scope(&observed, host.profiles[0].clone());
+            host.admit_control_scope(&reselect, &Op::SelectSlot { slot: 0 }).await.unwrap();
+            dev.select_slot(0).await.unwrap();
+            host.active_slot = Some(0);
+            observed.active_slot = Some(0);
+            host.op_quick_temp(490.0).await.unwrap();
+            let reset = host.build_snapshot().reset_target_f.unwrap();
+            assert_eq!(reset, original.temp_f);
+            host.op_quick_temp(reset).await.unwrap();
+            assert_eq!(host.build_snapshot().reset_target_f, None);
+            assert_eq!(host.profiles[0], original);
+            dev.write_leaf_f(0, "temp", 500.0).await.unwrap();
+            let stale = idle_scope(&observed, original);
+            assert!(host.admit_control_scope(&stale, &Op::Start { slot: Some(0) }).await.is_err());
+            dev.client.shutdown().await;
+        }
     }
 
     struct ControlProfileReadCountingLink {

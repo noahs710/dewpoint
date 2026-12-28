@@ -49,7 +49,7 @@ impl DashboardControls {
                 draft,
                 draft
                     .map(|d| TargetEdit::Preset(d.value_f()))
-                    .unwrap_or(TargetEdit::Reset),
+                    .unwrap_or(TargetEdit::Current),
             )
             .ok();
         Some(Self {
@@ -157,6 +157,7 @@ fn draft_chip(
         TargetEdit::Minus => "physical-target-minus".into(),
         TargetEdit::Plus => "physical-target-plus".into(),
         TargetEdit::Preset(value) => format!("physical-target-preset-{value:.0}"),
+        TargetEdit::Current => "physical-target-current".into(),
         TargetEdit::Reset => "physical-target-reset".into(),
     };
     let Some(g) = controls.filter(|g| g.allows_edit(s, edit)) else {
@@ -781,7 +782,7 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
     }
     card
 }
-fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32)) -> El {
+fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32), plot: u64) -> El {
     let (status, name, temperature, _) = device_status(s, m);
     let blocked = controls
         .filter(|_| !s.session.active && !s.live.heating)
@@ -799,6 +800,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
     let chart_h = (viewport.1 - if s.session.active { 660.0 } else { 610.0 })
         .max(plot_w / 3.5)
         .max(170.0);
+    let chart_h = match plot { 1 => 140., 2 => chart_h * 1.35, 3 => chart_h * 1.75, _ => chart_h };
     col().key("dashboard-left")
         .gap(12.0)
         .child(
@@ -1030,7 +1032,11 @@ fn reorder_module(s: &mut State, id: usize, dir: i32, hidden_only: bool) {
     if let Some(to) = dest {
         let mut ids = ids;
         ids.swap(index, to);
-        s.experience.set("order", serde_json::json!(ids), s.live_launch);
+        if s.experience.layout.is_some() {
+            s.experience.preview_layout("order", serde_json::json!(ids));
+        } else {
+            s.experience.set("order", serde_json::json!(ids), s.live_launch);
+        }
     }
 }
 fn hidden_tray(p: Palette, x: &crate::experience::Experience) -> Option<El> {
@@ -1064,7 +1070,13 @@ fn hidden_tray(p: Palette, x: &crate::experience::Experience) -> Option<El> {
             .child(crate::experience::chip(p, "Move down").key(format!("hidden-down-{id}")).label(format!("Move hidden {module} down"))
                 .on_press(move |s: &mut State| reorder_module(s, id, 1, true)))
             .child(crate::experience::chip(p, "Show").key(format!("dashboard-show-{id}")).label(format!("Show {module} card"))
-                .on_press(move |s: &mut State| { s.experience.set(field, serde_json::json!(0), s.live_launch); })));
+                .on_press(move |s: &mut State| {
+                    if s.experience.layout.is_some() {
+                        s.experience.preview_layout(field, serde_json::json!(0));
+                    } else {
+                        s.experience.set(field, serde_json::json!(0), s.live_launch);
+                    }
+                })));
     }
     Some(tray)
 }
@@ -1104,7 +1116,6 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     };
     let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
     let order = crate::studio::order(x);
-    let modules = ["Profiles", "Target", "Battery", "Lights"];
     let mut stack = col().gap(12.);
     if let Some(pin) = crate::studio::pin(s, x) {
         stack = stack.child(label(pin, 12., 600., p.primary).wrap());
@@ -1142,7 +1153,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                 .child(apply_target(p, s, controls))
                 .child(label(
                     if controls.is_some() {
-                        "Scoped physical controls; edits stay local until Apply."
+                        if s.reset_target_f.is_some() { "Reset restores the original setpoint. Select Apply to save." } else { "Edits stay local until Apply." }
                     } else {
                         "Physical controls require an explicit owned live session."
                     },
@@ -1187,34 +1198,39 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                 .child(heading(p, "MOOD LIGHTS", "Device actions disabled"))
                 .child(label(&light, 14.0, 600.0, MUTED)),
         };
-        let sized = match mode { 1 => card.py(22.), 2 => card.py(34.), _ => card };
-        let field = sizes[id];
-        let size_label = ["Normal", "Roomy", "Large"][x.setting(field).min(2) as usize];
-        let module = modules[id];
-        let dragging = x.moving_card == Some(id);
-        let handle = row().w_full().gap(6.).center_y().min_h(32.).flex_wrap().no_window_drag()
-            .child(row().grow(1.).h(32.).center_y().px(8.).radius(9.).no_window_drag()
-                .fill(ca(p.primary, if dragging { 0.25 } else { 0.06 })).hover_brightness(1.14)
-                .key(format!("dashboard-drag-{id}"))
-                .child(label(format!("{module} · {}", if dragging { "Release to move" } else { "Drag to reorder" }), 11., 600., if dragging { p.primary } else { MUTED }))
-                .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut rune::Tx| {
-                    s.experience.moving_card = (d.phase != rune::Phase::Up).then_some(id);
-                    if d.phase == rune::Phase::Up && !d.cancelled() && d.dy.abs() >= 16. {
-                        reorder_module(s, id, if d.dy > 0. { 1 } else { -1 }, false);
-                    }
+        let sized = match mode {
+            1 => card.py(9.).gap(6.),
+            2 => card.py(24.).gap(16.),
+            _ => card,
+        };
+        let mut section = col().w_full().gap(5.).key(format!("dashboard-module-{id}"));
+        if x.layout.is_some() {
+            let (field, module) = crate::layout_editor::MODULES[id];
+            let size = ["Normal", "Small", "Large"][mode.min(2) as usize];
+            let dragging = x.moving_card == Some(id);
+            let handle = row().key(format!("module-controls-{id}")).w_full().gap(4.).center_y().flex_wrap().no_window_drag()
+                .child(row().grow(1.).min_w(82.).h(32.).center_y().px(6.).gap(5.).radius(9.).no_window_drag()
+                    .fill(ca(p.primary,if dragging{0.28}else{0.10})).hover_brightness(1.14)
+                    .key(format!("dashboard-drag-{id}")).help("Drag to reorder")
+                    .child(col().gap(3.).child(el().size(11.,2.).fill(c(p.primary))).child(el().size(11.,2.).fill(c(p.primary))))
+                    .child(label(module,11.,600.,TEXT))
+                    .on_drag(move|s:&mut State,d:&mut rune::Drag,_:&mut rune::Tx|{
+                        s.experience.moving_card=(d.phase!=rune::Phase::Up).then_some(id);
+                        if d.phase==rune::Phase::Up && !d.cancelled() && d.dy.abs()>=16. {
+                            reorder_module(s,id,if d.dy>0. {1}else{-1},false);
+                        }
+                    }))
+                .child(crate::experience::chip(p, "↑").key(format!("dashboard-up-{id}")).label(format!("Move {module} up")).on_press(move|s:&mut State|reorder_module(s,id,-1,false)))
+                .child(crate::experience::chip(p, "↓").key(format!("dashboard-down-{id}")).label(format!("Move {module} down")).on_press(move|s:&mut State|reorder_module(s,id,1,false)))
+                .child(crate::experience::chip(p,size).key(format!("dashboard-resize-{id}")).label(format!("Resize {module}: {size}")).on_press(move|s:&mut State|{
+                    s.experience.preview_layout(field,serde_json::json!((mode.min(2)+1)%3));
                 }))
-            .child(crate::experience::chip(p, "Move up").key(format!("dashboard-up-{id}")).label(format!("Move {module} up"))
-                .on_press(move |s: &mut State| reorder_module(s, id, -1, false)))
-            .child(crate::experience::chip(p, "Move down").key(format!("dashboard-down-{id}")).label(format!("Move {module} down"))
-                .on_press(move |s: &mut State| reorder_module(s, id, 1, false)))
-            .child(crate::experience::chip(p, format!("Size · {size_label}")).key(format!("dashboard-resize-{id}")).on_press(move |s: &mut State| {
-                let next = (s.experience.setting(field) + 1) % 3;
-                s.experience.set(field, serde_json::json!(next), s.live_launch);
-            }))
-            .child(crate::experience::chip(p, "Hide").key(format!("dashboard-hide-{id}")).on_press(move |s: &mut State| {
-                s.experience.set(field, serde_json::json!(3), s.live_launch);
-            }));
-        stack = stack.child(col().w_full().gap(2.).key(format!("dashboard-module-{id}")).child(handle).child(sized));
+                .child(crate::experience::chip(p,"Hide").key(format!("dashboard-hide-{id}")).on_press(move|s:&mut State|{
+                    s.experience.preview_layout(field,serde_json::json!(3));
+                }));
+            section=section.child(handle);
+        }
+        stack = stack.child(section.child(sized));
     }
     stack
 }
@@ -1312,8 +1328,8 @@ fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView, width: f3
         features = features.child(landing_feature(3, crate::NAV[3].3, "Lantern & mood lights", if family == DeviceFamily::Proxy { "Fifteen ambient effects from candle flicker to aurora on the Proxy's compact RGB LED, plus palettes, scenes and shows." } else { "Fifteen ambient effects from candle flicker to aurora, plus palettes, scenes and shows." }, 0xff92cb, "LANTERN"));
     }
     let mut content = col().key("dashboard-disconnected").w_full().grow(1.0)
-        .scroll(ScrollSpec::default()).gap(12.0)
-        .child(panel(p).w_full().radius(24.0).padding(24.0).child(row().w_full().gap(26.0).child(details).child(steps)))
+        .scroll(ScrollSpec::default()).py(4.0).gap(12.0)
+        .child(panel(p).key("dashboard-pairing-card").w_full().radius(24.0).padding(24.0).child(row().w_full().gap(26.0).child(details).child(steps)))
         .child(label("WHAT YOU GET", 11.0, 600.0, MUTED))
         .child(features);
     if model.daily.completed || model.daily.dismissed {
@@ -1368,7 +1384,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> E
     let dial = panel(p).grow(1.).gap(12.).padding(16.)
         .child(row().center_y().child(pill(status, p.secondary)))
         .child(gauge(p,temperature,temperature,subtitle,None,true,false));
-    col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default())
+    col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.)
         .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)))
         .child(daily_card(p, model, width))
 }
@@ -1391,20 +1407,25 @@ pub fn view(
     let has_right = crate::studio::order(x).into_iter().any(|id| x.setting(sizes[id]) != 3);
     let stacked = available < 720.0;
     let single_w = viewport.0.max(2.0);
-    let left_w = if stacked || !has_right { single_w } else { available * (1.28 / 2.28) };
+    let ratio = crate::layout_editor::split(x);
+    let left_w = if stacked || !has_right {
+        single_w
+    } else {
+        (available * ratio).clamp(370.0, available - 340.0)
+    };
     let right_w = if stacked { single_w } else { available - left_w };
-    let mut page = col().w_full().grow(1.0).scroll(ScrollSpec::default()).gap(10.0);
+    let mut page = col().w_full().grow(1.0).scroll(ScrollSpec::default()).py(4.0).gap(10.0);
     if let Some(tray) = hidden_tray(p, x) { page = page.child(tray); }
     if stacked || !has_right {
         let mut column = col().w_full().gap(12.0)
-            .child(left(p, snap, model, controls, (left_w, viewport.1)).w(left_w).min_w(0.0));
+            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot")).w(left_w).min_w(0.0));
         if has_right {
             column = column.child(right(p, snap, model, controls, right_w, x).key("dashboard-right").w(right_w).min_w(0.0));
         }
         page.child(column)
     } else {
         page.child(row().w_full().gap(12.0)
-            .child(left(p, snap, model, controls, (left_w, viewport.1)).w(left_w).min_w(0.0))
+            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot")).w(left_w).min_w(0.0))
             .child(right(p, snap, model, controls, right_w, x).key("dashboard-right").w(right_w).min_w(0.0)))
     }
 }
@@ -1413,6 +1434,27 @@ mod interaction_tests {
     use super::*;
     use crate::{State, core_bridge::ActionOutcome, view};
     use rune::Runtime;
+
+    #[test]
+    fn pairing_card_hover_stays_inside_the_scroll_viewport_edges() {
+        let mut state = State::default();
+        state.page(0);
+        let mut rt = Runtime::new(state, crate::view, (1180., 760.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let get = |rt: &Runtime<State>, key: &str| rt.elements().into_iter()
+            .find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let scroller = get(&rt, "dashboard-page");
+        let card = get(&rt, "dashboard-pairing-card");
+        assert!(card.rect[1] >= scroller.rect[1] + 3.9, "top hover clearance: {:?} / {:?}", card.rect, scroller.rect);
+        let (x, y) = rt.find("dashboard-pairing-card").expect("pairing card");
+        rt.pointer_move(x, y);
+        rt.frame(0.2);
+        let card = get(&rt, "dashboard-pairing-card");
+        assert!(card.scale > 1., "the shared hover scale remains active: {card:?}");
+        assert!(card.rect[1] >= scroller.rect[1] && card.rect[1] + card.rect[3] <= scroller.rect[1] + scroller.rect[3],
+            "hovered card must stay within its scroll clip: {:?} / {:?}", card.rect, scroller.rect);
+    }
+
     #[test]
     fn daily_badges_and_wrapped_copy_stay_inside_card_at_narrow_width_and_dpi() {
         let mut snap=Snapshot::default();
@@ -1735,6 +1777,11 @@ mod interaction_tests {
         state.page(0);
         let mut rt=Runtime::new(state,crate::view,(1440.,900.),rune::Env::new(true,1.));
         rt.frame(0.);
+        assert!(rt.find("dashboard-drag-0").is_none());
+        assert!(rt.find("dashboard-resize-0").is_none());
+        assert!(rt.find("dashboard-hide-0").is_none());
+        let (a,b)=rt.find("edit-layout").unwrap();
+        rt.pointer_down(a,b);rt.pointer_up(a,b);rt.frame(0.01);
         let (x,y)=rt.find("dashboard-drag-0").unwrap();
         rt.pointer_down(x,y);
         rt.pointer_move(x,y+80.);

@@ -1192,6 +1192,8 @@ pub fn validate_recipe(raw: &str, snap: &Snapshot) -> Result<RecipePreview, Stri
     })
 }
 
+pub(crate) mod backups;
+
 pub const BACKUP_FILES: [&str; 3] = ["store.json", "voice.json", "experience.json"];
 pub fn build_backup(dir: &std::path::Path) -> Result<String, String> {
     let mut files = serde_json::Map::new();
@@ -1210,13 +1212,7 @@ pub fn build_backup(dir: &std::path::Path) -> Result<String, String> {
 }
 pub fn write_backup(dir: &std::path::Path, out: &std::path::Path) -> Result<usize, String> {
     let raw = build_backup(dir)?;
-    let count = serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|v| v["files"].as_object().map(|m| m.len()))
-        .unwrap_or(0);
-    if count == 0 {
-        return Err("No local data files were available to back up.".into());
-    }
+    let count = preview_backup(&raw)?.files.len();
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1226,11 +1222,17 @@ pub fn write_backup(dir: &std::path::Path, out: &std::path::Path) -> Result<usiz
         .open(out)
         .map_err(|e| format!("Cannot create new backup: {e}"))?;
     use std::io::Write;
-    file.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(out);
+        return Err(e.to_string());
+    }
     Ok(count)
 }
 #[derive(Debug, Clone)]
 pub struct BackupPreview {
+    name: String,
+    selected: Vec<String>,
     pub files: Vec<String>,
     pub raw: String,
 }
@@ -1284,6 +1286,8 @@ pub fn preview_backup(raw: &str) -> Result<BackupPreview, String> {
     }
     names.sort();
     Ok(BackupPreview {
+        name: String::new(),
+        selected: names.clone(),
         files: names,
         raw: raw.to_string(),
     })
@@ -1294,7 +1298,12 @@ pub fn apply_pending_restore(dir: &std::path::Path) -> Result<(), String> {
         return Ok(());
     }
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    preview_backup(&raw)?;
+    let preview = preview_backup(&raw)?;
+    if let Err(reason) = backups::guard_store(dir, &preview) {
+        let cancelled = dir.join(format!("restore-cancelled-{}.json", chrono::Utc::now().timestamp_millis()));
+        std::fs::rename(path, cancelled).map_err(|e| e.to_string())?;
+        return Err(format!("Restore cancelled: {reason} Reopen Dewpoint to continue."));
+    }
     let recovery = dir.join("backups").join(format!(
         "before-restore-{}.json",
         chrono::Utc::now().timestamp_millis()
@@ -1307,7 +1316,7 @@ pub fn apply_pending_restore(dir: &std::path::Path) -> Result<(), String> {
 }
 fn queue_restore(raw: &str, dir: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
-    preview_backup(raw)?;
+    backups::guard_store(dir, &preview_backup(raw)?)?;
     let path = dir.join("restore-pending.json");
     if path.exists() {
         return Err("A restore is already scheduled.".into());
@@ -1820,6 +1829,7 @@ pub fn theme_presets_json(
         "theme": theme_id,
         "gradient": x.setting("gradient"),
         "density": x.setting("density"),
+        "atmosphere": x.setting("atmosphere"),
         "look": x.setting("look"),
         "ambient": x.setting("ambient"),
         "type_size": x.setting("type_size"),
@@ -1834,6 +1844,7 @@ pub fn theme_presets_json(
                 "theme": crate::THEMES.get(saved["theme"].as_u64().unwrap_or(0) as usize).map_or("aurora", |p| p.id),
                 "gradient": saved["gradient"],
                 "density": saved["density"],
+                "atmosphere": saved["atmosphere"].as_u64().filter(|v| *v <= 200).unwrap_or(100),
                 "look": saved["look"],
             }));
         }
@@ -1879,10 +1890,11 @@ pub fn import_theme_presets(
             .as_u64()
             .filter(|v| *v <= 3)
             .ok_or("Preset density is invalid.")?;
+        let atmosphere = p["atmosphere"].as_u64().filter(|v| *v <= 200).unwrap_or(100);
         let look = p["look"].as_u64().filter(|v| *v <= 4).unwrap_or(0);
         let ambient = p["ambient"].as_u64().filter(|v| *v <= 1).unwrap_or(0);
         let type_size = p["type_size"].as_u64().filter(|v| *v <= 2).unwrap_or(0);
-        saved.push(json!({"name": name, "theme": theme, "gradient": gradient, "density": density, "look": look, "ambient": ambient, "type_size": type_size}));
+        saved.push(json!({"name": name, "theme": theme, "gradient": gradient, "density": density, "atmosphere": atmosphere, "look": look, "ambient": ambient, "type_size": type_size}));
     }
     x.prefs["studio"]["theme_presets"] = json!(saved);
     x.prefs[&x.key]["theme_preset"] = json!(0);
@@ -1900,6 +1912,7 @@ pub fn apply_theme_preset(x: &mut crate::experience::Experience, live: bool) -> 
     let id = crate::THEMES.get(theme)?.id.to_string();
     x.prefs[&x.key]["gradient"] = p["gradient"].clone();
     x.prefs[&x.key]["density"] = p["density"].clone();
+    x.prefs[&x.key]["atmosphere"] = json!(p["atmosphere"].as_u64().filter(|v| *v <= 200).unwrap_or(100));
     x.prefs[&x.key]["look"] = p["look"].clone();
     x.prefs[&x.key]["ambient"] = p["ambient"].clone();
     x.prefs[&x.key]["type_size"] = p["type_size"].clone();
@@ -3880,77 +3893,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             .child(line("Routines only change local pages or display size; they can never start, schedule or change heating.")));
 
         card = card.child(head(p, "BACKUP & RESTORE", "flow-backup"));
-        card = card.child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child(
-                    crate::experience::chip(p, "Backup now")
-                        .key("backup-now")
-                        .disabled(!s.live_launch)
-                        .on_press(|s: &mut State| {
-                            let dir = dewpoint_core::store::data_dir();
-                            let out = dir.join("backups").join(format!(
-                                "dewpoint-backup-{}.json",
-                                chrono::Local::now().format("%Y%m%d-%H%M%S")
-                            ));
-                            match write_backup(&dir, &out) {
-                                Ok(n) => {
-                                    s.experience.note =
-                                        format!("Backup saved ({n} files) to {}.", out.display())
-                                }
-                                Err(e) => s.experience.note = format!("Backup failed: {e}"),
-                            }
-                        }),
-                )
-                .child(
-                    crate::experience::chip(p, "Preview latest backup")
-                        .key("backup-preview")
-                        .disabled(!s.live_launch)
-                        .on_press(|s: &mut State| {
-                            let dir = dewpoint_core::store::data_dir().join("backups");
-                            let latest = std::fs::read_dir(&dir).ok().and_then(|it| {
-                                it.filter_map(Result::ok)
-                                    .filter(|e| {
-                                        e.file_name()
-                                            .to_string_lossy()
-                                            .starts_with("dewpoint-backup-")
-                                    })
-                                    .max_by_key(|e| e.file_name())
-                            });
-                            let res = latest
-                                .ok_or_else(|| "No local backup found.".to_string())
-                                .and_then(|e| {
-                                    std::fs::read_to_string(e.path()).map_err(|e| e.to_string())
-                                })
-                                .and_then(|raw| preview_backup(&raw));
-                            match res {
-                                Ok(v) => s.experience.pending_backup = Some(v),
-                                Err(e) => s.experience.note = format!("Backup preview failed: {e}"),
-                            }
-                        }),
-                ),
-        );
-        if let Some(v) = &x.pending_backup {
-            card = card.child(line(format!("Backup preview contains: {}. Restore replaces these files on next launch. Current files will be backed up first.", v.files.join(", "))));
-            card = card.child(
-                crate::experience::chip(p, "Restore reviewed backup")
-                    .key("backup-restore")
-                    .disabled(!s.live_launch)
-                    .on_press(|s: &mut State| {
-                        let Some(v) = s.experience.pending_backup.take() else {
-                            return;
-                        };
-                        match queue_restore(&v.raw, &dewpoint_core::store::data_dir()) {
-                            Ok(()) => {
-                                s.experience.note =
-                                    "Restore scheduled. Quit and reopen Dewpoint.".into()
-                            }
-                            Err(e) => s.experience.note = format!("Restore failed: {e}"),
-                        }
-                    }),
-            );
-        }
+        card = backups::panel(card, p, s);
 
         card = card.child(head(
             p,
@@ -4037,7 +3980,7 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     let snap = s.bridge.snapshot();
     let now = Instant::now();
     let live = s.live_launch;
-    let mut changed = false;
+    let mut changed = live && backups::poll(&mut s.experience, tx, now);
     if let Some(updater) = &s.updater {
         let label = updater.history_label();
         let x = &mut s.experience;
@@ -4545,14 +4488,17 @@ mod tests {
         x.key = "device:A".into();
         let raw = theme_presets_json(&x, "aurora").unwrap();
         assert!(raw.contains("dewpoint-theme-v1"));
-        let good = json!({"schema":"dewpoint-theme-v1","version":1,"presets":[{"name":"Mint","theme":"nord","gradient":1,"density":2,"look":1,"ambient":1,"type_size":2}]});
+        let good = json!({"schema":"dewpoint-theme-v1","version":1,"presets":[{"name":"Mint","theme":"nord","gradient":1,"density":2,"atmosphere":170,"look":1,"ambient":1,"type_size":2}]});
         assert_eq!(
             import_theme_presets(&mut x, &good.to_string(), false).unwrap(),
             1
         );
         assert_eq!(apply_theme_preset(&mut x, false).as_deref(), Some("nord"));
         assert_eq!(x.setting("gradient"), 1);
+        assert_eq!(x.setting("atmosphere"), 170);
         assert_eq!(x.setting("type_size"), 2);
+        let exported: Value = serde_json::from_str(&theme_presets_json(&x, "nord").unwrap()).unwrap();
+        assert_eq!(exported["presets"][0]["atmosphere"], json!(170));
         assert!(import_theme_presets(&mut x, "not json", false).is_err());
         let bad = json!({"schema":"dewpoint-theme-v1","version":1,"presets":[{"name":"Bad","theme":"unknown","gradient":9,"density":0}]});
         assert!(import_theme_presets(&mut x, &bad.to_string(), false).is_err());

@@ -525,6 +525,8 @@ pub struct Snapshot {
     pub carta_generation: u64,
     pub live: LiveTelemetry,
     pub profiles: Vec<Profile>,
+    #[serde(skip)]
+    pub reset_target_f: Option<f64>,
     pub active_slot: Option<u8>,
     pub session: SessionInfo,
     pub trace: Vec<TracePoint>,
@@ -556,6 +558,7 @@ impl Default for Snapshot {
             carta: None,
             carta_generation: 0,
             live: LiveTelemetry::default(),
+            reset_target_f: None,
             profiles: (0..crate::profile::SLOT_COUNT as u8).map(crate::profile::Profile::default_slot).collect(),
             active_slot: None,
             session: SessionInfo::default(),

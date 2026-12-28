@@ -77,7 +77,7 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
         .child(row().gap(6.).child(choice(p,x,"preset","Preset",&["A","B","C"]))
         .child(chip(p,"Save look").on_press(|s:&mut State|{
             let x=&mut s.experience;let slot=format!("saved{}",x.setting("preset"));
-            let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"accent":x.profile()["accent"],"look":x.setting("look")});
+            let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"atmosphere":x.setting("atmosphere"),"accent":x.profile()["accent"],"look":x.setting("look")});
             x.set(&slot,value,s.live_launch)
         })).child(chip(p,"Apply look").on_press(|s:&mut State|{
             let slot=format!("saved{}",s.experience.setting("preset"));
@@ -87,6 +87,7 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
                 let level=rank(s.bridge.snapshot().achievements.iter().filter(|a|a.unlocked).count());
                 let x=&mut s.experience;
                 for k in ["gradient","density","accent"]{x.prefs[&x.key][k]=v[k].clone()}
+                x.prefs[&x.key]["atmosphere"]=json!(v["atmosphere"].as_u64().filter(|n|*n<=200).unwrap_or(100));
                 if let Some(n)=v["look"].as_u64().filter(|n|*n<=level as u64){x.prefs[&x.key]["look"]=json!(n)}
                 x.accent=None;x.save(s.live_launch);
             }else{s.experience.note="Save a look in this slot first.".into()}
@@ -127,9 +128,14 @@ pub fn colors(mut p: Palette, x: &Experience) -> Palette {
         3 => p.blooms = [0xcb681a, 0x837b24, 0x397058],
         _ => (),
     }
+    if matches!(x.setting("gradient"), 1..=3) {
+        p.base = crate::mix(p.base, p.blooms[0], 0.24);
+        p.bottom = crate::mix(p.bottom, p.blooms[2], 0.34);
+    }
     if let n @ 1..=3 = x.setting("density") {
         p.glass.0[1] = n as u8 - 1
     }
+    p.atmosphere = x.setting("atmosphere") as u8;
     p
 }
 pub fn pin(s: &Snapshot, x: &Experience) -> Option<String> {
@@ -163,7 +169,7 @@ fn earned_styles_and_saved_gradient() {
     assert_eq!(order(&x), vec![0, 1, 2, 3]);
 }
 pub fn order(x: &Experience) -> Vec<usize> {
-    x.profile()["order"]
+    x.layout_value("order")
         .as_array()
         .and_then(|a| {
             let ids = a
@@ -173,58 +179,4 @@ pub fn order(x: &Experience) -> Vec<usize> {
             (ids.len() == 4 && (0..4).all(|i| ids.contains(&i))).then_some(ids)
         })
         .unwrap_or_else(|| vec![0, 1, 2, 3])
-}
-pub fn deck(p: Palette, x: &Experience) -> El {
-    let mut node = col().gap(4.).child(label(
-        "DASHBOARD · drag a name vertically to reorder",
-        11.,
-        600.,
-        p.primary,
-    ));
-    for (i, id) in order(x).into_iter().enumerate() {
-        let field = [
-            "profiles_size",
-            "target_size",
-            "battery_size",
-            "lights_size",
-        ][id];
-        node = node.child(
-            row()
-                .gap(6.)
-                .center_y()
-                .child(
-                    label(
-                        ["Profiles", "Target", "Battery", "Lights"][id],
-                        12.,
-                        600.,
-                        p.primary,
-                    )
-                    .w(135.)
-                    .h(28.)
-                    .key(format!("move-card-{id}"))
-                    .on_drag(
-                        move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
-                            if d.phase == rune::Phase::Up && !d.cancelled() {
-                                let mut ids = order(&s.experience);
-                                let to = (i as i32 + (d.dy / 32.).round() as i32).clamp(0, 3)
-                                    as usize;
-                                if ids[i] == id {
-                                    ids.remove(i);
-                                    ids.insert(to, id);
-                                    s.experience.set("order", json!(ids), s.live_launch)
-                                }
-                            }
-                        },
-                    ),
-                )
-                .child(choice(
-                    p,
-                    x,
-                    field,
-                    "Card",
-                    &["Normal", "Roomy", "Large", "Hidden"],
-                )),
-        );
-    }
-    node
 }

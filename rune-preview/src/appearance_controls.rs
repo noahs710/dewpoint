@@ -3,7 +3,7 @@
 use crate::bound_pages::PageFeedback;
 use crate::{
     DIM, MUTED, State, TEXT, c, ca, label, mono, opacity_model::OpacityModel, palette::Palette,
-    panel,
+    panel, experience::Experience,
 };
 use dewpoint_core::store::MIN_OPACITY;
 use rune::{Drag, El, Phase, Tx, col, el, row};
@@ -133,6 +133,82 @@ pub fn view(p: Palette, model: &OpacityModel, width: f32, native_alpha: bool) ->
             400.,
             DIM,
         ))
+}
+
+fn set_atmosphere(s: &mut State, value: u64, layout: bool) {
+    if layout {
+        s.experience.preview_layout("atmosphere", serde_json::json!(value));
+    } else {
+        s.experience.prefs[&s.experience.key]["atmosphere"] = serde_json::json!(value);
+    }
+}
+
+pub fn atmosphere_slider(p: Palette, x: &Experience, layout: bool, width: f32) -> El {
+    let w = width.max(100.);
+    let knob = 16.;
+    let bar = 6.;
+    let value = x.setting("atmosphere");
+    let dragging = x.atmosphere_drag_start.is_some();
+    let travel = w - knob;
+    let progress = value as f32 / 200.;
+    let label_text = if dragging {
+        format!("Preview {value}%")
+    } else {
+        format!("{value}%")
+    };
+    col().w_full().gap(4.)
+        .child(row().w_full().center_y()
+            .child(label("Intensity · 0–200%", 12., 600., TEXT))
+            .child(el().grow(1.))
+            .child(mono(label_text, 11.5, if dragging { p.iris } else { p.secondary })))
+        .child(el().key(if layout { "layout-atmosphere-slider" } else { "appearance-atmosphere-slider" })
+            .role("slider")
+            .label("Atmosphere intensity")
+            .help("0% removes the color blooms; 100% keeps the current look; 200% strengthens them.")
+            .size(w, 24.)
+            .radius(12.)
+            .with_feedback(p.secondary, true)
+            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
+                let value = if d.w > 0. && d.x.is_finite() {
+                    (200. * d.x / d.w).round().clamp(0., 200.) as u64
+                } else {
+                    s.experience.setting("atmosphere")
+                };
+                match d.phase {
+                    Phase::Down => {
+                        let start = s.experience.setting("atmosphere");
+                        s.experience.atmosphere_drag_start = Some(start);
+                        set_atmosphere(s, value, layout);
+                    }
+                    Phase::Move => set_atmosphere(s, value, layout),
+                    Phase::Up => {
+                        let start = s.experience.atmosphere_drag_start.take()
+                            .unwrap_or_else(|| s.experience.setting("atmosphere"));
+                        if d.cancelled() {
+                            set_atmosphere(s, start, layout);
+                        } else {
+                            set_atmosphere(s, value, layout);
+                            if !layout { s.experience.save(s.live_launch); }
+                        }
+                    }
+                }
+                tx.instant();
+            })
+            .child(el().absolute(0., (24. - bar) / 2.)
+                .size(w, bar).radius(bar / 2.).fill(ca(0xffffff, 0.14)))
+            .child(el().absolute(0., (24. - bar) / 2.)
+                .size(knob / 2. + progress * travel, bar)
+                .radius(bar / 2.).fill(ca(p.secondary, 0.85)))
+            .child(el().absolute(progress * travel, (24. - knob) / 2.)
+                .size(knob, knob).radius(knob / 2.).fill(c(p.secondary))
+                .border(if dragging { 2. } else { 1. }, ca(0xffffff, if dragging { 0.95 } else { 0.45 }))))
+}
+
+pub fn atmosphere(p: Palette, x: &Experience, width: f32) -> El {
+    panel(p).key("appearance-atmosphere").w_full().padding(16.).gap(8.)
+        .child(label("Atmosphere intensity", 16., 600., TEXT))
+        .child(label("Strengthen the wallpaper blooms and glass color gradients. 100% preserves the current appearance.", 11., 400., MUTED).wrap())
+        .child(atmosphere_slider(p, x, false, (width - 32.).max(100.)))
 }
 
 fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {

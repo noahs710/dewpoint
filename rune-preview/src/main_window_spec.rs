@@ -145,7 +145,7 @@ pub fn configure_main<S: MainWindowOwner + 'static>(
     alpha: WindowAlpha,
     permit_tray: bool,
 ) -> App<S> {
-    let app = app
+    let app = crate::rune_gpu_policy::configure_app(app)
         .window_options(main_options(alpha))
         .on_close_request(user_close_request::<S>);
     if permit_tray { app.keep_running() } else { app }

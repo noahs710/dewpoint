@@ -54,7 +54,9 @@ pub fn candidate(
     if pending != 0 || service_pending {
         return Some(Notice {
             kind: Kind::Pending,
-            message: if pending > 1 {
+            message: if service_pending {
+                "Working on a service request...".into()
+            } else if pending > 1 {
                 format!("Finishing {pending} actions...")
             } else {
                 "Waiting for your device...".into()
@@ -186,6 +188,14 @@ mod tests {
     fn pending_cannot_claim_success_and_generic_ack_is_not_verified() {
         let receipt = accepted(1);
         let verified = Finished::Profile(profile_view_model::Receipt::Confirmed);
+        assert_eq!(
+            candidate(1, true, None, None, None).unwrap().message,
+            "Working on a service request..."
+        );
+        assert_eq!(
+            candidate(1, false, None, None, None).unwrap().message,
+            "Waiting for your device..."
+        );
         assert_eq!(
             candidate(1, false, Some(&receipt), Some(&verified), None)
                 .unwrap()

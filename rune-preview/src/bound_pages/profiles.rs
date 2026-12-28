@@ -1259,7 +1259,7 @@ fn carta_chip(p: Palette, name: &str, value: &str) -> El {
 /// CARTA has no writable flash profile slots; this page only reflects its read-only status.
 fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
     let page = col().key("profiles-page").grow(1.0).w_full().min_h(0.0).min_w(0.0).gap(12.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default()).py(4.0);
     let header = panel(p).w_full().padding(16.0).gap(9.0)
         .child(row().center_y().gap(12.0).child(tile("i", p.secondary, 40.0))
             .child(col().grow(1.0).min_w(0.0).gap(4.0)
@@ -1345,6 +1345,7 @@ pub fn view(
         else { "Local editable examples. Nothing is connected or written to flash." };
     let page = col().key("profiles-page").grow(1.0).w_full().min_h(0.0).min_w(0.0).gap(12.0)
         .scroll(ScrollSpec::default())
+        .py(4.0)
         .child(panel(p).w_full().padding(16.0).gap(9.0)
             .child(row().center_y().gap(12.0).child(tile("i",p.secondary,40.0))
                 .child(col().grow(1.0).min_w(0.0).gap(4.0)
@@ -1357,7 +1358,7 @@ pub fn view(
     // The detailed slot editor has an approximately 518 point intrinsic minimum.
     // Keep the paired cards at ordinary and large sizes; use full-width stacked cards
     // when two cannot fit, preserving every editor control instead of cropping at the right.
-    if width < 1080.0 {
+    if width < 1080.0 || p.arrangement == 1 {
         page.child(card(0)).child(card(1)).child(card(2)).child(card(3))
     } else {
         page.child(row().w_full().gap(12.0).child(card(0)).child(card(1)))
