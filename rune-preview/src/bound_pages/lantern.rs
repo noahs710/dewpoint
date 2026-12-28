@@ -1577,7 +1577,7 @@ pub fn view(
                 .gap(12.0)
                 .child(
                     col()
-                        .grow(1.6)
+                        .grow([1.6, 1.0, 2.0][p.arrangement.min(2)])
                         .gap(12.0)
                         .child(scene_card(p, snap))
                         .child(effects(p, model))

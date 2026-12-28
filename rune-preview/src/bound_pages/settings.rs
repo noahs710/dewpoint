@@ -681,7 +681,7 @@ pub fn view(
     let bluetooth=bluetooth.key("section-bluetooth");
     let startup=startup.key("section-startup");
     let storage=storage.key("section-storage");
-    if width < 1000.0 {
+    if width < 1000.0 || p.arrangement == 1 {
         // At smaller sizes show the same cards top to bottom; no horizontal scrolling.
         page.child(device)
             .child(safety)

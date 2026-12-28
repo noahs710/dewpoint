@@ -1357,7 +1357,7 @@ pub fn view(
     // The detailed slot editor has an approximately 518 point intrinsic minimum.
     // Keep the paired cards at ordinary and large sizes; use full-width stacked cards
     // when two cannot fit, preserving every editor control instead of cropping at the right.
-    if width < 1080.0 {
+    if width < 1080.0 || p.arrangement == 1 {
         page.child(card(0)).child(card(1)).child(card(2)).child(card(3))
     } else {
         page.child(row().w_full().gap(12.0).child(card(0)).child(card(1)))

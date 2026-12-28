@@ -3,6 +3,7 @@ use crate::mix;
 // Exact Dewpoint palette values copied from original theme.rs for isolated frontend parity.
 #[derive(Clone, Copy)]
 pub struct Palette {
+    pub arrangement: usize,
     pub glass: crate::glass_surface_candidate::Glass,
     pub id: &'static str,
     pub name: &'static str,
@@ -19,6 +20,7 @@ macro_rules! palette {
     ($id:literal, $name:literal, $detail:literal, $p:expr, $s:expr, $i:expr,
  $base:expr, $bottom:expr, $tint:expr, $b1:expr, $b2:expr, $b3:expr) => {
         Palette {
+            arrangement: 0,
             glass: crate::glass_surface_candidate::Glass::DEFAULT,
             id: $id,
             name: $name,

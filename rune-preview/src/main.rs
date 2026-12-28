@@ -24,6 +24,7 @@ mod experience;
 mod insights;
 mod monitor;
 mod studio;
+mod layout_editor;
 mod flow;
 mod updater;
 #[cfg(test)]
@@ -1035,6 +1036,16 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         }
         return true;
     }
+    if s.navigation.overlay == Overlay::None && !tx.text_focused() {
+        if event.mods.cmd && !event.mods.alt && matches!(event.key, R::Command('e' | 'E')) {
+            if !tx.key_repeat() && s.experience.layout.is_none() { s.experience.begin_layout(); }
+            return true;
+        }
+        if s.experience.layout.is_some() && matches!(event.key, R::Escape) {
+            s.experience.finish_layout(false, false);
+            return true;
+        }
+    }
     s.navigation.page = s.page;
     if s.navigation.overlay == Overlay::None
         && !tx.text_focused()
@@ -1270,6 +1281,7 @@ fn side(s: &State, p: Palette, height: f32) -> El {
                 )),
         );
     }
+    if s.experience.layout.is_some() { return layout_editor::inspector(s,p,nav); }
     panel(p)
         .key("sidebar")
         .radius(28.0)
@@ -1322,7 +1334,7 @@ fn side(s: &State, p: Palette, height: f32) -> El {
                         }, 9.0, 600.0, DIM)),
                 ),
         )
-        .child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0))
+        .child(row().w_full().center_y().justify_between().child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0)).child(layout_editor::enter(p,"edit-layout")))
         .child(nav)
         .child(label("DEVICE", 10.0, 500.0, DIM).pl(8.0))
         .child(
@@ -1759,7 +1771,7 @@ fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
         .child(label(t.detail, 10.8, 400.0, MUTED).pl(2.0))
 }
 fn appearance(s: &State, p: Palette, width: f32) -> El {
-    let columns = catalogue_columns(width);
+    let columns = catalogue_columns(width).min([4, 2, 1][p.arrangement.min(2)]);
     let card_w = ((width - 10.0 * (columns - 1) as f32) / columns as f32)
         .floor()
         .max(1.0);
@@ -1865,8 +1877,10 @@ fn content_width(window_width: f32) -> f32 {
     (window_width - 12.0 - 26.0 - 38.0 - 220.0).max(1.0)
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = s.experience.palette(Palette { glass: s.glass, ..THEMES[s.theme] },&s.bridge.snapshot());
-    let width = content_width(cx.window_size().0);
+    let p = s.experience.palette(Palette { arrangement: layout_editor::arrangement(&s.experience,s.page), glass: s.glass, ..THEMES[s.theme] },&s.bridge.snapshot());
+    cx.zoom(s.experience.zoom());
+    let gutter = s.experience.gutter();
+    let width = content_width(cx.window_size().0) + 38.0 - gutter;
     // Shell: 12pt top/bottom inset, 72pt header and 8pt inter-row gap.
     // Supply the actual logical viewport, not the physical monitor size.
     let page_size = (width, (cx.window_size().1 - 104.0).max(1.0));
@@ -1885,7 +1899,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .padding(12.0)
                 .pr(26.0)
-                .gap(38.0)
+                .gap(gutter)
                 .child(side(s, p, cx.window_size().1))
                 .child(
                     col()
@@ -2488,6 +2502,11 @@ fn main() {
             ("graphite-dashboard", |s| {
                 s.theme = THEMES.iter().position(|t| t.id == "graphite").unwrap_or(0);
                 s.page(0);
+            }),
+            ("fixture-editor", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(0);
+                s.experience.begin_layout();
             }),
             ("fixture-dashboard", |s| {
                 *s = State::from_preview_snapshot(synthetic_fixture());

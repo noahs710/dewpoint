@@ -947,7 +947,8 @@ pub fn view(
     } else {
         "Idle"
     };
-    let stage_size = ((viewport.0 - 260.0).max(1.0), (viewport.1 - 52.0).max(1.0));
+    let library_width = [248_f32, 212., 312.][p.arrangement.min(2)].min((viewport.0-600.).max(212.));
+    let stage_size = ((viewport.0 - library_width - 12.0).max(1.0), (viewport.1 - 52.0).max(1.0));
     let edited = presets_modified(snap);
     col()
         .w_full()
@@ -1015,7 +1016,7 @@ pub fn view(
             row()
                 .w_full()
                 .gap(12.0)
-                .child(catalogue(p, snap, model).min_h(stage_size.1))
+                .child(catalogue(p, snap, model).w(library_width).min_h(stage_size.1))
                 .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size)),
         )
 }

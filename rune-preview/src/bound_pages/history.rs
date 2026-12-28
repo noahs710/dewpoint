@@ -762,7 +762,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
             ),
         );
     }
-    let mut list = col().grow(1.0).gap(8.0);
+    let mut list = col().grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(8.0);
     for r in &visible {
         list = list.child(session_row(p, r));
     }

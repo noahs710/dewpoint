@@ -351,7 +351,8 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
                 MUTED,
             ));
         }
-        for chunk in group.cards.chunks(3) {
+        let columns = 3 - p.arrangement.min(2);
+        for chunk in group.cards.chunks(columns) {
             let mut line = row().w_full().gap(12.0);
             for d in chunk {
                 let id=d.achievement.id.clone();
@@ -360,7 +361,7 @@ pub fn view(p: Palette, model: &AchievementsView<'_>) -> El {
                     s.experience.set("pin",value,s.live_launch)
                 })));
             }
-            for _ in chunk.len()..3 {
+            for _ in chunk.len()..columns {
                 line = line.child(el().grow(1.0));
             }
             page = page.child(line);

@@ -9,6 +9,7 @@ use std::{
 
 #[derive(Default, Debug)]
 pub struct Experience {
+    pub layout: Option<Value>,
     pub moving_card: Option<usize>,
     pub section: Option<usize>,
     pub(crate) coach: crate::flow::Coach,
@@ -72,7 +73,7 @@ impl Experience {
     }
     pub fn setting(&self, name: &str) -> u64 {
         if name=="mini" && self.routine_mini_set{return 1;}
-        self.profile()[name].as_u64().unwrap_or_default()
+        self.layout_value(name).as_u64().unwrap_or_default()
     }
     pub(crate) fn save(&mut self, live: bool) {
         if !live || !self.writable {
@@ -130,6 +131,7 @@ impl Experience {
                 self.drops.truncate(5);
                 dirty = true;
             }
+            self.finish_layout(false, false);
             self.device_changed = true;
             self.coach.reset();
             self.last_coach=None;
@@ -472,7 +474,7 @@ pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
     }
     card = card
         .child(label("DEVICE HEALTH", 11., 700., p.primary).key("personalization"))
-        .child(crate::studio::presets(p,x,snap)).child(crate::studio::deck(p,x)).child(line(x.health(snap))).child(crate::monitor::panel(p,x,snap))
+        .child(crate::studio::presets(p,x,snap)).child(crate::layout_editor::enter(p,"settings-edit-layout")).child(line(x.health(snap))).child(crate::monitor::panel(p,x,snap))
         .child(row().gap(5.).child(choice(p,x,"speaker","Windows voice",&["Default","1","2","3","4"])).child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"])).child(choice(p,x,"humor","Humor",&["Off","On"])))
         .child(line("Unavailable voice numbers use the system default."))
         .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();}));
