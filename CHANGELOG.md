@@ -5,6 +5,18 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-28
+
+- Add the Dewpoint 1.3 "Rock Solid" update: resumable signed package and delta downloads with verified HTTP ranges, bounds and cleanup; resumed transfer size shown in update status.
+- Add verified profile codec readback and original-slot setpoint reset across quick temp edits, with the strict device readback admission checks preserved.
+- Add automatic local backups with configurable daily or weekly retention, selective preview and restore, storage inspection, and confirmed cleanup.
+- Add a dedicated preview-first layout editor for scale, spacing, glass, atmosphere intensity, colors and page arrangements. Save writes preferences; Cancel or Escape discards. Dashboard drag, resize and hide controls appear only while editing.
+- Enable GPU-first Rune rendering on Windows with a high-performance adapter preference, preserving explicit environment overrides and software fallback through Rune.
+- Layer hovered glass cards above later cards and across column subtrees, reduce hover rise intensity, and remove the outer shadow band between adjacent cards.
+- Polish the 1.2 desktop layout after release: hidden dashboard cards tray, dismissed daily challenge Show bar, responsive dashboard/sidebar at narrow widths, quieter plain-language toasts, and the reworked Mood Lights lower half, light-show grid, automation controls and History action spacing.
+- Speed up release automation with stable SDK-keyed Cargo caches, cache reuse normalization, idempotent SDK compatibility patching, and parallel build, test and publish jobs.
+- Verification: Rune application and runtime layer-order tests cover resumable downloads, backups, setpoint admission, layout editing, hover paint order and responsive pages; owner-supervised physical-device, microphone, long-session and installed-update checks remain listed in docs/1.3-checklist.md.
+
 ## [1.2.0] - 2026-12-28
 
 - Add Dewpoint 1.2 "Flow & Story": optional Voice Coach with calm or playful cues, breathing pace, HUD captions and strict freshness, fault, mute and speaking guards.
