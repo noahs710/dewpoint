@@ -159,6 +159,17 @@ jobs:
           $sdk = (git rev-parse HEAD:rune-preview/sdk).Trim()
           if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^[a-f0-9]{40}$') { throw 'Could not derive SDK cache key.' }
           "sdk=$sdk" >> $env:GITHUB_OUTPUT
+          $files = @('Cargo.lock','rune-preview/Cargo.lock','crates/dewpoint-ai/Cargo.lock','installer/Cargo.lock','Cargo.toml','rune-preview/Cargo.toml','crates/dewpoint-ai/Cargo.toml','installer/Cargo.toml')
+          $builder = New-Object System.Text.StringBuilder
+          foreach ($f in $files) {
+            $text = Get-Content $f -Raw
+            # Ignore only package version bumps; dependency and feature changes still invalidate.
+            $text = $text -replace '(?m)^version\s*=\s*"[^"]+"\s*$','version = "x"'
+            [void]$builder.Append($f).Append("`n").Append($text)
+          }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $deps = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString())))).Replace('-','').ToLowerInvariant()
+          "deps=$deps" >> $env:GITHUB_OUTPUT
 
       - name: Restore release and dependency cache
         id: release-cache
@@ -172,9 +183,9 @@ jobs:
             target/release/.fingerprint
             target/release/deps
             target/release/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-release-${{ steps.cache-keys.outputs.sdk }}
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v2-release-
+            dewpoint-rust-${{ runner.os }}-1.98.1-v3-release-${{ steps.cache-keys.outputs.sdk }}
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -182,6 +193,21 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python ../sdk-compat.py
+
+      - name: Refresh restored build timestamps
+        if: steps.release-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $now = Get-Date
+          foreach ($dir in @('target/release/.fingerprint', 'target/release/deps', 'target/release/build')) {
+            if (Test-Path $dir) { Get-ChildItem $dir -Recurse -File | ForEach-Object { $_.LastWriteTime = $now } }
+          }
+          # Local crates change between releases; rebuild them and reuse the exact-SDK cached dependencies.
+          Get-ChildItem target/release/.fingerprint -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'dewpoint-*' } | Remove-Item -Recurse -Force
+          Get-ChildItem target/release/deps -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(lib)?dewpoint[-_]' } | Remove-Item -Force
 
       - name: Build Dewpoint release executable
         shell: pwsh
@@ -313,7 +339,7 @@ jobs:
             target/release/.fingerprint
             target/release/deps
             target/release/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-release-${{ steps.cache-keys.outputs.sdk }}
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
 
   test:
     name: Device-free regression tests
@@ -361,22 +387,17 @@ jobs:
           $sdk = (git rev-parse HEAD:rune-preview/sdk).Trim()
           if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^[a-f0-9]{40}$') { throw 'Could not derive SDK cache key.' }
           "sdk=$sdk" >> $env:GITHUB_OUTPUT
-
-      - name: Restore release dependency cache
-        id: release-cache
-        continue-on-error: true
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/.fingerprint
-            target/release/deps
-            target/release/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-release-${{ steps.cache-keys.outputs.sdk }}
-          restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v2-release-
+          $files = @('Cargo.lock','rune-preview/Cargo.lock','crates/dewpoint-ai/Cargo.lock','installer/Cargo.lock','Cargo.toml','rune-preview/Cargo.toml','crates/dewpoint-ai/Cargo.toml','installer/Cargo.toml')
+          $builder = New-Object System.Text.StringBuilder
+          foreach ($f in $files) {
+            $text = Get-Content $f -Raw
+            # Ignore only package version bumps; dependency and feature changes still invalidate.
+            $text = $text -replace '(?m)^version\s*=\s*"[^"]+"\s*$','version = "x"'
+            [void]$builder.Append($f).Append("`n").Append($text)
+          }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $deps = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString())))).Replace('-','').ToLowerInvariant()
+          "deps=$deps" >> $env:GITHUB_OUTPUT
 
       - name: Restore debug test dependency cache
         id: debug-cache
@@ -387,9 +408,9 @@ jobs:
             target/debug/.fingerprint
             target/debug/deps
             target/debug/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-debug-${{ steps.cache-keys.outputs.sdk }}
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-debug-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v2-debug-
+            dewpoint-rust-${{ runner.os }}-1.98.1-v3-debug-${{ steps.cache-keys.outputs.sdk }}
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -397,6 +418,20 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python ../sdk-compat.py
+
+      - name: Refresh restored debug build timestamps
+        if: steps.debug-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $now = Get-Date
+          foreach ($dir in @('target/debug/.fingerprint', 'target/debug/deps', 'target/debug/build')) {
+            if (Test-Path $dir) { Get-ChildItem $dir -Recurse -File | ForEach-Object { $_.LastWriteTime = $now } }
+          }
+          Get-ChildItem target/debug/.fingerprint -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'dewpoint-*' } | Remove-Item -Recurse -Force
+          Get-ChildItem target/debug/deps -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(lib)?dewpoint[-_]' } | Remove-Item -Force
 
       - name: Verify CI diagnostic wrapper and cache admission
         shell: pwsh
@@ -421,10 +456,10 @@ jobs:
           python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/ai-tests.log -- test --locked --manifest-path crates/dewpoint-ai/Cargo.toml -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { throw "Local AI regression tests failed" }
           $runeTestsTimer = [System.Diagnostics.Stopwatch]::StartNew()
-          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-tests.log -- test --release --locked --manifest-path rune-preview/Cargo.toml --lib --bin dewpoint-rune-preview --target-dir target --timings -- --test-threads=4
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-tests.log -- test --locked --manifest-path rune-preview/Cargo.toml --lib --bin dewpoint-rune-preview --target-dir target --timings -- --test-threads=4
           $runeTestsExit = $LASTEXITCODE
           $runeTestsTimer.Stop()
-          "- Rune optimized regression gate: $($runeTestsTimer.Elapsed.TotalSeconds.ToString('F1')) seconds (exit $runeTestsExit)." >> $env:GITHUB_STEP_SUMMARY
+          "- Rune regression gate: $($runeTestsTimer.Elapsed.TotalSeconds.ToString('F1')) seconds (exit $runeTestsExit)." >> $env:GITHUB_STEP_SUMMARY
           if ($runeTestsExit -eq 0 -and (Test-Path target/cargo-timings/cargo-timing.html)) {
             Copy-Item target/cargo-timings/cargo-timing.html work/ci-diagnostics/rune-tests-timing.html
           }
@@ -457,7 +492,7 @@ jobs:
             target/debug/.fingerprint
             target/debug/deps
             target/debug/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v3-debug-${{ steps.cache-keys.outputs.sdk }}
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-debug-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
 
   publish:
     name: Package, sign and publish
