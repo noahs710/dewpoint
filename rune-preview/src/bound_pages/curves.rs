@@ -956,23 +956,12 @@ pub fn view(
         ((viewport.0 - library_width - 12.0).max(1.0), (viewport.1 - 52.0).max(1.0))
     };
     let edited = presets_modified(snap);
-    let header_left = col().gap(3.).min_w(0.)
-        .child(row().gap(8.).center_y()
-            .child(label(
-                format!("{builtin} presets / {custom} custom / {status}"),
-                12.0,
-                500.0,
-                MUTED,
-            ))
-            .child(pill(if edited { "PRESETS EDITED" } else { "PRESETS FACTORY" }, if edited { p.secondary } else { DIM })))
-        .child(label(
-            "Reset restores all presets and keeps your custom curves.",
-            10.0,
-            400.0,
-            DIM,
-        ));
-    let header_actions = row()
-        .gap(8.0)
+    let mut header_left = col().gap(4.).min_w(0.)
+        .child(label(format!("{builtin} presets · {custom} custom · {status}"),12.5,500.,MUTED));
+    let mut header_actions = row().gap(8.).flex_wrap();
+    if edited {
+        header_left=header_left.child(label("Reset keeps your custom curves.",11.,450.,DIM).wrap());
+        header_actions=header_actions
         .child(local_control(
             p,
             "curve-reset-presets",
@@ -981,8 +970,9 @@ pub fn view(
             126.0,
             can_persist && model.draft().is_none() && !model.is_pending() && edited && snap.curve_run.is_none(),
             |s| s.request_curve_preset_reset(),
-        ))
-        .child(local_control(
+        ));
+    }
+    let header_actions=header_actions.child(local_control(
             p,
             "curve-new",
             "+ New Curve",

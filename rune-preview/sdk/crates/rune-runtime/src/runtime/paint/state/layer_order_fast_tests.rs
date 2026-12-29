@@ -376,6 +376,30 @@ fn update_layer_paint_order_reuses_scratch_and_matches_reference() {
 }
 
 #[test]
+fn recycled_nested_hover_slots_paint_ancestors_before_descendant_without_overlays() {
+    // Slot 4 (parent) > 3 (child) > 1 (grandchild): the same slot ordering
+    // produced when live keyed elements reuse holes. Slot 5 is an unrelated
+    // lifted panel, 2 is label paint belonging to grandchild.
+    let mut tree = build_tree(&[None, Some(3), Some(1), Some(4), Some(0), Some(0), Some(5)], &[]);
+    tree.has_hover_scale = true;
+    tree.has_paint_order = true;
+    assert!(!tree.has_above && !tree.has_portal);
+    let mut paint = PaintState::new();
+    paint.update_layer_paint_order(&tree, None, &[], |_| false, |_| false, |_| false,
+        |i| matches!(i, 1 | 3 | 4 | 5));
+    let order = paint.layer_paint_order().to_vec();
+    let pos = |slot| order.iter().position(|&s| s == slot).expect("lifted node must paint");
+    assert!(pos(4) < pos(3) && pos(3) < pos(1) && pos(1) < pos(2),
+        "ancestor glass must never cover its lifted descendant or its text: {order:?}");
+    assert!(pos(4) < pos(5) && pos(5) < pos(6), "unrelated root paint order remains stable");
+    let mut exactly_once = order.clone();
+    exactly_once.sort_unstable();
+    assert_eq!(exactly_once, vec![0,1,2,3,4,5,6]);
+    paint.update_layer_paint_order(&tree, None, &[], |_| false, |_| false, |_| false, |_| false);
+    assert!(paint.layer_paint_order().is_empty());
+}
+
+#[test]
 fn hover_lifted_subtree_paints_after_later_column_subtree() {
     let mut tree = build_tree(&[None, Some(0), Some(1), Some(0), Some(3)], &[]);
     tree.has_hover_scale = true;

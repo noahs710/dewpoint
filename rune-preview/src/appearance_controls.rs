@@ -65,7 +65,7 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
             .label(name)
             .radius(h / 2.)
             .size(w, h)
-            .with_feedback(color, true)
+            .with_slider_feedback(color, true)
             .on_drag(
                 move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
                     Phase::Down => {
@@ -105,10 +105,11 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
                 el().absolute(u * travel, (h - kd) / 2.)
                     .size(kd, kd)
                     .radius(kd / 2.)
-                    .fill(c(color))
-                    .border(
+                    .gradient(c(crate::mix(color, 0xffffff, 0.18)), c(color))
+                    .border_gradient(
                         if dragging { 2.0 } else { 1.0 },
-                        ca(0xffffff, if dragging { 0.95 } else { 0.35 }),
+                        ca(0xffffff, if dragging { 0.95 } else { 0.55 }),
+                        ca(color, 0.30),
                     ),
             ),
         )
@@ -167,7 +168,7 @@ pub fn atmosphere_slider(p: Palette, x: &Experience, layout: bool, width: f32) -
             .help("0% removes the color blooms; 100% keeps the current look; 200% strengthens them.")
             .size(w, 24.)
             .radius(12.)
-            .with_feedback(p.secondary, true)
+            .with_slider_feedback(p.secondary, true)
             .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
                 let value = if d.w > 0. && d.x.is_finite() {
                     (200. * d.x / d.w).round().clamp(0., 200.) as u64
@@ -200,8 +201,10 @@ pub fn atmosphere_slider(p: Palette, x: &Experience, layout: bool, width: f32) -
                 .size(knob / 2. + progress * travel, bar)
                 .radius(bar / 2.).fill(ca(p.secondary, 0.85)))
             .child(el().absolute(progress * travel, (24. - knob) / 2.)
-                .size(knob, knob).radius(knob / 2.).fill(c(p.secondary))
-                .border(if dragging { 2. } else { 1. }, ca(0xffffff, if dragging { 0.95 } else { 0.45 }))))
+                .size(knob, knob).radius(knob / 2.)
+                .gradient(c(crate::mix(p.secondary, 0xffffff, 0.18)), c(p.secondary))
+                .border_gradient(if dragging { 2. } else { 1. },
+                    ca(0xffffff, if dragging { 0.95 } else { 0.55 }), ca(p.secondary, 0.30))))
 }
 
 pub fn atmosphere(p: Palette, x: &Experience, width: f32) -> El {
@@ -209,6 +212,52 @@ pub fn atmosphere(p: Palette, x: &Experience, width: f32) -> El {
         .child(label("Atmosphere intensity", 16., 600., TEXT))
         .child(label("Strengthen the wallpaper blooms and glass color gradients. 100% preserves the current appearance.", 11., 400., MUTED).wrap())
         .child(atmosphere_slider(p, x, false, (width - 32.).max(100.)))
+}
+
+// Notification appearance is an app preference, not a device profile.
+// Store it in the default preference scope so reconnecting a device does not
+// silently change the user's chosen notification treatment.
+impl Experience {
+    pub(crate) fn toast_style(&self) -> u64 {
+        self.prefs["default"]["toast_style"].as_u64().filter(|style| *style <= 2).unwrap_or(0)
+    }
+
+    fn set_toast_style(&mut self, style: u64, live: bool) {
+        if style <= 2 {
+            self.prefs["default"]["toast_style"] = serde_json::json!(style);
+            self.save(live);
+        }
+    }
+}
+
+pub(crate) fn toast_style(s: &State, p: Palette) -> El {
+    let selected = s.experience.toast_style();
+    let mut styles = row().w_full().flex_wrap().gap(6.);
+    for (style, title) in [(0, "Compact"), (1, "Clear glass"), (2, "Solid")] {
+        let active = selected == style;
+        styles = styles.child(crate::interactive_feedback(
+            el().key(format!("toast-style-{style}"))
+                .role("button").label(format!("Toast style: {title}"))
+                .checked(active).focusable(true).h(32.).px(12.).radius(12.).center()
+                .fill(ca(if active { p.primary } else { p.tint }, if active { 0.23 } else { 0.075 }))
+                .border(1., ca(if active { p.primary } else { p.tint }, if active { 0.65 } else { 0.18 }))
+                .child(label(title, 12., if active { 650. } else { 500. }, if active { p.primary } else { TEXT })),
+            p.primary, true,
+        ).on_press(move |s: &mut State| s.experience.set_toast_style(style, s.live_launch)));
+    }
+    panel(p).key("appearance-toast-style").w_full().padding(16.).gap(8.)
+        .child(row().w_full().center_y().gap(6.)
+            .child(label("Toast style", 16., 600., TEXT))
+            .child(el().grow(1.).min_w(0.))
+            .child(crate::interactive_feedback(
+                el().key("toast-style-reset").role("button").label("Reset toast style")
+                    .focusable(selected != 0).aria_disabled(selected == 0).disabled(selected == 0)
+                    .h(30.).px(10.).radius(10.).center().fill(ca(p.tint, 0.08))
+                    .child(label("Reset", 11.5, 550., if selected == 0 { DIM } else { p.secondary })),
+                p.secondary, selected != 0,
+            ).on_press(|s: &mut State| s.experience.set_toast_style(0, s.live_launch))))
+        .child(label("Choose the look of action notifications. Their content and timing stay the same.", 11., 400., MUTED).wrap())
+        .child(styles)
 }
 
 fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {
@@ -359,7 +408,7 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
             .child(mono(format!("{value}%"), 12., p.secondary)))
             .child(el().key(if axis { "hud-glass-tint-slider" } else { "hud-glass-reflection-slider" })
                 .role("slider").label(title).size(w, 24.).radius(12.)
-                .with_feedback(p.secondary, true)
+                .with_slider_feedback(p.secondary, true)
                 .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
                     match d.phase {
                         Phase::Down => {
@@ -382,7 +431,8 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
                 .child(el().absolute(0., 9.).size(w, 6.).radius(3.).fill(ca(0xffffff, 0.14)))
                 .child(el().absolute(0., 9.).size(knob/2. + u*travel, 6.).radius(3.).fill(ca(p.secondary, 0.85)))
                 .child(el().absolute(travel*u, 4.).size(knob, knob).radius(knob/2.)
-                    .fill(c(p.secondary)).border(1., ca(0xffffff, 0.5))));
+                    .gradient(c(crate::mix(p.secondary, 0xffffff, 0.18)), c(p.secondary))
+                    .border_gradient(1., ca(0xffffff, 0.55), ca(p.secondary, 0.30))));
     }
     let native_available=HudGlass::native_feature();
     let requested=s.hud_glass.native_blur_requested;
@@ -574,5 +624,37 @@ mod hud_position_panel_tests {
         assert_eq!(rt.state.bridge.pending_count(),0,"placement must not be a physical device command");
         rt.click("hud-position-reset");rt.frame(0.6);
         assert_eq!(rt.state.hud_lifecycle.placement(),crate::hud_native::HudPlacement::default());
+    }
+}
+
+
+#[cfg(test)]
+mod toast_style_tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn toast_style_select_reset_roundtrip_is_global_and_local_only() {
+        let mut rt = Runtime::new(State::default(),
+            |s: &State, _: &mut rune::Cx<State>| toast_style(s, crate::palette::THEMES[0]),
+            (480., 300.), Env::new(true, 1.));
+        rt.frame(0.);
+        assert_eq!(rt.state.experience.toast_style(), 0);
+        for style in [1, 2] {
+            rt.click(&format!("toast-style-{style}"));
+            rt.frame(0.2);
+            assert_eq!(rt.state.experience.toast_style(), style);
+            let bytes = serde_json::to_vec(&rt.state.experience.prefs).unwrap();
+            rt.state.experience.prefs = serde_json::from_slice(&bytes).unwrap();
+            rt.state.experience.key = "device:fixture".into();
+            assert_eq!(rt.state.experience.toast_style(), style);
+        }
+        rt.click("toast-style-reset");
+        rt.frame(0.4);
+        assert_eq!(rt.state.experience.toast_style(), 0);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("toast-style-reset") && e.disabled));
+        rt.state.experience.prefs["default"]["toast_style"] = serde_json::json!(99);
+        assert_eq!(rt.state.experience.toast_style(), 0);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
     }
 }

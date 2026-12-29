@@ -146,6 +146,7 @@ pub fn configure_main<S: MainWindowOwner + 'static>(
     permit_tray: bool,
 ) -> App<S> {
     let app = crate::rune_gpu_policy::configure_app(app)
+        .compositor(crate::glass_optics::GlassCompositor::default())
         .window_options(main_options(alpha))
         .on_close_request(user_close_request::<S>);
     if permit_tray { app.keep_running() } else { app }

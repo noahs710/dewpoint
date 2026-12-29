@@ -370,6 +370,7 @@ fn history_record_is_finite(record: &SessionRecord) -> bool {
     let SessionRecord {
         id, started_at: _, ended_at: _, device_name: _, device_serial: _, family: _,
         kind: _, profile_slot: _, profile_name: _, curve_id: _, curve_name: _,
+        chamber: _, battery_start: _, battery_end: _,
         planned_duration_s, target_temp_f, trace, heater_power, score,
     } = record;
     if id.trim().is_empty() || id.chars().any(char::is_control)
@@ -880,6 +881,11 @@ impl Engine {
         self.temp_display_rx.clone()
     }
 
+    pub fn session_index(&self) -> Vec<crate::session::SessionIndex> {
+        let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        guard.data.sessions.iter().map(crate::session::SessionIndex::from).collect()
+    }
+
     pub fn session_detail(&self, id: &str) -> Option<SessionRecord> {
         let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
         guard.data.sessions.iter().find(|s| s.id == id).cloned()
@@ -1013,7 +1019,13 @@ struct StartHint {
     at_ms: u64,
 }
 
+fn observed_battery(live: &crate::snapshot::LiveTelemetry) -> Option<u8> {
+    (!live.stale && live.updated_ms > 0 && !live.charging() && live.battery_pct > 0. && live.battery_pct <= 100.)
+        .then(|| live.battery_pct.round() as u8)
+}
+
 struct Recording {
+    battery_start: Option<u8>,
     power: Vec<Option<f64>>,
     started_at: String,
     started_ms: u64,
@@ -1594,7 +1606,9 @@ impl Host {
     }
 
     fn poll_interval(&self) -> Duration {
-        if self.live.heating || self.curve_run.is_some() || self.rec.is_some() {
+        // Start acceptance is not proof of heating. Keep the hot cadence
+        // until a subsequent mandatory observation resolves the start hint.
+        if self.live.heating || self.curve_run.is_some() || self.rec.is_some() || self.pending_start.is_some() {
             Duration::from_millis(POLL_HEATING_MS)
         } else {
             Duration::from_millis(POLL_IDLE_MS)
@@ -1750,10 +1764,12 @@ impl Host {
                 let delta = *duration_s - profile.duration_s;
                 crate::codec::absolute_override_wire(dev.family, 0.0, delta)?;
             }
-            let chamber=dev.read_chamber_type().await?;
-            let battery=dev.read_f("battery").await?;
-            let temperature=dev.read_f("user_temp").await?;
-            let (heater, heater_status)=read_control_heater(&self.settings,&dev).await?;
+            let (chamber, battery, temperature, heater) = tokio::join!(biased;
+                dev.read_chamber_type(), dev.read_f("battery"), dev.read_f("user_temp"),
+                read_control_heater(&self.settings, &dev)
+            );
+            let (chamber, battery, temperature) = (chamber?, battery?, temperature?);
+            let (heater, heater_status) = heater?;
             control_start_safety(&self.settings,dev.family,profile,battery,chamber,temperature,heater,heater_status)?;
         }
         if let PhysicalControlGuard::ProfileHeating{expected_target_f,expected_total_s,..}=&scope.guard {
@@ -1765,12 +1781,17 @@ impl Host {
             // Toad's /p/app/thc/temp is the temporary (index -1) profile,
             // not the currently selected flash profile. Its independently
             // read user heater command is the actual operating target.
-            let target=dev.read_f(if dev.family == Family::Proxy { "heater_cmd" } else { "session_target" }).await?;
-            let total=dev.read_f("total_time").await?;
-            let elapsed=dev.read_f("elapsed").await?;
+            let (target, total, elapsed) = tokio::join!(biased;
+                dev.read_f(if dev.family == Family::Proxy { "heater_cmd" } else { "session_target" }),
+                dev.read_f("total_time"), dev.read_f("elapsed")
+            );
+            let (target, total, elapsed) = (target?, total?, elapsed?);
             if target!=*expected_target_f||total!=*expected_total_s{return Err(control_denied("device session controls changed"));}
-            let temperature=dev.read_f("user_temp").await?;
-            let (heater, heater_status)=read_control_heater(&self.settings,&dev).await?;
+            let (temperature, heater) = tokio::join!(biased;
+                dev.read_f("user_temp"), read_control_heater(&self.settings, &dev)
+            );
+            let temperature = temperature?;
+            let (heater, heater_status) = heater?;
             control_thermal(&self.settings,dev.family,temperature,heater,heater_status,false)?;
             control_relative_safety(dev.family,&self.settings,profile,op,target,total,elapsed)?;
         }
@@ -4272,16 +4293,24 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
     async fn read_live(&mut self, dev: &PuffcoDevice, commands_waiting: &impl Fn() -> bool) -> Result<(), CoreError> {
         let prev = self.live.clone();
         let batch_start = Instant::now();
-        let temp_f = dev.read_f("user_temp").await?;
-        let temp_received_at = Instant::now();
-        let temp_received_unix_ms = now_ms();
-        let state = dev.read_state().await?;
-        // The mandatory pair is accepted. Emit just the real raw temperature
-        // to the display watcher BEFORE the seven optional reads. The complete
-        // live record, safety/governor logic and polling schedule remain below.
+        let ((temperature, temp_received_at, temp_received_unix_ms), state) = tokio::join!(biased;
+            async { (dev.read_f("user_temp").await, Instant::now(), now_ms()) },
+            dev.read_state()
+        );
+        let (temp_f, state) = (temperature?, state?);
+        // An unknown operating state cannot establish that an ongoing or
+        // requested session has stopped. Keep the last accepted sample and
+        // let poll_tick take its stale-telemetry path (with thermal Stop when
+        // enabled), rather than publishing a false idle transition.
+        if !temp_f.is_finite() || (state == OpState::Unknown
+            && (prev.heating || prev.state.is_heating() || self.pending_start.is_some()
+                || self.rec.is_some() || self.curve_run.is_some()))
+        {
+            return Err(CoreError::Protocol("mandatory thermal/state observation unverified".into()));
+        }
         let display_state = if self.connection.status == ConnStatus::Connected {
             let current = *self.temp_display_tx.borrow();
-            if let Some(next) = current.accept(temp_f, temp_received_at) {
+            if let Some(next) = current.accept(temp_f, state, temp_received_at) {
                 self.temp_display_tx.send_replace(next);
                 next
             } else { current }
@@ -4296,17 +4325,23 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 (None, HeaterRawStatus::ReadFailed)
             }
         };
-        let heater_power = dev.read_f("heater_power").await.ok().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let steady_idle = state == OpState::Idle && prev.state == OpState::Idle
+            && prev.updated_ms != 0 && !prev.heating && !prev.stale
+            && self.curve_run.is_none() && self.rec.is_none() && self.pending_start.is_none();
+        let defer = || steady_idle && commands_waiting();
+        let heater_power = if defer() { prev.heater_power } else { dev.read_f("heater_power").await.ok().filter(|v| v.is_finite()).unwrap_or(0.0) };
         let session_target = if dev.family == Family::Proxy {
             // Do not substitute the separate temporary-profile target for a
             // selected flash session, or mark a stale command as verified.
             heater_cmd_read.unwrap_or(0.0)
+        } else if defer() {
+            prev.session_target_f
         } else {
             dev.read_f("session_target").await.unwrap_or(prev.session_target_f)
         };
-        let elapsed = dev.read_f("elapsed").await.unwrap_or(prev.elapsed_s);
-        let total = dev.read_f("total_time").await.unwrap_or(prev.total_s);
-        let lantern_cmd = dev.read_value("lantern_cmd").await.ok().and_then(|v| v.as_i64());
+        let elapsed = if defer() { prev.elapsed_s } else { dev.read_f("elapsed").await.unwrap_or(prev.elapsed_s) };
+        let total = if defer() { prev.total_s } else { dev.read_f("total_time").await.unwrap_or(prev.total_s) };
+        let lantern_cmd = if defer() { None } else { dev.read_value("lantern_cmd").await.ok().and_then(|v| v.as_i64()) };
         let lantern_on = match lantern_cmd {
             Some(v) => v != 0 || self.lantern_active,
             None => prev.lantern_on || self.lantern_active,
@@ -4314,39 +4349,15 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         let diagnostics_due = prev.updated_ms == 0 || now_ms().saturating_sub(self.last_diag_ms) >= 10_000;
         let mut diagnostics = prev.clone();
         // The mandatory state/temperature and session fields have completed.
-        // Initial diagnostic read is always required; after that, an already
-        // queued user action can take precedence over this optional batch.
-        // Do not advance last_diag_ms on deferral, so the next idle poll runs it.
+        // Initial diagnostic read is always required; after that, a pending
+        // Start observation or queued action takes priority over this optional
+        // batch. Do not advance last_diag_ms on deferral.
         if diagnostics_due && (!state.is_heating() || prev.updated_ms == 0)
-            && (prev.updated_ms == 0 || !commands_waiting()) {
-            let battery = dev.read_f("battery").await.unwrap_or(prev.battery_pct);
-            let charge_state = dev.read_value("charge_state").await.ok().and_then(|v| v.as_i64()).map(|v| v as u8).unwrap_or(prev.charge_state);
-            let charge_source = dev.read_value("charge_source").await.ok().and_then(|v| v.as_i64()).map(|v| v as u8).unwrap_or(prev.charge_source);
-            let charge_eta = dev.read_f("charge_eta").await.unwrap_or(prev.charge_eta_min);
-            let batt_volt = dev.read_f("batt_volt").await.unwrap_or(prev.batt_volt);
-            let batt_curr = dev.read_f("batt_curr").await.unwrap_or(prev.batt_curr);
-            let batt_temp = dev.read_f("batt_temp").await.unwrap_or(prev.batt_temp_c);
-            let batt_cap = dev.read_f("batt_cap").await.unwrap_or(prev.batt_cap);
-            let lantern_rem = dev.read_f("lantern_rem").await.unwrap_or(prev.lantern_remaining_s);
-            let lantern_color = dev.read_value("lantern_color").await.ok().and_then(|v| match v {
-                Value::B(bytes) => Some(crate::codec::decode_rgb(&bytes)),
-                _ => None,
-            }).unwrap_or(prev.lantern_color);
-            diagnostics = LiveTelemetry {
-                battery_pct: battery,
-                charge_state,
-                charge_source,
-                charge_eta_min: charge_eta,
-                batt_volt,
-                batt_curr,
-                batt_temp_c: batt_temp,
-                batt_cap,
-                lantern_on,
-                lantern_remaining_s: lantern_rem,
-                lantern_color,
-                    ..diagnostics
-            };
-            self.last_diag_ms = now_ms();
+            && (prev.updated_ms == 0 || (self.pending_start.is_none() && !commands_waiting())) {
+            if let Some(next) = Self::read_diagnostics(dev, &prev, &|| prev.updated_ms != 0 && commands_waiting()).await {
+                diagnostics = next;
+                self.last_diag_ms = now_ms();
+            }
         }
         // Device-side button cycles must be observed, not inferred from the
         // last desktop click. Never add this optional read to heating polls.
@@ -4358,7 +4369,16 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             self.last_slot_observation_at = Some(Instant::now());
         }
         let heating = state.is_heating();
-        if !heating {
+        // A timed start may be acknowledged while the first poll still
+        // reports idle. Retain its accepted duration only for the matching
+        // pending profile request, or for a continuously observed hot session
+        // after that hint has been consumed. A different hint cannot inherit it.
+        let matching_timed_hint = self.pending_start.as_ref().is_some_and(|hint| {
+            hint.curve.is_none() && self.timed_plan_s == Some(hint.planned_s)
+                && self.active_slot == Some(hint.slot)
+                && self.profiles.get(hint.slot as usize).is_some_and(|p| p.name == hint.profile_name)
+        });
+        if !matching_timed_hint && !(heating && prev.heating && self.pending_start.is_none()) {
             self.timed_plan_s = None;
         }
         let active_profile_temp = self
@@ -4430,43 +4450,94 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         Ok(())
     }
 
+    async fn read_diagnostics(dev: &PuffcoDevice, prev: &LiveTelemetry, defer: &impl Fn() -> bool) -> Option<LiveTelemetry> {
+        let battery = dev.read_f("battery").await.unwrap_or(prev.battery_pct);
+        if defer() { return None; }
+        let charge_state = dev.read_value("charge_state").await.ok().and_then(|v| v.as_i64()).map(|v| v as u8).unwrap_or(prev.charge_state);
+        if defer() { return None; }
+        let charge_source = dev.read_value("charge_source").await.ok().and_then(|v| v.as_i64()).map(|v| v as u8).unwrap_or(prev.charge_source);
+        if defer() { return None; }
+        let charge_eta = dev.read_f("charge_eta").await.unwrap_or(prev.charge_eta_min);
+        if defer() { return None; }
+        let batt_volt = dev.read_f("batt_volt").await.unwrap_or(prev.batt_volt);
+        if defer() { return None; }
+        let batt_curr = dev.read_f("batt_curr").await.unwrap_or(prev.batt_curr);
+        if defer() { return None; }
+        let batt_temp = dev.read_f("batt_temp").await.unwrap_or(prev.batt_temp_c);
+        if defer() { return None; }
+        let batt_cap = dev.read_f("batt_cap").await.unwrap_or(prev.batt_cap);
+        if defer() { return None; }
+        let lantern_rem = dev.read_f("lantern_rem").await.unwrap_or(prev.lantern_remaining_s);
+        if defer() { return None; }
+        let lantern_color = dev.read_value("lantern_color").await.ok().and_then(|v| match v {
+            Value::B(bytes) => Some(crate::codec::decode_rgb(&bytes)),
+            _ => None,
+        }).unwrap_or(prev.lantern_color);
+        Some(LiveTelemetry {
+            battery_pct: battery,
+            charge_state,
+            charge_source,
+            charge_eta_min: charge_eta,
+            batt_volt,
+            batt_curr,
+            batt_temp_c: batt_temp,
+            batt_cap,
+            lantern_remaining_s: lantern_rem,
+            lantern_color,
+            ..prev.clone()
+        })
+    }
+
     async fn slow_refresh(&mut self, dev: &PuffcoDevice) {
-        let now = now_ms();
-        self.last_slow_ms = now;
-        let Some(info) = self.device_info.as_mut() else { return };
+        self.refresh_idle_info(dev, &|| false).await;
+    }
+
+    async fn refresh_idle_info(&mut self, dev: &PuffcoDevice, defer: &impl Fn() -> bool) {
+        let Some(mut info) = self.device_info.clone() else { return };
+        if defer() { return; }
         if let Ok(v) = dev.read_f("dabs_total").await {
             info.dabs_total = v.max(0.0) as u32;
         }
         if info.dabs_total == 0 {
             info.dabs_total = info.odom_cycles;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("dabs_per_day").await {
             info.dabs_per_day = v;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("dabs_remaining").await {
             info.dabs_remaining = v.max(0.0) as u32;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("odom_cycles").await {
             info.odom_cycles = v.max(0.0) as u32;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("odom_time").await {
             info.odom_time_s = v;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("trip_cycles").await {
             info.trip_cycles = v.max(0.0) as u32;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("uptime").await {
             info.uptime_s = v;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("birthday").await {
             info.birthday = v.max(0.0) as u32;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("max_soc").await {
             info.max_soc = v.clamp(0.0, 255.0) as u8;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("low_batt_warn").await {
             info.low_batt_warn = v.clamp(0.0, 255.0) as u8;
         }
+        if defer() { return; }
         if let Ok(bytes) = dev.read_bytes("brightness").await {
             match dev.family {
                 Family::Peak => {
@@ -4481,22 +4552,28 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 }
             }
         }
+        if defer() { return; }
         if let Some(v) = dev.read_value("stealth").await.ok().and_then(|v| v.as_i64()) {
             info.stealth = v != 0;
         }
+        if defer() { return; }
         if let Ok(v) = dev.read_f("ready_slot").await {
             let s = v.round() as i64;
             info.ready_mode = if (0..SLOT_COUNT as i64).contains(&s) { Some(s as u8) } else { None };
         }
+        if defer() { return; }
         if let Ok(name) = dev.read_str("device_name").await {
             if !name.trim().is_empty() {
                 info.device_name = name.trim().to_string();
                 info.name = info.device_name.clone();
             }
         }
+        if defer() { return; }
         if let Ok(ch) = dev.read_chamber_type().await {
             info.chamber = ch;
         }
+        self.device_info = Some(info);
+        self.last_slow_ms = now_ms();
     }
 
     async fn request_thermal_stop(&mut self, dev: &PuffcoDevice, reason: &str, now: u64) {
@@ -4569,8 +4646,10 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 // Safety, session/governor, lighting-session and persisted
                 // vault recovery above are not deferred by user traffic.
                 // Only the optional periodic device-info refresh may yield.
-                if slow_due && !self.live.heating && self.curve_run.is_none() && !commands_waiting() {
-                    self.slow_refresh(&dev).await;
+                // Keep it due while awaiting the first verified hot sample.
+                if slow_due && !self.live.heating && self.curve_run.is_none()
+                    && self.pending_start.is_none() && !commands_waiting() {
+                    self.refresh_idle_info(&dev, commands_waiting).await;
                 }
                 if let Some(cadence) = self.live.temp_cadence.as_mut() {
                     cadence.poll_cycle_ms = Some(host_duration_ms(Instant::now(), poll_start));
@@ -4584,8 +4663,10 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 self.live.stale = true;
                 self.live.heater_raw_f = None;
                 self.live.heater_raw_status = HeaterRawStatus::ReadFailed;
-                if self.settings.emergency_cutoff && (self.live.heating || self.pending_start.is_some()) {
-                    self.request_thermal_stop(&dev, "fresh primary thermal telemetry could not be verified", now).await;
+                if self.settings.emergency_cutoff && (self.live.heating || self.live.state.is_heating()
+                    || self.pending_start.is_some() || self.rec.is_some() || self.curve_run.is_some())
+                {
+                    self.request_thermal_stop(&dev, "fresh primary thermal/state telemetry could not be verified", now).await;
                 }
                 let grace = self.poll_failure_grace_ms();
                 if poll_link_lost(self.poll_fails, Some(fail_since), Instant::now(), grace) {
@@ -4612,9 +4693,17 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         // regardless of the optional session recording setting.
         let fresh = !self.live.stale && control_fresh(self.live.updated_ms, now);
         let hint = if fresh && heating && self.live.state.is_heating() {
-            self.pending_start.take().filter(|h| {
+            let pending = self.pending_start.take();
+            let had_pending = pending.is_some();
+            let hint = pending.filter(|h| {
                 now.checked_sub(h.at_ms).is_some_and(|age| age < START_HINT_MAX_MS)
-            })
+            });
+            // A late heating observation outside the existing hint window
+            // does not establish that the old timed request owns this session.
+            if had_pending && hint.is_none() {
+                self.timed_plan_s = None;
+            }
+            hint
         } else {
             if fresh && !heating && matches!(self.live.state, OpState::Idle | OpState::TempSelect)
                 && self.curve_run.is_none() && self.rec.is_none()
@@ -4624,6 +4713,11 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 })
             {
                 self.pending_start = None;
+                if self.timed_plan_s.take().is_some() {
+                    self.live.planned_s = self.active_slot
+                        .and_then(|slot| self.profiles.get(slot as usize))
+                        .map_or(0.0, |profile| profile.duration_s);
+                }
                 self.activity("error", "Session start was not observed within the request window; the device now reports idle. Review before retrying.");
             }
             None
@@ -4647,6 +4741,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 let planned = if planned > 1.0 { planned } else { 45.0 };
                 let target = if target > 1.0 { target } else { profile.temp_f };
                 self.rec = Some(Recording {
+                    battery_start: observed_battery(&self.live),
                     power: Vec::new(),
                     started_at: now_rfc3339(),
                     started_ms: now,
@@ -4664,6 +4759,7 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 });
             }
             if let Some(rec) = self.rec.as_mut() {
+                if self.live.charging() { rec.battery_start = None; }
                 if self.live.state == OpState::Active {
                     rec.active_s = Some(rec.active_s.unwrap_or_default().max(self.live.elapsed_s));
                 }
@@ -4697,6 +4793,9 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             record.device_name = info.name.clone();
             record.device_serial = info.serial.clone();
             record.family = info.family;
+            record.chamber = Some(info.chamber);
+            record.battery_start = rec.battery_start;
+            record.battery_end = observed_battery(&self.live);
         }
         record.kind = rec.kind;
         record.profile_slot = rec.profile_slot;
@@ -5254,6 +5353,8 @@ mod physical_control_scope_tests {
             dev.client.shutdown().await;
         }
     }
+
+    mod command_timing;
 
     struct SlowLink {
         inner: Arc<dyn crate::link::Link>,
@@ -6081,6 +6182,249 @@ mod tests {
         assert!(host.last_diag_ms > 1, "deferred diagnostic stays due");
         assert!(host.last_slow_ms > 1, "deferred slow refresh stays due");
         host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
+    }
+
+    #[tokio::test]
+    async fn pending_start_uses_hot_cadence_and_defers_periodic_reads_only() {
+        for family in [Family::Peak, Family::Proxy] {
+            let store = Store::load_in_memory();
+            let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+            let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+            let dev = PuffcoDevice::open(virtual_link(family, "Pending start cadence fixture")).await.unwrap();
+            host.dev = Some(dev.clone());
+            host.settings.emergency_cutoff = true;
+            host.device_info = Some(DeviceInfo { family, is_demo: true, ..Default::default() });
+            host.connection.status = ConnStatus::Connected;
+            let initial = (*host.temp_display_tx.borrow()).cut();
+            host.temp_display_tx.send_replace(initial);
+            host.live.temp_display_epoch = initial.epoch();
+            assert_eq!(host.poll_interval(), Duration::from_millis(POLL_IDLE_MS));
+
+            // Represent a prior request awaiting firmware observation, without
+            // issuing a heat command even to the virtual device.
+            host.pending_start = Some(StartHint { slot: 0, profile_name: "fixture".into(),
+                planned_s: 45., curve: None, at_ms: now_ms() });
+            host.last_diag_ms = 0;
+            host.last_slow_ms = 1;
+            assert_eq!(host.poll_interval(), Duration::from_millis(POLL_HEATING_MS));
+            host.poll_tick(&|| false).await;
+            assert_eq!(host.live.state, OpState::Idle);
+            assert!(host.pending_start.is_some());
+            assert!(!host.live.stale);
+            assert!(host.last_diag_ms > 1, "initial diagnostic batch is mandatory");
+            assert_eq!(host.last_slow_ms, 1, "periodic info stays due");
+            assert_eq!(host.poll_interval(), Duration::from_millis(POLL_HEATING_MS));
+
+            // An overdue optional batch must not occupy the Host while the
+            // start remains unobserved. Mandatory temperature/state/secondary
+            // continue to produce real samples on every pass.
+            let previous_sequence = host.live.temp_display_sequence.unwrap();
+            host.last_diag_ms = 1;
+            host.poll_tick(&|| false).await;
+            assert_eq!(host.live.temp_display_sequence, Some(previous_sequence + 1));
+            assert_eq!(host.live.state, OpState::Idle);
+            assert!(!host.live.stale);
+            assert_eq!(host.live.heater_raw_status, HeaterRawStatus::Measured);
+            assert!(host.pending_start.is_some());
+            assert_eq!(host.last_diag_ms, 1);
+            assert_eq!(host.last_slow_ms, 1);
+            assert_eq!(host.poll_interval(), Duration::from_millis(POLL_HEATING_MS));
+
+            // The existing expiry is not shortened by faster polling. Once
+            // reached and idle is actually re-observed, resume the idle
+            // cadence and both overdue periodic refreshes.
+            host.pending_start.as_mut().unwrap().at_ms = now_ms().saturating_sub(START_HINT_MAX_MS + 1);
+            host.poll_tick(&|| false).await;
+            assert!(host.pending_start.is_none());
+            assert_eq!(host.poll_interval(), Duration::from_millis(POLL_IDLE_MS));
+            host.poll_tick(&|| false).await;
+            assert!(host.last_diag_ms > 1);
+            assert!(host.last_slow_ms > 1);
+            host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
+        }
+    }
+
+    struct PollStateOverrideLink {
+        inner: Arc<dyn crate::link::Link>,
+        state_override: AtomicU32,
+        state_seq: AtomicU32,
+        stop_requests: AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::link::Link for PollStateOverrideLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            use crate::protocol::{OP_READ_SHORT, OP_WRITE_SHORT, WRITE_FLAG_TRUNCATE, write_short_payload};
+            if packet.get(2) == Some(&OP_READ_SHORT)
+                && packet.get(7..) == Some(b"/p/app/stat/id".as_slice())
+                && self.state_override.load(Ordering::Relaxed) <= u32::from(u8::MAX)
+            {
+                let seq = u16::from_le_bytes([packet[0], packet[1]]);
+                self.state_seq.store(u32::from(seq), Ordering::Relaxed);
+            }
+            if packet.get(2) == Some(&OP_WRITE_SHORT)
+                && packet.get(3..) == Some(write_short_payload("/p/app/mc", WRITE_FLAG_TRUNCATE, &[8]).as_slice())
+            {
+                self.stop_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> {
+            let mut packet = self.inner.recv().await?;
+            if packet.len() >= 3 && packet[2] == 0
+                && u32::from(u16::from_le_bytes([packet[0], packet[1]])) == self.state_seq.load(Ordering::Relaxed)
+            {
+                let state = self.state_override.load(Ordering::Relaxed);
+                if let Ok(state) = u8::try_from(state) {
+                    packet.truncate(3);
+                    packet.push(state);
+                }
+                self.state_seq.store(u32::MAX, Ordering::Relaxed);
+            }
+            Ok(packet)
+        }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn unknown_poll_state_during_active_or_pending_session_is_stale_not_idle() {
+        for pending in [false, true] {
+            let store = Store::load_in_memory();
+            let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+            let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+            let link = Arc::new(PollStateOverrideLink {
+                inner: virtual_link(Family::Peak, "Unknown state fixture"),
+                state_override: AtomicU32::new(u32::MAX),
+                state_seq: AtomicU32::new(u32::MAX), stop_requests: AtomicU32::new(0),
+            });
+            let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+            host.dev = Some(dev.clone());
+            host.settings.emergency_cutoff = true;
+            host.connection.status = ConnStatus::Connected;
+            let initial = (*host.temp_display_tx.borrow()).cut();
+            host.temp_display_tx.send_replace(initial);
+            host.live.temp_display_epoch = initial.epoch();
+            host.poll_tick(&|| false).await;
+            assert_eq!(host.live.state, OpState::Idle);
+            assert!(!host.live.stale);
+            let sequence = host.live.temp_display_sequence;
+            let previous_ms = host.live.updated_ms;
+            if pending {
+                host.pending_start = Some(StartHint { slot: 0, profile_name: "fixture".into(),
+                    planned_s: 45., curve: None, at_ms: previous_ms });
+            } else {
+                // No real or virtual heat command: represent the prior hot observation only.
+                host.live.state = OpState::Active;
+                host.live.heating = true;
+                host.timed_plan_s = Some(60.);
+            }
+            // Official initialization state is not proof of idle.
+            link.state_override.store(0, Ordering::Relaxed);
+            host.poll_tick(&|| false).await;
+            assert!(host.live.stale);
+            assert_eq!(host.live.updated_ms, previous_ms);
+            assert_eq!(host.live.temp_display_sequence, sequence);
+            assert_eq!(host.temp_display_tx.borrow().sequence(), sequence);
+            assert_eq!(host.poll_fails, 1);
+            assert_eq!(host.pending_start.is_some(), pending);
+            assert_eq!(host.live.heating, !pending);
+            if !pending { assert_eq!(host.timed_plan_s, Some(60.)); }
+            assert_eq!(link.stop_requests.load(Ordering::Relaxed), 1);
+            host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_start_retains_matching_plan_through_delayed_idle_and_unrecorded_heating() {
+        for family in [Family::Peak, Family::Proxy] {
+            let store = Store::load_in_memory();
+            let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+            let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+            let link = Arc::new(PollStateOverrideLink {
+                inner: virtual_link(family, "Delayed timed start fixture"),
+                state_override: AtomicU32::new(u32::MAX),
+                state_seq: AtomicU32::new(u32::MAX), stop_requests: AtomicU32::new(0),
+            });
+            let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+            let profile = dev.read_profile_verified(0).await.unwrap();
+            host.dev = Some(dev.clone());
+            host.settings.auto_record = false;
+            host.settings.emergency_cutoff = true;
+            host.connection = ConnectionInfo { status: ConnStatus::Connected, detail: String::new(),
+                device_id: Some("virtual-timed-plan".into()) };
+            host.device_info = Some(DeviceInfo { serial: dev.identity.serial.clone(), family, is_demo: false,
+                ..Default::default() });
+            host.profiles[0] = profile.clone();
+            host.active_slot = Some(0);
+            let initial = (*host.temp_display_tx.borrow()).cut();
+            host.temp_display_tx.send_replace(initial);
+            host.live.temp_display_epoch = initial.epoch();
+            host.poll_tick(&||false).await;
+            assert_eq!(host.live.state, OpState::Idle);
+            let planned = 90.0;
+            assert_ne!(planned, profile.duration_s);
+            host.handle_op(Op::StartTimed { slot: Some(0), duration_s: planned }).await.unwrap();
+            assert_eq!(host.timed_plan_s, Some(planned));
+            assert!(dev.read_state().await.unwrap().is_heating(), "in-process virtual start only");
+
+            // Inject a delayed idle reply, exactly matching its sequence. The
+            // accepted temporary duration must survive that non-heating sample.
+            link.state_override.store(5, Ordering::Relaxed);
+            host.poll_tick(&||false).await;
+            assert_eq!(host.live.state, OpState::Idle);
+            assert_eq!(host.timed_plan_s, Some(planned));
+            assert!(host.pending_start.is_some());
+            assert_eq!(host.live.planned_s, planned);
+            link.state_override.store(u32::MAX, Ordering::Relaxed);
+            host.poll_tick(&||false).await;
+            assert!(host.live.heating);
+            assert!(host.pending_start.is_none());
+            assert!(host.rec.is_none(), "recording disabled");
+            host.poll_tick(&||false).await;
+            assert_eq!(host.live.planned_s, planned);
+            assert_eq!(host.timed_plan_s, Some(planned));
+
+            // An externally ended virtual session restores the flash duration.
+            dev.stop_session().await.unwrap();
+            host.poll_tick(&||false).await;
+            assert!(!host.live.heating);
+            assert!(host.timed_plan_s.is_none());
+            assert_eq!(host.live.planned_s, profile.duration_s);
+
+            let hint = |at_ms| StartHint { slot: 0, profile_name: profile.name.clone(),
+                planned_s: planned, curve: None, at_ms };
+            // A different hint must not inherit an accepted timed duration.
+            host.timed_plan_s = Some(planned + 1.0);
+            host.pending_start = Some(hint(now_ms()));
+            host.poll_tick(&||false).await;
+            assert!(host.timed_plan_s.is_none());
+            assert!(host.pending_start.is_some());
+
+            // Confirmed idle at expiry retires both the hint and its duration.
+            host.timed_plan_s = Some(planned);
+            host.pending_start = Some(hint(now_ms().saturating_sub(START_HINT_MAX_MS + 1)));
+            host.poll_tick(&||false).await;
+            assert!(host.pending_start.is_none());
+            assert!(host.timed_plan_s.is_none());
+            assert_eq!(host.live.planned_s, profile.duration_s);
+
+            // Scoped Stop uses the existing immediate abort handler. The
+            // fixture's transport is virtual even with matching scope metadata.
+            host.timed_plan_s = Some(planned);
+            host.pending_start = Some(hint(now_ms()));
+            let device = PhysicalDeviceScope::from_parts(&host.connection, host.device_info.as_ref(),
+                false, host.live.temp_display_epoch).unwrap();
+            let stop = PhysicalControlScope::new(device, PhysicalControlGuard::EmergencyStop, host.live.updated_ms);
+            host.admit_control_scope(&stop, &Op::Stop).await.unwrap();
+            host.handle_op(Op::Stop).await.unwrap();
+            assert!(host.pending_start.is_none());
+            assert!(host.timed_plan_s.is_none());
+            host.timed_plan_s = Some(planned);
+            host.pending_start = Some(hint(now_ms()));
+            host.drop_device(ConnStatus::Disconnected, "Fixture done".into()).await;
+            assert!(host.pending_start.is_none());
+            assert!(host.timed_plan_s.is_none());
+        }
     }
 
     #[tokio::test]
@@ -7659,7 +8003,7 @@ mod history_scope_tests {
         host.pending_start = Some(StartHint { slot: 0, profile_name: "fixture".into(), planned_s: 45., curve: None, at_ms: 0 });
         assert!(host.handle_history_scoped(scope(), op()).is_err());
         host.pending_start = None;
-        host.rec = Some(Recording { power: vec![], started_at: "fixture".into(), started_ms: 0, kind: SessionKind::Profile,
+        host.rec = Some(Recording { battery_start: None, power: vec![], started_at: "fixture".into(), started_ms: 0, kind: SessionKind::Profile,
             profile_slot: Some(0), profile_name: "fixture".into(), curve_id: None, curve_name: None, planned_s: 45.,
             target_temp_f: 490., trace: vec![], active_s: None, last_sample_ms: 0, label: "fixture".into() });
         assert!(host.handle_history_scoped(scope(), op()).is_err());

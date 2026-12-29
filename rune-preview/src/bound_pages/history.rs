@@ -275,7 +275,7 @@ fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
         )
         .child(track)
 }
-fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
+pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
     let v2 = sc.scoring_version >= 2;
     let labels: Vec<(&str, f64, f64, u32)> = if v2 {
         vec![
@@ -424,7 +424,7 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
                 let id=record.id.clone();
                 let bg_id = record.id.clone();
                 d=d.child(label(crate::experience::comparison(rows,record),12.,500.,MUTED).w_full().wrap())
-                    .child(crate::experience::chip(p,"Journal & share cards").key("score-image").disabled(!owned_storage).on_press(move|s:&mut crate::State|{if s.selected_session.as_ref()==Some(&bg_id){s.page(6);s.experience.section=Some(1);s.experience.expanded=false;}}))
+                    .child(crate::experience::chip(p,"Journal & share cards").key("score-image").disabled(!owned_storage).on_press(move|s:&mut crate::State|{if s.selected_session.as_ref()==Some(&bg_id){s.page(6);s.experience.section=Some(1);s.experience.settings_menu=false;s.experience.search=None;}}))
                     .child(crate::experience::chip(p,"Save report card").key("save-report").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
                         if !s.can_curve_persist(){return}
                         if let Some(r)=s.selected_session_detail.as_ref().filter(|r|r.id==id){
@@ -433,7 +433,7 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
                     }));
             }
             if let Some(score) = score {
-                d.child(score_details(p, score))
+                d.child(label(crate::intelligence::version(score.scoring_version),11.,450.,MUTED).w_full().wrap()).child(score_details(p, score))
             } else {
                 d.child(label(
                     "No score was saved for this record.",
@@ -446,6 +446,46 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
     }
 }
 pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot::SessionSummary], x:&crate::experience::Experience, can_delete: bool, owned_storage: bool, width: f32) -> El {
+    if model.counts.all == 0 {
+        return col().key("history-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.).child(
+            panel(p).w_full().radius(24.0).padding(22.0).child(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .center()
+                    .child(el().h(16.0))
+                    .child(tile("\u{E1A0}", p.primary, 64.0))
+                    .child(el().h(4.0))
+                    .child(label(
+                        "No sessions yet",
+                        21.0,
+                        600.0,
+                        TEXT,
+                    ))
+                    .child(label(
+                        "Recorded sessions will appear here with scores and temperature charts.",
+                        13.0,
+                        400.0,
+                        MUTED,
+                    ))
+                    .child(
+                        el().key("history-open-deck")
+                            .role("button")
+                            .label("Go to Control Deck")
+                            .focusable(true)
+                            .h(40.0)
+                            .w(200.0)
+                            .radius(20.0)
+                            .center()
+                            .fill(c(p.primary))
+                            .with_feedback(0xffffff, true)
+                            .on_press(|state: &mut crate::State| state.page(0))
+                            .child(label("Go to Control Deck", 13.5, 600.0, 0x0c1105)),
+                    )
+                    .child(el().h(16.0)),
+            ),
+        );
+    }
     let s = model.stats;
     let f = model.filter;
     let mut devices = std::collections::BTreeSet::new();
@@ -480,7 +520,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                 .gap(8.0)
                 .flex_wrap()
                 .center_y()
-                .child(pill("Read-only session history", p.secondary))
+                .child(pill(if owned_storage {"Saved sessions"} else {"Read-only session history"}, p.secondary))
                 .child(el().grow(1.0).min_w(8.0))
                 .child(
                     row()
@@ -521,19 +561,17 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                                 .child(label("Delete selected", 11.5, 600., MUTED)),
                         )
                         .child(
-                            el().h(32.)
-                                .px(4.)
-                                .center_y()
-                                .key("history-snapshot")
-                                .child(mono("Snapshot", 11.0, DIM)),
+                            crate::experience::chip(p,if x.history_totals {"Hide totals"} else {"All-time totals"})
+                                .key("history-totals").h(32.).checked(x.history_totals)
+                                .on_press(|s:&mut crate::State|s.experience.history_totals=!s.experience.history_totals)
                         ),
                 ),
-        )
-        .child(
-            row()
-                .gap(10.0)
+        );
+    if x.history_totals {
+        page=page.child(row()
+                .gap(10.)
                 .w_full()
-                .min_w(0.0)
+                .min_w(0.)
                 .flex_wrap()
                 .child(stat(
                     "Total Sessions",
@@ -558,7 +596,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     p.secondary,
                 ))
                 .child(stat(
-                    "Time Dabbled",
+                    "Session time",
                     read_views::duration_long(s.total_time_s),
                     "\u{E492}",
                     p.secondary,
@@ -570,8 +608,9 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     "\u{E108}",
                     p.iris,
                 )),
-        )
-        .child(
+        );
+    }
+    page=page.child(
             row()
                 .w_full()
                 .gap(8.0)
@@ -608,48 +647,10 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                 }).child(label(if device.is_empty(){format!("Device · All ({})",device_count)}else{format!("Device · {device} · {} shown",visible.len())},11.5,500.,p.secondary))),
         );
     if model.empty {
-        return page.child(
-            panel(p).w_full().radius(24.0).padding(22.0).child(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .center()
-                    .child(el().h(16.0))
-                    .child(tile("\u{E1A0}", p.primary, 64.0))
-                    .child(el().h(4.0))
-                    .child(label(
-                        if model.counts.all == 0 {
-                            "No sessions yet"
-                        } else {
-                            "No sessions match this filter"
-                        },
-                        21.0,
-                        600.0,
-                        TEXT,
-                    ))
-                    .child(label(
-                        "Historical traces and telemetry scores appear here when available.",
-                        13.0,
-                        400.0,
-                        MUTED,
-                    ))
-                    .child(
-                        el().key("history-open-deck")
-                            .role("button")
-                            .label("Go to Control Deck")
-                            .focusable(true)
-                            .h(40.0)
-                            .w(200.0)
-                            .radius(20.0)
-                            .center()
-                            .fill(c(p.primary))
-                            .with_feedback(0xffffff, true)
-                            .on_press(|state: &mut crate::State| state.page(0))
-                            .child(label("Go to Control Deck", 13.5, 600.0, 0x0c1105)),
-                    )
-                    .child(el().h(16.0)),
-            ),
-        );
+        return page.child(panel(p).padding(20.).gap(12.)
+            .child(label("No sessions match this filter",15.,600.,TEXT))
+            .child(crate::experience::chip(p,"Show all sessions").key("history-reset-kind")
+                .on_press(|s:&mut crate::State|s.history_filter=SessionFilter::All)));
     }
     let mut list = col().grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(8.0).min_w(0.0);
     for r in &visible {
@@ -693,7 +694,7 @@ mod tests {
             ((1440.0, 900.0), 1.0),
         ] {
             let mut state = State::default();
-            state.page(4);
+            crate::intelligence::fixture(&mut state,crate::intelligence::Tab::Recent);
             let mut rt = Runtime::new(state, crate::view, size, Env::new(true, scale));
             rt.frame(0.0);
             let els = rt.elements();
@@ -701,11 +702,11 @@ mod tests {
             let page = find_rect(&els, "history-page");
             let export = find_rect(&els, "history-export");
             let delete = find_rect(&els, "history-delete-selected");
-            let snapshot = find_rect(&els, "history-snapshot");
+            let totals = find_rect(&els, "history-totals");
             for (name, r) in [
                 ("export", export),
                 ("delete", delete),
-                ("snapshot", snapshot),
+                ("totals", totals),
             ] {
                 assert!(
                     r[0] >= page[0] - 1.0 && r[0] + r[2] <= page[0] + page[2] + 1.0,
@@ -717,13 +718,13 @@ mod tests {
                 "export/delete spacing at {context}: {export:?} {delete:?}"
             );
             assert!(
-                delete[0] + delete[2] + 6.0 <= snapshot[0],
-                "delete/snapshot spacing at {context}: {delete:?} {snapshot:?}"
+                delete[0] + delete[2] + 6.0 <= totals[0],
+                "delete/totals spacing at {context}: {delete:?} {totals:?}"
             );
             assert!(
                 (export[1] + export[3] / 2.0 - delete[1] - delete[3] / 2.0).abs() <= 1.5
-                    && (snapshot[1] + snapshot[3] / 2.0 - delete[1] - delete[3] / 2.0).abs() <= 1.5,
-                "action centers align at {context}: {export:?} {delete:?} {snapshot:?}"
+                    && (totals[1] + totals[3] / 2.0 - delete[1] - delete[3] / 2.0).abs() <= 1.5,
+                "action centers align at {context}: {export:?} {delete:?} {totals:?}"
             );
             assert!(export[3] >= 30.0 && delete[3] >= 30.0, "actions have a comfortable hit height at {context}");
         }
@@ -747,13 +748,13 @@ mod tests {
             )
         }
         let mut state = State::default();
-        state.page(4);
+        crate::intelligence::fixture(&mut state,crate::intelligence::Tab::Recent);
         let mut rt = Runtime::new(state, narrow_view, (360.0, 500.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let els = rt.elements();
         let export = find_rect(&els, "history-export");
         let delete = find_rect(&els, "history-delete-selected");
-        let snapshot = find_rect(&els, "history-snapshot");
+        let totals = find_rect(&els, "history-totals");
         let pill = els
             .iter()
             .find(|e| !e.exiting && e.text.as_deref() == Some("Read-only session history"))
@@ -762,7 +763,7 @@ mod tests {
         for (name, r) in [
             ("export", export),
             ("delete", delete),
-            ("snapshot", snapshot),
+            ("totals", totals),
         ] {
             assert!(
                 r[0] >= 0.0 && r[0] + r[2] <= 361.0,
@@ -771,8 +772,8 @@ mod tests {
         }
         assert!(
             export[0] + export[2] + 6.0 <= delete[0]
-                && delete[0] + delete[2] + 6.0 <= snapshot[0],
-            "narrow actions keep spacing: {export:?} {delete:?} {snapshot:?}"
+                && delete[0] + delete[2] + 6.0 <= totals[0],
+            "narrow actions keep spacing: {export:?} {delete:?} {totals:?}"
         );
         assert!(
             export[1] >= pill[1] + pill[3] - 1.0,

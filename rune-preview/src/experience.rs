@@ -12,7 +12,11 @@ pub struct Experience {
     pub layout: Option<Value>,
     pub(crate) atmosphere_drag_start: Option<u64>,
     pub moving_card: Option<usize>,
+    pub(crate) dashboard_drag: Option<crate::bound_pages::dashboard::ModuleDrag>,
+    pub(crate) dashboard_module_rects: [Option<[f32; 4]>;4],
     pub section: Option<usize>,
+    pub lab: crate::intelligence::Lab,
+    pub(crate) break_reminder: Option<(String,Instant,bool)>,
     pub(crate) coach: crate::flow::Coach,
     pub(crate) last_coach: Option<(String, Instant)>,
     pub(crate) journal: Option<TextEdit>,
@@ -43,7 +47,12 @@ pub struct Experience {
     wait_release: bool,
     device_changed: bool,
     was_online: bool,
-    pub(crate) expanded: bool,
+    pub(crate) settings_menu: bool,
+    pub(crate) voice_panel: usize,
+    pub(crate) pairing_help: bool,
+    pub(crate) history_totals: bool,
+    pub(crate) custom_tag: Option<TextEdit>,
+    pub(crate) tag_for: String,
     writable: bool,
     connected: Option<Instant>,
     start_charge: Option<f64>,
@@ -79,17 +88,21 @@ impl Experience {
         }
         self.layout_value(name).as_u64().unwrap_or_default()
     }
-    pub(crate) fn save(&mut self, live: bool) {
-        if !live || !self.writable {
-            return;
+    pub(crate) fn persist(&self) -> Result<(), String> {
+        if !self.writable {
+            return Err("Preferences are read only. Changes are in memory only.".into());
         }
         let file = path();
         let tmp = file.with_extension("tmp");
-        if let Err(e) = fs::create_dir_all(file.parent().unwrap())
+        let dir = file.parent().ok_or("Preferences folder is unavailable.")?;
+        fs::create_dir_all(dir)
             .and_then(|_| fs::write(&tmp, self.prefs.to_string()))
             .and_then(|_| fs::rename(tmp, file))
-        {
-            self.note = format!("Could not save preferences: {e}");
+            .map_err(|e| format!("Could not save preferences: {e}"))
+    }
+    pub(crate) fn save(&mut self, live: bool) {
+        if live && let Err(message) = self.persist() {
+            self.note = message;
         }
     }
     fn cycle(&mut self, field: &str, count: u64, live: bool) {
@@ -378,128 +391,33 @@ pub fn choice(
 fn line(value: impl Into<String>) -> El {
     label(value, 12., 450., MUTED).w_full().wrap()
 }
-const SECTIONS: [(&str,&str);6]=[("Coach & display","breathing accessibility contrast motion captions keyboard forecast"),("Journal & cards","session notes mood flavor share exports png svg cloud lab taste"),("Profiles & themes","recipes collections colors edit correction"),("Progress","trends records challenges"),("Device care","maintenance battery thermal link connection doctor timeline firmware workspace"),("Backup & updates","restore diagnostics troubleshooting routines automation")];
-pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
+pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     let x = &s.experience;
-    let mut card = panel(p).w_full().padding(14.).gap(8.).key("experience");
-    let empty = TextEdit::new("");
-    let search = x.search.as_ref().unwrap_or(&empty);
-    card = card.child(
-        text_input(search, TextStyle::new(13., 500.))
-            .key("settings-search")
-            .label("Find a setting")
-            .single_line()
-            .max_len(60)
-            .w_full()
-            .h(34.)
-            .px(10.)
-            .radius(9.)
-            .fill(ca(p.base, 0.5))
-            .color(c(TEXT))
-            .placeholder("Find a setting…", c(MUTED))
-            .on_edit_opt(|s: &mut State| {
-                Some(s.experience.search.get_or_insert_with(|| TextEdit::new("")))
-            }),
-    );
-    let q = search.text.trim().to_lowercase();
-    if !q.is_empty() {
-        let mut found = false;
-        for (title, words, id) in [
-            (
-                "Voice and AI",
-                "microphone whisper wake model speech",
-                "section-voice",
-            ),
-            ("Bluetooth", "connection devices scan", "section-bluetooth"),
-            ("Storage", "history export data", "section-storage"),
-            ("Startup", "windows launch", "section-startup"),
-            ("Safety", "temperature cutoff", "section-safety"),
-            ("API", "rest server", "section-api"),
-            (
-                "Device",
-                "firmware chamber battery",
-                "settings-device-information",
-            ),
-            (
-                "Personalization",
-                "accent hud color shortcuts practice backup health",
-                "personalization",
-            ),
-        ] {
-            if format!("{} {words}", title.to_lowercase()).contains(&q) {
-                found = true;
-                card = card.child(chip(p, title).key(format!("search-{id}")).on_press(
-                    move |s: &mut State, tx: &mut Tx| {
-                        if id == "personalization" {
-                            s.experience.section=None; s.experience.expanded = true;
-                        }
-                        tx.scroll_center_in_instant("settings-page", id)
-                    },
-                ));
-            }
-        }
-        if !found && !SECTIONS.iter().any(|(a,b)|format!("{a} {b}").to_lowercase().contains(&q)) && !q.contains("coach") {
-            card = card.child(line("No matching section"));
-        }
-    }
-    let mut shortcuts=row().w_full().flex_wrap().gap(6.);
-    for (name,target) in [("Bluetooth","section-bluetooth"),("Microphone & voice","section-voice"),("Safety","section-safety"),("Storage","section-storage"),("Startup","section-startup"),("API","section-api")] {
-        shortcuts=shortcuts.child(chip(p,name).key(format!("jump-{target}")).on_press(move |_:&mut State,tx:&mut Tx|tx.scroll_center_in_instant("settings-page",target)));
-    }
-    card=card.child(shortcuts);
-    let mut tools=row().w_full().flex_wrap().gap(6.)
-        .child(choice(p,x,"coach","Voice coach",&["Off","On"]));
-    for (i,(name,terms)) in SECTIONS.iter().enumerate() {
-        if !q.is_empty() && !format!("{name} {terms}").to_lowercase().contains(&q){continue}
-        let active=x.section==Some(i);
-        tools=tools.child(chip(p,if active{format!("Close {name}")}else{name.to_string()})
-            .key(format!("tools-{i}")).checked(active)
-            .on_press(move |s:&mut State|{s.experience.expanded=false;s.experience.section=(!active).then_some(i);}));
-    }
-    card=card.child(tools);
-    if x.section.is_some() {
-        card=card.child(crate::flow::flow_panel(p,s));
-        if !x.note.is_empty(){card=card.child(line(&x.note).role("status"));}
-    }
-    card = card.child(
-        chip(
-            p,
-            if x.expanded {
-                "Close customization"
-            } else {
-                "Customize dashboard & HUD"
-            },
+    let card = panel(p)
+        .w_full()
+        .padding(16.)
+        .gap(10.)
+        .key("personalization")
+        .child(label("Dashboard & HUD", 17., 600., TEXT))
+        .child(line(if x.key.starts_with("device:") {
+            "Saved for this device"
+        } else {
+            "Default preferences · Connect a device for its own settings"
+        }))
+        .child(crate::layout_editor::enter(p, "settings-edit-layout"))
+        .child(
+            row()
+                .gap(6.)
+                .flex_wrap()
+                .child(choice(p, x, "adaptive", "HUD", &["Standard", "Adaptive"]))
+                .child(choice(p, x, "ambient", "Ambient", &["Off", "On"])),
         )
-        .key("experience-expand")
-        .on_press(|s: &mut State| {s.experience.section=None;s.experience.expanded = !s.experience.expanded;}),
-    );
-    if !x.expanded {
-        return card;
-    }
-    card = card
-        .child(label("DEVICE HEALTH", 11., 700., p.primary).key("personalization"))
-        .child(crate::studio::presets(p,x,snap)).child(crate::layout_editor::enter(p,"settings-edit-layout")).child(line(x.health(snap))).child(crate::monitor::panel(p,x,snap))
-        .child(row().gap(5.).child(choice(p,x,"speaker","Windows voice",&["Default","1","2","3","4"])).child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"])).child(choice(p,x,"humor","Humor",&["Off","On"])))
-        .child(line("Unavailable voice numbers use the system default."))
-        .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();}));
-    for entry in &x.drops {
-        card = card.child(line(entry));
-    }
-    card=card.child(line(if x.key.starts_with("device:"){"Saved for this device"}else{"Default preferences · connect a device for its own settings"}))
-        .child(row().gap(6.).child(choice(p,x,"adaptive","HUD",&["Standard","Adaptive"])).child(choice(p,x,"ambient","Ambient",&["Off","On"])).child(choice(p,x,"voice","Spoken status",&["Off","Minimal","Friendly","Professional","Playful"])))
-        .child(row().gap(6.).child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
-            .child(chip(p,"Recover sessions on restart").disabled(!s.live_launch).on_press(|s:&mut State|{
-                if s.live_launch{s.experience.note=match dewpoint_core::store::Store::request_history_recovery(&dewpoint_core::store::default_store_path()){
-                    Ok(())=>"Recovery queued. Restart to merge missing backed-up sessions.".into(),Err(e)=>format!("Cannot queue recovery: {e}")
-                }}
-            })))
-        .child(line("Hold the shortcut anywhere to transcribe locally (8 s max). Stop live voice first. No commands run. Results appear in Voice and AI. Recovery merges the previous session list without replacing current records."));
-    if !x.note.is_empty() {
-        card = card.child(line(&x.note));
-    }
+        .child(crate::studio::presets(p, x, snap));
     let initial = TextEdit::new(format!("{:06X}", p.primary));
     let edit = x.accent.as_ref().unwrap_or(&initial);
     let mut colors = row()
+        .w_full()
+        .flex_wrap()
         .center_y()
         .gap(7.)
         .child(label("Accent #", 12., 500., TEXT))
@@ -549,6 +467,29 @@ pub fn settings(p: Palette, s: &State, snap: &Snapshot) -> El {
     let widget = widget_editor(p, x);
     card.child(colors).child(widget)
 }
+pub fn speech_preferences(p: Palette, x: &Experience) -> El {
+    col().w_full().gap(8.)
+        .child(row().gap(6.).flex_wrap()
+            .child(choice(p,x,"speaker","Windows voice",&["Default","1","2","3","4"]))
+            .child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"]))
+            .child(choice(p,x,"humor","Humor",&["Off","On"]))
+            .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();})))
+        .child(line("Unavailable voices use the system default."))
+        .child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
+        .child(line("Stop live voice first. Hold the shortcut for up to 8 seconds to practice without running a command."))
+}
+pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
+    let mut card = col()
+        .w_full()
+        .gap(8.)
+        .child(line(x.health(snap)))
+        .child(crate::monitor::panel(p, x, snap));
+    for entry in &x.drops {
+        card = card.child(line(entry));
+    }
+    card
+}
+
 fn widget_editor(p: Palette, x: &Experience) -> El {
     let mut area=col().gap(6.).child(line("Full HUD · drag across each track to resize. Swap the temperature and score positions using Order."));
     for (field, title) in [("temp", "Temperature"), ("score", "Score")] {
@@ -888,7 +829,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.);
-        assert!(rt.state.experience.expanded);
+        assert_eq!(rt.state.experience.section,Some(crate::settings_nav::HUD));
         assert!(rt.find("custom-accent").is_some());
         assert!(rt.find("search-section-voice").is_none());
     }

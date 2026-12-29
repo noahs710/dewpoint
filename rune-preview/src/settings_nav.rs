@@ -1,0 +1,417 @@
+use crate::{
+    DIM, MUTED, Palette, State, TEXT, c, ca, experience::chip, interactive_feedback, label, panel,
+};
+use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text_input};
+
+pub const VOICE: usize = 6;
+pub const API: usize = 7;
+pub const HUD: usize = 8;
+struct Topic {
+    title: &'static str,
+    key: &'static str,
+    section: Option<usize>,
+    terms: &'static str,
+    group: &'static str,
+}
+const TOPICS: &[Topic] = &[
+    Topic {
+        title: "General",
+        key: "nav-general",
+        section: None,
+        group: "ESSENTIALS",
+        terms: "device bluetooth scan pairing picker connection reconnect battery firmware remember recording auto-record sessions safety live scoring overlay tray minimize close open launch startup start windows achievements celebrate unlocks notifications",
+    },
+    Topic {
+        title: "Voice & AI",
+        key: "nav-voice",
+        section: Some(VOICE),
+        group: "",
+        terms: "microphone mic whisper wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker windows transcription transcribe humor length text to speech tts record audio",
+    },
+    Topic {
+        title: "Coach & display",
+        key: "tools-0",
+        section: Some(0),
+        group: "",
+        terms: "voice breathing pace accessibility contrast motion reduced captions keyboard forecast spoken replies",
+    },
+    Topic {
+        title: "Dashboard & HUD",
+        key: "experience-expand",
+        section: Some(HUD),
+        group: "",
+        terms: "personalization layout widget accent hex color ambient overlay adaptive size order theme temperature score position",
+    },
+    Topic {
+        title: "Profiles & themes",
+        key: "tools-2",
+        section: Some(2),
+        group: "",
+        terms: "recipes collections colors edit presets correction",
+    },
+    Topic {
+        title: "Journal & cards",
+        key: "tools-1",
+        section: Some(1),
+        group: "SESSIONS",
+        terms: "session notes mood flavor share exports png svg cloud lab taste tag rating",
+    },
+    Topic {
+        title: "Progress",
+        key: "tools-3",
+        section: Some(3),
+        group: "",
+        terms: "trends records challenges baseline awareness breaks reminders reports history calendar",
+    },
+    Topic {
+        title: "Device care",
+        key: "tools-4",
+        section: Some(4),
+        group: "SYSTEM",
+        terms: "health maintenance chamber battery thermal link connection doctor timeline firmware workspace",
+    },
+    Topic {
+        title: "Data & updates",
+        key: "tools-5",
+        section: Some(5),
+        group: "",
+        terms: "storage backup restore recover recovery export clear session sessions history data automatic local diagnostics troubleshooting routines automation retention clean",
+    },
+    Topic {
+        title: "Local API",
+        key: "nav-api",
+        section: Some(API),
+        group: "",
+        terms: "rest server websocket port address copy localhost",
+    },
+];
+
+// Match complete words or their prefixes; "ai" must not match "pairing" or
+// "maintenance". Ignore connective words so visible labels and plain-language
+// searches (for example, "open with Windows") lead to the same section.
+fn words(value: &str) -> impl Iterator<Item = &str> {
+    value.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+}
+
+fn topic_matches(topic: &Topic, query: &str) -> bool {
+    let terms = format!("{} {}", topic.title.to_lowercase(), topic.terms);
+    words(query)
+        .filter(|w| !matches!(*w, "a" | "an" | "and" | "the" | "to" | "with" | "for" | "on" | "in" | "of"))
+        .all(|fragment| words(&terms).any(|term| term.starts_with(fragment)))
+}
+
+fn voice_panel_for_query(query: &str) -> usize {
+    let has = |word: &str| words(query).any(|w| w == word);
+    if has("shortcut") || has("speaker") || has("spoken") || has("humor")
+        || has("tts") || (has("windows") && has("voice"))
+        || (has("text") && has("speech")) || words(query).any(|w| w.starts_with("repl"))
+    {
+        1
+    } else if has("ai") || has("model") || has("models") || has("vision")
+        || has("practice") || has("transcription") || has("transcribe") || has("audio")
+    {
+        2
+    } else {
+        0
+    }
+}
+
+pub fn voice_tab(s: &mut State, panel: usize, tx: &mut Tx) {
+    if s.experience.voice_panel == 2 && panel != 2 {
+        if let Some(ai) = &mut s.ai {
+            ai.cancel_recording();
+            ai.discard_hud_caption();
+        }
+        s.clear_ai_reply();
+    }
+    s.experience.voice_panel = panel;
+    tx.scroll_to_instant("settings-page", 0., 0.);
+}
+
+pub fn open(s: &mut State, section: Option<usize>, tx: &mut Tx) {
+    if s.experience.section == Some(VOICE) && section != Some(VOICE) {
+        if let Some(ai) = &mut s.ai {
+            ai.cancel_recording();
+            ai.discard_hud_caption();
+        }
+        s.clear_ai_reply();
+    }
+    if section == Some(VOICE) {
+        let query = s
+            .experience
+            .search
+            .as_ref()
+            .map(|v| v.text.to_lowercase())
+            .unwrap_or_default();
+        let panel = voice_panel_for_query(&query);
+        voice_tab(s, panel, tx);
+    }
+    s.experience.section = section;
+    s.experience.search = None;
+    s.experience.settings_menu = false;
+    tx.scroll_to_instant("settings-page", 0., 0.);
+}
+
+pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
+    let x = &s.experience;
+    let compact = width < 760.;
+    let empty = TextEdit::new("");
+    let search = x.search.as_ref().unwrap_or(&empty);
+    let q = search.text.trim().to_lowercase();
+    let current = TOPICS
+        .iter()
+        .find(|v| v.section == x.section)
+        .unwrap_or(&TOPICS[0]);
+    let mut head = row().gap(6.).center_y().w_full().min_w(0.);
+    if compact {
+        head = head.child(
+            chip(
+                p,
+                if x.settings_menu {
+                    "Close sections".to_owned()
+                } else {
+                    format!("{}  ▾", current.title)
+                },
+            )
+            .key("settings-menu")
+            .checked(x.settings_menu)
+            .on_press(|s: &mut State| {
+                s.experience.settings_menu = !s.experience.settings_menu;
+                s.experience.search = None;
+            }),
+        );
+    }
+    head = head.child(
+        text_input(search, TextStyle::new(13., 500.))
+            .key("settings-search")
+            .label("Find a setting")
+            .single_line()
+            .max_len(80)
+            .grow(1.)
+            .min_w(0.)
+            .h(36.)
+            .py(8.)
+            .px(10.)
+            .focus_ring(2., 1., ca(p.secondary, 0.8))
+            .radius(10.)
+            .fill(ca(p.base, 0.55))
+            .color(c(TEXT))
+            .placeholder("Search settings", c(MUTED))
+            .on_edit_opt(|s: &mut State| {
+                Some(s.experience.search.get_or_insert_with(|| TextEdit::new("")))
+            }),
+    );
+    if !search.text.is_empty() {
+        head = head.child(
+            chip(p, "Clear")
+                .key("settings-clear")
+                .on_press(|s: &mut State| s.experience.search = None),
+        );
+    }
+    let mut list = if compact {
+        row().flex_wrap().gap(6.)
+    } else {
+        col()
+            .gap(4.)
+            .scroll(ScrollSpec::default())
+            .min_h(0.)
+            .grow(1.)
+    };
+    let mut count = 0;
+    for topic in TOPICS {
+        if !topic_matches(topic, &q) {
+            continue;
+        }
+        let section = topic.section;
+        let on = section == x.section;
+        let preserve_current = on && q.is_empty();
+        let key = if q.is_empty() {
+            topic.key.to_owned()
+        } else {
+            match section {
+                Some(VOICE) => "search-section-voice".into(),
+                Some(HUD) => "search-personalization".into(),
+                _ => format!("search-{}", topic.key),
+            }
+        };
+        if !compact && !topic.group.is_empty() && q.is_empty() {
+            list = list.child(label(topic.group, 10., 700., DIM).mt(9.).ml(10.));
+        }
+        let mut btn = row()
+            .key(key)
+            .role("button")
+            .label(topic.title)
+            .focusable(true)
+            .checked(on)
+            .h(34.)
+            .center_y()
+            .px(10.)
+            .gap(9.)
+            .radius(11.)
+            .fill(ca(
+                if on { p.primary } else { p.tint },
+                if on {
+                    0.14
+                } else if compact {
+                    0.10
+                } else {
+                    0.0
+                },
+            ))
+            .border(1., ca(p.primary, if on { 0.36 } else { 0.0 }));
+        if !compact {
+            btn = btn.w_full().child(
+                el().w(4.)
+                    .animated_height(if on { 18. } else { 4. }, rune::Spring::new(0.24, 0.))
+                    .radius(2.)
+                    .fill(ca(
+                        if on { p.primary } else { p.secondary },
+                        if on { 1. } else { 0.18 },
+                    )),
+            );
+        }
+        list = list.child(
+            interactive_feedback(
+                btn.child(label(
+                    topic.title,
+                    12.5,
+                    if on { 650. } else { 500. },
+                    if on { TEXT } else { MUTED },
+                )),
+                p.primary,
+                true,
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if preserve_current && s.experience.section == section {
+                    // Closing the compact section picker or re-clicking the
+                    // selected section is not navigation. Keep its active
+                    // sub-tab/scroll/AI practice context intact.
+                    s.experience.settings_menu = false;
+                } else {
+                    open(s, section, tx);
+                }
+            }),
+        );
+        count += 1;
+    }
+    if count == 0 {
+        list = list.child(label("No matching section", 12., 500., MUTED).wrap());
+    }
+    let page = col()
+        .key("settings-page")
+        .grow(1.)
+        .min_h(0.)
+        .min_w(0.)
+        .gap(10.)
+        .scroll(ScrollSpec::default())
+        .py(4.)
+        .child(
+            col()
+                .w_full()
+                .key(format!(
+                    "settings-content-{:?}-{}",
+                    x.section, x.voice_panel
+                ))
+                .child(body)
+                .mount_whole()
+                .transition(rune::Transition::asymmetric(
+                    rune::Transition::offset(0., 5.).combined(rune::Transition::opacity()),
+                    rune::Transition::none(),
+                )),
+        );
+    if compact {
+        let mut header = panel(p).w_full().padding(10.).gap(8.).child(head);
+        if x.settings_menu || !q.is_empty() {
+            header = header.child(list.w_full());
+        }
+        col()
+            .grow(1.)
+            .min_h(0.)
+            .w_full()
+            .gap(8.)
+            .child(header)
+            .child(page.w_full())
+    } else {
+        let mut nav = panel(p)
+            .w(216.)
+            .padding(12.)
+            .gap(8.)
+            .h_full()
+            .child(head)
+            .child(list.w_full());
+        nav = nav.child(
+            label(
+                if x.key.starts_with("device:") {
+                    "Device preferences"
+                } else {
+                    "Default preferences"
+                },
+                11.,
+                500.,
+                DIM,
+            )
+            .ml(6.),
+        );
+        row()
+            .grow(1.)
+            .w_full()
+            .min_h(0.)
+            .gap(12.)
+            .child(nav)
+            .child(page.w((width - 228.).max(1.)))
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn settings_search_matches_labels_without_substring_false_positives() {
+        let sections = |q: &str| TOPICS.iter()
+            .filter(|topic| topic_matches(topic, q))
+            .map(|topic| topic.section)
+            .collect::<Vec<_>>();
+        assert_eq!(sections("ai"), vec![Some(VOICE)]);
+        assert_eq!(sections("open with windows"), vec![None]);
+        assert_eq!(sections("clear session history"), vec![Some(5)]);
+        assert_eq!(sections("wake microphone"), vec![Some(VOICE)]);
+        assert_eq!(sections("auto-record"), vec![None]);
+        assert!(sections("unrecognized-settings-token").is_empty());
+        assert_eq!(voice_panel_for_query("practice shortcut"), 1);
+        assert_eq!(voice_panel_for_query("windows voice"), 1);
+        assert_eq!(voice_panel_for_query("spoken replies"), 1);
+        assert_eq!(voice_panel_for_query("local ai model"), 2);
+        assert_eq!(voice_panel_for_query("wake microphone"), 0);
+    }
+
+    #[test]
+    fn selected_voice_section_keeps_subtab_but_search_opens_matching_tab() {
+        let mut state = State::default();
+        state.page(6);
+        let mut rt = Runtime::new(state, crate::view, (1440., 900.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("nav-voice");
+        rt.frame(0.);
+        rt.click("voice-tab-replies");
+        rt.frame(0.);
+        assert!(rt.find("voice-replies").is_some());
+        rt.click("nav-voice");
+        rt.frame(0.);
+        assert!(rt.find("voice-replies").is_some());
+        rt.update(|state, _| state.experience.search = Some(TextEdit::new("wake microphone")));
+        rt.frame(0.);
+        rt.click("search-section-voice");
+        rt.frame(0.);
+        assert!(rt.find("service-mic-enumerate").is_some());
+        // Rune may reacquire an empty TextEdit after the search is cleared.
+        // What matters is that no query still filters the section list.
+        assert!(rt.state.experience.search.as_ref().is_none_or(|edit| edit.text.is_empty()));
+        assert!(rt.find("search-section-voice").is_none());
+        assert!(rt.find("nav-voice").is_some());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        assert!(!rt.state.bridge.service_pending());
+    }
+}

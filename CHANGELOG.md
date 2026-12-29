@@ -5,6 +5,28 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-29
+
+- Refine action notifications into compact, icon-free rows with exact acknowledgment and observed-state feedback, selectable Compact/Clear glass/Solid styles, and top-layer placement that remains above hovered navigation.
+- Correct nested glass card hover ordering and reserve space for reflective edges; make slider feedback restrained and rounded.
+- Show Start only when idle is verified, Stop during heating or uncertain/pending Start, retaining existing safety admission.
+- Add bounded backdrop-based glass lens refraction, keeping card text and controls crisp, with a compatible fallback.
+- Extend workspace scaling to 25-250% with live layout editing and recoverable controls.
+- Reduce host-side Bluetooth delays through bounded grouped read-only transactions, earlier telemetry and deferred optional diagnostics; retain scoped write barriers, identity and safety checks. Physical latency of the new grouping remains hardware-dependent.
+
+## [1.4.0] - Included in 1.4.1 (not separately published)
+
+- Rotate Peak Pro, Proxy, CARTA 2 and CARTA Sport on the disconnected Control Deck. Show a static list with pairing help or reduced motion. The picker still requires an explicit selection.
+- Move status messages to the upper left with a frosted surface, state icons and hover-to-read behavior.
+- Split microphone controls, spoken replies and local AI into separate views. Collapse history filters, all-time totals and report details until needed. Respect Windows and app motion preferences.
+
+- Reorganize Settings into ten sections with multiword search, compact navigation, a dedicated dashboard and HUD section, and a Data & updates section for recovery, backups and storage.
+- Add full-library journal search, custom tags, a local calendar, device and chamber filters, and filtering by overall rating. The recent-session snapshot stays bounded.
+- Compare up to four sessions with synchronized replay, overlay and split charts, saved groups, data quality and explanations of stored score differences. Review an anonymous temperature-only animated SVG before exporting it.
+- Add weekly and monthly reports, a preceding 90-day baseline, linked daily charts, rating and care comparisons, opt-in usage summaries, break reminders and offline history questions with linked results.
+- Record available chamber and battery context for new sessions without recalculating previous scores. Keep unavailable measurements distinct from zero.
+- Retain the post-1.3.0-r2 voice phrasebook, accessibility and lighting controls. Voice navigation returns to recent history for score, filter and last-session commands.
+
 ## [1.3.0-r2] - 2026-12-28
 
 - Fix scoped Start and other physical controls failing with "stale or unverified telemetry" after slow real Bluetooth verification. Freshness is now anchored to the admission start instead of rejecting the observation because the Host's own read-only checks took longer than four seconds; the 5-second read budget and all identity, profile, slot and thermal checks remain.

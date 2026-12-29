@@ -10,6 +10,12 @@ pub struct SessionRecord {
     pub device_name: String,
     pub device_serial: String,
     pub family: Family,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chamber: Option<crate::fields::ChamberType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_start: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_end: Option<u8>,
     #[serde(default)]
     pub kind: SessionKind,
     #[serde(default)]
@@ -30,6 +36,30 @@ pub struct SessionRecord {
     pub score: Option<ScoreBreakdown>,
 }
 
+#[derive(Debug)]
+pub struct SessionIndex {
+    pub summary: crate::snapshot::SessionSummary,
+    pub serial: String,
+    pub chamber: Option<crate::fields::ChamberType>,
+    pub battery_drop: Option<u8>,
+    pub version: Option<u32>,
+    pub overshoot: Option<f64>,
+}
+
+impl From<&SessionRecord> for SessionIndex {
+    fn from(r: &SessionRecord) -> Self {
+        Self {
+            summary: r.into(),
+            serial: r.device_serial.clone(),
+            chamber: r.chamber,
+            battery_drop: r.battery_start.zip(r.battery_end).and_then(|(a,b)| (a <= 100).then(|| a.checked_sub(b)).flatten()),
+            version: r.score.as_ref().map(|s| s.scoring_version),
+            overshoot: r.score.as_ref().filter(|s| s.metrics.samples >= 2 && r.trace.len() >= 2)
+                .map(|s| s.metrics.overshoot_f).filter(|n| n.is_finite()),
+        }
+    }
+}
+
 impl SessionRecord {
     pub fn new(id: impl Into<String>, started_at: impl Into<String>, ended_at: impl Into<String>) -> Self {
         Self {
@@ -39,6 +69,9 @@ impl SessionRecord {
             device_name: String::new(),
             device_serial: String::new(),
             family: Family::Peak,
+            chamber: None,
+            battery_start: None,
+            battery_end: None,
             kind: SessionKind::Profile,
             profile_slot: None,
             profile_name: String::new(),

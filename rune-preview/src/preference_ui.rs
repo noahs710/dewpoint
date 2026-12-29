@@ -473,14 +473,7 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
         |s| s.enumerate_microphones(),
     ));
     match &model.catalog {
-        Catalog::Idle => {
-            body = body.child(label(
-                "List available Windows input devices without opening or changing speech capture.",
-                11.,
-                400.,
-                DIM,
-            ))
-        }
+        Catalog::Idle => {}
         Catalog::Pending => {
             body = body.child(label("Enumerating input choices…", 11., 400., MUTED))
         }
@@ -539,6 +532,7 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
     {
         body = body.child(feedback);
     }
+    if matches!(model.catalog,Catalog::Idle) {return body;}
     let selection_hint = if s.voice_auto_setup_pending() {
         "Cancel the current Whisper setup before changing the saved input."
     } else if s.service_ui.status.as_ref().is_some_and(|h| matches!(h.voice, Phase::Running { .. })) {
@@ -546,7 +540,7 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
     } else if s.service_ui.status.as_ref().is_some_and(|h| matches!(h.voice, Phase::Failed { .. } | Phase::Unconfirmed { .. })) {
         "Reset or verify microphone release below before changing the saved input."
     } else {
-        "Selection saves only a preference. Use Enable voice to start afterwards."
+        "Choosing an input leaves the microphone off."
     };
     body.child(label(selection_hint,10.5,400.,DIM))
 }
@@ -654,6 +648,7 @@ mod tests {
         s.service_ui.status = Some(r.status);
         let before = s.bridge.snapshot();
         let mut rt = rune::Runtime::new(s, crate::view, (1440., 1800.), rune::Env::new(true, 1.));
+        rt.click("nav-voice");
         rt.click("service-mic-choice-0");
         assert_eq!(*rt.state.bridge.snapshot(), *before);
         assert_eq!(rt.state.bridge.pending_count(), 0);
@@ -671,6 +666,7 @@ mod tests {
         rt.update(|s, _| s.page(6));
         let before = rt.state.bridge.snapshot();
         assert!(!before.api.running);
+        rt.click("nav-api");
         rt.click("api-port-edit");
         fn replace(rt: &mut rune::Runtime<State>, value: &str) {
             rt.click("api-port-input");

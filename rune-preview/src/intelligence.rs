@@ -1,0 +1,841 @@
+use crate::{
+    DIM, MUTED, Palette, State, TEXT, c, ca,
+    experience::{Experience, chip},
+    label, mono, panel, session_replay,
+};
+use chrono::{Datelike, Days, Local, Months, NaiveDate};
+use dewpoint_core::{
+    session::{SessionIndex, SessionRecord},
+    snapshot::SessionSummary,
+};
+use rune::{Drag, El, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+mod compare;
+mod reports;
+#[cfg(test)]
+use compare::replay_svg;
+use compare::{compare, export_button};
+use reports::{ask, calendar, reports};
+#[cfg(test)]
+#[path = "intelligence_tests.rs"]
+mod tests;
+
+#[derive(Default, Debug, PartialEq, Clone, Copy)]
+pub enum Tab {
+    #[default]
+    Recent,
+    Library,
+    Compare,
+    Reports,
+    Ask,
+    Detail,
+}
+
+#[derive(Debug, Default)]
+pub struct Lab {
+    pub tab: Tab,
+    library: Vec<Entry>,
+    query: Option<TextEdit>,
+    question: Option<TextEdit>,
+    page: usize,
+    filters_open: bool,
+    kind: usize,
+    device: String,
+    chamber: String,
+    rating: u64,
+    period: usize,
+    date: Option<NaiveDate>,
+    calendar: Option<NaiveDate>,
+    report_month: bool,
+    report_offset: u32,
+    pins: Vec<SessionRecord>,
+    split: bool,
+    playing: bool,
+    last: Option<Instant>,
+    time: f64,
+    review: Option<String>,
+    notice: String,
+    source: Option<(u32, String)>,
+    pub(crate) source_dirty: bool,
+}
+
+impl Lab {
+    fn clear_filters(&mut self) {
+        self.filters_open = false;
+        self.kind = 0;
+        self.date = None;
+        self.query = None;
+        self.device.clear();
+        self.chamber.clear();
+        self.rating = 0;
+        self.period = 0;
+        self.page = 0;
+        self.calendar = None;
+        self.notice.clear();
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    index: SessionIndex,
+    day: Option<NaiveDate>,
+    search: String,
+    device: String,
+}
+impl Entry {
+    fn row(&self) -> &SessionSummary {
+        &self.index.summary
+    }
+    fn chamber(&self) -> &str {
+        self.index.chamber.map_or("Unrecorded", |v| v.label())
+    }
+    fn new(index: SessionIndex, x: &Experience) -> Self {
+        let r = &index.summary;
+        let j = crate::flow::journal_entry(x, &r.id);
+        let day = local_day(&r.started_at);
+        let device = format!("{:?} · {}", r.family, r.device_name);
+        let search = format!(
+            "{} {} {} {} {} {} {} {} {} {}",
+            r.title,
+            device,
+            r.tags.join(" "),
+            j.tags.join(" "),
+            j.note,
+            j.mood,
+            j.effects,
+            j.label,
+            day.map_or(String::new(), |v| v.to_string()),
+            r.grade
+        )
+        .to_lowercase();
+        Self {
+            index,
+            day,
+            search,
+            device,
+        }
+    }
+}
+pub fn fixture(s: &mut State, tab: Tab) {
+    let mut snap = dewpoint_core::snapshot::Snapshot::default();
+    let mut records = Vec::new();
+    for index in 0..6 {
+        let stamp = Local::now() - chrono::Duration::hours(8 * index);
+        let mut r = SessionRecord::new(
+            format!("preview-{index}"),
+            stamp.to_rfc3339(),
+            (stamp + chrono::Duration::seconds(48)).to_rfc3339(),
+        );
+        r.profile_name = if index % 2 == 0 { "Glacier" } else { "Sunset" }.into();
+        r.family = if index % 2 == 0 {
+            dewpoint_core::fields::Family::Peak
+        } else {
+            dewpoint_core::fields::Family::Proxy
+        };
+        r.device_name = "Synthetic preview".into();
+        r.planned_duration_s = 48.;
+        r.target_temp_f = if index % 2 == 0 { 465. } else { 510. };
+        for k in 0..=192 {
+            let t = k as f64 / 4.;
+            let target = r.target_temp_f;
+            let actual = 80.
+                + (target - 80.) * (1. - (-t / (3. + (index % 2) as f64 * 2.)).exp())
+                + 7. * (t * 0.9).sin()
+                - 36. * (-((t - 22. - 3. * index as f64) / 1.5).powi(2)).exp();
+            r.trace.push(dewpoint_core::scoring::TracePoint {
+                t,
+                actual_f: actual,
+                target_f: target,
+            });
+        }
+        r.finalize();
+        snap.sessions.push(SessionSummary::from(&r));
+        records.push(r);
+    }
+    snap.stats.total_sessions = records.len() as u32;
+    *s = State::from_preview_snapshot(snap);
+    s.page(4);
+    let library = records
+        .iter()
+        .map(|r| Entry::new(r.into(), &s.experience))
+        .collect();
+    let stamp = source(s);
+    s.experience.lab = Lab {
+        library,
+        tab,
+        pins: records.into_iter().take(2).collect(),
+        time: 23.,
+        source: Some(stamp),
+        ..Default::default()
+    };
+}
+fn local_day(value: &str) -> Option<NaiveDate> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|t| t.with_timezone(&Local).date_naive())
+}
+fn score(r: &SessionSummary) -> Option<f64> {
+    (r.total.is_finite() && r.grade != "-" && !r.grade.trim().is_empty()).then_some(r.total)
+}
+fn overall(x: &Experience, id: &str) -> Option<u64> {
+    x.prefs["ratings"][id]["Overall"]
+        .as_u64()
+        .filter(|n| (1..=5).contains(n))
+}
+fn text(value: impl Into<String>) -> El {
+    label(value, 12., 450., MUTED)
+        .w_full()
+        .min_w(0.)
+        .wrap_anywhere()
+}
+fn title(p: Palette, value: impl Into<String>) -> El {
+    label(value, 16., 650., TEXT)
+        .w_full()
+        .min_w(0.)
+        .wrap()
+        .color(c(p.secondary))
+}
+fn card(p: Palette) -> El {
+    panel(p).w_full().min_w(0.).padding(16.).gap(10.)
+}
+fn line() -> El {
+    row().w_full().min_w(0.).center_y().flex_wrap().gap(7.)
+}
+fn option(p: Palette, name: impl Into<String>, active: bool) -> El {
+    chip(p, name)
+        .checked(active)
+        .fill(ca(
+            if active { p.primary } else { p.tint },
+            if active { 0.18 } else { 0.08 },
+        ))
+        .border(1., ca(p.primary, if active { 0.55 } else { 0. }))
+}
+fn source(s: &State) -> (u32, String) {
+    let snap = s.bridge.snapshot();
+    (
+        snap.stats.total_sessions,
+        snap.sessions
+            .first()
+            .map(|r| r.id.clone())
+            .unwrap_or_default(),
+    )
+}
+fn refresh(s: &mut State) {
+    let stamp = source(s);
+    let index = if s.bridge.owned_mode().is_some() {
+        s.bridge.session_index()
+    } else {
+        s.bridge
+            .snapshot()
+            .sessions
+            .iter()
+            .map(|r| SessionIndex {
+                summary: r.clone(),
+                serial: String::new(),
+                chamber: None,
+                battery_drop: None,
+                version: None,
+                overshoot: None,
+            })
+            .collect()
+    };
+    let x = &mut s.experience;
+    let library: Vec<_> = index.into_iter().map(|i| Entry::new(i, x)).collect();
+    let lab = &mut x.lab;
+    lab.pins.retain(|r| {
+        library
+            .iter()
+            .any(|e| e.row().id == r.id && *e.row() == SessionSummary::from(r))
+    });
+    lab.library = library;
+    lab.source = Some(stamp);
+    lab.source_dirty = false;
+    lab.review = None;
+}
+fn route(s: &mut State, tab: Tab, tx: &mut Tx) {
+    if tab == Tab::Recent
+        && s.selected_session
+            .as_ref()
+            .is_some_and(|id| !s.bridge.snapshot().sessions.iter().any(|r| &r.id == id))
+    {
+        s.selected_session = None;
+        s.selected_session_detail = None;
+    }
+    if tab != Tab::Recent
+        && (s.experience.lab.source_dirty || s.experience.lab.source.as_ref() != Some(&source(s)))
+    {
+        refresh(s);
+    }
+    let lab = &mut s.experience.lab;
+    lab.tab = tab;
+    lab.playing = false;
+    lab.review = None;
+    lab.notice.clear();
+    tx.scroll_to_instant("lab-body", 0., 0.);
+}
+pub fn navigation(p: Palette, s: &State) -> El {
+    let lab = &s.experience.lab;
+    let mut bar = row()
+        .center_y()
+        .flex_wrap()
+        .gap(2.)
+        .padding(4.)
+        .radius(14.)
+        .fill(ca(p.base, 0.38))
+        .border(1., ca(p.tint, 0.12))
+        .key("history-navigation");
+    for (tab, key, name) in [
+        (Tab::Recent, "recent", "Recent"),
+        (Tab::Library, "library", "Library"),
+        (Tab::Compare, "compare", "Compare"),
+        (Tab::Reports, "reports", "Reports"),
+        (Tab::Ask, "ask", "Ask history"),
+    ] {
+        let label = if tab == Tab::Compare && !lab.pins.is_empty() {
+            format!("Compare · {}", lab.pins.len())
+        } else {
+            name.into()
+        };
+        bar = bar.child(
+            {
+                let active = tab == lab.tab || tab == Tab::Library && lab.tab == Tab::Detail;
+                let b = row()
+                    .key(format!("lab-{key}"))
+                    .role("button")
+                    .label(&label)
+                    .focusable(true)
+                    .checked(active)
+                    .h(32.)
+                    .center()
+                    .px(13.)
+                    .radius(10.)
+                    .fill(ca(p.primary, if active { 0.16 } else { 0. }))
+                    .child(crate::label(
+                        label,
+                        12.5,
+                        600.,
+                        if active { p.primary } else { MUTED },
+                    ));
+                crate::interactive_feedback(b, p.primary, true)
+            }
+            .on_press(move |s: &mut State, tx: &mut Tx| route(s, tab, tx)),
+        );
+    }
+    bar
+}
+
+pub fn view_lab(p: Palette, s: &State, width: f32) -> El {
+    let lab = &s.experience.lab;
+    let mut body = col()
+        .key("lab-body")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(10.)
+        .scroll(ScrollSpec::default())
+        .py(4.);
+    if !lab.notice.is_empty() {
+        body = body.child(text(&lab.notice).key("lab-notice").role("status"));
+    }
+    body.child(match lab.tab {
+        Tab::Library => library(p, s),
+        Tab::Compare => compare(p, s, width),
+        Tab::Reports => reports(p, s),
+        Tab::Ask => ask(p, s),
+        Tab::Detail => detail(p, s),
+        Tab::Recent => el(),
+    })
+}
+
+fn open_record(s: &mut State, id: &str, tx: &mut Tx) {
+    s.select_history_record(id);
+    route(s, Tab::Detail, tx);
+}
+fn pin(s: &mut State, id: &str) {
+    let lab = &mut s.experience.lab;
+    lab.time = 0.;
+    lab.review = None;
+    lab.notice.clear();
+    lab.playing = false;
+    if let Some(i) = lab.pins.iter().position(|r| r.id == id) {
+        lab.pins.remove(i);
+    } else if lab.pins.len() >= 4 {
+        lab.notice = "Remove a session before adding a fifth.".into();
+    } else if let Some(r) = s.bridge.owned_session_detail(id) {
+        lab.pins.push(r);
+    } else {
+        lab.notice =
+            "This snapshot has no full record. Open a saved library to compare traces.".into();
+    }
+}
+fn session_link(p: Palette, x: &Experience, e: &Entry) -> El {
+    let r = e.row();
+    let id = r.id.clone();
+    let pin_id = id.clone();
+    let active = x.lab.pins.iter().position(|r| r.id == id);
+    let score = score(r).map_or("Unscored".into(), |v| format!("{v:.1} · {}", r.grade));
+    let when = chrono::DateTime::parse_from_rfc3339(&r.started_at)
+        .ok()
+        .map(|t| {
+            t.with_timezone(&Local)
+                .format("%b %d, %Y  %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "Date unavailable".into());
+    let info = format!("{when}   ·   {}   ·   {} samples", e.device, r.trace_len);
+    row()
+        .key(format!("library-entry-{id}"))
+        .w_full()
+        .min_w(0.)
+        .gap(10.)
+        .center_y()
+        .padding(9.)
+        .radius(12.)
+        .fill(if active.is_some() {
+            ca(p.secondary, 0.10)
+        } else {
+            ca(p.base, 0.28)
+        })
+        .border(
+            1.,
+            ca(p.secondary, if active.is_some() { 0.32 } else { 0. }),
+        )
+        .child(
+            el().w(3.)
+                .animated_height(
+                    if active.is_some() { 28. } else { 10. },
+                    rune::Spring::new(0.22, 0.),
+                )
+                .radius(1.5)
+                .fill(ca(
+                    if active.is_some() {
+                        p.secondary
+                    } else {
+                        p.tint
+                    },
+                    if active.is_some() { 1. } else { 0.32 },
+                )),
+        )
+        .child(
+            crate::interactive_feedback(
+                col()
+                    .min_w(0.)
+                    .grow(1.)
+                    .gap(3.)
+                    .role("button")
+                    .focusable(true)
+                    .key(format!("open-{id}"))
+                    .label(format!("Open {} {when}", r.title))
+                    .child(label(&r.title, 13., 600., TEXT).truncate())
+                    .child(label(info, 11., 450., MUTED).truncate()),
+                p.primary,
+                true,
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| open_record(s, &id, tx)),
+        )
+        .child(mono(score, 12., p.secondary))
+        .child(
+            option(
+                p,
+                active.map_or("+ Compare".into(), |i| format!("Selected · {}", i + 1)),
+                active.is_some(),
+            )
+            .key(format!("pin-{pin_id}"))
+            .label(if active.is_some() {
+                "Remove from comparison"
+            } else {
+                "Add to comparison"
+            })
+            .help(if active.is_some() {
+                "Remove from comparison"
+            } else {
+                "Add to comparison"
+            })
+            .on_press(move |s: &mut State| pin(s, &pin_id)),
+        )
+}
+fn input(p: Palette, edit: &TextEdit, ask: bool) -> El {
+    let hint = if ask {
+        "Ask about scores, sessions or stability…"
+    } else {
+        "Search notes, tags, profiles or dates"
+    };
+    text_input(edit, TextStyle::new(13., 500.))
+        .key(if ask { "lab-question" } else { "lab-query" })
+        .label(hint)
+        .single_line()
+        .max_len(120)
+        .grow(1.)
+        .min_w(0.)
+        .h(36.)
+        .py(8.)
+        .focus_ring(2., 1., ca(p.secondary, 0.8))
+        .px(10.)
+        .radius(10.)
+        .fill(ca(p.base, 0.52))
+        .color(c(TEXT))
+        .placeholder(hint, c(MUTED))
+        .on_edit_opt(move |s: &mut State| {
+            let lab = &mut s.experience.lab;
+            lab.page = 0;
+            let value = if ask {
+                &mut lab.question
+            } else {
+                &mut lab.query
+            };
+            Some(value.get_or_insert_with(|| TextEdit::new("")))
+        })
+}
+fn cycle_filter(p: Palette, lab: &Lab, device: bool) -> El {
+    let value = if device { &lab.device } else { &lab.chamber };
+    let choices: std::collections::BTreeSet<_> = lab
+        .library
+        .iter()
+        .map(|e| {
+            if device {
+                e.device.as_str()
+            } else {
+                e.chamber()
+            }
+        })
+        .collect();
+    let next = choices
+        .into_iter()
+        .find(|name| *name > value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let name = if value.is_empty() {
+        if device {
+            "All devices"
+        } else {
+            "All chambers"
+        }
+    } else {
+        value
+    };
+    option(
+        p,
+        name.chars().take(32).collect::<String>(),
+        !value.is_empty(),
+    )
+    .key(if device { "lab-device" } else { "lab-chamber" })
+    .on_press(move |s: &mut State| {
+        let lab = &mut s.experience.lab;
+        if device {
+            lab.device = next.clone();
+        } else {
+            lab.chamber = next.clone();
+        }
+        lab.page = 0;
+    })
+}
+fn library(p: Palette, s: &State) -> El {
+    let x = &s.experience;
+    let lab = &x.lab;
+    let empty = TextEdit::new("");
+    let q = lab.query.as_ref().unwrap_or(&empty);
+    let words = q.text.to_lowercase();
+    let terms: Vec<_> = words.split_whitespace().collect();
+    let today = Local::now().date_naive();
+    let start = match lab.period {
+        1 => today.checked_sub_days(Days::new(6)),
+        2 => today.checked_sub_days(Days::new(29)),
+        _ => None,
+    };
+    let found: Vec<_> = lab
+        .library
+        .iter()
+        .filter(|e| {
+            let r = e.row();
+            (lab.kind == 0
+                || (lab.kind == 1) == (r.kind == dewpoint_core::scoring::SessionKind::Profile))
+                && (lab.device.is_empty() || lab.device == e.device)
+                && (lab.chamber.is_empty() || lab.chamber == e.chamber())
+                && (lab.rating == 0 || overall(x, &r.id) == Some(lab.rating))
+                && (lab.date.is_none() || lab.date == e.day)
+                && start.is_none_or(|a| e.day.is_some_and(|d| d >= a && d <= today))
+                && terms.iter().all(|w| e.search.contains(w))
+        })
+        .collect();
+    let filters = || {
+        line()
+            .child(
+                option(
+                    p,
+                    ["All types", "Profiles", "Curves"][lab.kind],
+                    lab.kind > 0,
+                )
+                .key("lab-kind")
+                .on_press(|s: &mut State| {
+                    let l = &mut s.experience.lab;
+                    l.kind = (l.kind + 1) % 3;
+                    l.page = 0;
+                }),
+            )
+            .child(cycle_filter(p, lab, true))
+            .child(cycle_filter(p, lab, false))
+            .child(
+                option(
+                    p,
+                    if lab.rating == 0 {
+                        "All ratings".into()
+                    } else {
+                        format!("Overall {}/5", lab.rating)
+                    },
+                    lab.rating != 0,
+                )
+                .key("lab-rating")
+                .on_press(|s: &mut State| {
+                    let l = &mut s.experience.lab;
+                    l.rating = (l.rating + 1) % 6;
+                    l.page = 0;
+                }),
+            )
+            .child(
+                option(
+                    p,
+                    ["All dates", "Last 7 days", "Last 30 days"][lab.period],
+                    lab.period > 0,
+                )
+                .key("lab-period")
+                .on_press(|s: &mut State| {
+                    let l = &mut s.experience.lab;
+                    l.period = (l.period + 1) % 3;
+                    l.date = None;
+                    l.page = 0;
+                }),
+            )
+    };
+    let calendar_button = option(
+        p,
+        lab.date.map_or("Calendar".into(), |d| d.to_string()),
+        lab.calendar.is_some() || lab.date.is_some(),
+    )
+    .key("lab-calendar")
+    .on_press(move |s: &mut State| {
+        let l = &mut s.experience.lab;
+        l.calendar = if l.calendar.is_some() {
+            None
+        } else {
+            Some(l.date.unwrap_or(today))
+        };
+    });
+    let num = [
+        lab.kind != 0,
+        !lab.device.is_empty(),
+        !lab.chamber.is_empty(),
+        lab.rating > 0,
+        lab.period != 0,
+    ]
+    .into_iter()
+    .filter(|x| *x)
+    .count();
+    let filter_label = if num == 0 {
+        "Filters".into()
+    } else {
+        format!("Filters · {num}")
+    };
+    let mut toolbar = row()
+        .w_full()
+        .center_y()
+        .gap(8.)
+        .child(input(p, q, false))
+        .child(
+            option(p, filter_label, lab.filters_open || num > 0)
+                .key("lab-filters")
+                .on_press(|s: &mut State| {
+                    s.experience.lab.filters_open = !s.experience.lab.filters_open
+                }),
+        )
+        .child(calendar_button);
+    if num > 0 || lab.date.is_some() || !q.text.is_empty() {
+        toolbar = toolbar.child(
+            chip(p, "Clear")
+                .key("lab-clear")
+                .on_press(|s: &mut State| s.experience.lab.clear_filters()),
+        );
+    }
+    let mut page = card(p).key("library-results").child(toolbar);
+    if lab.filters_open {
+        page = page.child(filters().key("lib-filters"));
+    }
+    if let Some(d) = lab.calendar {
+        page = page.child(calendar(p, lab, d));
+    }
+    let pages = found.len().div_ceil(12).max(1);
+    let n = lab.page.min(pages - 1);
+    let mut bar = line()
+        .key("result-count")
+        .child(label(
+            if found.len() == lab.library.len() {
+                format!("{} sessions", found.len())
+            } else {
+                format!("{} of {} sessions", found.len(), lab.library.len())
+            },
+            13.,
+            600.,
+            p.secondary,
+        ))
+        .child(el().grow(1.));
+    if pages > 1 {
+        for (label, target) in [
+            ("Previous", n.saturating_sub(1)),
+            ("Next", (n + 1).min(pages - 1)),
+        ] {
+            if label == "Next" {
+                bar = bar.child(mono(format!("{} / {pages}", n + 1), 11., DIM));
+            }
+            bar = bar.child(chip(p, label).disabled(n == target).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    s.experience.lab.page = target;
+                    tx.scroll_to_instant("lab-body", 0., 0.);
+                },
+            ));
+        }
+    }
+    page = page.child(bar);
+    if found.is_empty() {
+        page = page.child(text(if lab.library.is_empty() {
+            "No saved sessions in this library."
+        } else {
+            "No matching sessions. Clear filters to show all records."
+        }));
+    }
+    for e in found.iter().skip(n * 12).take(12) {
+        page = page.child(session_link(p, x, e));
+    }
+    page
+}
+fn detail(p: Palette, s: &State) -> El {
+    let x = &s.experience;
+    let Some(r) = s
+        .selected_session_detail
+        .as_ref()
+        .filter(|r| x.lab.library.iter().any(|e| e.row().id == r.id))
+    else {
+        return card(p).child(text("Only a summary is available for this session."));
+    };
+    let id = r.id.clone();
+    let mut d = card(p)
+        .key(format!("detail-{}", r.id))
+        .child(title(p, r.display_title()))
+        .child(
+            line()
+                .child(
+                    chip(p, "Back to library")
+                        .on_press(|s: &mut State, tx: &mut Tx| route(s, Tab::Library, tx)),
+                )
+                .child(
+                    chip(p, "Journal & cards").on_press(|s: &mut State, tx: &mut Tx| {
+                        s.page(6);
+                        crate::settings_nav::open(s, Some(1), tx);
+                    }),
+                )
+                .child(
+                    chip(
+                        p,
+                        if x.lab.pins.iter().any(|a| a.id == id) {
+                            "Remove from comparison"
+                        } else {
+                            "Add to comparison"
+                        },
+                    )
+                    .on_press(move |s: &mut State| pin(s, &id)),
+                ),
+        )
+        .child(session_replay::view(p, x, r, p.secondary))
+        .child(export_button(p, x, r, s.can_curve_persist()));
+    if let Some(sc) = &r.score {
+        d = d
+            .child(text(version(sc.scoring_version)))
+            .child(crate::bound_pages::history::score_details(p, sc));
+    } else {
+        d = d.child(text("No score was recorded."));
+    }
+    d.child(crate::insights::ratings(
+        p,
+        x,
+        r,
+        &s.bridge.snapshot().sessions,
+        s.can_curve_persist(),
+    ))
+}
+
+pub fn version(v: u32) -> String {
+    match v {
+        2=>"Score v2 · Consistency 45, pull 25, extraction 10, completion 10, stability 5 and smoothness 5. Draws are estimates.".into(),
+        0|1=>"Legacy score · The original precision-based breakdown is preserved. Its weights differ from v2.".into(),
+        _=>format!("Score v{v} · Stored result. Component weights are unavailable.")
+    }
+}
+pub fn preferences(p: Palette, x: &Experience) -> El {
+    col().gap(8.).w_full()
+        .child(crate::experience::choice(p,x,"awareness","Usage summary",&["Off","On"]))
+        .child(crate::experience::choice(p,x,"breaks","Break reminder",&["Off","15 min","30 min","60 min"]))
+        .child(text("Optional reminders appear once inside Dewpoint after a newly recorded session. Your scores stay unchanged."))
+}
+pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    let now = Instant::now();
+    if s.page == 4
+        && s.experience.lab.tab != Tab::Recent
+        && (s.experience.lab.source_dirty || s.experience.lab.source.as_ref() != Some(&source(s)))
+    {
+        refresh(s);
+        changed = true;
+    }
+    let snap = s.bridge.snapshot();
+    let minutes = [0, 15, 30, 60][s.experience.setting("breaks").min(3) as usize];
+    let reminder = &mut s.experience.break_reminder;
+    if let Some(r) = snap.sessions.first() {
+        if reminder.as_ref().is_none_or(|(id, _, _)| *id != r.id) {
+            let fresh = snap
+                .last_result
+                .as_ref()
+                .is_some_and(|result| result.id == r.id);
+            *reminder = Some((r.id.clone(), now, !fresh || reminder.is_none()));
+        }
+        if let Some((_, at, done)) = reminder {
+            if minutes == 0 {
+                *done = true;
+            }
+            if !*done {
+                let remaining = Duration::from_secs(minutes * 60)
+                    .saturating_sub(now.saturating_duration_since(*at));
+                if remaining.is_zero() {
+                    *done = true;
+                    s.action_note = Some(format!(
+                        "Break reminder · {minutes} minutes since the last session. Take a moment away."
+                    ));
+                    changed = true;
+                } else {
+                    tx.wake_after(remaining);
+                }
+            }
+        }
+    } else {
+        if reminder.as_ref().is_none_or(|(id, _, _)| !id.is_empty()) {
+            *reminder = Some((String::new(), now, true));
+        }
+    }
+    let lab = &mut s.experience.lab;
+    if lab.tab != Tab::Compare || s.page != 4 {
+        lab.playing = false;
+    }
+    if lab.playing {
+        let end = compare::duration(&lab.pins);
+        let dt = lab
+            .last
+            .replace(now)
+            .map_or(0., |t| now.saturating_duration_since(t).as_secs_f64());
+        lab.time = (lab.time + dt).min(end);
+        lab.playing = lab.time < end;
+        if lab.playing {
+            tx.wake_after(Duration::from_millis(16));
+        }
+        changed = true;
+    }
+    changed
+}

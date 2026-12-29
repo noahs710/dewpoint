@@ -341,6 +341,44 @@ impl PaintState {
                 self.lifted_anchors.dedup();
             }
         }
+        // A normal nested hover can lift both a glass panel and its child, even
+        // with no anchors or portals. Recycled slot IDs are not tree order; a
+        // lower-ID child must never paint before its lifted ancestor, whose
+        // backdrop/filter would then composite over the child's own content.
+        // The overlay branch above resolves this dependency already; keep the
+        // normal single-lift and unrelated-lift order unchanged.
+        if !tree.has_above && !tree.has_portal && self.order_lifted.len() > 1 {
+            let mut reordered = false;
+            // Preserve existing pass order unless an ancestor actually requires
+            // a later pass. A chain of k lifted nodes converges within k scans.
+            for _ in 0..self.order_lifted.len() {
+                let mut changed = false;
+                for &slot in &self.order_lifted {
+                    let u = slot as usize;
+                    let mut parent = tree.parent_of(u);
+                    while let Some(p) = parent {
+                        let parent_pass = self.order_lifted_pos[p];
+                        if parent_pass != 0 {
+                            if parent_pass > self.order_lifted_pos[u] {
+                                self.order_lifted_pos[u] = next_pass;
+                                next_pass += 1;
+                                changed = true;
+                            }
+                            break;
+                        }
+                        parent = tree.parent_of(p);
+                    }
+                }
+                if !changed { break; }
+                reordered = true;
+            }
+            if reordered {
+                let passes = &self.order_lifted_pos;
+                rune_core::sort::small_sort_unstable_by(&mut self.order_lifted, |&a, &b| {
+                    passes[a as usize] < passes[b as usize]
+                });
+            }
+        }
         self.layer_paint_order.clear();
         for top in std::iter::once(None).chain(self.order_lifted.iter().map(|&r| Some(r))) {
             let mut i = top.unwrap_or(self.order_first[0]);

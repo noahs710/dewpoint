@@ -2,7 +2,7 @@
 use crate::bound_pages::PageFeedback;
 use crate::palette::Palette;
 use crate::read_views::{ACH_CATEGORIES, AchievementCard, AchievementFilter, AchievementsView};
-use crate::{DIM, MUTED, TEXT, c, ca, label, mono, panel, pill};
+use crate::{DIM, MUTED, TEXT, c, ca, label, mono, panel};
 use dewpoint_core::achievements::Tier;
 use rune::{El, ScrollSpec, Shape, col, el, row};
 fn tier_color(t: Tier) -> u32 {
@@ -281,14 +281,6 @@ pub fn view(p: Palette, model: &AchievementsView<'_>, width: f32) -> El {
         .scroll(ScrollSpec::default())
         .py(4.0)
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(pill("Read-only achievements", p.secondary))
-                .child(el().grow(1.0))
-                .child(mono("Snapshot", 11.0, DIM)),
-        )
-        .child(
             panel(p).w_full().radius(24.0).padding(20.0).child(
                 row()
                     .w_full()
@@ -358,18 +350,14 @@ pub fn view(p: Palette, model: &AchievementsView<'_>, width: f32) -> El {
                     ),
             ),
         )
-        .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(cats)
-                .child(summary),
-        );
+        ;
+    if n>0 {
+        page=page.child(col().w_full().min_w(0.).gap(8.).child(cats).child(summary));
+    }
     if model.groups.is_empty() {
         return page.child(panel(p).w_full().padding(20.0).child(label(
             if model.total == 0 {
-                "Achievement catalogue unavailable in this snapshot"
+                "Achievements will appear when the catalogue is available."
             } else {
                 "No achievements match this category"
             },

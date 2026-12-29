@@ -68,6 +68,31 @@ pub struct ActionResult {
 pub struct ActionEvidence {
     pub result: ActionResult,
     pub snapshot_after_ack: Option<Arc<Snapshot>>,
+    /// Display-only baseline captured by the worker for this exact session receipt.
+    pub(crate) session_observation: Option<SessionObservation>,
+    /// Presentation-only identity of the exact completed device request.
+    pub(crate) device_action: Option<(PendingDevice, Option<u64>)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SessionObservation {
+    pub command: PendingDevice,
+    pub epoch: Option<u64>,
+    pub sequence: u64,
+}
+
+impl SessionObservation {
+    fn after_ack(command: PendingDevice, before_epoch: Option<u64>, snapshot: &Snapshot,
+        display: DisplayTemperatureState) -> Self {
+        let epoch = before_epoch.filter(|epoch| {
+            Some(*epoch) == snapshot.live.temp_display_epoch
+                && Some(*epoch) == display.epoch()
+                && snapshot.connection.status == dewpoint_core::snapshot::ConnStatus::Connected
+                && snapshot.carta.is_none()
+        });
+        Self { command, epoch, sequence: snapshot.live.temp_display_sequence.unwrap_or(0)
+            .max(display.sequence().unwrap_or(0)) }
+    }
 }
 
 impl ActionEvidence {
@@ -75,6 +100,8 @@ impl ActionEvidence {
         Self {
             result,
             snapshot_after_ack: None,
+            session_observation: None,
+            device_action: None,
         }
     }
 }
@@ -278,6 +305,12 @@ impl CoreBridge {
                 };
                 // Serialize through Engine::call. No retries, optimistic
                 // updates, delayed replays, or issuing parallel controls.
+                // Capture the serialized call's own connection epoch, not a UI snapshot
+                // which can lag the display stream or a later queued command.
+                let device_action = PendingDevice::from_op(&request.op);
+                let session_command = device_action.filter(|command|
+                    matches!(command, PendingDevice::Start | PendingDevice::StartTimed | PendingDevice::Stop));
+                let before_epoch = device_action.and_then(|_| worker_engine.display_temperature_state().epoch());
                 let accepted = match request.scope {
                     Some(Scope::Device(scope)) => {
                         worker_engine.call_scoped(scope, request.op).await
@@ -300,6 +333,11 @@ impl CoreBridge {
                     ),
                     Err(e) => (Err(friendly_error(&e)), None),
                 };
+                // A sample already present at acknowledgment may predate the command
+                // (a poll can run before Engine::call is handled). Require a newer pair.
+                let session_observation = session_command.zip(snapshot_after_ack.as_deref())
+                    .map(|(command, snapshot)| SessionObservation::after_ack(command, before_epoch,
+                        snapshot, worker_engine.display_temperature_state()));
                 if completed
                     .send(ActionEvidence {
                         result: ActionResult {
@@ -307,6 +345,8 @@ impl CoreBridge {
                             outcome,
                         },
                         snapshot_after_ack,
+                        session_observation,
+                        device_action: device_action.map(|action| (action, before_epoch)),
                     })
                     .is_err()
                 {
@@ -369,6 +409,12 @@ impl CoreBridge {
         match &self.backend {
             Backend::Attached(a) if !self.closed => Some(a.engine.store_data()),
             _ => None,
+        }
+    }
+    pub(crate) fn session_index(&self) -> Vec<dewpoint_core::session::SessionIndex> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => a.engine.session_index(),
+            _ => Vec::new(),
         }
     }
     pub(crate) fn owned_session_detail(

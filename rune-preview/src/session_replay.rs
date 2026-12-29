@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub const SPEEDS: [f64; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
 const DEFAULT_SPEED: usize = 2;
 const MAX_ZOOM: f64 = 8.0;
-const GAP_S: f64 = 1.6;
+pub(crate) const GAP_S: f64 = 1.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayPhase {
@@ -122,18 +122,37 @@ pub fn normalized_window(zoom: f64, center: f64) -> (f64, f64) {
     (center - span / 2., center + span / 2.)
 }
 
+/// Find the nearest actual reading within a validated, time-ordered trace.
+/// Never extend a reading outside the recorded interval or across a telemetry gap.
 pub fn sample_index_at(trace: &[TracePoint], t: f64) -> Option<usize> {
-    if trace.is_empty() || !t.is_finite() { return None; }
-    let mut best = 0;
-    let mut best_d = f64::INFINITY;
-    for (i, p) in trace.iter().enumerate() {
-        let d = (p.t - t).abs();
-        if d < best_d {
-            best = i;
-            best_d = d;
+    if !t.is_finite() || t < trace.first()?.t || t > trace.last()?.t { return None; }
+    let next = trace.partition_point(|p| p.t < t);
+    let right = trace.get(next)?;
+    if right.t == t { return Some(next); }
+    let left_index = next.checked_sub(1)?;
+    let left = trace.get(left_index)?;
+    if right.t - left.t > GAP_S || !left.t.is_finite() || !right.t.is_finite() {
+        return None;
+    }
+    Some(if t - left.t <= right.t - t { left_index } else { next })
+}
+
+/// Index ranges of contiguous readings inside the visible plot window.
+/// Shared by temperature and power charts so neither chart connects missing time.
+pub(crate) fn visible_trace_runs(trace: &[TracePoint], start: f64, end: f64) -> Vec<std::ops::Range<usize>> {
+    let first = trace.partition_point(|p| p.t < start);
+    let last = trace.partition_point(|p| p.t <= end);
+    if first >= last { return Vec::new(); }
+    let mut ranges = Vec::new();
+    let mut begin = first;
+    for i in first + 1..last {
+        if trace[i].t - trace[i - 1].t > GAP_S {
+            ranges.push(begin..i);
+            begin = i;
         }
     }
-    Some(best)
+    ranges.push(begin..last);
+    ranges
 }
 
 pub fn phase_at(analysis: &ReplayAnalysis, t: f64) -> Option<ReplayPhase> {
@@ -229,17 +248,26 @@ fn cooling_start(trace: &[TracePoint], active_idx: usize) -> Option<usize> {
     falling.then_some(active_idx + peak_i)
 }
 
-pub fn analyze(record: &SessionRecord) -> Option<ReplayAnalysis> {
-    let trace = &record.trace;
+/// Shared replay/comparison/export admission. Duplicate timestamps have no
+/// unambiguous reading order and cannot be scrubbed without inventing one.
+pub(crate) fn trace_duration(trace: &[TracePoint]) -> Option<f64> {
     if trace.len() < 2 || trace.iter().any(|v| {
         !v.t.is_finite() || v.t < 0. || !v.actual_f.is_finite() || !v.target_f.is_finite()
-    }) || trace.windows(2).any(|w| w[1].t < w[0].t) {
+    }) || trace.windows(2).any(|w| w[1].t <= w[0].t) {
         return None;
     }
     let duration = trace.last()?.t;
-    if duration <= 0. { return None; }
-    let active_idx = trace.iter().position(|p| (p.actual_f - p.target_f).abs() <= 35.).unwrap_or(0);
-    let cooling = cooling_start(trace, active_idx);
+    (duration > 0.).then_some(duration)
+}
+
+pub fn analyze(record: &SessionRecord) -> Option<ReplayAnalysis> {
+    let trace = &record.trace;
+    let duration = trace_duration(trace)?;
+    // No observed arrival near (or above) a positive target means there is
+    // no evidence of an active phase. In particular, an aborted cold warmup
+    // must not be reported as active for its entire recorded duration.
+    let active_idx = trace.iter().position(|p| p.target_f > 0. && p.actual_f >= p.target_f - 35.);
+    let cooling = active_idx.and_then(|i| cooling_start(trace, i));
     let mut phases: Vec<PhaseSpan> = Vec::new();
     for i in 0..trace.len() - 1 {
         let a = trace[i].t;
@@ -247,7 +275,7 @@ pub fn analyze(record: &SessionRecord) -> Option<ReplayAnalysis> {
         if b <= a { continue; }
         let phase = if b - a > GAP_S {
             ReplayPhase::Interrupted
-        } else if i < active_idx {
+        } else if active_idx.is_none_or(|active| i < active) {
             ReplayPhase::Warmup
         } else if cooling.is_some_and(|start| i >= start) {
             ReplayPhase::Cooling
@@ -261,7 +289,7 @@ pub fn analyze(record: &SessionRecord) -> Option<ReplayAnalysis> {
         }
     }
     let has_power = record.heater_power.len() == trace.len()
-        && record.heater_power.iter().flatten().any(|v| v.is_finite() && *v > 0.);
+        && record.heater_power.iter().flatten().any(|v| v.is_finite() && *v >= 0.);
     Some(ReplayAnalysis { duration, phases, markers: draw_markers(record), has_power })
 }
 
@@ -281,7 +309,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     };
     let Some(replay) = s.experience.replay.as_mut() else { return false; };
-    let selected = s.page == 4 && s.selected_session_detail.as_ref().is_some_and(|r| r.id == replay.id);
+    let selected = s.page == 4 && matches!(s.experience.lab.tab,crate::intelligence::Tab::Recent|crate::intelligence::Tab::Detail) && s.selected_session_detail.as_ref().is_some_and(|r| r.id == replay.id);
     if !selected {
         s.experience.replay = None;
         return false;
@@ -325,7 +353,7 @@ fn phase_legend(p: Palette, analysis: &ReplayAnalysis) -> El {
     legend
 }
 
-fn disc(center: [f32; 2], r: f32) -> Vec<[f32; 2]> {
+pub(crate) fn disc(center: [f32; 2], r: f32) -> Vec<[f32; 2]> {
     (0..=18).map(|i| {
         let a = std::f32::consts::TAU * i as f32 / 18.;
         [center[0] + a.cos() * r, center[1] + a.sin() * r]
@@ -378,36 +406,43 @@ fn temp_chart_shape(p: Palette, record: &SessionRecord, analysis: &ReplayAnalysi
         sh = sh.rect([xa, 0., (xb - xa).max(2.), h], ca(0xffd36e, 0.05 + 0.05 * confidence));
         sh = sh.rect([xa, h - 15., (xb - xa).max(2.), 3. + 7. * confidence], ca(0xffd36e, 0.45 + 0.45 * confidence));
     }
-    let points: Vec<&TracePoint> = record.trace.iter().filter(|p| p.t >= start && p.t <= end).collect();
-    let actual: Vec<_> = points.iter().map(|v| [x(v.t), y(v.actual_f)]).collect();
-    let target: Vec<_> = points.iter().map(|v| [x(v.t), y(v.target_f)]).collect();
-    if target.len() >= 2 {
-        let mut phase = 0.0_f32;
-        for pair in target.windows(2) {
-            let a = pair[0];
-            let b = pair[1];
-            let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-            if len <= 0. { continue; }
-            let mut offset = 0.0_f32;
-            while offset < len {
-                let on = phase < 5.;
-                let limit = if on { 5. - phase } else { 9. - phase };
-                let d = limit.min(len - offset);
-                if d <= 0. { phase = 0.; continue; }
-                let point = |o: f32| [a[0] + (b[0] - a[0]) * (o / len), a[1] + (b[1] - a[1]) * (o / len)];
-                if on { sh = sh.stroke(vec![point(offset), point(offset + d)], 1.5, ca(p.primary, 0.83)); }
-                offset += d;
-                phase = (phase + d) % 9.;
+    let mut last_actual = None;
+    for range in visible_trace_runs(&record.trace, start, end) {
+        let points = &record.trace[range];
+        let actual: Vec<_> = points.iter().map(|v| [x(v.t), y(v.actual_f)]).collect();
+        let target: Vec<_> = points.iter().map(|v| [x(v.t), y(v.target_f)]).collect();
+        last_actual = actual.last().copied();
+        if target.len() >= 2 {
+            let mut phase = 0.0_f32;
+            for pair in target.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                if len <= 0. { continue; }
+                let mut offset = 0.0_f32;
+                while offset < len {
+                    let on = phase < 5.;
+                    let limit = if on { 5. - phase } else { 9. - phase };
+                    let d = limit.min(len - offset);
+                    if d <= 0. { phase = 0.; continue; }
+                    let point = |o: f32| [a[0] + (b[0] - a[0]) * (o / len), a[1] + (b[1] - a[1]) * (o / len)];
+                    if on { sh = sh.stroke(vec![point(offset), point(offset + d)], 1.5, ca(p.primary, 0.83)); }
+                    offset += d;
+                    phase = (phase + d) % 9.;
+                }
             }
         }
-    }
-    if actual.len() >= 2 {
-        let mut area = actual.clone();
-        area.push([actual.last().map_or(0., |p| p[0]), h]);
-        area.push([actual.first().map_or(0., |p| p[0]), h]);
-        sh = sh.fill_path(&Path::new().polygon(area), ca(accent, 0.12))
-            .stroke(actual.clone(), 6., ca(accent, 0.10))
-            .stroke(actual.clone(), 2.5, c(accent));
+        if actual.len() >= 2 {
+            let mut area = actual.clone();
+            area.push([actual.last().map_or(0., |p| p[0]), h]);
+            area.push([actual.first().map_or(0., |p| p[0]), h]);
+            sh = sh.fill_path(&Path::new().polygon(area), ca(accent, 0.12))
+                .stroke(actual.clone(), 6., ca(accent, 0.10))
+                .stroke(actual, 2.5, c(accent));
+        } else if let Some(point) = actual.first() {
+            // Preserve an isolated observation without drawing an invented line.
+            sh = sh.fill_path(&Path::new().polygon(disc(*point, 2.)), c(accent));
+        }
     }
     if let Some(state) = state {
         if state.position_s >= start && state.position_s <= end {
@@ -415,22 +450,24 @@ fn temp_chart_shape(p: Palette, record: &SessionRecord, analysis: &ReplayAnalysi
             sh = sh.stroke(vec![[px, 5.], [px, h]], 1.4, ca(0xffffff, 0.72));
             if let Some(i) = sample_index_at(&record.trace, state.position_s) {
                 let pt = record.trace[i];
-                sh = sh.fill_path(&Path::new().polygon(disc([px, y(pt.actual_f)], 5.)), ca(accent, 0.9));
+                if pt.t >= start && pt.t <= end {
+                    sh = sh.fill_path(&Path::new().polygon(disc([x(pt.t), y(pt.actual_f)], 5.)), ca(accent, 0.9));
+                }
             }
         }
         if let Some(hover) = state.hover_s.filter(|t| *t >= start && *t <= end) {
             let hx = x(hover);
             sh = sh.stroke(vec![[hx, 5.], [hx, h]], 1.1, ca(p.secondary, 0.65));
         }
-    } else if let Some(last) = actual.last() {
-        sh = sh.fill_path(&Path::new().polygon(disc(*last, 4.)), ca(0xffffff, 0.9));
+    } else if let Some(last) = last_actual {
+        sh = sh.fill_path(&Path::new().polygon(disc(last, 4.)), ca(0xffffff, 0.9));
     }
     sh.view_box(w, h)
 }
 
 fn power_extent(record: &SessionRecord) -> Option<f64> {
     if record.heater_power.len() != record.trace.len() { return None; }
-    record.heater_power.iter().flatten().filter(|v| v.is_finite() && **v > 0.)
+    record.heater_power.iter().flatten().filter(|v| v.is_finite() && **v >= 0.)
         .fold(None, |m: Option<f64>, v| Some(m.map_or(*v, |x| x.max(*v))))
 }
 
@@ -445,19 +482,25 @@ fn power_chart_shape(p: Palette, record: &SessionRecord, analysis: &ReplayAnalys
     let mut sh = Shape::new();
     sh = sh.stroke(vec![[0., y(max / 2.)], [w, y(max / 2.)]], 0.8, ca(0xffffff, 0.10))
         .stroke(vec![[0., y(0.)], [w, y(0.)]], 0.8, ca(0xffffff, 0.16));
-    let mut seg: Vec<[f32; 2]> = Vec::new();
     let mut out_segments: Vec<Vec<[f32; 2]>> = Vec::new();
-    for (point, &reading) in record.trace.iter().zip(&record.heater_power) {
-        if point.t < start - span * 0.02 || point.t > end + span * 0.02 { continue; }
-        if let Some(power) = reading.filter(|v| v.is_finite() && *v >= 0.) {
-            seg.push([x(point.t), y(power)]);
-        } else if !seg.is_empty() {
-            out_segments.push(std::mem::take(&mut seg));
+    for range in visible_trace_runs(&record.trace, start, end) {
+        let mut seg = Vec::new();
+        for i in range {
+            let point = &record.trace[i];
+            if let Some(power) = record.heater_power[i].filter(|v| v.is_finite() && *v >= 0.) {
+                seg.push([x(point.t), y(power)]);
+            } else if !seg.is_empty() {
+                out_segments.push(std::mem::take(&mut seg));
+            }
         }
+        if !seg.is_empty() { out_segments.push(seg); }
     }
-    if !seg.is_empty() { out_segments.push(seg); }
     for seg in out_segments {
-        if seg.len() >= 2 { sh = sh.stroke(seg, 1.8, ca(p.secondary, 0.92)); }
+        if seg.len() >= 2 {
+            sh = sh.stroke(seg, 1.8, ca(p.secondary, 0.92));
+        } else if let Some(point) = seg.first() {
+            sh = sh.fill_path(&Path::new().polygon(disc(*point, 2.)), ca(p.secondary, 0.92));
+        }
     }
     if let Some(state) = state {
         if state.position_s >= start && state.position_s <= end {
@@ -474,16 +517,21 @@ fn power_chart_shape(p: Palette, record: &SessionRecord, analysis: &ReplayAnalys
 
 fn readout(record: &SessionRecord, analysis: &ReplayAnalysis, state: Option<&ReplayState>) -> String {
     let t = state.and_then(|s| s.hover_s.or(Some(s.position_s))).unwrap_or(0.);
-    let Some(i) = sample_index_at(&record.trace, t) else { return "Recorded trace unavailable".into(); };
-    let point = record.trace[i];
     let phase = phase_at(analysis, t).map(ReplayPhase::label).unwrap_or("Recorded");
-    let power = record.heater_power.get(i).copied().flatten()
+    let Some(i) = sample_index_at(&record.trace, t) else {
+        return format!("{t:.1}s · {phase} · No recorded sample");
+    };
+    let point = record.trace[i];
+    let power = (record.heater_power.len() == record.trace.len())
+        .then(|| record.heater_power.get(i).copied().flatten())
+        .flatten()
+        .filter(|v| v.is_finite() && *v >= 0.)
         .map(|v| format!("heater {v:.1}"))
         .unwrap_or_else(|| "heater not recorded".into());
     let marker = analysis.markers.iter().find(|m| t >= m.start_t && t <= m.end_t)
         .map(|m| format!(" · estimated draw {:.0}% confidence", m.confidence_pct))
         .unwrap_or_default();
-    format!("{t:.1}s · {phase} · {:.0}°F actual / {:.0}°F target · {power}{marker}", point.actual_f, point.target_f)
+    format!("{t:.1}s · {phase} · sample at {:.2}s · {:.0}°F actual / {:.0}°F target · {power}{marker}", point.t, point.actual_f, point.target_f)
 }
 
 fn meter(y: f32, h: f32) -> El {
@@ -697,6 +745,49 @@ mod tests {
     }
 
     #[test]
+    fn gaps_preserve_real_endpoints_without_fabricated_readings_or_connections() {
+        let trace: Vec<_> = [1., 2., 5., 6., 9.].into_iter()
+            .map(|t| TracePoint { t, target_f: 500., actual_f: 460. }).collect();
+        assert_eq!(visible_trace_runs(&trace, 0., 10.), vec![0..2, 2..4, 4..5]);
+        assert_eq!(visible_trace_runs(&trace, 1.5, 5.5), vec![1..2, 2..3]);
+        assert!(visible_trace_runs(&trace, 2.1, 4.9).is_empty());
+        assert_eq!(sample_index_at(&trace, 0.9), None);
+        assert_eq!(sample_index_at(&trace, 1.), Some(0));
+        assert_eq!(sample_index_at(&trace, 1.75), Some(1));
+        assert_eq!(sample_index_at(&trace, 2.), Some(1));
+        assert_eq!(sample_index_at(&trace, 2.01), None);
+        assert_eq!(sample_index_at(&trace, 3.5), None);
+        assert_eq!(sample_index_at(&trace, 4.99), None);
+        assert_eq!(sample_index_at(&trace, 5.), Some(2));
+        assert_eq!(sample_index_at(&trace, 9.), Some(4));
+        assert_eq!(sample_index_at(&trace, 9.1), None);
+        let mut record = fixture();
+        record.trace = trace;
+        record.heater_power = vec![Some(1.); record.trace.len()];
+        let analysis = analyze(&record).unwrap();
+        let mut state = ReplayState::new(&record.id);
+        state.position_s = 2.01;
+        let gap = readout(&record, &analysis, Some(&state));
+        assert!(gap.contains("Interrupted") && gap.contains("No recorded sample"));
+        assert!(!gap.contains("actual") && !gap.contains("heater"));
+        state.position_s = 1.75;
+        let recorded = readout(&record, &analysis, Some(&state));
+        assert!(recorded.contains("sample at 2.00s") && recorded.contains("heater 1.0"));
+        record.heater_power.pop();
+        assert!(readout(&record, &analysis, Some(&state)).contains("heater not recorded"));
+    }
+
+    #[test]
+    fn interrupted_warmup_without_observed_target_does_not_become_active() {
+        let mut record = fixture();
+        record.trace.iter_mut().for_each(|p| p.actual_f = 300.);
+        let analysis = analyze(&record).unwrap();
+        assert!(analysis.phases.iter().any(|p| p.phase == ReplayPhase::Warmup));
+        assert!(analysis.phases.iter().any(|p| p.phase == ReplayPhase::Interrupted));
+        assert!(!analysis.phases.iter().any(|p| matches!(p.phase, ReplayPhase::Active | ReplayPhase::Cooling)));
+    }
+
+    #[test]
     fn analysis_rejects_invalid_trace_and_missing_power_does_not_invent_draws() {
         let mut bad = fixture();
         bad.trace[2].actual_f = f64::NAN;
@@ -705,6 +796,33 @@ mod tests {
         no_power.heater_power.clear();
         let analysis = analyze(&no_power).expect("trace still valid");
         assert!(!analysis.has_power && analysis.markers.is_empty());
+    }
+
+    #[test]
+    fn duplicate_or_reversed_timestamps_are_rejected_without_rewriting_samples() {
+        let mut record = fixture();
+        let original = record.trace[0].t;
+        record.trace[1].t = original;
+        assert_eq!(trace_duration(&record.trace), None);
+        assert!(analyze(&record).is_none());
+        assert_eq!(record.trace[1].t, original);
+        record.trace[1].t = record.trace[2].t + 0.01;
+        assert!(analyze(&record).is_none());
+    }
+
+    #[test]
+    fn recorded_zero_power_is_not_missing_telemetry() {
+        let mut record = fixture();
+        record.heater_power.fill(Some(0.));
+        let analysis = analyze(&record).unwrap();
+        assert!(analysis.has_power);
+        assert!(analysis.markers.is_empty());
+        assert_eq!(power_extent(&record), Some(0.));
+        assert!(power_chart_shape(crate::THEMES[0], &record, &analysis, None).is_some());
+        assert!(readout(&record, &analysis, None).contains("heater 0.0"));
+        record.heater_power.fill(None);
+        assert_eq!(power_extent(&record), None);
+        assert!(!analyze(&record).unwrap().has_power);
     }
 
     #[test]
@@ -799,10 +917,11 @@ mod tests {
         let pos = rt.state.experience.replay.as_ref().unwrap().position_s;
         assert!((pos - 20.).abs() < 3., "scrubbed position: {pos}");
         let plot = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("replay-plot")).unwrap().rect;
-        rt.pointer_move(plot[0] + plot[2] * 0.5, plot[1] + plot[3] * 0.5);
+        // Hover well inside a contiguous sample run, rather than its gap boundary.
+        rt.pointer_move(plot[0] + plot[2] * 0.6, plot[1] + plot[3] * 0.5);
         rt.frame(0.2);
         let hover = rt.state.experience.replay.as_ref().unwrap().hover_s.expect("hover readout");
-        assert!((hover - 20.).abs() < 3., "hover time: {hover}");
+        assert!((hover - 24.).abs() < 3., "hover time: {hover}");
         let readout_text = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("replay-readout")).and_then(|e| e.text).unwrap_or_default();
         assert!(readout_text.contains("actual") && readout_text.contains("target"), "{readout_text}");
     }

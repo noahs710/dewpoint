@@ -663,6 +663,14 @@ fn schedule_keepalive(slot: &KeepAliveSlot, retrying: &Arc<AtomicBool>, address:
     }
 }
 
+async fn tune_control_link(peripheral: &Peripheral) {
+    if peripheral.request_connection_parameters(ConnectionParameterPreset::ThroughputOptimized).await.is_err() {
+        if let Err(error) = peripheral.request_connection_parameters(ConnectionParameterPreset::Balanced).await {
+            tracing::debug!("BLE connection parameters unavailable: {error}");
+        }
+    }
+}
+
 async fn subscribe_reply_stream(
     peripheral: &Peripheral,
     reply: &Characteristic,
@@ -670,12 +678,7 @@ async fn subscribe_reply_stream(
 ) -> Result<NotificationStream, btleplug::Error> {
     peripheral.connect().await?;
     peripheral.discover_services().await?;
-    if let Err(error) = peripheral
-        .request_connection_parameters(ConnectionParameterPreset::Balanced)
-        .await
-    {
-        tracing::debug!("balanced BLE connection parameters unavailable: {error}");
-    }
+    tune_control_link(peripheral).await;
     let stream = peripheral.notifications().await?;
     peripheral.subscribe(reply).await?;
     if let Err(error) = peripheral.subscribe(event).await {
@@ -857,10 +860,6 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         #[cfg(not(windows))]
         { let _ = initial_keepalive; *slot = None; }
     }
-    if let Err(error) = p.request_connection_parameters(ConnectionParameterPreset::Balanced).await {
-        tracing::debug!("balanced BLE connection parameters unavailable: {error}");
-    }
-
     let mut chars: Vec<Characteristic> = p.characteristics().into_iter().collect();
     if has_service(&p, carta_protocol::SERVICE_UUID) {
         if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
@@ -880,6 +879,7 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
     }
     let _ = SVC_PUP;
 
+    tune_control_link(&p).await;
     ensure_bonded(&p, &chars).await?;
 
     let mut cmd = find_char(&chars, CHAR_CMD);

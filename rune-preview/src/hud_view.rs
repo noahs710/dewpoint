@@ -92,6 +92,7 @@ pub struct HudModel<'a> {
     pub battery_pct: Option<f64>,
     pub charging: bool,
     pub hot: bool,
+    state_pending: bool,
     pub curve: bool,
     pub remaining_s: Option<f64>,
     pub progress: Option<f32>,
@@ -147,6 +148,7 @@ impl<'a> HudModel<'a> {
             battery_pct: None,
             charging: false,
             hot: false,
+            state_pending: false,
             curve: false,
             remaining_s: None,
             progress: None,
@@ -226,18 +228,53 @@ impl<'a> HudModel<'a> {
             d.state_color = GOLD;
             return d;
         }
-        d.state = s.live.state.label();
-        d.state_color = state_color(p, s.live.state);
-        d.hot = s.live.heating
+        let state = accepted.map_or(s.live.state, |sample| sample.state);
+        d.apply_session_state(p, s, state);
+        // Puffco uses a zero-valued initial/fallback reading; without battery
+        // provenance in LiveTelemetry an exact zero cannot be distinguished
+        // from an unavailable reading. Positive sub-percent values are not that sentinel.
+        d.battery_pct = battery(s.live.battery_pct).filter(|v| *v > 0.);
+        d.charging = s.live.charging() && d.battery_pct.is_some();
+        if s.lantern.active {
+            let rgb = s.lantern.frame_rgb.unwrap_or(s.led.color);
+            d.led = Some((rgb.r as u32) << 16 | (rgb.g as u32) << 8 | rgb.b as u32);
+        }
+        d
+    }
+    fn apply_session_state(&mut self, p:Palette, s:&'a Snapshot, state:OpState) {
+        let d = self;
+        d.state_pending = state != s.live.state;
+        d.state = state.label();
+        d.state_color = state_color(p, state);
+        d.hot = state.is_heating()
+            || s.live.heating
             || s.live.state.is_heating()
             || s.session.active
             || s.curve_run.is_some();
         d.curve = s.curve_run.is_some();
-        d.battery_pct = battery(s.live.battery_pct).filter(|v| *v > 0.5);
-        d.charging = s.live.charging() && d.battery_pct.is_some();
-        let profile = s.active_slot.and_then(|i| s.profiles.get(i as usize));
+        let profile = s.active_slot.filter(|&slot| (slot as usize) < dewpoint_core::profile::SLOT_COUNT)
+            .and_then(|slot| {
+                let mut profiles = s.profiles.iter().filter(|p| p.slot == slot);
+                let first = profiles.next()?;
+                profiles.next().is_none().then_some(first)
+            });
         d.profile = profile.map(|p| p.name.as_str());
-        d.target_f = pos(s.live.target_f).or_else(|| profile.and_then(|pr| pos(pr.temp_f)));
+        // The new operating state can be displayed at once, but session-specific
+        // setpoint/time/score still belong to the previous committed snapshot.
+        if d.state_pending {
+            d.target_f = None;
+            d.remaining_s = None;
+            d.progress = None;
+            d.score = None;
+            return;
+        }
+        d.target_f = if d.hot {
+            pos(s.live.target_f)
+        } else {
+            // The idle target comes from the uniquely identified active slot,
+            // not a positional vector lookup or a previous session target.
+            profile.and_then(|pr| pos(pr.temp_f))
+        };
         if d.hot {
             if let Some(r) = &s.curve_run {
                 d.remaining_s = nonnegative(r.remaining_s);
@@ -265,11 +302,6 @@ impl<'a> HudModel<'a> {
         } else {
             None
         };
-        if s.lantern.active {
-            let rgb = s.lantern.frame_rgb.unwrap_or(s.led.color);
-            d.led = Some((rgb.r as u32) << 16 | (rgb.g as u32) << 8 | rgb.b as u32);
-        }
-        d
     }
     pub fn source_label(&self) -> Option<&'static str> {
         match self.source {
@@ -305,9 +337,16 @@ impl<'a> HudModel<'a> {
     }
     fn battery_label(&self) -> Option<String> {
         self.battery_pct
-            .map(|v| format!("{} {:.0}%", if self.charging { "\u{26a1}" } else { "\u{25b1}" }, v))
+            .map(|v| {
+                let status = if self.charging { "\u{26a1}" } else { "\u{25b1}" };
+                if v > 0. && v < 1. { format!("{status} <1%") }
+                else { format!("{status} {v:.0}%") }
+            })
     }
     fn status_label(&self) -> String {
+        if self.state_pending {
+            return self.state.to_string();
+        }
         if self.hot {
             self.remaining_s
                 .map(|v| {
@@ -593,6 +632,15 @@ impl HudControls {
             start_reason,
         })
     }
+    fn with_display_state(mut self, d: &HudModel<'_>) -> Self {
+        if d.state_pending {
+            self.start = false;
+            self.boost = false;
+            self.prefer_stop = self.stop;
+            self.start_reason = Some("Waiting for the current device operation.".into());
+        }
+        self
+    }
     pub fn permits(&self, intent: &ControlAction) -> bool {
         match intent {
             ControlAction::Start => self.start,
@@ -671,9 +719,7 @@ fn primary_action(
     size: f32,
     gate: Option<&HudControls>,
 ) -> El {
-    let stopping = gate
-        .map(|g| g.primary_intent() == ControlAction::Stop)
-        .unwrap_or(d.hot || d.curve);
+    let stopping = d.hot || d.curve || d.state_pending || gate.is_some_and(|g| g.primary_intent() == ControlAction::Stop);
     live_action(
         if stopping {
             if d.curve { "Stop Curve" } else { "Stop" }
@@ -703,7 +749,7 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout, gate: Option<&HudCo
         .center_y()
         .no_window_drag()
         .child(primary_action(d, p, false, 26., gate));
-    if d.hot || d.curve {
+    if (d.hot || d.curve) && !d.state_pending {
         row = row.child(live_action(
             "Boost",
             "\u{E2DE}",
@@ -714,7 +760,7 @@ fn controls(p: Palette, d: &HudModel<'_>, layout: HudLayout, gate: Option<&HudCo
             ControlAction::Boost,
         ));
     }
-    if layout.show_quick_chips && d.hot {
+    if layout.show_quick_chips && d.hot && !d.state_pending {
         row = row
             .child(disabled_action(
                 "\u{2212}10\u{00b0}F",
@@ -885,7 +931,7 @@ fn compact(
         .center_y()
         .child(band)
         .child(primary_action(d, p, true, bsize, gate));
-    if d.hot || d.curve {
+    if (d.hot || d.curve) && !d.state_pending {
         r = r.child(live_action(
             "Boost",
             "\u{E2DE}",
@@ -998,6 +1044,25 @@ pub fn view_with_hud_glass(
 ) -> El {
     configured(None,p,s,temp,size,now,gate,subtitle,glass,expansion,observer)
 }
+/// A completion card is ephemeral UI for the currently connected Puffco,
+/// not a substitute for connection or telemetry status. The cached display
+/// string alone contains no identity, so recheck the current result's serial.
+fn adaptive_summary<'a>(prefs: Option<&'a crate::experience::Experience>,
+    s: &Snapshot, d: &HudModel<'_>, gate: Option<&HudControls>) -> Option<&'a str> {
+    if d.source != Source::Puffco || s.live.stale || s.live.updated_ms == 0
+        || s.live.heating || d.hot || d.state_pending
+        || gate.is_some_and(|g| g.primary_intent() == ControlAction::Stop)
+    { return None; }
+    let device = s.device.as_ref()?;
+    let result = s.last_result.as_ref()?;
+    if device.serial.trim().is_empty() || device.serial != result.device_serial
+        || device.family != result.family || result.id.trim().is_empty()
+    { return None; }
+    let cached = prefs?.summary.as_deref()?;
+    let current = format!("{}  \u{00b7}  {:.1} points  \u{00b7}  +{} XP", result.grade(), result.total(), result.xp());
+    (cached == current.as_str()).then_some(cached)
+}
+
 pub fn configured(prefs:Option<&crate::experience::Experience>,
     p: Palette, s:&Snapshot, temp:&DisplayTemperatureState, size:(f32,f32),
     now:Instant, gate:Option<&HudControls>, subtitle:Option<&HudSubtitle>,
@@ -1014,11 +1079,10 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
     let d = HudModel::from_snapshot_with_display(p,s,temp,now,observer);
     // Even a mistakenly retained live gate cannot make demo/CARTA/offline
     // presentation interactive. State additionally rechecks exact identity.
-    let gate = if d.source == Source::Puffco {
-        gate
-    } else {
-        None
-    };
+    let gate = gate.filter(|_| d.source == Source::Puffco);
+    let gated_controls = gate.filter(|_| d.state_pending).cloned()
+        .map(|g| g.with_display_state(&d));
+    let gate = gated_controls.as_ref().or(gate);
     if !w.is_finite() || !h.is_finite() || w < 48. || h < 36. {
         return el().key("hud-too-small");
     }
@@ -1037,8 +1101,8 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
     } else {
         match layout.tier {
             HudTier::Full if prefs.is_some_and(|x|x.setting("mini")==1) => compact(p,&d,layout,w,base_h,gate),
-            HudTier::Full if prefs.is_some_and(|x|x.setting("adaptive")==1) && !s.live.heating && !d.hot => {
-                if let Some(summary)=prefs.and_then(|x|x.summary.as_ref()){
+            HudTier::Full if prefs.is_some_and(|x|x.setting("adaptive")==1) && !s.live.heating && !d.hot && !d.state_pending && !gate.is_some_and(|g|g.primary_intent() == ControlAction::Stop) => {
+                if let Some(summary)=adaptive_summary(prefs,s,&d,gate){
                     col().w_full().h_full().center().child(label("SESSION COMPLETE",11.,600.,p.primary)).child(label(summary,18.,600.,TEXT))
                 }else{compact(p,&d,layout,w,base_h,gate)}
             }
@@ -1392,6 +1456,47 @@ mod tests {
         assert!(!stale.permits(&ControlAction::Boost));
     }
     #[test]
+    fn early_state_transition_does_not_mix_old_session_fields_or_enable_nonstop_actions() {
+        let p = THEMES[0];
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let now = Instant::now();
+        let mut s = physical_fixture();
+        let mut d = HudModel::from_snapshot(p, &s, &Default::default(), now);
+        // Fast warmup pair arrived but the full snapshot is still idle.
+        d.apply_session_state(p, &s, OpState::Preheat);
+        assert!(d.state_pending && d.hot);
+        assert_eq!(d.state, OpState::Preheat.label());
+        assert_eq!(d.status_label(), OpState::Preheat.label());
+        assert!(d.target_f.is_none() && d.remaining_s.is_none() && d.progress.is_none() && d.score.is_none());
+        let gate = HudControls::capture(mode, true, false, &s, 10_000, false).unwrap();
+        assert!(gate.permits(&ControlAction::Start));
+        let gate = gate.with_display_state(&d);
+        assert!(gate.permits(&ControlAction::Stop));
+        assert!(!gate.permits(&ControlAction::Start));
+        assert!(!gate.permits(&ControlAction::Boost));
+        assert_eq!(gate.primary_intent(), ControlAction::Stop);
+        // Fast stop pair arrived but the full snapshot still describes old heating.
+        s.live.state = OpState::Active;
+        s.live.heating = true;
+        s.session.active = true;
+        s.session.started_at = Some("old-session".into());
+        s.live.target_f = 480.;
+        s.live.total_s = 60.;
+        s.live.elapsed_s = 10.;
+        s.live.remaining_s = 50.;
+        let mut d = HudModel::from_snapshot(p, &s, &Default::default(), now);
+        assert!(d.progress.is_some() && d.remaining_s.is_some());
+        let gate = HudControls::capture(mode, true, false, &s, 10_000, false).unwrap();
+        assert!(gate.permits(&ControlAction::Boost));
+        d.apply_session_state(p, &s, OpState::Idle);
+        assert!(d.state_pending);
+        assert_eq!(d.status_label(), OpState::Idle.label());
+        assert!(d.target_f.is_none() && d.remaining_s.is_none() && d.progress.is_none());
+        let gate = gate.with_display_state(&d);
+        assert!(gate.permits(&ControlAction::Stop));
+        assert!(!gate.permits(&ControlAction::Boost));
+    }
+    #[test]
     fn hud_gate_denies_default_demo_carta_and_unsupported_tuning() {
         let mode = Some(SessionMode::CallerOwnedStore);
         let mut s = physical_fixture();
@@ -1567,7 +1672,13 @@ mod tests {
             s.live.target_f=500.;
             let mut x=crate::experience::Experience::default();
             x.prefs=serde_json::json!({"":{"adaptive":1}});
-            x.summary=Some("98.4 points".into());
+            let mut result = dewpoint_core::session::SessionRecord::new("fixture-result", "start", "end");
+            result.device_serial = s.device.as_ref().unwrap().serial.clone();
+            result.score = Some(dewpoint_core::scoring::ScoreBreakdown {
+                total: 98.4, grade: "S+".into(), xp: 98, ..Default::default()
+            });
+            x.summary = Some(format!("{}  \u{00b7}  {:.1} points  \u{00b7}  +{} XP", result.grade(), result.total(), result.xp()));
+            s.last_result = Some(result);
             configured(Some(&x),THEMES[0],&s,&Default::default(),cx.window_size(),Instant::now(),None,None,crate::glass_surface_candidate::HudGlass::CLEAR,None,None)
         }
         for active in [false,true]{
@@ -1577,6 +1688,81 @@ mod tests {
             assert_eq!(elements.iter().any(|e|e.text.as_deref()==Some("SESSION COMPLETE")),!active);
             assert_eq!(elements.iter().any(|e|e.text.as_deref()==Some("SETPOINT")),active);
         }
+    }
+    #[test]
+    fn adaptive_summary_rejects_stale_or_wrong_device_results() {
+        let mut s = physical_fixture();
+        let mut x = crate::experience::Experience::default();
+        let mut result = dewpoint_core::session::SessionRecord::new("fixture-result", "start", "end");
+        result.device_serial = s.device.as_ref().unwrap().serial.clone();
+        x.summary = Some(format!("{}  \u{00b7}  {:.1} points  \u{00b7}  +{} XP", result.grade(), result.total(), result.xp()));
+        s.last_result = Some(result);
+        let show = |s: &Snapshot, x: &crate::experience::Experience| {
+            let d = HudModel::from_snapshot(THEMES[0], s, &Default::default(), Instant::now());
+            adaptive_summary(Some(x), s, &d, None).is_some()
+        };
+        assert!(show(&s, &x));
+        let mut wrong = s.clone();
+        wrong.device.as_mut().unwrap().serial = "new-device".into();
+        assert!(!show(&wrong, &x));
+        let mut wrong = s.clone();
+        wrong.device.as_mut().unwrap().family = Family::Proxy;
+        assert!(!show(&wrong, &x));
+        for status in [ConnStatus::Disconnected, ConnStatus::Connecting, ConnStatus::Error] {
+            let mut off = s.clone();
+            off.connection.status = status;
+            assert!(!show(&off, &x));
+        }
+        let mut stale = s.clone();
+        stale.live.stale = true;
+        assert!(!show(&stale, &x));
+        stale.live.stale = false;
+        stale.live.updated_ms = 0;
+        assert!(!show(&stale, &x));
+        let mut demo = s.clone();
+        demo.device.as_mut().unwrap().is_demo = true;
+        assert!(!show(&demo, &x));
+        let mut carta = s.clone();
+        carta.carta = Some(CartaPreviewInfo { name: "CARTA".into(), model_hint: None, connected: true, stale: false, sample: None });
+        assert!(!show(&carta, &x));
+        let mut missing = s.clone();
+        missing.last_result = None;
+        assert!(!show(&missing, &x));
+        x.summary = Some("old cached result".into());
+        assert!(!show(&s, &x));
+    }
+    #[test]
+    fn idle_hud_resolves_active_profile_by_unique_slot_and_hides_ambiguous_target() {
+        let mut s = physical_fixture();
+        s.profiles[0].name = "Slot zero".into();
+        s.profiles[0].temp_f = 481.;
+        s.profiles[1].name = "Slot one".into();
+        s.profiles[1].temp_f = 506.;
+        s.profiles.swap(0, 1);
+        s.live.target_f = 506.; // old positional or session target must not override actual idle slot
+        let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
+        assert_eq!(d.profile, Some("Slot zero"));
+        assert_eq!(d.target_f, Some(481.));
+        s.profiles[0].slot = 0;
+        let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
+        assert_eq!(d.profile, None);
+        assert_eq!(d.target_f, None);
+        s.active_slot = Some(4);
+        s.profiles[0].slot = 4;
+        let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
+        assert_eq!(d.profile, None);
+        assert_eq!(d.target_f, None);
+    }
+    #[test]
+    fn puffco_unknown_zero_battery_stays_unavailable_but_subpercent_is_visible() {
+        let mut s = physical_fixture();
+        s.live.battery_pct = 0.;
+        let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
+        assert!(d.battery_pct.is_none());
+        s.live.battery_pct = 0.25;
+        let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
+        assert_eq!(d.battery_pct, Some(0.25));
+        assert!(d.battery_label().unwrap().contains("<1%"));
     }
     #[test]
     fn live_score_v2_breakdown_fits_full_hud_at_minimum_score_height() {

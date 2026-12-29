@@ -299,13 +299,15 @@ impl PuffcoDevice {
             return Err(CoreError::Invalid(format!("slot {slot} out of range")));
         }
         let fallback = Profile::default_slot(slot);
-        let name = self.read_leaf(slot, "name").await?;
-        let name = name.as_str().filter(|s| !s.trim().is_empty())
+        let (name, temperature, duration) = tokio::join!(biased;
+            self.read_leaf(slot, "name"), self.read_leaf(slot, "temp"), self.read_leaf(slot, "time")
+        );
+        let name = name?.as_str().filter(|s| !s.trim().is_empty())
             .ok_or_else(|| CoreError::Protocol("profile name readback invalid".into()))?.to_string();
         let numeric = |v: Value| v.as_f64().filter(|n| n.is_finite())
             .ok_or_else(|| CoreError::Protocol("profile numeric readback invalid".into()));
-        let temp_f = numeric(self.read_leaf(slot, "temp").await?)?;
-        let duration_s = numeric(self.read_leaf(slot, "time").await?)?;
+        let temp_f = numeric(temperature?)?;
+        let duration_s = numeric(duration?)?;
         let (lighting_format, display_color) = match self.read_leaf_raw(slot, "colr").await {
             Ok(raw) => self.profile_color_format(&raw),
             Err(_) => (ProfileLightingFormat::Unknown, None),
@@ -328,6 +330,11 @@ impl PuffcoDevice {
                 }
             }
         };
+        let (boost_temp, boost_time, intensity) = tokio::join!(biased;
+            optional("btmp", fallback.boost_temp_f),
+            optional("btim", fallback.boost_time_s),
+            optional("intn", fallback.intensity)
+        );
         Ok(Profile {
             slot,
             name,
@@ -336,9 +343,9 @@ impl PuffcoDevice {
             color,
             lighting: ProfileLighting::Legacy,
             lighting_format,
-            boost_temp_f: optional("btmp", fallback.boost_temp_f).await?,
-            boost_time_s: optional("btim", fallback.boost_time_s).await?,
-            intensity: optional("intn", fallback.intensity).await?,
+            boost_temp_f: boost_temp?,
+            boost_time_s: boost_time?,
+            intensity: intensity?,
         })
     }
 

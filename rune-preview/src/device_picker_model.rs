@@ -565,6 +565,8 @@ mod tests {
                 id: ActionId(7), outcome: Err("connection changed before save".into()),
             },
             snapshot_after_ack: None,
+            session_observation: None,
+            device_action: None,
         };
         flow.finish(&failure, &reconnected);
         assert!(remember_prompt_condition(&reconnected), "disk was not updated");
@@ -605,6 +607,8 @@ mod tests {
         let accepted = |id, snapshot: &Snapshot| ActionEvidence {
             result: crate::core_bridge::ActionResult { id: ActionId(id), outcome: Ok(ActionOutcome::EngineAccepted) },
             snapshot_after_ack: Some(Arc::new(snapshot.clone())),
+            session_observation: None,
+            device_action: None,
         };
         flow.finish(&accepted(1, &s), &s);
         assert!(flow.ready(mode, &s, 0).is_none(), "A's choice cannot follow B");
@@ -624,6 +628,8 @@ mod tests {
         let failure = ActionEvidence {
             result: crate::core_bridge::ActionResult { id: ActionId(3), outcome: Err("fixture failure".into()) },
             snapshot_after_ack: None,
+            session_observation: None,
+            device_action: None,
         };
         flow.finish(&failure, &s);
         assert!(!flow.holds_prompt(&s));

@@ -1,5 +1,23 @@
 DEWPOINT  /  Windows x64  /  Native Rune release
 
+VERSION 1.4.1  /  SESSION INTELLIGENCE
+The pairing screen cycles through Peak Pro, Proxy, CARTA 2 and CARTA Sport.
+Open Pairing help to see every model together. Device selection stays manual.
+CARTA monitoring is experimental. It only writes the clock on connection.
+Status messages open at the top left. Hover to read or click to dismiss.
+
+Open Settings and search for a section. At narrow widths use the menu beside
+the search box. Recording and startup are in General. Backup, recovery and
+storage are under Data & updates. Optional reminders are under Progress.
+
+Session History > Library searches the whole local library. Pick a date or
+search by tag, note, title or device. Open a session for replay and reviewed
+local SVG export. Use + Compare on two to four records for synced charts.
+Use Show details in Reports for ratings, care and supporting records.
+Ask history supports offline questions
+about counts, scores, stability and overshoot. All new analytics use saved
+data. No historical scores are recalculated.
+
 INSTALL
 Option A - Setup (recommended):
   Download Dewpoint-Setup.exe from the GitHub Releases page and run it.
@@ -55,8 +73,8 @@ VOICE, HUD AND DEVICE FAMILY
   verifying the runtime and model. No voice downloads or capture start at app launch.
   Say Puffco or Carta (or your configured wake) and a UI/HUD command. A short
   wake-only window accepts UI commands only. Common conversational fillers and
-  "sesh" are supported. Device commands require the exact wake in the same
-  utterance. Stop and idle slot selection use the scoped device controls.
+  "sesh" are supported. Required mode expects the wake in the same
+  utterance for device commands. Optional mode also accepts direct commands. Stop and idle slot selection use the scoped device controls.
   Fresh installs default to Direct start: a clear exact wake plus a bounded Start
   request (for example "Puffco, start dab", "Puffco start", or "Puffco, heat it up") starts the guarded active profile without a countdown or second
   phrase. Confirm is available as an optional setting that requires "confirm

@@ -16,6 +16,7 @@ pub enum DeviceView {
     Puffco {
         name: String,
         temperature_f: Option<f64>, // exact latest accepted sensor sample
+        state: dewpoint_core::fields::OpState,
         display_temperature_f: Option<f64>, // UI only
         battery_pct: Option<f64>,
         demo: bool,
@@ -38,6 +39,17 @@ pub enum DailyAction {
     Show,
 }
 impl DeckView {
+    pub fn operating_state(&self, s: &Snapshot) -> dewpoint_core::fields::OpState {
+        match &self.device {
+            DeviceView::Puffco { state, .. } => *state,
+            _ => s.live.state,
+        }
+    }
+    /// The fast observation must not authorize operations using older profile,
+    /// session or thermal values. Stop remains independently scoped.
+    pub fn state_pending(&self, s: &Snapshot) -> bool {
+        matches!(&self.device, DeviceView::Puffco { state, .. } if *state != s.live.state)
+    }
     pub fn from_snapshot(s: &Snapshot, temp: &DisplayTemperatureState, now: Instant) -> Self {
         Self::from_snapshot_with_display(s,temp,now,None)
     }
@@ -79,6 +91,7 @@ impl DeckView {
                         DeviceView::Puffco {
                             name: d.name.clone(),
                             temperature_f,
+                            state: accepted.map_or(s.live.state, |v| v.state),
                             display_temperature_f,
                             battery_pct,
                             demo: d.is_demo,

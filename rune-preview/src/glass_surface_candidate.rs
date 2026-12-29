@@ -43,7 +43,7 @@ impl Glass {
     }
 }
 
-fn inset_shadow(x: f32, y: f32, blur: f32, color: rune::Color) -> rune::Shadow {
+pub(crate) fn inset_shadow(x: f32, y: f32, blur: f32, color: rune::Color) -> rune::Shadow {
     rune::Shadow {
         x,
         y,
@@ -72,17 +72,17 @@ pub fn panel(p: Palette) -> El {
         .hover_motion(hover_enter, hover_exit)
         .hover_motion_within(hover_enter, hover_exit)
         .radius(24.)
-        .fill(ca(mix(p.base, 0x060914, 0.70), g.tint()))
+        .fill(ca(mix(p.base, 0x060914, 0.70), (g.tint()+0.09).min(1.)))
         .linear_gradient(
             2.45,
             [
-                (0., ca(pearl, 0.08 + 0.20 * l)),
-                (0.07, ca(pearl, 0.04 + 0.08 * l)),
+                (0., ca(pearl, 0.06 + 0.12 * l)),
+                (0.07, ca(pearl, 0.03 + 0.06 * l)),
                 (0.18, ca(p.tint, atmospheric_alpha(p, 0.05 + 0.07 * l))),
                 (0.42, ca(mix(p.base, 0x060914, 0.50), 0.05)),
                 (0.70, ca(p.blooms[0], atmospheric_alpha(p, 0.03 + 0.02 * l))),
                 (0.89, ca(p.secondary, atmospheric_alpha(p, 0.035 + 0.03 * l))),
-                (1., ca(pearl, 0.05 + 0.13 * l)),
+                (1., ca(pearl, 0.035 + 0.08 * l)),
             ],
         )
         .border_linear_gradient(
@@ -100,10 +100,21 @@ pub fn panel(p: Palette) -> El {
         .box_shadow(inset_shadow(0., 1.2, 1.4, ca(pearl, 0.10 + 0.28 * l)))
         .box_shadow(inset_shadow(0., 2., 6., ca(0x030512, 0.08 + 0.06 * l)))
         .box_shadow(inset_shadow(0., -1.2, 2.6, ca(p.primary, 0.05 + 0.10 * l)));
-    if g.sigma() > 0. {
-        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.34).contrast(1.018))
-    } else {
+    // The shared large-card material uses Rune's actual sampled backdrop lens.
+    // The strongest frost choice retains its original blur-only path: a wide
+    // optical sampling halo there would cost more without perceptible refraction.
+    if let Some(data) = crate::glass_optics::panel_data(g) {
         surface
+            .effect(crate::glass_optics::PANEL_MARK)
+            .effect_data(data)
+            .effect_backdrop(true)
+            .effect_backdrop_bounded(true)
+            .effect_backdrop_coalesce(true)
+            .effect_bleed(crate::glass_optics::sample_bleed(data))
+            .effect_applies_opacity(true)
+            .effect_fallback(rune::Color::TRANSPARENT)
+    } else {
+        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.34).contrast(1.018))
     }
 }
 

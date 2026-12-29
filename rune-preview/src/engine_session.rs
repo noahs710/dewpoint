@@ -316,6 +316,9 @@ impl EngineSession {
     pub(crate) fn owned_store_copy(&self) -> Option<dewpoint_core::store::StoreData> {
         self.bridge.as_ref()?.owned_store_copy()
     }
+    pub(crate) fn session_index(&self) -> Vec<dewpoint_core::session::SessionIndex> {
+        self.bridge.as_ref().map(CoreBridge::session_index).unwrap_or_default()
+    }
     pub(crate) fn owned_session_detail(
         &self,
         id: &str,

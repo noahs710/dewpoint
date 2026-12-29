@@ -126,6 +126,12 @@ impl UiBackend {
             _ => None,
         }
     }
+    pub(crate) fn session_index(&self) -> Vec<dewpoint_core::session::SessionIndex> {
+        match self {
+            Self::Owned(h) => h.slot.borrow().session.as_ref().map(|s| s.session_index()).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
     pub(crate) fn owned_session_detail(
         &self,
         id: &str,

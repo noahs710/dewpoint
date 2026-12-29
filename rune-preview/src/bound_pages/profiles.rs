@@ -966,9 +966,9 @@ fn profile_card(
                         .aria_disabled(true).disabled(true)
                 } else if active {
                     pill("ACTIVE", p.primary)
-                } else {
+                } else if simulator_enabled || live_key.is_some() {
                     simulator_action(p, slot, false, can_select, live_key)
-                })
+                } else {el().w(0.)})
                 .child(
                     el().size(27.0, 27.0)
                         .radius(14.0)
@@ -979,7 +979,7 @@ fn profile_card(
         )
         .child(editable_field(
             "Temperature",
-            format!("{temperature:.0} F"),
+            format!("{temperature:.0}°F"),
             (temperature as f32 - 400.0) / 244.0,
             p.primary,
             p,
@@ -1048,7 +1048,7 @@ fn profile_card(
                         .gap(14.0)
                         .child(col().grow(1.0).child(editable_field(
                             "Temp",
-                            format!("+{:.0} F", draft.boost_temp_f),
+                            format!("+{:.0}°F", draft.boost_temp_f),
                             (draft.boost_temp_f as f32 - 1.0) / 35.0,
                             p.primary,
                             p,
@@ -1236,7 +1236,7 @@ fn profile_card(
                 } else {
                     inactive("Revert draft")
                 })
-                .child(simulator_action(p, slot, true, can_save, live_key)),
+                .child(if simulator_enabled || live_key.is_some() {simulator_action(p, slot, true, can_save, live_key)}else{el().w(0.)}),
         )
         .child(label(save_note, 11.0, 400.0, DIM).wrap())
         .child(if let Some(note) = select_note {
@@ -1335,14 +1335,14 @@ pub fn view(
     }
     let is_connected = connected(snap);
     let name = family.label();
-    let title = if live_key.is_some() { format!("Live {name} flash readback") }
-        else if simulator_enabled { format!("{name} simulator slot readback") }
-        else if is_connected { format!("{name} flash slot readback") }
-        else { format!("{name} local profile examples") };
-    let lead = if live_key.is_some() { "Physical slot readback, local drafts and explicit identity-scoped actions." }
-        else if simulator_enabled { "Snapshot-backed simulator slots and local drafts; physical device actions are disabled." }
-        else if is_connected { "Showing snapshot-backed slots and local draft values; physical device actions are disabled." }
-        else { "Local editable examples. Nothing is connected or written to flash." };
+    let title=if live_key.is_some(){format!("{name} profiles")}
+        else if simulator_enabled{format!("{name} simulator profiles")}
+        else if is_connected {format!("{name} profile preview")}
+        else {format!("{name} local profile examples")};
+    let lead=if live_key.is_some(){"Select a saved slot to use it. Save to flash writes your edits to this device."}
+        else if simulator_enabled{"Changes apply only to this temporary simulator."}
+        else if is_connected{"Read only. A verified connection is required to select or save a profile."}
+        else {"Edit a local draft. Connect your device to select or save a profile."};
     let page = col().key("profiles-page").grow(1.0).w_full().min_h(0.0).min_w(0.0).gap(12.0)
         .scroll(ScrollSpec::default())
         .py(4.0)
@@ -1351,9 +1351,7 @@ pub fn view(
                 .child(col().grow(1.0).min_w(0.0).gap(4.0)
                     .child(label(title,18.0,650.0,TEXT).wrap())
                     .child(label(lead,12.0,400.0,MUTED).wrap()))
-                .child(pill("4 FLASH SLOTS",p.secondary)))
-            .child(label(if live_key.is_some() {"Select a slot to use it. Tap Save to store your edits on this device."} else if simulator_enabled {"Changes apply only to this temporary simulator."} else {"You can edit a draft here. Connect a device to select or save."},12.0,400.0,DIM)))
-        ;
+                .child(pill("4 SLOTS",p.secondary))));
     let card = |i| profile_card(p,i,snap,model,simulator_enabled,editor,live_key,pending);
     // The detailed slot editor has an approximately 518 point intrinsic minimum.
     // Keep the paired cards at ordinary and large sizes; use full-width stacked cards
@@ -1687,7 +1685,7 @@ mod family_tests {
     fn peak_profile_page_shows_intensity_boost_and_peak_led_options() {
         let rt = render(connected(Family::Peak, ProfileLightingFormat::CborMood), 2, (1440., 1200.));
         let t = texts(&rt);
-        assert!(t.contains("Peak Pro flash slot readback"), "{t}");
+        assert!(t.contains("Peak Pro profile preview"), "{t}");
         assert!(t.contains("Vapor intensity") && t.contains("BOOST"), "{t}");
         assert!(t.contains("Native mood"), "{t}");
         assert!(rt.find("profile-0-mode-mood").is_some());
@@ -1700,7 +1698,7 @@ mod family_tests {
     fn proxy_profile_page_hides_unsupported_vapor_options_and_shows_proxy_led_options() {
         let rt = render(connected(Family::Proxy, ProfileLightingFormat::Compact), 2, (1440., 1200.));
         let t = texts(&rt);
-        assert!(t.contains("Proxy flash slot readback"), "{t}");
+        assert!(t.contains("Proxy profile preview"), "{t}");
         assert!(t.contains("Vapor control"), "{t}");
         assert!(!t.contains("Vapor intensity"), "Proxy uses its own vapor wording: {t}");
         assert!(!t.contains("BOOST"), "Proxy hides Peak-only boost options: {t}");

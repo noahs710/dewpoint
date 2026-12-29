@@ -14,6 +14,7 @@ use crate::physical_control_render::{RenderControl, TargetEdit, now_ms};
 /// Calculated only from the same render snapshot used by the cards and gauge.
 /// The on_press closure carries this captured key; the shell rechecks current
 /// mode/snapshot and sends only the exact PhysicalControlScope.
+#[derive(Clone)]
 pub struct DashboardControls {
     expected: RenderControl,
     mode: Option<SessionMode>,
@@ -21,6 +22,7 @@ pub struct DashboardControls {
     closed: bool,
     now: u64,
     pending: bool,
+    state_pending: bool,
     pending_device: Option<PendingDevice>,
     /// Local draft is never applied on render or editing. A stale draft is
     /// displayed as unavailable with explicit Reset available.
@@ -59,6 +61,7 @@ impl DashboardControls {
             closed,
             now,
             pending,
+            state_pending: false,
             pending_device: None,
             draft: validated,
             existing_draft: draft.cloned(),
@@ -68,10 +71,17 @@ impl DashboardControls {
         self.pending_device = pending;
         self
     }
+    fn with_display_state(mut self, s: &Snapshot, m: &DeckView) -> Self {
+        self.state_pending = m.state_pending(s);
+        self
+    }
     fn allows(&self, s: &Snapshot, action: ControlAction) -> bool {
         self.denial(s, action).is_none()
     }
     fn denial(&self, s: &Snapshot, action: ControlAction) -> Option<Denied> {
+        if self.state_pending && action != ControlAction::Stop {
+            return Some(Denied::Busy);
+        }
         self.expected.plan(
             self.mode,
             self.live_launch,
@@ -83,6 +93,9 @@ impl DashboardControls {
         ).err()
     }
     fn allows_edit(&self, s: &Snapshot, edit: TargetEdit) -> bool {
+        if self.state_pending {
+            return false;
+        }
         self.expected
             .edit_target(
                 self.mode,
@@ -211,7 +224,7 @@ fn target_slider_surface<S: 'static>(
     if !enabled {
         return slider.disabled(true);
     }
-    slider.cursor(rune::Cursor::Pointer).with_feedback(color, true)
+    slider.with_slider_feedback(color, true)
         .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
             if matches!(drag.phase, Phase::Down | Phase::Move | Phase::Up)
                 && !drag.cancelled()
@@ -348,10 +361,9 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
                     .shape(shape.view_box(248.0, 248.0)),
             )
             .child(
-                el().absolute(0.0, 0.0)
-                    .size(248.0, 248.0)
+                (if cooling.is_some() {el().looping(rune::LoopSpec::opacity(2.6, 0., 0.18, 0.62).fps(24.))} else {el()})
+                    .absolute(0.,0.).size(248.,248.)
                     .key("dashboard-cooling-ring")
-                    .looping(rune::LoopSpec::opacity(2.6, 0.0, 0.18, 0.62).essential(true))
                     .opacity(if cooling.is_some() { 1.0 } else { 0.0 })
                     .shape(Shape::new().stroke(arc(0.77, 0.77 + 1.46 * cooling.unwrap_or(0.), 122.), 2.0, ca(crate::mix(0x6ad7ff, p.primary, 0.35), 0.9)).view_box(248.0, 248.0)),
             )
@@ -396,7 +408,16 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
 }
 fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlight: bool, width: f32) -> El {
     let detail_size = if width < 196.0 { 13.0 } else { 15.0 };
+    let name=label(title,14.,600.,TEXT).key(format!("dashboard-slot-name-{slot}"))
+        .w_full().min_w(0.).wrap_anywhere().max_lines(1);
+    // Routine short ASCII names fit without a tooltip masking the following
+    // temperature row. Retain help for potentially truncated or wide names.
+    let name=if !title.is_ascii() || title.chars().count() as f32*8.5 > (width-24.).max(0.){name.help(title)}else{name};
     panel(p)
+        // The containing Flash Profiles glass surface already lifts while
+        // hovered. Nested slots stay in that surface's paint subtree; retain
+        // their glass, hover brightness/border and press/focus feedback.
+        .hover_scale(1.0).paint_order(0)
         .key(format!("dashboard-slot-{slot}"))
         // Explicit equal tile budgets; text must not enlarge the parent.
         .w(width).min_w(0.0).max_w(width)
@@ -423,8 +444,7 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
                 .child(label(format!("SLOT {slot}"), 10.0, 700.0, DIM))
                 .child(el().size(10.0, 10.0).radius(5.0).fill(c(accent))),
         )
-        .child(label(title, 14.0, 600.0, TEXT).key(format!("dashboard-slot-name-{slot}"))
-            .w_full().min_w(0.0).wrap_anywhere().max_lines(1).help(title))
+        .child(name)
         // Keep every value, including the XL suffix, visible. Let the detail
         // wrap instead of shrinking/overflowing the neighboring slot.
         .child(mono(range, detail_size, if highlight { p.primary } else { TEXT })
@@ -509,7 +529,7 @@ fn device_status(s: &Snapshot, m: &DeckView) -> (String, String, Option<f64>, Op
             } else if *demo {
                 "SIMULATOR".into()
             } else {
-                s.live.state.label().to_ascii_uppercase()
+                m.operating_state(s).label().to_ascii_uppercase()
             };
             (
                 status,
@@ -760,10 +780,28 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
     }
     card
 }
+/// Start and Stop are mutually exclusive when the snapshot proves idle, but
+/// an uncertain/transitioning/pending device must retain scoped emergency Stop.
+fn session_action_visibility(s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, heating: bool) -> (bool, bool) {
+    use dewpoint_core::fields::OpState;
+    let now = controls.map_or_else(now_ms, |g| g.now);
+    let pending = controls.is_some_and(|g| g.pending || g.pending_device.is_some());
+    let confirmed_idle = !heating && !pending && !m.state_pending(s) && !s.session.curve_run
+        && fresh_puffco(s, m)
+        && now.checked_sub(s.live.updated_ms).is_some_and(|age| age <= crate::control_intents::MAX_TELEMETRY_AGE_MS)
+        && matches!(s.live.state, OpState::Idle | OpState::TempSelect)
+        && matches!(m.operating_state(s), OpState::Idle | OpState::TempSelect);
+    (confirmed_idle, !confirmed_idle)
+}
 fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32), plot: u64) -> El {
     let (status, name, temperature, _) = device_status(s, m);
+    let heating = m.operating_state(s).is_heating() || s.live.heating
+        || s.live.state.is_heating() || s.session.active || s.curve_run.is_some();
+    let starting = controls.is_some_and(|g| matches!(g.pending_device, Some(PendingDevice::Start | PendingDevice::StartTimed)));
+    let state_pending = m.state_pending(s);
+    let (show_start, show_stop) = session_action_visibility(s, m, controls, heating);
     let blocked = controls
-        .filter(|_| !s.session.active && !s.live.heating)
+        .filter(|_| (!heating && !starting) || state_pending)
         .and_then(|g| g.denial(s, ControlAction::Start));
     let subtitle = if temperature.is_some() {
         "Live reading"
@@ -792,37 +830,21 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         .child(pill(status, p.secondary))
                         .child(label(name, 10.0, 600.0, DIM).min_w(0.0).shrink().wrap_anywhere()),
                 )
-                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,temperature.and_then(|_|if s.live.heating {Some(s.live.target_f)} else {active_profile(s,m).map(|a|a.temp_f)}).filter(|v|*v>0.),false,s.live.heating))
+                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,temperature.and_then(|_|if state_pending {None} else if s.live.heating {Some(s.live.target_f)} else if heating {None} else {active_profile(s,m).map(|a|a.temp_f)}).filter(|v|*v>0.),false,heating))
                 .child(
-                    row()
-                        .gap(4.0)
-                        .child(control_button(
-                            p,
-                            s,
-                            controls,
-                            "physical-start",
-                            "Start Session",
-                            true,
-                            ControlAction::Start,
-                        ))
-                        .child(control_button(
-                            p,
-                            s,
-                            controls,
-                            "physical-boost",
-                            "Boost",
-                            false,
-                            ControlAction::Boost,
-                        ))
-                        .child(control_button(
-                            p,
-                            s,
-                            controls,
-                            "physical-stop",
-                            "Stop",
-                            false,
-                            ControlAction::Stop,
-                        )),
+                    {
+                        let mut actions = row().gap(6.);
+                        if show_start {
+                            actions = actions.child(control_button(p, s, controls, "physical-start", "Start Session", true, ControlAction::Start));
+                        }
+                        if heating && !state_pending {
+                            actions = actions.child(control_button(p, s, controls, "physical-boost", "Boost", false, ControlAction::Boost));
+                        }
+                        if show_stop {
+                            actions = actions.child(control_button(p, s, controls, "physical-stop", "Stop", false, ControlAction::Stop));
+                        }
+                        actions
+                    },
                 )
                 .child(if let Some(reason) = blocked {
                     let message = reason.reason();
@@ -996,6 +1018,120 @@ fn flash_profiles_grid(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<
     }
     grid
 }
+#[derive(Debug)]
+pub(crate) struct ModuleDrag {
+    id:usize,
+    original:Vec<usize>,
+    group:Vec<usize>,
+    rects:[Option<[f32;4]>;4],
+    grab_y:f32,
+    press_y:f32,
+    scroll_delta:f32,
+    offset_y:f32,
+}
+impl ModuleDrag {
+    fn new(id:usize,original:Vec<usize>,group:Vec<usize>,rects:[Option<[f32;4]>;4],pointer_y:f32)->Option<Self>{
+        if !pointer_y.is_finite() || !group.contains(&id) || group.iter().any(|&i|rects[i].is_none_or(|r| !r.iter().all(|v|v.is_finite()) || r[3]<=0.)){return None;}
+        let grab_y=pointer_y-rects[id]?[1];
+        Some(Self{id,original,group,rects,grab_y,press_y:pointer_y,scroll_delta:0.,offset_y:0.})
+    }
+    fn update(&mut self,pointer_y:f32,current:&[usize],latest:&[Option<[f32;4]>;4],zoom:f32)->Vec<usize>{
+        if !pointer_y.is_finite(){return current.to_vec();}
+        let base=self.rects[self.group[0]].unwrap();
+        let own=self.rects[self.id].unwrap();
+        let current_group:Vec<_>=current.iter().copied().filter(|i|self.group.contains(i)).collect();
+        // After moving cards, the previous frame's measurements may still describe
+        // the old order. Only a coherent current layout can contribute scroll offset.
+        if current_group.len()==self.group.len() && current_group.iter().all(|&i|latest[i].is_some_and(|r|r[1].is_finite()))
+            && current_group.windows(2).all(|ij|latest[ij[0]].unwrap()[1]<latest[ij[1]].unwrap()[1]) {
+            self.scroll_delta=latest[current_group[0]].unwrap()[1]-base[1];
+        }
+        let desired_top=pointer_y-self.grab_y;
+        let center=desired_top+own[3]/2.-self.scroll_delta;
+        // Use fixed original neighbor centers, not cumulative Move event deltas.
+        // Reverse movement retraces the same boundaries and never repeatedly flips.
+        let mut next_group:Vec<_>=self.group.iter().copied().filter(|i|*i!=self.id).collect();
+        let target=next_group.partition_point(|&i|{
+            let r=self.rects[i].unwrap();r[1]+r[3]/2.<center
+        });
+        next_group.insert(target,self.id);
+        let gap=self.group.get(1).map_or(0.,|&i|(self.rects[i].unwrap()[1]-base[1]-base[3]).max(0.));
+        let target_top=base[1]+self.scroll_delta+next_group[..target].iter().map(|&i|self.rects[i].unwrap()[3]+gap).sum::<f32>();
+        self.offset_y=(desired_top-target_top)/zoom.max(0.25);
+        let mut next=next_group.into_iter();
+        self.original.iter().map(|i|if self.group.contains(i){next.next().unwrap()}else{*i}).collect()
+    }
+}
+fn move_module_drag(s:&mut State,id:usize,hidden_only:bool,d:&mut Drag,tx:&mut Tx){
+    if s.experience.layout.is_none(){return;}
+    let x=&mut s.experience;
+    if d.phase==Phase::Down {
+        let order=crate::studio::order(x);
+        let group:Vec<_>=order.iter().copied().filter(|&i|(x.setting(crate::layout_editor::MODULES[i].0)==3)==hidden_only).collect();
+        // Entering edit mode may paint before its layout observers deliver.
+        // On the first press ask Rune for the actual mounted keyed frames,
+        // rather than rejecting that gesture or using an unmeasured estimate.
+        let pointer_y=d.window_point()[1];
+        // The previous layout observations may already cover the complete current
+        // group; in that case initialise synchronously, even for batched input.
+        let rects=x.dashboard_module_rects;
+        if group.windows(2).all(|ij|rects[ij[0]].zip(rects[ij[1]]).is_some_and(|(a,b)|a[1]<b[1])) {
+            if let Some(drag)=ModuleDrag::new(id,order.clone(),group.clone(),rects,pointer_y) {
+                x.dashboard_drag=Some(drag);
+                x.moving_card=Some(id);
+                return;
+            }
+        }
+        let measures=std::rc::Rc::new(std::cell::RefCell::new((group.len(),[None;4])));
+        for &i in &group{
+            let measures=measures.clone();let original=order.clone();let members=group.clone();
+            tx.read_layout(if hidden_only{format!("hidden-card-{i}")}else{format!("dashboard-module-{i}")},move|s:&mut State,rect,_|{
+                let mut ready=measures.borrow_mut();
+                ready.1[i]=rect;ready.0-=1;
+                if ready.0==0 && s.experience.layout.is_some(){
+                    s.experience.dashboard_module_rects=ready.1;
+                    s.experience.dashboard_drag=ModuleDrag::new(id,original,members,ready.1,pointer_y);
+                    s.experience.moving_card=s.experience.dashboard_drag.as_ref().map(|drag|drag.id);
+                }
+            });
+        }
+        return;
+    }
+    let Some(mut drag)=x.dashboard_drag.take().filter(|drag|drag.id==id) else{return;};
+    if d.phase==Phase::Up && d.cancelled(){
+        x.preview_layout("order",serde_json::json!(drag.original));
+        x.moving_card=None;
+        tx.animated();
+        tx.motion_curve(rune::Curve::tween(0.18,rune::Easing::EASE_OUT));
+        return;
+    }
+    let order=crate::studio::order(x);
+    // A click with no real travel must not shift a card even when the pointer
+    // is slightly off-center. After movement the full card follows the grab.
+    if d.dy.abs()>=4. || drag.offset_y!=0. || order!=drag.original {
+        let next=drag.update(drag.press_y+d.dy,&order,&x.dashboard_module_rects,x.zoom());
+        if next!=order{x.preview_layout("order",serde_json::json!(next));}
+    }
+    if d.phase==Phase::Up{x.moving_card=None;}else{x.dashboard_drag=Some(drag);}
+    tx.animated();
+    tx.motion_curve(rune::Curve::tween(0.18,rune::Easing::EASE_OUT));
+}
+fn draggable_module_surface(mut section:El,x:&crate::experience::Experience,id:usize)->El {
+    if x.layout.is_none(){return section;}
+    section=section.on_layout_tx(move|s:&mut State,rect,tx|{
+        s.experience.dashboard_module_rects[id]=Some(rect);
+        tx.live_only();
+    });
+    if let Some(drag)=x.dashboard_drag.as_ref().filter(|drag|drag.id==id){
+        // Keep only the held card's offset instant. Keyed surrounding cards
+        // keep their short frame tween as the draft order changes live.
+        section.offset(0.,drag.offset_y).offset_motion(rune::Anim::INSTANT)
+            .frame_motion(rune::Anim::INSTANT).paint_order(2)
+    }else{
+        section.offset_motion(rune::Curve::tween(0.18,rune::Easing::EASE_OUT))
+            .frame_motion(rune::Curve::tween(0.18,rune::Easing::EASE_OUT))
+    }
+}
 fn reorder_module(s: &mut State, id: usize, dir: i32, hidden_only: bool) {
     let ids = crate::studio::order(&s.experience);
     let Some(index) = ids.iter().position(|v| *v == id) else { return };
@@ -1034,14 +1170,16 @@ fn hidden_tray(p: Palette, x: &crate::experience::Experience) -> Option<El> {
         let module = modules[id];
         let field = sizes[id];
         let dragging = x.moving_card == Some(id);
-        tray = tray.child(row().w_full().gap(6.).center_y().flex_wrap().no_window_drag()
+        let mut item=row().key(format!("hidden-card-{id}")).w_full().gap(6.).center_y().flex_wrap().no_window_drag()
             .child(crate::experience::chip(p, if dragging { "Release to place" } else { "Drag to reorder" })
                 .key(format!("hidden-drag-{id}"))
                 .label(format!("Drag hidden {module} card"))
-                .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut rune::Tx| {
-                    s.experience.moving_card = (d.phase != rune::Phase::Up).then_some(id);
-                    if d.phase == rune::Phase::Up && !d.cancelled() && d.dy.abs() >= 16. {
-                        reorder_module(s, id, if d.dy > 0. { 1 } else { -1 }, true);
+                .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| {
+                    if s.experience.layout.is_some(){move_module_drag(s,id,true,d,tx);}else{
+                        s.experience.moving_card = (d.phase != rune::Phase::Up).then_some(id);
+                        if d.phase == rune::Phase::Up && !d.cancelled() && d.dy.abs() >= 16. {
+                            reorder_module(s, id, if d.dy > 0. { 1 } else { -1 }, true);
+                        }
                     }
                 }))
             .child(label(module, 12., 650., TEXT).grow(1.).min_w(70.))
@@ -1056,11 +1194,17 @@ fn hidden_tray(p: Palette, x: &crate::experience::Experience) -> Option<El> {
                     } else {
                         s.experience.set(field, serde_json::json!(0), s.live_launch);
                     }
-                })));
+                }));
+        item=draggable_module_surface(item,x,id);
+        tray=tray.child(item);
     }
     Some(tray)
 }
 fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, right_w: f32,x:&crate::experience::Experience) -> El {
+    let editing=x.layout.is_some();
+    // No profile/target mutation or slider gesture can compete with moving a
+    // layout card; final emergency Stop remains on the separate left control.
+    let controls=if editing{None}else{controls};
     let ready = fresh_puffco(s, m);
     let active = active_profile(s, m);
     let (_, _, _, battery) = device_status(s, m);
@@ -1134,6 +1278,8 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                 .child(label(
                     if controls.is_some() {
                         if s.reset_target_f.is_some() { "Reset restores the original setpoint. Select Apply to save." } else { "Edits stay local until Apply." }
+                    } else if editing {
+                        "Finish layout editing to use device controls."
                     } else {
                         "Physical controls require an explicit owned live session."
                     },
@@ -1191,15 +1337,10 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
             let handle = row().key(format!("module-controls-{id}")).w_full().gap(4.).center_y().flex_wrap().no_window_drag()
                 .child(row().grow(1.).min_w(82.).h(32.).center_y().px(6.).gap(5.).radius(9.).no_window_drag()
                     .fill(ca(p.primary,if dragging{0.28}else{0.10})).hover_brightness(1.14)
-                    .key(format!("dashboard-drag-{id}")).help("Drag to reorder")
+                    .key(format!("dashboard-drag-{id}")).cursor(rune::Cursor::Grab).help("Drag to reorder")
                     .child(col().gap(3.).child(el().size(11.,2.).fill(c(p.primary))).child(el().size(11.,2.).fill(c(p.primary))))
                     .child(label(module,11.,600.,TEXT))
-                    .on_drag(move|s:&mut State,d:&mut rune::Drag,_:&mut rune::Tx|{
-                        s.experience.moving_card=(d.phase!=rune::Phase::Up).then_some(id);
-                        if d.phase==rune::Phase::Up && !d.cancelled() && d.dy.abs()>=16. {
-                            reorder_module(s,id,if d.dy>0. {1}else{-1},false);
-                        }
-                    }))
+                    .on_drag(move|s:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx|move_module_drag(s,id,false,d,tx)))
                 .child(crate::experience::chip(p, "↑").key(format!("dashboard-up-{id}")).label(format!("Move {module} up")).on_press(move|s:&mut State|reorder_module(s,id,-1,false)))
                 .child(crate::experience::chip(p, "↓").key(format!("dashboard-down-{id}")).label(format!("Move {module} down")).on_press(move|s:&mut State|reorder_module(s,id,1,false)))
                 .child(crate::experience::chip(p,size).key(format!("dashboard-resize-{id}")).label(format!("Resize {module}: {size}")).on_press(move|s:&mut State|{
@@ -1209,70 +1350,43 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                     s.experience.preview_layout(field,serde_json::json!(3));
                 }));
             section=section.child(handle);
-        }
-        stack = stack.child(section.child(sized));
+            // The card body is a second grip in edit mode; its physical
+            // controls are already disabled and the dedicated actions above
+            // remain separate from this gesture.
+            section=section.child(col().key(format!("dashboard-card-body-{id}")).w_full().cursor(rune::Cursor::Grab)
+                .no_window_drag().on_drag(move|s:&mut State,d:&mut Drag,tx:&mut Tx|move_module_drag(s,id,false,d,tx)).child(sized));
+        }else{section=section.child(sized);}
+        stack = stack.child(draggable_module_surface(section,x,id));
     }
     stack
 }
-fn landing_step(p: Palette, n: usize, body: &str) -> El {
-    let strong = n == 1;
-    let accent = match n { 1 => p.primary, 2 => p.secondary, _ => p.iris };
-    row().w_full().h(if strong { 62.0 } else { 52.0 })
-        .radius(16.0).px(12.0).gap(12.0).center_y()
-        .fill(if strong { ca(accent, 0.13) } else { ca(0xffffff, 8.0 / 255.0) })
-        .border(if strong { 1.3 } else { 1.0 }, if strong { ca(accent, 0.55) } else { ca(0xffffff, 16.0 / 255.0) })
-        .child(el().size(if strong { 30.0 } else { 26.0 }, if strong { 30.0 } else { 26.0 })
-            .radius(15.0).center().fill(if strong { c(accent) } else { ca(accent, 0.16) })
-            .border(1.0, ca(accent, 0.45))
-            .child(label(n.to_string(), if strong { 14.0 } else { 12.5 }, 600.0, if strong { 0x0c1105 } else { accent })))
-        .child(label(body, if strong { 14.0 } else { 12.5 }, if strong { 600.0 } else { 400.0 }, if strong { TEXT } else { MUTED }).grow(1.0).wrap())
+fn landing_feature(page: usize, title: &'static str, accent: u32) -> El {
+    row().key(format!("landing-feature-{page}")).role("button").label(title)
+        .focusable(true).grow(1.).min_w(0.).h(66.).radius(17.).px(14.).gap(12.).center_y()
+        .fill(ca(0xffffff,0.055)).border(1.,ca(0xffffff,0.12))
+        .with_feedback(accent,true).on_press(move |s: &mut State| s.page(page))
+        .child(tile(crate::NAV[page].3,accent,34.))
+        .child(label(title,13.,600.,TEXT).grow(1.).min_w(0.).wrap())
+        .child(label("›",20.,500.,accent))
 }
-fn landing_feature(page: usize, glyph: &'static str, title: &'static str, description: &'static str, accent: u32, link: &'static str) -> El {
-    col().key(format!("landing-feature-{page}")).role("button").label(title)
-        .focusable(true).grow(1.0).h(196.0).radius(20.0).padding(16.0).gap(10.0)
-        .fill(ca(0xffffff, 10.0 / 255.0)).border(1.0, ca(0xffffff, 20.0 / 255.0))
-        .with_feedback(accent, true).on_press(move |s: &mut State| s.page(page))
-        .child(el().size(42.0, 42.0).radius(14.0).center().fill(ca(accent, 0.16))
-            .border(1.0, ca(accent, 0.32)).child(crate::icon(glyph, 20.0, accent, true)))
-        .child(label(title, 15.5, 600.0, TEXT).wrap())
-        .child(label(description, 12.0, 400.0, MUTED).wrap())
-        .child(el().grow(1.0))
-        .child(label(format!("{link}  >"), 10.0, 500.0, crate::mix(accent, TEXT, 0.25)))
+// Reserve room for the reflective glass rim while hover scale is active.
+// The scroll viewport itself remains fixed; its contents use the inner width.
+fn deck_hover_clearance(width:f32)->f32 {
+    // Hover scale is 1.0015. Half the extra width plus a two-pixel rim
+    // allowance is sufficient even on a full 3440-wide single column.
+    (width*0.00075).ceil().max(2.)+2.
 }
-/// This landing view never starts discovery or connects. The existing picker owns explicit
-/// live/simulator admission, discovery state and user intent. Preview stays inert.
-fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> El {
-    use dewpoint_core::fields::DeviceFamily;
-    let busy = matches!(model.device, DeviceView::Connecting) || snap.scan.scanning;
-    let family = snap.device_family();
-    let (title, lead, step1, step3) = match family {
-        DeviceFamily::Carta => (
-            "Connect your CARTA",
-            "Monitor CARTA 2 or Sport temperature, battery and session status over Bluetooth LE. Read only.",
-            "Wake your CARTA.".to_string(),
-            "Choose Monitor to open the read-only CARTA status page.",
-        ),
-        DeviceFamily::Peak => (
-            "Connect your Peak Pro",
-            "Connect once to see battery, temperature and saved profiles.",
-            "Put your Puffco Peak Pro in pairing mode.".to_string(),
-            "Choose Connect to control your Puffco Peak Pro.",
-        ),
-        DeviceFamily::Proxy => (
-            "Connect your Proxy",
-            "Connect once to see battery, temperature and saved profiles.",
-            "Put your Puffco Proxy in pairing mode.".to_string(),
-            "Choose Connect to control your Puffco Proxy.",
-        ),
-    };
-    let mut details = col().grow(1.35).gap(10.0)
-        .child(el().size(84.0, 84.0).center()
-            .child(el().size(76.0, 76.0).radius(25.0).center().fill(c(p.primary))
-                .border(1.0, ca(0xffffff, 0.35))
-                .child(el().absolute(1.0, 1.0).size(74.0, 36.0).radius(24.0).fill(ca(0xffffff, 0.22)))
-                .child(crate::icon("\u{E624}", 38.0, 0x0c1105, true))))
-        .child(label(title, 30.0, 600.0, TEXT).wrap())
-        .child(label(lead, 13.5, 400.0, MUTED).wrap());
+fn deck_inner_width(width:f32)->f32 { (width-2.*deck_hover_clearance(width)).max(2.) }
+fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport_width:f32,x:&crate::experience::Experience,reduced:bool)->El {
+    let gutter=deck_hover_clearance(viewport_width);
+    let width=deck_inner_width(viewport_width);
+    let busy=matches!(model.device,DeviceView::Connecting)||snap.scan.scanning;
+    let small=width<800.;
+    let expanded=x.pairing_help;
+    let mut details=col().grow(1.).min_w(0.).gap(12.)
+        .child(label(if busy {"BLUETOOTH  /  IN PROGRESS"} else if snap.carta.as_ref().is_some_and(|c|!c.connected) {"CARTA DISCONNECTED"} else {"BLUETOOTH"},11.,650.,p.secondary))
+        .child(crate::optics::pairing_title(p,small,reduced || expanded || busy))
+        .child(label("See live temperature and battery. CARTA devices support monitoring only.",13.5,450.,MUTED).wrap());
     if busy {
         let status = if snap.scan.scanning { "Looking for nearby Bluetooth LE devices..." }
             else if snap.connection.detail.trim().is_empty() { "Connecting over Bluetooth LE..." }
@@ -1288,30 +1402,36 @@ fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView, width: f3
             .child(label(error, 12.0, 400.0, MUTED).wrap());
     }
     let button_text = if busy { "View device picker" } else { "Find my device" };
-    details = details.child(row().gap(10.0).center_y()
+    details=details.child(row().gap(10.).center_y().flex_wrap().mt(6.)
         .child(row().key("dashboard-open-device-picker").role("button").label(button_text)
-            .focusable(true).w(200.0).h(44.0).radius(22.0).center().gap(8.0)
-            .fill(c(p.primary)).border(1.0, ca(0xffffff, 0.30)).with_feedback(0xffffff, true)
-            .on_press(|s: &mut State| s.overlay(crate::navigation_model::Overlay::DevicePicker))
-            .child(label(button_text, 13.0, 600.0, 0x0c1105)))
-        .child(label("Bluetooth LE · no cable needed", 11.5, 400.0, DIM).grow(1.0).wrap()));
-    let steps = col().grow(1.0).gap(8.0)
-        .child(label("PAIR IN 3 STEPS", 10.5, 500.0, DIM))
-        .child(landing_step(p, 1, &step1))
-        .child(landing_step(p, 2, "Close other device apps. Select Find my device, then Scan."))
-        .child(landing_step(p, 3, step3));
-    let mut features = row().w_full().gap(14.0)
-        .child(landing_feature(0, crate::NAV[0].3, "Live telemetry", if family == DeviceFamily::Carta { "Check CARTA temperature, battery and session time remaining at a glance." } else { "Check temperature, battery and time remaining at a glance." }, p.primary, "CONTROL"))
-        .child(landing_feature(1, crate::NAV[1].3, "Heat Curve Studio", "Build and save custom curves with smooth ramps and holds.", p.iris, "CURVES"))
-        .child(landing_feature(4, crate::NAV[4].3, "Session history", "Review temperature traces and estimated draw consistency from recorded history.", 0xffd36e, "SESSIONS"));
-    if family != DeviceFamily::Carta {
-        features = features.child(landing_feature(3, crate::NAV[3].3, "Lantern & mood lights", if family == DeviceFamily::Proxy { "Fifteen ambient effects from candle flicker to aurora on the Proxy's compact RGB LED, plus palettes, scenes and shows." } else { "Fifteen ambient effects from candle flicker to aurora, plus palettes, scenes and shows." }, 0xff92cb, "LANTERN"));
+            .focusable(true).px(22.).h(44.).radius(22.).center().gap(8.)
+            .fill(c(p.primary)).border(1.,ca(0xffffff,0.3)).cursor(rune::Cursor::Pointer)
+            .focus_ring(2.,2.,c(p.primary)).hover_brightness(1.09).press_scale(0.966)
+            .on_press(|s:&mut State|s.overlay(crate::navigation_model::Overlay::DevicePicker))
+            .child(crate::icon("\u{E30C}",17.,0x0c1105,false))
+            .child(label(button_text,13.,650.,0x0c1105)))
+        .child(el().key("pairing-help").role("button").label("Pairing help").checked(expanded)
+            .h(38.).px(12.).center().radius(14.).focusable(true).with_feedback(p.secondary,true)
+            .on_press(|s:&mut State|s.experience.pairing_help=!s.experience.pairing_help)
+            .child(label(if expanded{"Hide steps"}else{"Pairing help"},13.,550.,p.secondary))));
+    let mut hero=panel(p).key("dashboard-pairing-card").w_full().radius(26.).padding(if small{20.}else{34.}).gap(18.)
+        .child(row().w_full().center_y().gap(if small{10.}else{32.}).child(details)
+            .child(crate::optics::signal(p,if small{166.}else{252.},busy,x.setting("ambient")==1)));
+    if expanded {
+        let mut steps=col().key("pairing-steps").w_full().gap(10.).padding(16.).radius(16.).fill(ca(p.base,0.35));
+        for (i,step) in ["Wake your CARTA or put your Puffco in pairing mode.","Close other device apps. Choose Find my device, then Scan.","Select Connect for Puffco or Monitor for CARTA."].into_iter().enumerate(){
+            steps=steps.child(row().center_y().gap(12.).child(mono(format!("0{}",i+1),11.,p.secondary))
+                .child(label(step,13.,500.,TEXT).grow(1.).wrap()));
+        }
+        hero=hero.child(steps);
     }
-    let mut content = col().key("dashboard-disconnected").w_full().grow(1.0)
-        .scroll(ScrollSpec::default()).py(4.0).gap(12.0)
-        .child(panel(p).key("dashboard-pairing-card").w_full().radius(24.0).padding(24.0).child(row().w_full().gap(26.0).child(details).child(steps)))
-        .child(label("WHAT YOU GET", 11.0, 600.0, MUTED))
-        .child(features);
+    let content_links=row().w_full().gap(12.)
+        .child(landing_feature(1,"Design a heat curve",p.iris))
+        .child(landing_feature(4,"Review sessions",p.secondary));
+    let mut content=col().key("dashboard-disconnected").w_full().grow(1.)
+        .scroll(ScrollSpec::default()).py(4.).px(gutter).gap(14.).child(hero)
+        .child(label("Available offline",14.,600.,TEXT).mt(5.))
+        .child(content_links);
     if model.daily.completed && !model.daily.dismissed {
         content = content.child(daily_card(p, model, width));
     }
@@ -1319,7 +1439,9 @@ fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView, width: f3
 }
 
 
-fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> El {
+fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: f32) -> El {
+    let gutter=deck_hover_clearance(viewport_width);
+    let width=deck_inner_width(viewport_width);
     let (status, _, temperature, _) = device_status(snap, model);
     let DeviceView::CartaReadOnly { connected, sample, .. } = &model.device else { return el() };
     let (title, hint) = if !connected {
@@ -1332,7 +1454,6 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> E
         ("Live status", "Read only · Use your CARTA to change settings.")
     };
     let mut info = panel(p).w_full().padding(18.).gap(12.)
-        .child(heading(p, "CARTA", "BLUETOOTH LE"))
         .child(label(title, 23., 650., TEXT))
         .child(label(hint, 13., 450., MUTED).wrap());
     if let Some(v) = sample {
@@ -1354,7 +1475,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> E
             .child(row().gap(8.)
                 .child(stat(p, "◷", "Remaining", &time))
                 .child(stat(p, "◎", "Atomizer", if v.atomizer_present { "Attached" } else { "Absent" })))
-            .child(label("UTC clock sync handshake on connect is the only write; CARTA keeps its own presets and heat settings.", 11., 400., DIM).wrap());
+            .child(label("Only the clock syncs on connection. Presets stay on your CARTA.", 11.5, 400., DIM).wrap());
     }
     let subtitle = match sample {
         Some(v) if !v.atomizer_present => "No atomizer",
@@ -1364,7 +1485,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> E
     let dial = panel(p).grow(1.).gap(12.).padding(16.)
         .child(row().center_y().child(pill(status, p.secondary)))
         .child(gauge(p,temperature,temperature,subtitle,None,true,false));
-    let mut monitor = col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.)
+    let mut monitor = col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.).px(gutter)
         .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)));
     if !model.daily.dismissed {
         monitor = monitor.child(daily_card(p, model, width));
@@ -1377,19 +1498,25 @@ pub fn view(
     snap: &Snapshot,
     model: &DeckView,
     controls: Option<&DashboardControls>,
-    viewport: (f32, f32),x:&crate::experience::Experience,
+    viewport: (f32, f32),x:&crate::experience::Experience,reduced:bool,
 ) -> El {
-    if matches!(model.device, DeviceView::CartaReadOnly { .. }) {
+    if matches!(model.device, DeviceView::CartaReadOnly { connected:true,.. }) {
         return carta_monitor(p, snap, model, viewport.0);
     }
-    if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_)) {
-        return disconnected_landing(p, snap, model, viewport.0);
+    if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_) | DeviceView::CartaReadOnly {connected:false,..}) {
+        return disconnected_landing(p, snap, model, viewport.0,x,reduced);
     }
-    let available = (viewport.0 - 12.0).max(2.0);
+    // Fast paired telemetry may arrive while the full device snapshot is
+    // still being assembled. Render it immediately but never mix it with
+    // old control eligibility. All final dispatch guards remain unchanged.
+    let gated_controls = controls.filter(|_| model.state_pending(snap))
+        .cloned().map(|g| g.with_display_state(snap, model));
+    let controls = gated_controls.as_ref().or(controls);
+    let single_w = deck_inner_width(viewport.0);
+    let available = (single_w - 12.0).max(2.0);
     let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
     let has_right = crate::studio::order(x).into_iter().any(|id| x.setting(sizes[id]) != 3);
     let stacked = available < 720.0;
-    let single_w = viewport.0.max(2.0);
     let ratio = crate::layout_editor::split(x);
     let left_w = if stacked || !has_right {
         single_w
@@ -1397,7 +1524,8 @@ pub fn view(
         (available * ratio).clamp(370.0, available - 340.0)
     };
     let right_w = if stacked { single_w } else { available - left_w };
-    let mut page = col().w_full().grow(1.0).scroll(ScrollSpec::default()).py(4.0).gap(10.0);
+    let mut page = col().w_full().grow(1.0).scroll(ScrollSpec::default()).py(4.0).px(deck_hover_clearance(viewport.0)).gap(10.0);
+    if x.layout.is_some(){page=page.scroll_drag_auto_scroll(rune::DragAutoScroll::new(42.,480.).on_pointer_drag(true));}
     if let Some(tray) = hidden_tray(p, x) { page = page.child(tray); }
     if stacked || !has_right {
         let mut column = col().w_full().gap(12.0)
@@ -1412,12 +1540,120 @@ pub fn view(
             .child(right(p, snap, model, controls, right_w, x).key("dashboard-right").w(right_w).min_w(0.0)))
     }
 }
+/// Device-free capture of exactly the nested Flash Profiles surface in both
+/// resting and hovered frames. Never connects or reads any user data.
+#[cfg(feature = "devtools")]
+pub(crate) fn profile_hover_fixture(s: &mut State, hovered:bool) {
+    use dewpoint_core::{fields::{Family, OpState}, snapshot::DeviceInfo};
+    let mut snap = Snapshot::default();
+    snap.connection.status = ConnStatus::Connected;
+    snap.device = Some(DeviceInfo { name: "Synthetic Peak".into(), serial: "SYNTHETIC-PROFILE-HOVER".into(), family: Family::Peak, is_demo: true, ..Default::default() });
+    snap.active_slot = Some(0);
+    snap.live.state = OpState::Idle;
+    snap.live.updated_ms = now_ms();
+    snap.live.battery_pct = 80.;
+    snap.live.temp_display_epoch = Some(1);
+    for (i, profile) in snap.profiles.iter_mut().enumerate() {
+        profile.name = ["Synthetic Flavor", "Synthetic Balanced", "Synthetic Strong", "Synthetic Vapor"][i].into();
+        profile.temp_f = [500., 505., 510., 565.][i];
+        profile.duration_s = [80., 60., 80., 110.][i];
+    }
+    *s = State::from_preview_snapshot(snap);
+    s.glass = crate::glass_surface_candidate::Glass([2,1,2]);
+    s.page(0);
+    if hovered { rune::scene_hover("dashboard-slot-1"); }
+}
+
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
     use crate::{State, core_bridge::ActionOutcome, view};
     use rune::Runtime;
 
+    #[test]
+    fn confirmed_idle_only_renders_start_and_uncertain_or_heating_keeps_stop() {
+        use dewpoint_core::{fields::{Family, OpState}, snapshot::DeviceInfo};
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.connection.device_id = Some("control-fixture".into());
+        snap.device = Some(DeviceInfo { serial: "control-fixture".into(), family: Family::Peak, ..Default::default() });
+        snap.live.state = OpState::Idle;
+        snap.live.updated_ms = now_ms();
+        snap.live.temp_display_epoch = Some(1);
+        fn controls(s:&Snapshot)->Option<DashboardControls> {
+            DashboardControls::capture(Some(SessionMode::CallerOwnedStore),true,false,s,false,None)
+        }
+        let show = |s: &Snapshot, gate: Option<&DashboardControls>, heating| {
+            let model=DeckView::from_snapshot(s,&Default::default(),std::time::Instant::now());
+            session_action_visibility(s,&model,gate,heating)
+        };
+        let gate = controls(&snap).unwrap();
+        assert_eq!(show(&snap,Some(&gate),false),(true,false));
+        let gate = gate.with_pending_device(Some(PendingDevice::Start));
+        assert_eq!(show(&snap,Some(&gate),false),(false,true));
+        snap.live.stale = true;
+        assert_eq!(show(&snap,controls(&snap).as_ref(),false),(false,true));
+        snap.live.stale = false;
+        let mut age_gate = controls(&snap).unwrap();
+        age_gate.now = snap.live.updated_ms + crate::control_intents::MAX_TELEMETRY_AGE_MS + 1;
+        assert_eq!(show(&snap,Some(&age_gate),false),(false,true));
+        snap.live.state = OpState::Unknown;
+        assert_eq!(show(&snap,controls(&snap).as_ref(),false),(false,true));
+        snap.live.state = OpState::Preheat;
+        snap.live.heating = true;
+        assert_eq!(show(&snap,controls(&snap).as_ref(),true),(false,true));
+        snap.live.state = OpState::Idle;
+        snap.live.heating = false;
+        snap.session.active = true;
+        assert_eq!(show(&snap,controls(&snap).as_ref(),true),(false,true));
+    }
+    #[test]
+    fn nested_flash_profile_hover_keeps_each_card_after_parent_blur() {
+        fn view(s:&State,_:&mut rune::Cx<State>)->El {
+            let snap=s.bridge.snapshot();
+            let model=DeckView::from_snapshot(&snap,&Default::default(),std::time::Instant::now());
+            let palette=Palette { glass:crate::glass_surface_candidate::Glass([2,1,2]), ..crate::palette::THEMES[0] };
+            col().size(530.,300.).padding(8.).child(flash_profiles_grid(palette,&snap,&model,None,498.))
+        }
+        let mut snap=Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.device=Some(Default::default());
+        snap.active_slot=Some(0);
+        snap.live.updated_ms=now_ms();
+        let mut rt=Runtime::new(State::from_preview_snapshot(snap),view,(530.,300.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        // Glass material effects can reside in composited spatial layers,
+        // where raw instance coordinates are not the screen rect. Ask the
+        // runtime for actual visible surfaces painted above each tile.
+        let outer="dashboard-flash-profiles";
+        for round in 0..2 {
+            for slot in 1..=4 {
+                let key=format!("dashboard-slot-{slot}");
+                let point=rt.find(&key).expect("profile tile");
+                rt.pointer_move(point.0,point.1);
+                rt.frame(0.3);
+                for i in 1..=4 {
+                    let tile=format!("dashboard-slot-{i}");
+                    let elements=rt.elements();
+                    let parent=elements.iter().find(|e|e.key.as_deref()==Some(outer)).expect(outer).visible;
+                    let child=elements.iter().find(|e|e.key.as_deref()==Some(tile.as_str())).expect("tile").visible;
+                    let cover=rt.drawn_above(&tile).iter().any(|surface|{
+                        let r=surface.rect;
+                        r[2]>=parent[2]-2. && r[3]>=parent[3]-2.
+                            && r[0]<=child[0]+1. && r[1]<=child[1]+1.
+                            && r[0]+r[2]>=child[0]+child[2]-1. && r[1]+r[3]>=child[1]+child[3]-1.
+                    });
+                    assert!(!cover,"round {round}, hover {slot}: parent glass cannot cover tile {i}");
+                    let text=format!("dashboard-slot-name-{i}");
+                    let label=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(&text)).expect("slot text");
+                    assert!(label.visible[2]>0. && label.visible[3]>0. && label.opacity>0.);
+                }
+            }
+            rt.pointer_move(0.,0.);
+            rt.frame(0.4);
+        }
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
     #[test]
     fn pairing_card_hover_stays_inside_the_scroll_viewport_edges() {
         let mut state = State::default();
@@ -1438,6 +1674,42 @@ mod interaction_tests {
             "hovered card must stay within its scroll clip: {:?} / {:?}", card.rect, scroller.rect);
     }
 
+    #[test]
+    fn daily_hover_rim_stays_inside_scroll_clip_at_narrow_and_full_widths() {
+        for (size, scale, connected) in [((720.,960.),1.25,true),((1180.,960.),1.,true),((1440.,960.),1.25,false)] {
+            let mut snap=Snapshot::default();
+            if connected {
+                snap.connection.status=ConnStatus::Connected;
+                snap.device=Some(Default::default());
+                snap.live.updated_ms=now_ms();
+            }
+            snap.daily=dewpoint_core::daily::DailyInfo {
+                id:"rim-fixture".into(),title:"Precision challenge".into(),description:"Keep daily card glass inside the scroll clip.".into(),
+                progress:1.,goal:1.,unit:"sessions".into(),completed:true, ..Default::default()
+            };
+            let mut state=State::from_preview_snapshot(snap);
+            state.page(0);
+            let mut rt=Runtime::new(state,crate::view,size,rune::Env::new(true,scale));
+            rt.frame(0.);
+            let get=|rt:&Runtime<State>, key:&str|rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key)).expect(key);
+            let resting=get(&rt,"dashboard-daily-challenge");
+            assert!(resting.visible[2]>0. && resting.visible[3]>8., "card not visible at {size:?}");
+            let x=resting.visible[0]+resting.visible[2]/2.;
+            let y=resting.visible[1]+resting.visible[3]/2.;
+            rt.pointer_move(x,y);
+            rt.frame(0.2);
+            rt.frame(0.3);
+            let card=get(&rt,"dashboard-daily-challenge");
+            let page=get(&rt,"dashboard-page");
+            assert!(card.scale>1.0001,"hover motion is retained: {size:?}");
+            // Leave at least one logical pixel for the glass's reflective rim on
+            // each horizontal edge, not merely a nonempty clipped rectangle.
+            assert!(card.rect[0]>=page.visible[0]+1. && card.rect[0]+card.rect[2]<=page.visible[0]+page.visible[2]-1.,
+                "hover rim crosses page clip at {size:?}: {:?} vs {:?}",card.rect,page.visible);
+            assert!(card.visible[2]+0.5>=card.rect[2],"hover rim clipped at {size:?}");
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
+    }
     #[test]
     fn daily_badges_and_wrapped_copy_stay_inside_card_at_narrow_width_and_dpi() {
         let mut snap=Snapshot::default();
@@ -1539,7 +1811,7 @@ mod interaction_tests {
             let snap = state.bridge.snapshot();
             let model = DeckView::from_snapshot(&snap, &Default::default(), std::time::Instant::now());
             let gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
-            super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.),&Default::default())
+            super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.),&Default::default(),false)
         }
         let mut rt = Runtime::new(State::from_preview_snapshot(s.clone()), render,
             (980., 800.), rune::Env::new(true, 1.));
@@ -1601,7 +1873,7 @@ mod interaction_tests {
                 let model = DeckView::from_snapshot(&snap, &Default::default(), std::time::Instant::now());
                 let mut gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snap, false, None);
                 if let Some(gate)=&mut gate { gate.now = FIXTURE_NOW; }
-                super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.),&Default::default())
+                super::view(crate::palette::THEMES[0], &snap, &model, gate.as_ref(), (980., 800.),&Default::default(),false)
             }
             let mut rt = Runtime::new(State::from_preview_snapshot(s.clone()), render,
                 (980., 800.), rune::Env::new(true, 1.));
@@ -1623,6 +1895,41 @@ mod interaction_tests {
         s.live.stale = true;
         assert!(!gate.allows(&s, ControlAction::Start));
         assert!(gate.allows(&s, ControlAction::Stop));
+    }
+
+    #[test]
+    fn early_warmup_blocks_old_idle_controls_but_keeps_stop_until_snapshot_catches_up() {
+        use dewpoint_core::{fields::{ChamberType, Family, OpState}, snapshot::{DeviceInfo, HeaterRawStatus}};
+        let mut s = Snapshot::default();
+        s.connection.status = ConnStatus::Connected;
+        s.connection.device_id = Some("fixture".into());
+        s.device = Some(DeviceInfo {
+            serial: "fixture".into(), family: Family::Peak, chamber: ChamberType::Xl,
+            ..Default::default()
+        });
+        s.active_slot = Some(0);
+        s.live.state = OpState::Idle;
+        s.live.temp_display_epoch = Some(1);
+        s.live.updated_ms = now_ms();
+        s.live.temp_f = 75.;
+        s.live.heater_raw_f = Some(75.);
+        s.live.heater_raw_status = HeaterRawStatus::Measured;
+        s.live.battery_pct = 100.;
+        let mut deck = DeckView::from_snapshot(&s, &Default::default(), std::time::Instant::now());
+        let gate = DashboardControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &s, false, None).unwrap();
+        assert!(gate.allows(&s, ControlAction::Start));
+        assert!(gate.allows(&s, ControlAction::SelectSlot(1)));
+        assert!(gate.allows_edit(&s, TargetEdit::Plus));
+        // Emulate the accepted display pair overtaking the committed snapshot.
+        if let DeviceView::Puffco { state, .. } = &mut deck.device { *state = OpState::Preheat; }
+        assert!(deck.state_pending(&s));
+        let gate = gate.with_display_state(&s, &deck);
+        assert_eq!(gate.denial(&s, ControlAction::SelectSlot(1)), Some(Denied::Busy));
+        assert!(!gate.allows(&s, ControlAction::Start));
+        assert!(!gate.allows_edit(&s, TargetEdit::Plus));
+        assert!(gate.allows(&s, ControlAction::Stop));
+        s.live.state = OpState::Preheat;
+        assert!(!deck.state_pending(&s));
     }
 
     #[test]
@@ -1779,19 +2086,45 @@ mod interaction_tests {
         assert!(rt.find("dashboard-resize-0").is_none());
         assert!(rt.find("dashboard-hide-0").is_none());
         let (a,b)=rt.find("edit-layout").unwrap();
-        rt.pointer_down(a,b);rt.pointer_up(a,b);rt.frame(0.01);
+        rt.pointer_down(a,b);rt.pointer_up(a,b);rt.frame(0.25);rt.frame(0.25);
         let (x,y)=rt.find("dashboard-drag-0").unwrap();
+        let original=rt.state.experience.prefs.clone();
         rt.pointer_down(x,y);
-        rt.pointer_move(x,y+80.);
+        rt.frame(0.0);
+        // Derive the movement from the actual settled layout coordinates used
+        // by the gesture, never from spring/presented or clipped hit rectangles.
+        let drag=rt.state.experience.dashboard_drag.as_ref().expect("measured drag on press");
+        let midpoint=|i:usize|{let r=drag.rects[i].expect("laid-out edit module");r[1]+r[3]/2.};
+        let dy=midpoint(1)-midpoint(0)+8.;
+        assert!(dy>4.,"distinct laid-out modules");
+        rt.pointer_move(x,y+dy);
         rt.frame(0.1);
         assert_eq!(rt.state.experience.moving_card,Some(0));
-        rt.pointer_up(x,y+80.);
-        rt.frame(0.2);
+        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3],"draft moves before release");
+        rt.pointer_move(x,y+dy);
+        rt.frame(0.1);
+        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3],"stationary pointer never repeats reorder");
+        rt.cancel_pointer();
+        rt.frame(0.4);
+        assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3],"cancel restores original draft");
+        let (x,y)=rt.find("dashboard-drag-0").unwrap();
+        rt.pointer_down(x,y);rt.pointer_move(x,y+dy);rt.frame(0.1);
+        rt.pointer_up(x,y+dy);rt.frame(0.4);
         assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3]);
+        assert_eq!(rt.state.experience.prefs,original,"drag does not persist layout before Apply");
         let (bx,by)=rt.find("dashboard-up-0").unwrap();
         rt.pointer_down(bx,by);rt.pointer_up(bx,by);rt.frame(0.3);
         assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3]);
         assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+    #[test]
+    fn measured_module_drag_crosses_multiple_cards_and_reverses_without_repeats() {
+        let rects=[Some([0.,0.,100.,60.]),Some([0.,72.,100.,110.]),Some([0.,194.,100.,50.]),Some([0.,256.,100.,80.])];
+        let mut drag=ModuleDrag::new(0,vec![0,1,2,3],vec![0,1,2,3],rects,8.).unwrap();
+        assert_eq!(drag.update(130.,&[0,1,2,3],&rects,1.),vec![1,0,2,3]);
+        assert_eq!(drag.update(276.,&[1,0,2,3],&rects,1.),vec![1,2,3,0]);
+        assert_eq!(drag.update(276.,&[1,2,3,0],&rects,1.),vec![1,2,3,0]);
+        assert_eq!(drag.update(8.,&[1,2,3,0],&rects,1.),vec![0,1,2,3]);
     }
     #[test]
     fn connected_fullscreen_trace_expands_without_horizontal_crop() {
@@ -1873,7 +2206,12 @@ mod interaction_tests {
             let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" ");
             assert!(text.contains(expected), "{text}");
             assert!(!text.contains("73%") && !text.contains("480°F") && !text.contains("Preset 1"));
-            assert!(text.contains("ATOMIZER") && !text.contains("CHAMBER"));
+            assert!(!text.contains("CHAMBER"));
+            if connected { assert!(text.contains("ATOMIZER")); }
+            else {
+                assert!(rt.find("dashboard-open-device-picker").is_some());
+                assert!(rt.find("chamber-temperature-display").is_none());
+            }
         }
     }
 
@@ -1955,24 +2293,28 @@ mod family_language_tests {
     use crate::State;
 
     #[test]
-    fn disconnected_landing_language_follows_remembered_family() {
-        for (family, title, forbidden) in [
-            (DeviceFamily::Peak, "Connect your Peak Pro", "carta"),
-            (DeviceFamily::Proxy, "Connect your Proxy", "carta"),
-            (DeviceFamily::Carta, "Connect your CARTA", "puffco"),
-        ] {
-            let mut snap = Snapshot::default();
-            snap.settings.last_device_family = family;
-            let mut state = State::from_preview_snapshot(snap);
+    fn disconnected_landing_includes_each_model_without_changing_the_remembered_family() {
+        for family in [DeviceFamily::Peak,DeviceFamily::Proxy,DeviceFamily::Carta] {
+            let mut snap=Snapshot::default();
+            snap.settings.last_device_family=family;
+            let mut state=State::from_preview_snapshot(snap);
             state.page(0);
-            let mut rt = Runtime::new(state, crate::view, (1440., 900.), rune::Env::new(true, 1.0));
-            rt.frame(0.0);
-            let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" | ");
-            assert!(text.contains(title), "{family:?}: {text}");
-            assert!(!text.to_ascii_lowercase().contains(forbidden), "{family:?}: {text}");
-            assert!(rt.find("dashboard-open-device-picker").is_some());
-            assert!(rt.find("physical-start").is_none());
-            assert_eq!(rt.state.bridge.pending_count(), 0);
+            let mut rt=Runtime::new(state,crate::view,(720.,520.),rune::Env::new(true,1.));
+            rt.frame(0.);
+            for (i,name) in ["Peak Pro","Proxy","CARTA 2","CARTA Sport","Peak Pro"].into_iter().enumerate(){
+                rt.frame(if i==0 {0.5} else {2.5});
+                let els=rt.elements();
+                let viewport=els.iter().find(|e|e.key.as_deref()==Some("model-window")).unwrap();
+                let mut shown=els.iter().filter(|e|e.key.as_deref().is_some_and(|k|k.starts_with("model-name-")) && e.visible[3]>4.);
+                let active=shown.next().expect("one model in view");
+                assert_eq!(active.text.as_deref(),Some(name),"{family:?} {i}");
+                assert!(shown.next().is_none());
+                assert!(active.visible[2]+1.>=active.rect[2] && active.visible[3]>=viewport.rect[3]-10.);
+                assert!(rt.find("dashboard-open-device-picker").is_some());
+                assert!(rt.find("physical-start").is_none());
+                assert_eq!(rt.state.bridge.snapshot().device_family(),family);
+                assert_eq!(rt.state.bridge.pending_count(),0);
+            }
         }
     }
     #[test]

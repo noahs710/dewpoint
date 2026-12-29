@@ -1595,9 +1595,12 @@ mod tests {
     fn settings_requires_second_uninstall_click_and_never_offers_fake_activation() {
         let mut state = State::default();
         state.page(6);
+        state.experience.section=Some(crate::settings_nav::VOICE);
         state.ai = Some(AiService::new(fixture(InstallState::Installed), None));
         let mut rt = rune::Runtime::new(state, view, (1440., 1800.), rune::Env::new(true, 1.));
         rt.frame(0.0);
+        rt.click("voice-tab-ai");
+        rt.frame(0.);
         assert!(rt.find("local-ai").is_some());
         assert!(rt.find("ai-enable").is_none());
         assert!(rt.find("ai-install").is_none());
@@ -1617,9 +1620,12 @@ mod tests {
         for size in [(1180., 760.), (1440., 900.)] {
             let mut state = State::default();
             state.page(6);
+        state.experience.section=Some(crate::settings_nav::VOICE);
             state.ai = Some(AiService::new(fixture(InstallState::Installed), None));
             let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.));
             rt.frame(0.0);
+            rt.click("voice-tab-ai");
+            rt.frame(0.);
             let (_, y) = rt.find("ai-uninstall").expect("management control mounted");
             // Scroll the actual settings viewport to the visible management row,
             // not directly invoke handlers or bypass the hit-testing clip.

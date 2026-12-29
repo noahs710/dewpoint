@@ -603,9 +603,10 @@ pub fn save_journal_entry(
     entry: JournalEntry,
     live: bool,
 ) {
+    x.lab.source_dirty=true;
     x.prefs["journal"][&id] = json!({
         "note": bounded_text(&entry.note, 600),
-        "tags": entry.tags.into_iter().filter(|t| JOURNAL_TAGS.contains(&t.as_str())).take(8).collect::<Vec<_>>(),
+        "tags": entry.tags.into_iter().map(|t|bounded_text(&t,24)).filter(|t| !t.is_empty()).take(8).collect::<Vec<_>>(),
         "mood": if JOURNAL_MOODS.contains(&entry.mood.as_str()) { entry.mood } else { String::new() },
         "effects": if JOURNAL_EFFECTS.contains(&entry.effects.as_str()) { entry.effects } else { String::new() },
         "label": bounded_text(&entry.label, 40),
@@ -3212,6 +3213,35 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                         }),
                 );
             }
+            for tag in tags.iter().filter(|t|!JOURNAL_TAGS.contains(&t.as_str())) {
+                let tag=tag.clone();
+                let id=id.clone();
+                tag_row=tag_row.child(crate::experience::chip(p,format!("{tag} ×")).on_press(move|s:&mut State|{
+                    let mut e=journal_entry(&s.experience,&id);
+                    e.tags.retain(|t|t!=&tag);
+                    save_journal_entry(&mut s.experience,id.clone(),e,s.live_launch);
+                }));
+            }
+            let empty=TextEdit::new("");
+            let tag=if x.tag_for==id{x.custom_tag.as_ref().unwrap_or(&empty)}else{&empty};
+            let tag_id=id.clone();
+            let add_id=id.clone();
+            let new_tag=bounded_text(&tag.text,24);
+            let add=crate::experience::chip(p,"Add tag").key("journal-tag-add").disabled(new_tag.is_empty()||tags.len()>=8)
+                .on_press(move |s:&mut State|{
+                    let mut e=journal_entry(&s.experience,&add_id);
+                    if !new_tag.is_empty() && e.tags.len()<8 && !e.tags.iter().any(|t|t.eq_ignore_ascii_case(&new_tag)){
+                        e.tags.push(new_tag.clone());
+                        save_journal_entry(&mut s.experience,add_id.clone(),e,s.live_launch);
+                        s.experience.custom_tag=None;
+                    }
+                });
+            tag_row=tag_row.child(text_input(tag,TextStyle::new(12.,500.)).key("journal-custom-tag").label("Custom tag")
+                .single_line().max_len(24).w(156.).h(30.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(c(TEXT))
+                .placeholder("Custom tag",c(MUTED)).on_edit_opt(move|s:&mut State|{
+                    if s.experience.tag_for!=tag_id{s.experience.custom_tag=None;s.experience.tag_for=tag_id.clone();}
+                    Some(s.experience.custom_tag.get_or_insert_with(||TextEdit::new("")))
+                })).child(add);
             let id_mood = id.clone();
             let id_eff = id.clone();
             let draft_from_state = |s: &mut State, id: &str| {
@@ -3245,8 +3275,13 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                 }))
                 .child(crate::experience::chip(p, "Save journal").key("journal-save").on_press(move |s:&mut State|{
                     let e=draft_from_state(s,&id_save);
-                    save_journal_entry(&mut s.experience,id_save.clone(),e,s.live_launch);
-                    s.experience.note="Session journal saved locally (note, tags, mood, effects and label).".into();
+                    save_journal_entry(&mut s.experience,id_save.clone(),e,false);
+                    s.experience.note=if s.live_launch {
+                        match s.experience.persist(){
+                            Ok(())=>"Journal saved locally.".into(),
+                            Err(message)=>message,
+                        }
+                    }else{"Journal updated in memory.".into()};
                 })));
         } else {
             card = card.child(line(
@@ -4364,7 +4399,7 @@ mod tests {
         x.key = "device:A".into();
         let e = JournalEntry {
             note: "  calm\nflavor ".into(),
-            tags: vec!["flavor".into(), "bad".into()],
+            tags: vec!["flavor".into(), " my tag ".into(), "\n".into()],
             mood: "Calm".into(),
             effects: "Smooth".into(),
             label: "  Gelato #41 ".into(),
@@ -4373,7 +4408,7 @@ mod tests {
         assert!(x.prefs["journal"]["s1"].get("note").is_some());
         let got = journal_entry(&x, "s1");
         assert_eq!(got.note, "calmflavor");
-        assert_eq!(got.tags, vec!["flavor"]);
+        assert_eq!(got.tags, vec!["flavor","my tag"]);
         assert_eq!(got.label, "Gelato #41");
         assert_eq!(got.mood, "Calm");
         cycle_journal_field(&mut x, "s1".into(), "mood", false);

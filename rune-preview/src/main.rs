@@ -20,9 +20,15 @@ mod display_observer;
 mod engine_session;
 mod frontend_wake;
 mod glass_surface_candidate;
+mod glass_optics;
 mod experience;
 mod insights;
 mod session_replay;
+mod settings_nav;
+mod optics;
+#[cfg(test)]
+mod usability_tests;
+mod intelligence;
 mod monitor;
 mod studio;
 mod layout_editor;
@@ -181,6 +187,7 @@ struct State {
     /// Voice-requested timed dab in progress (active profile temperature, overridden length).
     timed_dab: Option<service_controls::TimedDab>,
     last_action: Option<core_bridge::ActionResult>,
+    last_device_action: Option<(core_bridge::ActionId, core_bridge::PendingDevice, Option<u64>)>,
     quiet_action: Option<core_bridge::ActionId>,
     pending_since: Option<f64>,
     action_tracker: action_receipts::ActionTracker,
@@ -325,6 +332,7 @@ impl State {
             hud_subtitle: Default::default(),
             timed_dab: None,
             last_action: None,
+            last_device_action: None,
             quiet_action: None,
             pending_since: None,
             action_tracker: Default::default(),
@@ -348,7 +356,9 @@ impl State {
         match self.submit_preview_or_attached(op) {
             Ok(id) if quiet => {
                 self.quiet_action = Some(id);
-                self.action_feedback.dismiss();
+                if !self.action_feedback.checking_session() {
+                    self.action_feedback.dismiss();
+                }
             }
             Ok(_) => {}
             Err(e) => self.action_note = Some(format!("Couldn't update the daily challenge: {e}")),
@@ -590,8 +600,7 @@ impl State {
             Ok((scope, op)) => match self.bridge.dispatch_control_scoped(scope, op) {
                 Ok(id) => {
                     self.physical_pending.insert(id);
-                    self.action_note =
-                        Some("Control requested; awaiting verified core response.".into());
+                    self.action_note = None;
                     self.last_action = None;
                     self.setpoint_draft = None;
                     self.refresh();
@@ -833,6 +842,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|(id, _)| *id == item.result.id)
             {
+                self.experience.lab = Default::default();
                 let (_, confirmation) = self.history_pending.take().unwrap();
                 self.action_note = Some(match &item.result.outcome {
                     Ok(core_bridge::ActionOutcome::EngineAccepted) => {
@@ -869,11 +879,7 @@ impl State {
                 if let Err(error) = &item.result.outcome {
                     self.show_device_error(error.clone());
                 }
-                self.action_note=Some(match &item.result.outcome {
-                    Ok(core_bridge::ActionOutcome::EngineAccepted)=>"Physical control accepted by core; observed telemetry remains authoritative.".into(),
-                    Err(e)=>format!("Physical control not confirmed: {e}"),
-                    _=>"No physical control was confirmed.".into(),
-                });
+                self.action_note = None;
                 // Voice timed start: observe only the accepted start against the same device.
                 self.note_physical_result(item.result.id, &item.result.outcome);
             }
@@ -885,6 +891,13 @@ impl State {
             }
             self.curve_scope_receipt(&item);
             self.finish_service_preference(&item, &next);
+            if matches!(item.result.outcome, Ok(core_bridge::ActionOutcome::EngineAccepted)) {
+                if let Some(observation) = item.session_observation {
+                    self.action_feedback.accepted_session(item.result.id, observation);
+                }
+            }
+            self.last_device_action = item.device_action.map(|(action, _)|
+                (item.result.id, action, action_feedback::selected_slot_epoch(&item, &next)));
             self.last_action = Some(item.result);
             changed = true;
         }
@@ -935,9 +948,9 @@ impl State {
                 let ok = receipt.outcome.is_ok();
                 self.quiet_action = None;
                 if ok {
+                    // Quiet daily actions must not clear an accepted Start/Stop
+                    // while we are still awaiting its real operating-state sample.
                     self.last_action = None;
-                    let (changed, _) = self.action_feedback.observe(None, now);
-                    return changed;
                 }
             }
         }
@@ -947,32 +960,40 @@ impl State {
         } else {
             self.pending_since = None;
         }
-        // Brief actions should not flash a toast. Only show a pending notice if the
-        // device or service is still working after a short pause.
-        let pending_visible = pending_live
-            && self.quiet_action.is_none()
-            && self.pending_since.is_some_and(|started| now - started >= 0.45);
+        let device = self.bridge.pending_device();
+        let pending_visible = pending_live && (device.is_some() || (self.quiet_action.is_none()
+            && self.pending_since.is_some_and(|started| now - started >= 0.45)));
         let pending = if pending_visible {
             self.bridge.pending_count().max(usize::from(self.service_ui.control_pending()))
         } else {
             0
         };
-        let service_pending = pending_visible && self.service_ui.control_pending();
+        let service_pending = pending_visible && device.is_none() && self.service_ui.control_pending();
         let tracked = self.last_action.as_ref()
             .filter(|r| self.last_tracked_id == Some(r.id))
             .and(self.last_tracked.as_ref());
-        let mut next = action_feedback::candidate(
+        let completed_device = self.last_device_action.and_then(|(id, action, verified_epoch)|
+            self.last_action.as_ref().filter(|receipt| receipt.id == id).map(|_| {
+                // This is an already-verified historical receipt, not a claim
+                // about the presently selected slot. Later device activity
+                // must not mutate or revive the previous toast.
+                let verified_selection = matches!(action, core_bridge::PendingDevice::SelectSlot(_))
+                    && verified_epoch.is_some();
+                action_feedback::DeviceReceipt { command: action, verified_selection }
+            }));
+        let mut next = action_feedback::candidate_for_device(
             pending, service_pending,
-            self.last_action.as_ref(), tracked, self.action_note.as_deref(),
+            self.last_action.as_ref(), tracked, self.action_note.as_deref(), completed_device,
         );
         if pending_visible {
-            if let Some((id, action)) = self.bridge.pending_device() {
+            if let Some((id, action)) = device {
                 if let Some(notice) = next.as_mut().filter(|n| n.kind == action_feedback::Kind::Pending) {
-                    notice.message = format!("{}...", action.caption().trim_end_matches('.'));
+                    notice.message = action.caption();
                     notice.receipt = Some(id);
                 }
             }
         }
+        self.action_feedback.session_progress(&mut next, &self.last_snapshot, &self.bridge.temperature_display(), now, tx);
         let (changed, wake) = self.action_feedback.observe(next, now);
         if let Some(delay) = wake { tx.wake_after(delay); }
         else if pending_live && !pending_visible { tx.wake_after(std::time::Duration::from_millis(150)); }
@@ -1076,6 +1097,16 @@ impl State {
 fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     use navigation_model::{Key, Modifiers, Outcome, Overlay};
     use rune::Key as R;
+    // Standard browser-style recovery even if a zoomed modal or tiny logical
+    // viewport obscures normal controls. A draft remains a draft until Save.
+    if event.mods.cmd && !event.mods.alt && !event.mods.shift
+        && matches!(&event.key, R::Command('0')) {
+        if !tx.key_repeat() {
+            s.experience.reset_workspace_scale(s.live_launch);
+            tx.instant();
+        }
+        return true;
+    }
     if s.error_popup.is_some() {
         if matches!(&event.key, R::Escape) {
             s.dismiss_error_popup();
@@ -1205,12 +1236,6 @@ fn mono(txt: impl Into<String>, size: f32, color: u32) -> El {
         .font(TextStyle::new(size, 700.0).mono())
         .color(c(color))
 }
-fn plain_panel(p: Palette) -> El {
-    col()
-        .radius(18.0)
-        .fill(ca(mix(p.tint, 0xffffff, 0.12), 23.0 / 255.0))
-        .border(1.0, ca(mix(p.tint, 0xffffff, 0.2), 48.0 / 255.0))
-}
 fn panel(p: Palette) -> El {
     glass_surface_candidate::panel(p)
 }
@@ -1231,6 +1256,7 @@ pub(crate) fn interactive_feedback(node: El, accent: u32, enabled: bool) -> El {
     }
     let highlight = mix(accent, 0xffffff, 0.20);
     node.cursor(rune::Cursor::Pointer)
+        .press_scale(0.982)
         .hover(ca(highlight, 0.16))
         .press(ca(highlight, 0.34))
         .hover_border(ca(highlight, 0.48))
@@ -1267,11 +1293,12 @@ fn tile(glyph: &str, color: u32, size: f32) -> El {
 fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     let snap = s.bridge.snapshot();
     use dewpoint_core::snapshot::ConnStatus;
-    let compact = height < 840.0;
-    let narrow = window_width < 820.0;
+    let compact = height < 760.0;
+    let short = height < 580.;
+    let narrow = is_narrow_window(window_width);
     let simulator = s.is_simulator_owner();
     let live = s.live_launch && s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !s.bridge.is_closed();
-    let connected = snap.connection.status == ConnStatus::Connected;
+    let connected = snap.carta.as_ref().map_or(snap.connection.status == ConnStatus::Connected, |c| c.connected);
     let device_action = if snap.carta.as_ref().is_some_and(|v| v.connected) {
         "Manage CARTA"
     } else if connected && snap.device.is_some() {
@@ -1282,20 +1309,20 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     let family = snap.device_family();
     let (device_title, device_detail): (String, String) = if let Some(carta) = &snap.carta {
         ((if carta.name.is_empty() { "CARTA".to_string() } else { carta.name.clone() }),
-         String::from(if !live { "Read-only snapshot fixture" } else if !carta.connected { "CARTA disconnected" } else if carta.stale { "CARTA data paused" } else if carta.sample.is_none() { "Waiting for CARTA data" } else { "Read-only BLE telemetry" }))
+         String::from(if !live { "CARTA · Preview" } else if !carta.connected { "CARTA disconnected" } else if carta.stale { "CARTA data paused" } else if carta.sample.is_none() { "Waiting for CARTA data" } else { "Read-only BLE telemetry" }))
     } else if let Some(device) = &snap.device {
         ((if device.name.is_empty() { device.family.label().to_string() } else { device.name.clone() }),
          String::from(if simulator && device.is_demo && connected { "Connected simulator" } else if live && connected { "Connected via Bluetooth LE" } else if live && snap.connection.status == ConnStatus::Connecting { "Connecting via Bluetooth LE" } else if live { "Device disconnected" } else { "Read-only device snapshot" }))
     } else {
         ((match snap.connection.status { ConnStatus::Connecting => format!("Connecting {}", family.label()), ConnStatus::Error => "Connection failed".into(), _ => format!("No {} connected", family.label()) }),
-         String::from(if simulator { "In-memory simulator" } else if live { if family == dewpoint_core::fields::DeviceFamily::Carta { "Last connected: CARTA · read only" } else { "Bluetooth LE • Live mode" } } else { "Preview only - no hardware" }))
+         String::from(if simulator { "Choose a virtual device" } else if live { "Find a Bluetooth device" } else { "Device preview" }))
     };
     let xp_fraction = if snap.level.xp_needed == 0 {
         0.0
     } else {
         (snap.level.xp_into_level as f32 / snap.level.xp_needed as f32).clamp(0.0, 1.0)
     };
-    let mut nav = col().gap(if compact { 3.0 } else { 4.0 }).w_full();
+    let mut nav = col().gap(if short { 2. } else { 4. }).w_full();
     for (i, (id, name, _, glyph)) in NAV.iter().enumerate() {
         let active = s.page == i;
         let mut entry = row()
@@ -1306,8 +1333,8 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
             .checked(active)
             .focusable(true)
             .w_full()
-            .h(if compact { 36.0 } else { 44.0 })
-            .radius(if compact { 18. } else { 22. })
+            .h(if short { 34. } else if compact { 38. } else { 42. })
+            .radius(if narrow { 12. } else { 15. })
             .px(if narrow { 0. } else { 13. })
             .gap(if narrow { 0. } else { 10. })
             .center_y();
@@ -1339,16 +1366,9 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     if narrow {
         brand = brand.w_full().justify_center();
     } else {
-        brand = brand.child(col().gap(1.0).child(
-            row().gap(4.0).center_y().child(
-                text("DEWPOINT").font(TextStyle::new(19.0, 700.0).family(Family::Named("Space Grotesk"))).color(c(TEXT)),
-            ).child(mono("v1", 9.5, p.primary)),
-        ).child(label(match family {
-            dewpoint_core::fields::DeviceFamily::Carta => "CARTA MONITOR",
-            _ if snap.device.is_some() && connected => "PUFFCO CONTROL DECK",
-            dewpoint_core::fields::DeviceFamily::Proxy => "PROXY DECK",
-            dewpoint_core::fields::DeviceFamily::Peak => "PEAK PRO DECK",
-        }, 9.0, 600.0, DIM)));
+        brand = brand.child(
+            text("Dewpoint").font(TextStyle::new(23.0, 700.0).family(Family::Named("Space Grotesk"))).color(c(TEXT))
+        );
     }
     let mut sidebar = panel(p)
         .key("sidebar")
@@ -1359,44 +1379,43 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         .padding(if narrow { 8.0 } else { 12.0 })
         .gap(if compact { 8.0 } else { 12.0 })
         .child(brand);
-    if !narrow {
-        sidebar = sidebar.child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(label("WORKSPACE", 10.0, 500.0, DIM).pl(8.0))
-                .child(layout_editor::enter(p, "edit-layout")),
-        );
+    if narrow {
+        sidebar = sidebar.child(interactive_feedback(el().w_full().h(30.).radius(10.).center()
+            .key("edit-layout").role("button").label("Edit layout").help("Edit layout · Ctrl E")
+            .focusable(true).child(icon("\u{E432}", 17., MUTED, false)),p.primary,true)
+            .on_press(|s: &mut State| s.experience.begin_layout()));
     } else {
-        sidebar = sidebar.child(layout_editor::enter(p, "edit-layout").w_full());
+        sidebar = sidebar.child(row().w_full().center_y().justify_between()
+            .child(label("WORKSPACE", 10., 650., DIM).pl(10.))
+            .child(layout_editor::enter(p, "edit-layout")));
     }
-    sidebar = sidebar.child(nav);
-    let show_bottom = !narrow && height >= 680.0;
-    if show_bottom {
-        sidebar = sidebar.child(label("DEVICE", 10.0, 500.0, DIM).pl(8.0));
-    } else if narrow {
-        sidebar = sidebar.child(label("DEVICE", 10.0, 500.0, DIM).pl(8.0));
-    }
+    let show_bottom = !narrow && height >= 680.;
+    sidebar = sidebar.child(nav).child(el().grow(1.));
+    let open = s.navigation.overlay == navigation_model::Overlay::DevicePicker;
     let mut device_button = interactive_feedback(row()
-        .center_y()
-        .gap(8.0)
-        .px(if narrow { 0.0 } else { 10.0 })
-        .h(36.0)
-        .radius(10.0)
-        .fill(if s.navigation.overlay == navigation_model::Overlay::DevicePicker { ca(p.primary, 0.16) } else { Color::TRANSPARENT })
-        .child(icon("\u{E0DA}", 20.0, DIM, false))
-        .key("open-device-picker")
-        .role("button")
-        .label(device_action)
-        .checked(s.navigation.overlay == navigation_model::Overlay::DevicePicker)
-        .focusable(true), p.primary, true)
+        .center_y().w_full().gap(8.)
+        .px(if narrow { 0. } else { 10. })
+        .h(if show_bottom { 62. } else { 36. })
+        .radius(14.).fill(ca(if open {p.primary} else {p.tint}, if open {0.16} else {0.065}))
+        .border(1.,ca(p.tint,0.12))
+        .child(icon("\u{E0DA}", 20., if connected {p.primary} else {MUTED}, false))
+        .key("open-device-picker").role("button").label(device_action)
+        .help(format!("{device_title} · {device_detail}")).checked(open).focusable(true), p.primary, true)
         .on_press(|s: &mut State| s.overlay(navigation_model::Overlay::DevicePicker));
-    if narrow { device_button = device_button.w_full().justify_center(); }
-    else { device_button = device_button.child(label(device_action, 13.0, 500.0, MUTED)); }
-    if narrow || show_bottom {
-        sidebar = sidebar.child(device_button);
-        if snap.daily.completed && snap.daily.dismissed && !snap.daily.id.is_empty() {
+    if narrow {
+        device_button = device_button.justify_center();
+    } else if show_bottom {
+        let detail = if connected || snap.connection.status == ConnStatus::Error || snap.connection.status == ConnStatus::Connecting { device_title } else {device_detail};
+        device_button = device_button.child(col().grow(1.).min_w(0.).gap(4.)
+            .child(label(device_action,13.,600.,TEXT))
+            .child(label(detail,11.,450.,MUTED).truncate()))
+            .child(label("›",18.,500.,DIM));
+    } else {
+        device_button = device_button.child(label(device_action, 13., 500., MUTED));
+    }
+    let pairing_here = s.page == 0 && !connected;
+    if !pairing_here { sidebar = sidebar.child(device_button); }
+    if snap.daily.completed && snap.daily.dismissed && !snap.daily.id.is_empty() {
             let title = if snap.daily.title.trim().is_empty() { "Daily challenge".to_string() } else { snap.daily.title.clone() };
             let date = snap.daily.date.clone();
             let id = snap.daily.id.clone();
@@ -1446,46 +1465,18 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
                     .child(mono(format!("{streak}d"), 10.5, p.secondary));
             }
             sidebar = sidebar.child(tab);
-        }
     }
-    sidebar = sidebar.child(el().grow(1.0));
     if show_bottom {
         sidebar = sidebar
-            .child(if compact { el().size(0.0, 0.0) } else {
-                plain_panel(p).padding(10.0).gap(8.0)
-                    .child(label("SHORTCUTS", 10.0, 600.0, DIM))
-                    .child(shortcut("Command palette", "Ctrl K", p))
-                    .child(shortcut("Shortcuts sheet", "?", p))
-                    .child(shortcut("Switch pages", "Ctrl 1-8", p))
-            })
-            .child(plain_panel(p).padding(10.0).gap(7.0)
-                .child(row().center_y().gap(8.0)
-                    .child(el().size(8.0, 8.0).radius(4.0).fill(c(if connected { p.primary } else { DIM })))
-                    .child(label(device_title, 13.0, 600.0, TEXT).grow(1.0).truncate()))
-                .child(label(device_detail, 11.0, 400.0, DIM).wrap()))
             .child(col().gap(8.0).px(1.0).py(5.0)
                 .child(row().justify_between()
                     .child(label(format!("LV {} - {}", snap.level.level, snap.level.title), 11.0, 600.0, 0xffd36e))
                     .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM)))
                 .child(el().w_full().h(6.0).radius(3.0).fill(ca(p.tint, 0.10)).border(1.0, ca(p.tint, 0.14))
-                    .child(el().w(196.0 * xp_fraction).h(6.0).radius(3.0).fill(c(p.primary))))
-                .child(label(format!("Dewpoint v{} - {}", BUILD_VERSION, if simulator { "simulator" } else if live { "live" } else { "local preview" }), 10.5, 400.0, DIM)));
+                    .child(el().w(192.0 * xp_fraction).h(6.0).radius(3.0).fill(c(p.primary))))
+                .child(label(format!("Dewpoint v{BUILD_VERSION}"), 10.5, 400.0, DIM)));
     }
     sidebar
-}
-fn shortcut(title: &str, key: &str, p: Palette) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .child(label(title, 11.0, 400.0, MUTED))
-        .child(
-            el().radius(4.0)
-                .px(5.0)
-                .py(3.0)
-                .fill(ca(p.tint, 0.10))
-                .child(mono(key, 10.0, DIM)),
-        )
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoiceHeaderAction {
@@ -1571,7 +1562,7 @@ pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'sta
         .aria_disabled(!enabled)
         .disabled(!enabled)
         .no_window_drag()
-        .h(30.0)
+        .h(32.0)
         .min_w(32.0)
         .px(8.0)
         .gap(5.0)
@@ -1584,14 +1575,11 @@ pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'sta
 }
 fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     let snap = s.bridge.snapshot();
-    let api = if snap.api.running {
-        format!("API :{} online", snap.api.port)
-    } else {
-        format!("API :{} offline", snap.api.port)
-    };
     let (_, title, subtitle, glyph) = NAV[s.page];
     let family = snap.device_family();
-    let subtitle = if family == dewpoint_core::fields::DeviceFamily::Carta {
+    let subtitle = if s.page==0 && snap.carta.as_ref().map_or(snap.device.is_none(), |c|!c.connected) {
+        "Pair a device or work offline".to_owned()
+    } else if family == dewpoint_core::fields::DeviceFamily::Carta {
         match s.page {
             0 => "CARTA status and read-only telemetry".to_string(),
             1 => "Local curve library · CARTA is read only".to_string(),
@@ -1606,41 +1594,23 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         subtitle.to_string()
     };
     let storage_warning = snap.activity.iter().any(|entry| entry.kind == "storage");
+    let tight = content_width(cx.window_size().0) < 780.;
     let compact = content_width(cx.window_size().0) < 1100.0;
     use navigation_model::Overlay;
-    let action = |key: &str, title: &str, color: u32, overlay: Overlay| {
-        // Unlike the passive API/status pills, these are actual navigation actions.
+    let action = |key: &str, title: &str, glyph: &str, help: &str, overlay: Overlay| {
         let active = s.navigation.overlay == overlay;
-        let tint = if active { p.primary } else { color };
-        interactive_feedback(el().key(key.to_owned())
-            .role("button")
-            .label(title)
-            .checked(active)
-            .focusable(true)
-            .no_window_drag()
-            .h(24.0)
-            .radius(12.0)
-            .px(9.0)
-            .center()
-            .fill(ca(tint, if active { 0.24 } else { 0.12 }))
-            .child(label(title, 11.0, 600.0, tint)), p.primary, true)
-            .on_press(move |s: &mut State| s.overlay(overlay))
+        let tint = if active { p.primary } else { MUTED };
+        let mut b = row().key(key.to_owned()).role("button").label(help).help(help).checked(active)
+            .focusable(true).no_window_drag().h(32.).min_w(32.).radius(10.).px(8.).gap(6.).center()
+            .fill(ca(if active {p.primary} else {0xffffff}, if active {0.18} else {0.06}))
+            .border(1.,ca(p.tint,0.14));
+        if !glyph.is_empty() {b=b.child(icon(glyph,16.,tint,false));}
+        if !title.is_empty() {b=b.child(label(title,12.,600.,tint));}
+        interactive_feedback(b,p.primary,true).on_press(move |s: &mut State| s.overlay(overlay))
     };
-    let mut controls = row()
-        .no_window_drag()
-        .gap(9.0)
-        .center_y()
-        .child(action(
-            "open-command-palette",
-            if compact {
-                "Search"
-            } else {
-                "Search    Ctrl K"
-            },
-            MUTED,
-            Overlay::Palette,
-        ))
-        .child(action("open-shortcuts", "?", MUTED, Overlay::Shortcuts));
+    let mut controls = row().no_window_drag().gap(if tight {5.}else{8.}).center_y()
+        .child(action("open-command-palette", if tight {""} else if compact {"Search"} else {"Search    Ctrl K"}, "\u{E30C}", "Search commands · Ctrl K", Overlay::Palette))
+        .child(action("open-shortcuts", "?", "", "Keyboard shortcuts", Overlay::Shortcuts));
     let hud_open = s.hud_lifecycle.wants_open();
     let hud = topbar_action(
         "open-native-hud", "\u{E64C}", "HUD",
@@ -1659,6 +1629,8 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         match current {
             VoiceHeaderAction::Setup => {
                 s.page(6);
+                s.experience.search=None;
+                settings_nav::open(s, Some(settings_nav::VOICE), tx);
                 tx.scroll_center_in_instant("settings-page", "service-mic-enumerate");
             }
             VoiceHeaderAction::Mute(muted) => s.request_live_service(live_service_host_candidate::HostRequest::Mute(muted)),
@@ -1666,28 +1638,10 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         }
     });
     controls = controls.child(hud).child(voice_button);
-    if !compact {
-        controls = controls.child(pill(api, 0xffd36e));
+    if snap.api.running && !compact {
+        controls = controls.child(pill(format!("API :{} online",snap.api.port),0xffd36e));
     }
-    let device_pill: String = if compact {
-        "Device".into()
-    } else if snap.carta.as_ref().is_some_and(|c| c.connected) {
-        "CARTA read-only".into()
-    } else if snap.device.is_some() && snap.connection.status == dewpoint_core::snapshot::ConnStatus::Connected {
-        format!("{} connected", family.label())
-    } else if snap.connection.status == dewpoint_core::snapshot::ConnStatus::Connecting {
-        "Connecting".into()
-    } else {
-        format!("No {}", family.label())
-    };
-    controls = controls
-        .child(action(
-            "open-device-picker-top",
-            &device_pill,
-            DIM,
-            Overlay::DevicePicker,
-        ))
-        .child(if s.is_simulator_owner() {
+    controls = controls.child(if s.is_simulator_owner() {
             pill(if compact { "SIM" } else { "SIMULATOR MEMORY" }, p.primary)
         } else if s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) {
             crate::updater::topbar_button(p, s)
@@ -1711,22 +1665,21 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                     .grow(1.0)
                     .min_w(0.0)
                     .center_y()
-                    .mt(-9.0)
-                    .gap(12.0)
-                    .child(tile(glyph, p.secondary, 44.0).border(1.0, ca(p.secondary, 0.30)))
+                    .gap(if tight {0.}else{12.})
+                    .child(if tight { el().w(0.) } else {tile(glyph, p.secondary, 44.0).border(1.0, ca(p.secondary, 0.30))})
                     .child(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(3.0)
-                            .child(label(title, 24.0, 600.0, TEXT).truncate())
+                            .child(text(title).key("workspace-title").font(TextStyle::new(if tight {18.} else {26.}, 700.).family(Family::Named("Space Grotesk"))).color(c(TEXT)).truncate())
                             .child(if storage_warning {
                                 label("Storage warning - see Settings", 12.0, 550.0, 0xffbd71)
                                     .key("storage-warning-header")
                                     .role("status")
                                     .truncate()
                             } else {
-                                label(subtitle, 12.0, 400.0, MUTED).truncate()
+                                if tight {el().h(0.)} else {label(subtitle, 12.0, 400.0, MUTED).truncate()}
                             }),
                     ),
             )
@@ -1919,6 +1872,7 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
                 })
                 .child(label("Back to top",12.,600.,p.secondary))))
         .child(grid)
+        .child(appearance_controls::toast_style(s, p))
 }
 fn unported(s: &State, p: Palette) -> El {
     panel(p)
@@ -1936,14 +1890,25 @@ fn unported(s: &State, p: Palette) -> El {
 }
 // Shared shell measurements, in Rune logical points. Keep the width computation and
 // shell geometry in lockstep so pages cannot expand the header/window via intrinsic width.
-fn is_narrow_window(window_width: f32) -> bool { window_width < 820.0 }
+fn is_narrow_window(window_width: f32) -> bool { window_width < 900.0 }
 fn sidebar_width(window_width: f32) -> f32 { if is_narrow_window(window_width) { 72.0 } else { 220.0 } }
 fn content_width(window_width: f32) -> f32 {
     let narrow = is_narrow_window(window_width);
     (window_width - 12.0 - if narrow { 12.0 } else { 26.0 } - if narrow { 10.0 } else { 38.0 } - sidebar_width(window_width)).max(1.0)
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let window_width = cx.window_size().0;
+    let viewport = cx.window_size();
+    let zoom = s.experience.zoom();
+    // Browser-style zoom reduces the logical viewport. Keep a usable minimum
+    // canvas above 100%, with overflow reachable by scrolling; never squeeze
+    // the entire shell into an unreadable sliver at 250% on a small desktop.
+    let canvas = if zoom > 1.0 {
+        (viewport.0.max(720.0), viewport.1.max(520.0))
+    } else {
+        viewport
+    };
+    let scroll_workspace = canvas != viewport;
+    let window_width = canvas.0;
     let narrow = is_narrow_window(window_width);
     let default_gap = if narrow { 10.0 } else { 38.0 };
     let gutter = if narrow && s.experience.setting("spacing") == 0 {
@@ -1959,11 +1924,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         },
         &s.bridge.snapshot(),
     );
-    cx.zoom(s.experience.zoom());
-    let width = content_width(window_width) + default_gap - gutter;
+    cx.zoom(zoom);
+    cx.reduced_motion(cx.system_reduced_motion() || s.experience.setting("a11y_motion") == 1);
+    let editor_extra = if narrow && s.experience.layout.is_some() { 220. - sidebar_width(window_width) } else { 0. };
+    let width = (content_width(window_width) + default_gap - gutter - editor_extra).max(1.0);
     // Shell: 12pt top/bottom inset, 72pt header and 8pt inter-row gap.
     // Supply the actual logical viewport, not the physical monitor size.
-    let page_size = (width, (cx.window_size().1 - 104.0).max(1.0));
+    let page_size = (width, (canvas.1 - 104.0).max(1.0));
     let snapshot = s.bridge.snapshot();
     let base_root = col().w_full().h_full();
     let base_root = if s.native_alpha_preview {
@@ -1971,16 +1938,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         base_root.gradient(c(p.base), c(p.bottom))
     };
-    let mut root = base_root
-        .child(experience::ambient(p,s,&snapshot))
-        .child(
-            row()
-                .w_full()
-                .h_full()
+    let workspace = if scroll_workspace {
+        row().w(canvas.0).h(canvas.1).min_w(canvas.0).min_h(canvas.1)
+    } else {
+        row().w_full().h_full()
+    };
+    let workspace = workspace
                 .padding(12.0)
                 .pr(if narrow { 12.0 } else { 26.0 })
                 .gap(gutter)
-                .child(side(s, p, cx.window_size().1, window_width))
+                .child(side(s, p, canvas.1, window_width))
                 .child(
                     col()
                         .key("main-content")
@@ -2005,8 +1972,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 &snapshot,
                                 s.bridge.pending_count() != 0,
                                 s.setpoint_draft.as_ref(),
-                            ).map(|controls| controls.with_pending_device(s.bridge.pending_device().map(|(_, action)| action)));
-                            let page=bound_pages::dashboard::view(p,&snapshot,&deck,controls.as_ref(),page_size,&s.experience).key("dashboard-page");
+                            ).map(|controls| controls.with_pending_device(s.bridge.pending_device().map(|(_, action)| action).or_else(|| s.action_feedback.checking_start().then_some(core_bridge::PendingDevice::Start))));
+                            let page=bound_pages::dashboard::view(p,&snapshot,&deck,controls.as_ref(),page_size,&s.experience,cx.is_reduced_motion()).key("dashboard-page");
                             if let Some(confirmation)=service_controls::voice_start_confirmation_card(p,s) {
                                 col().grow(1.).min_h(0.).w_full().gap(6.).child(confirmation).child(page)
                             } else {page}
@@ -2051,6 +2018,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.bridge.pending_device().map(|(_, action)| action),
                             )
                         } else if s.page == 4 {
+                            let tabs = intelligence::navigation(p, s);
+                            let body = if s.experience.lab.tab != intelligence::Tab::Recent {
+                                intelligence::view_lab(p, s, width)
+                            } else {
                             let history = read_views::history(
                                 &snapshot,
                                 s.history_filter,
@@ -2066,6 +2037,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.can_curve_persist(),
                                 width,
                             )
+                            };
+                            col().w_full().min_h(0.).grow(1.).gap(8.).child(tabs).child(body)
                         } else if s.page == 5 {
                             let achievements = read_views::achievements(&snapshot, s.achievement_filter);
                             bound_pages::achievements::view(p, &achievements, width)
@@ -2080,12 +2053,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s,
                                 width,
                             )
-                            .key("settings-page")
+                            .key("settings-shell")
                         } else {
                             unported(s, p)
                         }.mount_whole().transition(rune::Transition::none())),
-                ),
-        );
+                );
+    let workspace = if scroll_workspace {
+        col().key("workspace-scroll").w_full().h_full().min_h(0.).min_w(0.)
+            .scroll_xy().child(workspace)
+    } else {
+        workspace
+    };
+    let mut root = base_root.child(experience::ambient(p,s,&snapshot)).child(workspace);
     use navigation_model::Overlay;
     let result_visible =
         s.navigation.overlay == Overlay::None && s.result_overlay.visible(&snapshot).is_some();
@@ -2344,34 +2323,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if s.error_popup.is_none() {
-        if let Some(notice) = s.action_feedback.visible() {
-            use action_feedback::Kind;
-        let accent = match notice.kind {
-            Kind::Confirmed => 0x6ee7a0,
-            Kind::Denied => 0xff6b7d,
-            Kind::Pending | Kind::Notice => 0xffd36e,
-            Kind::Accepted | Kind::Preview => p.secondary,
-        };
-        // Keep large external errors bounded visually; the full underlying note/receipt
-        // remains available to the owning page, and this overlay never dispatches actions.
-        let mut message: String = notice.message.chars().take(190).collect();
-        if notice.message.chars().count() > 190 { message.push('…'); }
-        let (w, h) = cx.window_size();
-        root = root.child(col().key("action-feedback-toast").role("status")
-            .absolute((w - 390.0).max(12.0), (h - 142.0).max(92.0))
-            .w(364.0).max_h(128.0).padding(12.0).gap(5.0).radius(14.0)
-            .fill(c(p.bottom)).border(1.0, ca(accent, 0.55))
-            .shadow(12.0, 24.0, ca(0, 0.35))
-            .child(row().center_y().gap(8.0)
-                .child(el().size(8.0, 8.0).radius(4.0).fill(c(accent)))
-                .child(label(notice.kind.title(), 13.0, 600.0, accent))
-                .child(el().grow(1.0))
-                .child(el().key("dismiss-action-feedback").role("button").label("Dismiss status notification")
-                    .focusable(true).size(26.0, 24.0).radius(7.0).center().hover_fill(ca(accent,0.16))
-                    .child(label("×", 15.0, 600.0, MUTED))
-                    .on_press(|s: &mut State| s.action_feedback.dismiss())))
-            .child(label(message, 11.5, 400.0, TEXT).wrap_anywhere().min_w(0.0)));
-        }
+        if let Some(toast)=action_feedback::toast(p,&s.action_feedback,window_width,s.experience.toast_style(),s.page) {root=root.child(toast);}
     }
     if s.native_alpha_preview {
         if s.bridge.owned_mode().is_none() {
@@ -2450,6 +2402,7 @@ impl hud_native::HudOwner for State {
     }
 }
 fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.reduced_motion(cx.system_reduced_motion() || s.experience.setting("a11y_motion") == 1);
     let mut snapshot = (*s.bridge.snapshot()).clone();
     snapshot.settings.hud_opacity = s.opacity_model.value(false);
     // HUD glass opacity is independent of the native window composition.
@@ -2459,7 +2412,7 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
         s.bridge.is_closed(),
         &snapshot,
         physical_control_render::now_ms(),
-        s.bridge.pending_count() != 0,
+        s.bridge.pending_count() != 0 || s.action_feedback.checking_start(),
     );
     let now = std::time::Instant::now();
     let subtitle = s.hud_subtitle.current(now);
@@ -2562,7 +2515,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+            crate::intelligence::tick(s,tx) | crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),
@@ -2600,8 +2553,14 @@ fn main() {
                 *s = State::from_preview_snapshot(synthetic_fixture());
                 s.page(0);
             }),
+            #[cfg(feature = "devtools")]
+            ("fixture-profile-rest", |s| bound_pages::dashboard::profile_hover_fixture(s, false)),
+            #[cfg(feature = "devtools")]
+            ("fixture-profile-hover", |s| bound_pages::dashboard::profile_hover_fixture(s, true)),
             ("fixture-achievements", |s| {
-                *s = State::from_preview_snapshot(synthetic_fixture());
+                let mut snap=synthetic_fixture();
+                snap.achievements=dewpoint_core::achievements::views(&Default::default(),&Default::default());
+                *s=State::from_preview_snapshot(snap);
                 s.page(5);
             }),
             ("fixture-curves", |s| {
@@ -2653,6 +2612,62 @@ fn main() {
                 *s = State::from_preview_snapshot(synthetic_fixture());
                 s.page(0);
             }),
+            ("fixture-compare", |s| intelligence::fixture(s,intelligence::Tab::Compare)),
+            ("fixture-library", |s| intelligence::fixture(s,intelligence::Tab::Library)),
+            ("fixture-report", |s| intelligence::fixture(s,intelligence::Tab::Reports)),
+            ("fixture-still",|s|{
+                s.page(0);
+                s.experience.pairing_help=true;
+            }),
+            ("fixture-discovery", |s| {
+                let mut snap = dewpoint_core::snapshot::Snapshot::default();
+                snap.scan.scanning = true;
+                *s = State::from_preview_snapshot(snap);
+                s.page(0);
+            }),
+            #[cfg(feature = "devtools")]
+            ("fixture-start", |s| {
+                let mut snap = synthetic_fixture();
+                snap.carta = None;
+                snap.connection.status = dewpoint_core::snapshot::ConnStatus::Connected;
+                snap.live.temp_display_epoch = Some(1);
+                snap.device = Some(dewpoint_core::snapshot::DeviceInfo {
+                    family: dewpoint_core::fields::Family::Peak, is_demo: true, name: "Peak Pro".into(), ..Default::default()
+                });
+                *s = State::from_preview_snapshot(snap);
+                s.page(0);
+                let id = core_bridge::ActionId(42);
+                s.last_action = Some(core_bridge::ActionResult {id, outcome: Ok(core_bridge::ActionOutcome::EngineAccepted)});
+                s.action_feedback.accepted_session(id, core_bridge::SessionObservation {
+                    command: core_bridge::PendingDevice::Start, epoch: Some(1), sequence: 0,
+                });
+                s.action_feedback.observe(Some(action_feedback::Notice {
+                    kind: action_feedback::Kind::Pending, message: "Starting session".into(), receipt: Some(id),
+                }), 0.);
+            }),
+            ("fixture-toast",|s|{
+                s.page(6);
+                s.last_tracked=Some(action_receipts::Finished::Profile(profile_view_model::Receipt::Confirmed));
+                s.last_tracked_id=Some(core_bridge::ActionId(40));
+                s.last_action=Some(core_bridge::ActionResult{id:core_bridge::ActionId(40),outcome:Ok(core_bridge::ActionOutcome::EngineAccepted)});
+                let n=action_feedback::candidate(0,false,s.last_action.as_ref(),s.last_tracked.as_ref(),None);
+                s.action_feedback.observe(n,0.);
+            }),
+            ("fixture-warning",|s|{
+                s.page(0);
+                s.last_action=Some(core_bridge::ActionResult{id:core_bridge::ActionId(41),outcome:Err("The connection changed. Reconnect your device and try again.".into())});
+                let n=action_feedback::candidate(0,false,s.last_action.as_ref(),None,None);
+                s.action_feedback.observe(n,0.);
+            }),
+            ("fixture-peak",|s|{
+                let mut snap=synthetic_fixture();
+                snap.carta=None;
+                snap.device=Some(dewpoint_core::snapshot::DeviceInfo{name:"Peak Pro".into(),..Default::default()});
+                *s=State::from_preview_snapshot(snap);
+                s.page(0);
+            }),
+            ("fixture-recent", |s| intelligence::fixture(s,intelligence::Tab::Recent)),
+            ("fixture-voice", |s| {s.page(6);s.experience.section=Some(settings_nav::VOICE);}),
             ("fixture-settings", |s| {
                 *s = State::from_preview_snapshot(synthetic_fixture());
                 s.page(6);
@@ -2819,6 +2834,23 @@ fn catalogue_columns(width: f32) -> usize {
 mod tests {
     use super::*;
     use rune::Runtime;
+    #[test]
+    fn action_feedback_device_copy_is_correlated_by_receipt_id() {
+        use core_bridge::{ActionId, ActionOutcome, ActionResult, PendingDevice};
+        let mut state = State::default();
+        state.last_action = Some(ActionResult { id: ActionId(3), outcome: Ok(ActionOutcome::EngineAccepted) });
+        state.last_device_action = Some((ActionId(2), PendingDevice::SelectSlot(0), None));
+        let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.0));
+        rt.update(|s, tx| { s.poll_action_feedback(0., tx); });
+        assert_eq!(rt.state.action_feedback.visible().unwrap().message, "Acknowledged · unverified");
+        rt.update(|s, tx| {
+            s.last_action = Some(ActionResult { id: ActionId(4), outcome: Ok(ActionOutcome::EngineAccepted) });
+            s.last_device_action = Some((ActionId(4), PendingDevice::SelectSlot(2), None));
+            s.poll_action_feedback(1., tx);
+        });
+        assert_eq!(rt.state.action_feedback.visible().unwrap().message, "Select slot 3 · unverified");
+    }
+
     #[test]
     fn action_feedback_toast_uses_exact_receipt_and_dismisses_without_undoing() {
         use action_feedback::Kind;
@@ -3286,7 +3318,7 @@ mod tests {
             rt.frame(0.0);
             let elements = rt.elements();
             let about = elements.iter().find(|e| e.text.as_deref() == Some("BLUETOOTH & DEVICES")).expect("Bluetooth card mounted");
-            assert!(about.scrolled[1] > 0. && about.visible[3] + 1. >= about.rect[3] && about.rect[1]+about.rect[3] <= size.1+1., "About card unreachable after real scroll at {size:?}: {:?} {:?} {:?}", about.rect, about.visible, about.scrolled);
+            assert!((size.0 >= 1400. || about.scrolled[1] > 0.) && about.visible[3] + 1. >= about.rect[3] && about.rect[1]+about.rect[3] <= size.1+1., "About card unreachable after real scroll at {size:?}: {:?} {:?} {:?}", about.rect, about.visible, about.scrolled);
         }
     }
     #[test]
@@ -3316,7 +3348,12 @@ mod tests {
         // border_color field reports the authored rest color even while hovering.
         let drawn_border = |rt: &Runtime<Fixture>, key: &str| {
             let rect = read(rt,key).rect;
-            rt.instances().iter().find(|instance| instance.rect.iter().zip(rect).all(|(a,b)| (*a-b).abs()<0.01) && instance.border[3]>0.0)
+            rt.instances().iter().find(|instance| instance.border[3]>0.0 &&
+                (0..2).all(|axis| {
+                    let actual=instance.rect;
+                    let delta=(actual[axis]+actual[axis+2]/2.)-(rect[axis]+rect[axis+2]/2.);
+                    delta.abs()<0.1 && (actual[axis+2]-rect[axis+2]).abs()<=rect[axis+2]*0.025
+                }))
                 .expect("drawn control border").border
         };
         rt.frame(0.0);
@@ -3522,7 +3559,7 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.page, 4);
         assert_eq!(rt.state.navigation.overlay, navigation_model::Overlay::None);
-        let (x, y) = rt.find("open-device-picker-top").unwrap();
+        let (x, y) = rt.find("open-device-picker").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -3536,8 +3573,10 @@ mod tests {
     }
     #[test]
     fn local_filters_do_not_dispatch() {
+        let mut state=State::default();
+        intelligence::fixture(&mut state,intelligence::Tab::Recent);
         let mut rt = Runtime::new(
-            State::default(),
+            state,
             view,
             (1440., 900.),
             rune::Env::new(true, 1.),
@@ -3551,14 +3590,17 @@ mod tests {
         assert_eq!(rt.state.history_filter, read_views::SessionFilter::Profile);
         rt.update(|s, _| s.page(5));
         rt.frame(0.0);
-        let (x, y) = rt.find("achievement-filter-curves").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        assert_ne!(
-            rt.state.achievement_filter,
-            read_views::AchievementFilter::All
-        );
+        assert!(rt.find("achievement-filter-curves").is_none());
+        assert_eq!(rt.state.bridge.pending_count(),0);
+        let mut snapshot=dewpoint_core::snapshot::Snapshot::default();
+        snapshot.achievements=dewpoint_core::achievements::views(&Default::default(),&Default::default());
+        let mut state=State::from_preview_snapshot(snapshot);
+        state.page(5);
+        let mut rt=Runtime::new(state,view,(1440.,900.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        rt.click("achievement-filter-curves");
+        rt.frame(0.);
+        assert_ne!(rt.state.achievement_filter, read_views::AchievementFilter::All);
         assert!(rt.state.last_action.is_none());
         assert_eq!(rt.state.bridge.pending_count(), 0);
     }
@@ -3855,7 +3897,9 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.0);
         };
-        click(&mut rt, "open-device-picker-top");
+        rt.update(|s,_|s.page(0));
+        rt.frame(0.);
+        click(&mut rt, "dashboard-open-device-picker");
         click(&mut rt, "simulator-ConnectPeak");
         let until = Instant::now() + Duration::from_secs(3);
         loop {
@@ -3877,7 +3921,7 @@ mod tests {
         // Successful connection closes the picker; reopening is a separate explicit action.
         assert_eq!(rt.state.navigation.overlay, navigation_model::Overlay::None);
         assert!(rt.find("simulator-Disconnect").is_none());
-        click(&mut rt, "open-device-picker-top");
+        click(&mut rt, "open-device-picker");
         assert_eq!(rt.state.navigation.overlay, navigation_model::Overlay::DevicePicker);
         assert!(rt.state.bridge.snapshot().device.as_ref().unwrap().is_demo);
         assert!(!rt.state.bridge.snapshot().scan.scanning);
@@ -4114,10 +4158,10 @@ mod glass_checks {
     use rune::Runtime;
 
     #[test]
-    fn navigation_paints_card_blur_on_first_frame() {
+    fn navigation_paints_card_optics_on_first_frame() {
         let mut rt = Runtime::new(State::default(), view, (1180., 780.), rune::Env::new(true, 1.));
         let cards = |rt: &Runtime<State>| rt.instances().iter()
-            .filter(|q| q.kind() == Some(rune::render::Kind::BackdropBlur) && q.rect[0] > 210. && q.rect[1] > 80.)
+            .filter(|q| (q.kind() == Some(rune::render::Kind::BackdropBlur) || glass_optics::is_panel_mark(q.effect_mark())) && q.rect[0] > 210. && q.rect[1] > 80.)
             .map(|q| (q.rect, q.params)).collect::<Vec<_>>();
         rt.frame(0.);
         for key in ["nav-dashboard", "nav-profiles", "nav-settings", "nav-appearance"] {

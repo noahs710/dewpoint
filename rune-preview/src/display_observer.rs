@@ -122,7 +122,7 @@ impl DisplayObserver {
 mod tests {
     use super::*;
     fn sample(epoch:u64,sequence:u64,temp_f:f64,received_at:Instant)->DisplayTemperature {
-        DisplayTemperature{epoch,sequence,temp_f,received_at}
+        DisplayTemperature{epoch,sequence,temp_f,state:dewpoint_core::fields::OpState::Idle,received_at}
     }
     fn bound(shown:f64,raw:f64) {
         assert!((shown-raw).abs()<=MAX_DISPLAY_DELTA_F+1e-9);

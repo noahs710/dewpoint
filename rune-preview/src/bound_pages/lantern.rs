@@ -382,31 +382,6 @@ fn palette_picker(p: Palette, snapshot: &Snapshot, m: &LanternViewModel) -> El {
     }
     grid
 }
-fn orb(color: u32, accent: u32) -> El {
-    el().w(180.0)
-        .h(180.0)
-        .center()
-        .radius(90.0)
-        .fill(ca(color, 0.05))
-        .border(1.0, ca(color, 0.15))
-        .child(
-            el().size(144.0, 144.0)
-                .radius(72.0)
-                .center()
-                .fill(ca(color, 0.08))
-                .border(1.0, ca(color, 0.25))
-                .child(
-                    el().size(105.0, 105.0)
-                        .radius(53.0)
-                        .center()
-                        .fill(ca(accent, 0.32))
-                        .child(el().size(75.0, 75.0).radius(38.0).gradient(
-                            crate::c(crate::mix(color, 0xffffff, 0.35)),
-                            crate::c(crate::mix(color, 0x000000, 0.35)),
-                        )),
-                ),
-        )
-}
 fn hero(
     p: Palette,
     s: &Snapshot,
@@ -466,7 +441,6 @@ fn hero(
                 .center_y()
                 .flex_wrap()
                 .gap(8.0)
-                .child(pill("LIGHTING STUDIO", p.secondary))
                 .child(pill(
                     if verified_demo&&active.is_some(){"SIMULATOR ACTIVE"}else{source},
                     if active.is_some() { p.primary } else { p.iris },
@@ -479,20 +453,20 @@ fn hero(
         } else {
             palette_colors(s, m)
         }))
-        .child(
+        .child(if verified_device || lighting_pending.is_some() {
             row()
                 .flex_wrap()
                 .gap(7.0)
                 .child(simulator_action(p,"Start effect","lantern-simulator-start",LightingAction::Start,verified_device&&!stealth,live_key))
                 .child(simulator_action(p,"Stop","lantern-simulator-stop",LightingAction::Stop,verified_device&&(active.is_some()||s.live.lantern_on),live_key))
-                .child(toggle_state(simulator_action(p,if stealth{"Disable stealth"}else{"Enable stealth"},"lantern-simulator-stealth",LightingAction::Stealth,verified_device,live_key),p,stealth&&connected(s))),
-        )
+                .child(toggle_state(simulator_action(p,if stealth{"Disable stealth"}else{"Enable stealth"},"lantern-simulator-stealth",LightingAction::Stealth,verified_device,live_key),p,stealth&&connected(s)))
+        } else {el().h(0.)})
         .child(label(device_state, 12.0, 500.0, DIM).min_w(0.0).wrap())
         .child(if let Some(action) = lighting_pending {
             label(format!("{}… waiting for device response", action.caption()), 12.0, 650.0, p.secondary).min_w(0.0).wrap()
         } else { el().h(0.0) })
         .child(label(
-            if verified_live {"Explicit live scoped controls; output shown only from device readback."}else if verified_demo {"Temporary simulator only; confirmed state comes from simulator readback."}else{"Preview effects, palette and tuning locally. Physical command buttons remain disabled."},
+            if verified_live {"Live color follows the device."}else if verified_demo {"Changes apply to the simulator only."}else if s.carta.as_ref().is_some_and(|c|c.connected){"Change lighting on your CARTA."}else{"Connect a Puffco device to apply a lighting effect."},
             11.0,
             400.0,
             DIM,
@@ -538,11 +512,9 @@ fn hero(
             info = info.child(label(a.message, 11.0, 400.0, MUTED).min_w(0.0).wrap());
         }
     }
-    let orb_el = orb(
-        color,
-        effect_accent(kind.unwrap_or(m.selected_kind()), p),
-    );
-    let content = if width < 780.0 {
+    let effect=kind.unwrap_or(m.selected_kind());
+    let orb_el=crate::optics::lamp(color,effect_accent(effect,p),!stealth && effect != LanternKind::Static);
+    let content = if width < 556.0 {
         col()
             .w_full()
             .min_w(0.0)

@@ -19,9 +19,15 @@ struct Request {
     opcode: u8,
     payload: Vec<u8>,
     reply: oneshot::Sender<Result<Vec<u8>, CoreError>>,
+    deadline: tokio::time::Instant,
 }
 
-/// Serialized Lorax VFS client: one transaction in flight, sequence-matched replies.
+#[derive(Debug)]
+enum BatchFailure {
+    Send(CoreError),
+    Reply(CoreError),
+}
+
 pub struct LoraxClient {
     tx: mpsc::Sender<Request>,
     limits: Arc<RwLock<Limits>>,
@@ -55,9 +61,23 @@ impl LoraxClient {
         let worker = tokio::spawn(async move {
             let mut seq: u16 = 0;
             let mut failures: u32 = 0;
-            while let Some(req) = rx.recv().await {
+            let mut read_window = 1;
+            let mut next = None;
+            loop {
+                let Some(req) = (match next.take() {
+                    Some(request) => Some(request),
+                    None => rx.recv().await,
+                }) else { break };
+                if req.reply.is_closed() { continue; }
                 if dead_bg.load(Ordering::Acquire) {
                     let _ = req.reply.send(Err(CoreError::NotConnected));
+                    continue;
+                }
+                // The caller's absolute deadline includes time spent queued.
+                // Never start transmitting an expired request even if its
+                // receiver has not yet been polled to observe the timeout.
+                if tokio::time::Instant::now() >= req.deadline {
+                    let _ = req.reply.send(Err(CoreError::Timeout));
                     continue;
                 }
                 seq = next_client_seq(seq);
@@ -68,11 +88,56 @@ impl LoraxClient {
                 };
                 if let Err(e) = send_res {
                     failures += 1;
-                    if failures >= SEND_FAILURES_BEFORE_DEAD {
+                    if matches!(e, CoreError::NotConnected) || failures >= SEND_FAILURES_BEFORE_DEAD {
                         dead_bg.store(true, Ordering::Release);
                     }
                     let _ = req.reply.send(Err(e));
                     continue;
+                }
+                if req.opcode == OP_READ_SHORT && read_window > 1 && !rx.is_empty() {
+                    let first_seq = seq;
+                    let mut group = Vec::with_capacity(read_window);
+                    while group.len() + 1 < read_window {
+                        let Ok(read) = rx.try_recv() else { break };
+                        if read.opcode != OP_READ_SHORT {
+                            next = Some(read);
+                            break;
+                        }
+                        if read.reply.is_closed() { continue; }
+                        if tokio::time::Instant::now() >= read.deadline {
+                            let _ = read.reply.send(Err(CoreError::Timeout));
+                            continue;
+                        }
+                        seq = next_client_seq(seq);
+                        group.push((seq, read));
+                    }
+                    // A queued write (or only canceled reads) is not a batch.
+                    // Preserve the ordinary reply-timeout policy in that case.
+                    if !group.is_empty() {
+                        group.insert(0, (first_seq, req));
+                        let result = complete_reads(link_bg.as_ref(), &mut group, send_timeout,
+                            tokio::time::Instant::now() + reply_timeout, dead_bg.as_ref()).await;
+                        if let Err(failure) = result {
+                            read_window = 1;
+                            let (error, send_failure) = match failure {
+                                BatchFailure::Send(error) => (error, true),
+                                BatchFailure::Reply(error) => (error, false),
+                            };
+                            if matches!(error, CoreError::NotConnected) {
+                                dead_bg.store(true, Ordering::Release);
+                            } else if send_failure || matches!(error, CoreError::Timeout) {
+                                failures += 1;
+                                let threshold = if send_failure { SEND_FAILURES_BEFORE_DEAD } else { REPLY_FAILURES_BEFORE_DEAD };
+                                if failures >= threshold {
+                                    dead_bg.store(true, Ordering::Release);
+                                }
+                            }
+                            for (_, read) in group { let _ = read.reply.send(Err(error.clone())); }
+                        } else {
+                            failures = 0;
+                        }
+                        continue;
+                    }
                 }
                 let res = wait_reply(link_bg.as_ref(), seq, reply_timeout).await;
                 match &res {
@@ -90,6 +155,7 @@ impl LoraxClient {
                     if let Ok(data) = &res {
                         if let Ok(mut l) = limits_bg.write() {
                             *l = parse_limits(data);
+                            read_window = if data.len() >= 6 { usize::from(l.max_commands).clamp(1, 4) } else { 1 };
                         }
                     }
                 }
@@ -128,11 +194,11 @@ impl LoraxClient {
             return Err(CoreError::NotConnected);
         }
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Request { opcode, payload, reply: tx })
-            .await
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        tokio::time::timeout_at(deadline, self.tx.send(Request { opcode, payload, reply: tx, deadline }))
+            .await.map_err(|_| CoreError::Timeout)?
             .map_err(|_| CoreError::NotConnected)?;
-        match tokio::time::timeout(self.request_timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(CoreError::NotConnected),
             Err(_) => Err(CoreError::Timeout),
@@ -267,6 +333,56 @@ impl LoraxClient {
     }
 }
 
+async fn complete_reads(
+    link: &dyn Link,
+    group: &mut Vec<(u16, Request)>,
+    send_timeout: Duration,
+    deadline: tokio::time::Instant,
+    dead: &AtomicBool,
+) -> Result<(), BatchFailure> {
+    // The first request is already sent; retain its sequence until its reply is
+    // drained even if its caller canceled. Do not transmit canceled extra reads.
+    let mut index = 1;
+    while index < group.len() {
+        if dead.load(Ordering::Acquire) {
+            return Err(BatchFailure::Send(CoreError::NotConnected));
+        }
+        let now = tokio::time::Instant::now();
+        let (seq, read) = &group[index];
+        if read.reply.is_closed() || now >= read.deadline {
+            let (_, expired) = group.remove(index);
+            let _ = expired.reply.send(Err(CoreError::Timeout));
+            continue;
+        }
+        if now >= deadline {
+            return Err(BatchFailure::Send(CoreError::Timeout));
+        }
+        let send_deadline = deadline.min(now + send_timeout);
+        tokio::time::timeout_at(send_deadline, link.send(build_command(*seq, OP_READ_SHORT, &read.payload)))
+            .await.map_err(|_| BatchFailure::Send(CoreError::Timeout))?
+            .map_err(BatchFailure::Send)?;
+        index += 1;
+    }
+    while !group.is_empty() {
+        if dead.load(Ordering::Acquire) {
+            return Err(BatchFailure::Reply(CoreError::NotConnected));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(BatchFailure::Reply(CoreError::Timeout));
+        }
+        let frame = tokio::time::timeout_at(deadline, link.recv()).await
+            .map_err(|_| BatchFailure::Reply(CoreError::Timeout))?
+            .map_err(BatchFailure::Reply)?;
+        let Some(reply) = parse_reply(&frame) else { continue };
+        if let Some(index) = group.iter().position(|(seq, _)| *seq == reply.seq) {
+            let (_, read) = group.swap_remove(index);
+            let result = if reply.status == 0 { Ok(reply.data) } else { Err(CoreError::Lorax(reply.status)) };
+            let _ = read.reply.send(result);
+        }
+    }
+    Ok(())
+}
+
 async fn wait_reply(link: &dyn Link, seq: u16, timeout: Duration) -> Result<Vec<u8>, CoreError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -300,6 +416,7 @@ mod tests {
 
     struct MockInner {
         sent: Vec<Vec<u8>>,
+        queued_before_send: Vec<usize>,
         queue: VecDeque<Result<Vec<u8>, CoreError>>,
         auto: Option<AutoReply>,
         recv_hang: bool,
@@ -317,6 +434,7 @@ mod tests {
             Arc::new(Self {
                 inner: AsyncMutex::new(MockInner {
                     sent: Vec::new(),
+                    queued_before_send: Vec::new(),
                     queue: VecDeque::new(),
                     auto: None,
                     recv_hang: false,
@@ -360,6 +478,8 @@ mod tests {
             if let Some(e) = g.send_error.clone() {
                 return Err(e);
             }
+            let queued = g.queue.len();
+            g.queued_before_send.push(queued);
             g.sent.push(data.clone());
             if let Some(auto) = g.auto.as_mut() {
                 let frames = auto(&data);
@@ -399,6 +519,197 @@ mod tests {
 
     fn ok_echo(data: Vec<u8>) -> impl FnMut(&[u8]) -> Vec<Vec<u8>> + Send + 'static {
         move |frame| vec![reply(frame, 0, &data)]
+    }
+
+    #[tokio::test]
+    async fn negotiated_reads_match_reversed_replies_and_keep_writes_ordered() {
+        let link = MockLink::new();
+        let mut held = None;
+        link.set_auto(move |frame| match frame[2] {
+            OP_GET_LIMITS => vec![reply(frame, 0, &[241,0,36,0,2,0])],
+            OP_READ_SHORT if held.is_none() => {
+                held = Some(reply(frame, 0, &[11]));
+                Vec::new()
+            }
+            OP_READ_SHORT => vec![
+                vec![1, 2], // malformed
+                vec![0x00, 0xf0, 0, 99], // transport ACK sequence
+                reply(frame, 0, &[22]),
+                reply(frame, 0, &[99]), // duplicate matching an already completed read
+                held.take().unwrap(),
+            ],
+            _ => vec![reply(frame,0,&[])],
+        }).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_secs(1), Duration::from_millis(100));
+        client.fetch_limits().await.unwrap();
+        let (a,b,c) = tokio::join!(biased; client.read("/a",4), client.read("/b",4), client.write("/c",&[3],WRITE_FLAG_TRUNCATE));
+        assert_eq!(a.unwrap(), [11]);
+        assert_eq!(b.unwrap(), [22]);
+        c.unwrap();
+        assert_eq!(link.sent().await.iter().map(|f| f[2]).collect::<Vec<_>>(),[OP_GET_LIMITS,OP_READ_SHORT,OP_READ_SHORT,OP_WRITE_SHORT]);
+        // The queued write starts only after the pending replies are consumed, not
+        // just after all the read frames were sent.
+        assert_eq!(link.inner.lock().await.queued_before_send[3], 0);
+    }
+
+    #[tokio::test]
+    async fn missing_read_reply_disables_grouping_and_does_not_replay() {
+        let link = MockLink::new();
+        link.set_auto(|f| match f[2] {
+            OP_GET_LIMITS => vec![reply(f,0,&[241,0,36,0,4,0])],
+            OP_READ_SHORT if f[0] == 2 => Vec::new(),
+            _ => vec![reply(f,0,&[f[0]])],
+        }).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_secs(1), Duration::from_millis(80));
+        client.fetch_limits().await.unwrap();
+        let (a,b) = tokio::join!(biased; client.read("/a",4), client.read("/b",4));
+        assert!(matches!(a,Err(CoreError::Timeout)));
+        assert_eq!(b.unwrap(),[3]);
+        assert_eq!(client.read("/c",4).await.unwrap(),[4]);
+        assert_eq!(link.sent().await.len(),4);
+    }
+
+    #[tokio::test]
+    async fn queued_write_does_not_disable_read_batching_on_single_read_timeout() {
+        let link = MockLink::new();
+        let mut held = None;
+        link.set_auto(move |f| match (f[2], f[0]) {
+            (OP_GET_LIMITS, _) => vec![reply(f, 0, &[241, 0, 36, 0, 4, 0])],
+            (OP_READ_SHORT, 2) => Vec::new(),
+            (OP_READ_SHORT, 4) => {
+                held = Some(reply(f, 0, &[4]));
+                Vec::new()
+            }
+            (OP_READ_SHORT, 5) => vec![reply(f, 0, &[5]), held.take().unwrap()],
+            _ => vec![reply(f, 0, &[])],
+        }).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_secs(1), Duration::from_millis(80));
+        client.fetch_limits().await.unwrap();
+        let (a, write_result) = tokio::join!(biased; client.read("/a", 4), client.write("/b", &[1], WRITE_FLAG_TRUNCATE));
+        assert!(matches!(a, Err(CoreError::Timeout)));
+        write_result.unwrap();
+        let (c, d) = tokio::join!(biased; client.read("/c", 4), client.read("/d", 4));
+        assert_eq!(c.unwrap(), [4]);
+        assert_eq!(d.unwrap(), [5]);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_skips_canceled_unsent_read_and_drains_already_sent_read() {
+        let link = MockLink::new();
+        link.set_auto(|f| vec![reply(f, 0, &[f[0]])]).await;
+        let (first_tx, first_rx) = oneshot::channel();
+        let (second_tx, second_rx) = oneshot::channel();
+        let (third_tx, third_rx) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let req = |reply| Request { opcode: OP_READ_SHORT, payload: vec![], reply, deadline };
+        let mut group = vec![(1, req(first_tx)), (2, req(second_tx)), (3, req(third_tx))];
+        link.send(build_command(1, OP_READ_SHORT, &[])).await.unwrap();
+        drop(first_rx);
+        drop(second_rx);
+        complete_reads(link.as_ref(), &mut group, Duration::from_secs(1), deadline, &AtomicBool::new(false)).await.unwrap();
+        assert!(group.is_empty());
+        assert_eq!(third_rx.await.unwrap().unwrap(), [3]);
+        assert_eq!(link.sent().await.iter().map(|f| f[0]).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[tokio::test]
+    async fn batch_extra_send_has_its_own_timeout() {
+        let link = MockLink::new();
+        link.set_send_hang(true).await;
+        let (first_tx, _first_rx) = oneshot::channel();
+        let (second_tx, _second_rx) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let req = |reply| Request { opcode: OP_READ_SHORT, payload: vec![], reply, deadline };
+        let mut group = vec![(1, req(first_tx)), (2, req(second_tx))];
+        let dead = AtomicBool::new(false);
+        let result = tokio::time::timeout(Duration::from_millis(500),
+            complete_reads(link.as_ref(), &mut group, Duration::from_millis(15), deadline, &dead)).await.unwrap();
+        assert!(matches!(result, Err(BatchFailure::Send(CoreError::Timeout))));
+        assert_eq!(group.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn batch_reply_timeout_does_not_use_send_failure_threshold() {
+        let link = MockLink::new();
+        link.set_auto(|f| match f[2] {
+            OP_GET_LIMITS => vec![reply(f, 0, &[241, 0, 36, 0, 4, 0])],
+            _ => Vec::new(),
+        }).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_millis(20), Duration::from_millis(25));
+        client.fetch_limits().await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(client.read("/a", 4).await, Err(CoreError::Timeout)));
+        }
+        let (a, b) = tokio::join!(biased; client.read("/a", 4), client.read("/b", 4));
+        assert!(matches!(a, Err(CoreError::Timeout)));
+        assert!(matches!(b, Err(CoreError::Timeout)));
+        assert!(!client.is_dead(), "three reply timeouts are not three send failures");
+        for _ in 0..2 {
+            assert!(matches!(client.read("/a", 4).await, Err(CoreError::Timeout)));
+        }
+        assert!(client.is_dead());
+        assert_eq!(link.sent().await.len(), 7, "no request replay");
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn batch_original_deadline_is_classified_in_extra_send_phase() {
+        let link = MockLink::new();
+        link.set_send_hang(true).await;
+        let (first_tx, _first_rx) = oneshot::channel();
+        let (second_tx, _second_rx) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let req = |reply| Request { opcode: OP_READ_SHORT, payload: vec![], reply, deadline };
+        let mut group = vec![(1, req(first_tx)), (2, req(second_tx))];
+        let dead = AtomicBool::new(false);
+        let batch_deadline = tokio::time::Instant::now() + Duration::from_millis(15);
+        let result = tokio::time::timeout(Duration::from_millis(500),
+            complete_reads(link.as_ref(), &mut group, Duration::from_secs(1), batch_deadline, &dead)).await.unwrap();
+        assert!(matches!(result, Err(BatchFailure::Send(CoreError::Timeout))));
+        assert_eq!(group.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn disconnected_send_marks_client_dead_immediately() {
+        let link = MockLink::new();
+        link.set_send_error(Some(CoreError::NotConnected)).await;
+        let client = LoraxClient::spawn(link.clone());
+        assert!(matches!(client.read("/a", 4).await, Err(CoreError::NotConnected)));
+        assert!(client.is_dead());
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enqueue_deadline_bounds_request_even_when_channel_is_full() {
+        let link = MockLink::new();
+        let (tx, rx) = mpsc::channel(1);
+        let (reply, _answer) = oneshot::channel();
+        tx.send(Request { opcode: OP_READ_SHORT, payload: vec![], reply,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1) }).await.ok().unwrap();
+        let client = LoraxClient {
+            tx, limits: Arc::new(RwLock::new(Limits::default())),
+            dead: Arc::new(AtomicBool::new(false)), link,
+            worker: Mutex::new(None), request_timeout: Duration::from_millis(20),
+        };
+        let result = tokio::time::timeout(Duration::from_millis(500), client.write("/b", &[1], WRITE_FLAG_TRUNCATE))
+            .await.unwrap();
+        assert!(matches!(result, Err(CoreError::Timeout)));
+        assert_eq!(rx.len(), 1, "expired admission cannot enqueue a delayed write");
+    }
+
+    #[tokio::test]
+    async fn worker_never_sends_expired_pending_write_before_caller_poll() {
+        let link = MockLink::new();
+        link.set_auto(ok_echo(vec![7])).await;
+        let client = LoraxClient::spawn(link.clone());
+        let (reply, answer) = oneshot::channel();
+        client.tx.send(Request { opcode: OP_WRITE_SHORT, payload: vec![1], reply,
+            deadline: tokio::time::Instant::now() }).await.ok().unwrap();
+        assert!(matches!(answer.await.unwrap(), Err(CoreError::Timeout)));
+        assert_eq!(client.read("/a", 4).await.unwrap(), [7]);
+        assert_eq!(link.sent().await.iter().map(|f| f[2]).collect::<Vec<_>>(), [OP_READ_SHORT]);
+        client.shutdown().await;
     }
 
     #[tokio::test]

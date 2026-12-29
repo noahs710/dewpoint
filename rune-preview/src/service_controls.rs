@@ -634,6 +634,7 @@ impl State {
                 }
                 VoiceRoute::ShowScores => {
                     self.page(4);
+                    self.experience.lab.tab=crate::intelligence::Tab::Recent;
                     self.voice_open_primary();
                     "Opened Session History.".into()
                 }
@@ -1064,6 +1065,7 @@ impl State {
             }
             VoiceRoute::OpenLastSession => {
                 self.page(4);
+                self.experience.lab.tab=crate::intelligence::Tab::Recent;
                 self.voice_open_primary();
                 self.history_filter = SessionFilter::All;
                 let snap = self.bridge.snapshot();
@@ -1080,6 +1082,7 @@ impl State {
             }
             VoiceRoute::FilterHistory(filter) => {
                 self.page(4);
+                self.experience.lab.tab=crate::intelligence::Tab::Recent;
                 self.voice_open_primary();
                 self.history_filter = *filter;
                 let snap = self.bridge.snapshot();
@@ -1490,7 +1493,7 @@ fn voice_next_step(
     if !eligible {
         return ("Finishing the current change. Enable voice becomes available when it completes.".into(), GuidanceTone::Attention);
     }
-    ("Voice control is off. Select Turn on voice control to get started.".into(), GuidanceTone::Note)
+    ("Turn on voice control to set up recognition. The microphone opens after setup.".into(), GuidanceTone::Note)
 }
 /// Exact phrase examples use the active wake label and saved Start mode.
 fn voice_examples(wake_label: &str, mode: VoiceStartMode, wake_enabled: bool) -> String {
@@ -1583,20 +1586,11 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         .gap(6.)
         .child(pill(format!("Microphone: {input_label}"), input_color))
         .child(label(next_step, 11.5, 550., next_color).role("status").key("service-voice-next-step"))
-        .child(label(
-            if local_owned && prefs.wake_enabled {
-                "Voice control works on this PC. Say the wake phrase and a command. Commands stay on this device and never start heating until confirmed. Stop voice control before changing the speech model."
-            } else if local_owned {
-                "Voice control works on this PC. The wake phrase is optional, so you can say a command directly. Commands stay on this device and never start heating until confirmed. Stop voice control before changing the speech model."
-            } else if running {
-                "Voice control needs a restart. Stop it, then turn it on again."
-            } else {
-                "Turn on voice control to prepare speech recognition on this PC. The microphone opens only after setup finishes."
-            },
-            11.5,
-            400.,
-            MUTED,
-        ))
+        .child(if local_owned {
+            label("Speech stays on this PC. Stop voice control before changing models.",11.5,400.,MUTED).wrap()
+        } else if running {
+            label("Restart voice control to use the local model.",11.5,400.,MUTED).wrap()
+        } else {el().h(0.)})
         .child(
             row()
                 .gap(6.)
@@ -1609,15 +1603,15 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                     )
                     .on_press(|s: &mut State| s.toggle_voice_service()),
                 )
-                .child(
+                .child(if running {
                     button(
                         p,
                         "service-voice-mute",
                         if muted { "Unmute" } else { "Mute" },
                         eligible && running,
                     )
-                    .on_press(move |s: &mut State| s.request_live_service(HostRequest::Mute(!muted))),
-                ),
+                    .on_press(move |s: &mut State| s.request_live_service(HostRequest::Mute(!muted)))
+                } else {el().w(0.)}),
         );
     // Surface the recognizer's observed state near the start/stop controls,
     // not under all wake settings. A failed worker is still an owned worker.
@@ -1743,14 +1737,14 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         body = body.child(button(p, "voice-check-service-status", "Check service status", eligible)
             .on_press(|s: &mut State| s.request_live_service(HostRequest::Poll)));
     }
-    body = body.child(label("Voice tuning (optional)", 11., 600., MUTED));
+    body = body.child(el().w_full().h(1.).mt(6.).mb(6.).fill(ca(p.tint,0.14)));
     // New preferences default to Direct; migrated or explicitly saved Confirm is
     // retained. This UI reflects the acknowledged preference, never a guessed mode.
     // The saved choice is acknowledged through the ordinary VoicePrefs host
     // write; changing it invalidates any old recognition or start lease.
     body=body.child(label("Starting a session by voice",12.,600.,TEXT))
         .child(label("Start right away uses your current profile as soon as safety checks pass. Ask me first repeats the request before anything starts. Stop always works.",11.5,450.,MUTED))
-        .child(col().gap(5.)
+        .child(row().flex_wrap().gap(6.)
             .child(choice_chip(p,"service-voice-start-confirm","Ask me first",prefs_eligible,prefs.start_mode==VoiceStartMode::Confirm,|s:&mut State|{
                 let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Confirm;
                 s.request_live_service(HostRequest::VoicePrefs(next));
@@ -1758,8 +1752,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             .child(choice_chip(p,"service-voice-start-direct","Start right away",prefs_eligible,prefs.start_mode==VoiceStartMode::Direct,|s:&mut State|{
                 let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Direct;
                 s.request_live_service(HostRequest::VoicePrefs(next));
-            })))
-        .child(label(format!("Session start by voice: {}",if prefs.start_mode==VoiceStartMode::Direct {"Start right away"} else {"Ask me first"}),11.5,550.,p.primary).role("status"));
+            })));
     body = body.child(row().w_full().min_w(0.).gap(6.).center_y().flex_wrap()
         .child(pill(if prefs.wake_enabled { "Wake phrase required" } else { "Wake phrase optional" }, p.primary))
         .child(label(if prefs.wake_enabled {

@@ -5,7 +5,7 @@ use crate::palette::Palette;
 use crate::settings_view_model::{SettingsView, Toggle, ToggleReceipt};
 use crate::{DIM, MUTED, TEXT, ca, interactive_feedback, label, mono, panel, pill, tile};
 use dewpoint_core::snapshot::{ConnStatus, Snapshot};
-use rune::{El, ScrollSpec, Tx, col, el, row};
+use rune::{El, Tx, col, el, row};
 fn prose(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     label(value, size, weight, color).wrap_anywhere().min_w(0.0)
 }
@@ -14,7 +14,7 @@ fn card(p: Palette, heading: &'static str) -> El {
         .padding(18.0)
         .gap(10.0)
         .w_full()
-        .child(label(heading, 11.5, 600.0, MUTED))
+        .child(label(heading, 11.5, 700.0, p.secondary))
 }
 fn rule() -> El {
     el().h(1.0).w_full().fill(ca(0xffffff, 0.10))
@@ -42,6 +42,17 @@ fn picker_button(p: Palette, key: &'static str) -> El {
         .label("Open device picker")
         .focusable(true)
         .on_press(|s: &mut crate::State| s.overlay(Overlay::DevicePicker))
+}
+fn history_recovery_notice(result: std::io::Result<()>) -> String {
+    match result {
+        Ok(()) => "Recovery queued. Restart to merge missing backed-up sessions.".into(),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Core uses create_new for its restart marker. Another click must
+            // not imply an already-queued recovery has failed or overwrite it.
+            "A recovery marker already exists. Restart Dewpoint before requesting recovery again.".into()
+        }
+        Err(e) => format!("Cannot queue recovery: {e}"),
+    }
 }
 fn api_url(model: &SettingsView, reference: bool) -> Option<String> {
     let port = if model.api_running {
@@ -179,7 +190,7 @@ fn setting(
             .aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
             .child(rail);
         if enabled {
-            switch = switch.cursor(rune::Cursor::Pointer)
+            switch = switch.cursor(rune::Cursor::Pointer).press_scale(0.94)
                 .hover(ca(p.primary, 0.09))
                 .press(ca(p.primary, 0.18))
                 .focus_ring(2., 1., ca(p.primary, 0.93))
@@ -196,7 +207,7 @@ fn setting(
             0xfbbf24,
         )),
         Some(ToggleReceipt::Confirmed { expected }) if *expected == active => {
-            Some(("Saved · confirmed".to_owned(), p.primary))
+            Some(("Saved".to_owned(), p.primary))
         }
         Some(ToggleReceipt::Confirmed { .. }) => {
             Some(("Changed since confirmation".to_owned(), 0xfbbf24))
@@ -337,6 +348,7 @@ fn snapshot_device_rows(snap: &Snapshot) -> Vec<(&'static str, String)> {
     };
     let mut rows = vec![
         ("Device family", dev.family.label().to_string()),
+        ("Chamber", dev.chamber.label().to_owned()),
         ("Device name", nonempty(&dev.device_name)),
         ("Serial", nonempty(&dev.serial)),
         ("Bluetooth MAC", nonempty(&dev.mac)),
@@ -384,17 +396,7 @@ fn device_details(snap: &Snapshot) -> Option<El> {
         .min_w(0.0)
         .gap(5.0)
         .child(rule())
-        .child(label("DEVICE INFORMATION", 10.5, 600.0, MUTED))
-        .child(
-            label(
-                "Current device snapshot; no additional hardware requests.",
-                11.0,
-                400.0,
-                DIM,
-            )
-            .wrap()
-            .min_w(0.0),
-        );
+        .help("Uses the most recent device readings.");
     for (name, value) in rows {
         details = details.child(
             row()
@@ -424,6 +426,52 @@ pub fn view(
     state: &crate::State,
     width: f32,
 ) -> El {
+    use crate::{
+        experience::{chip, choice},
+        settings_nav::{self, API, HUD, VOICE},
+    };
+    let x = &state.experience;
+    let mut page = col().w_full().min_w(0.).gap(12.);
+    if let Some(warning) = snap.activity.iter().find(|e| e.kind == "storage") {
+        page = page.child(
+            prose(&warning.message, 12., 550., 0xffbd71)
+                .key("settings-storage-warning")
+                .role("status"),
+        );
+    }
+    if !x.note.is_empty() {
+        page = page.child(prose(&x.note, 12., 500., p.secondary).role("status"));
+    }
+    let shell = |body| settings_nav::shell(p, state, width, page.child(body));
+    match x.section {
+        Some(HUD) => return shell(crate::experience::personalize(p, state, snap)),
+        Some(0..=4) => {
+            let mut tools = card(
+                p,
+                [
+                    "COACH & DISPLAY",
+                    "JOURNAL & CARDS",
+                    "PROFILES & THEMES",
+                    "PROGRESS",
+                    "DEVICE CARE",
+                ][x.section.unwrap_or(0)],
+            );
+            match x.section {
+                Some(0) => {
+                    tools = tools.child(choice(p, x, "coach", "Voice coach", &["Off", "On"]))
+                }
+                Some(3) => tools = tools.child(crate::intelligence::preferences(p, x)),
+                Some(4) => tools = tools.child(crate::experience::health_panel(p, x, snap)),
+                _ => {}
+            }
+            return shell(
+                tools
+                    .key(format!("settings-tool-{}", x.section.unwrap_or_default()))
+                    .child(crate::flow::flow_panel(p, state)),
+            );
+        }
+        _ => {}
+    }
     let live = state.live_launch
         && state.bridge.owned_mode() == Some(SessionMode::CallerOwnedStore)
         && !state.bridge.is_closed();
@@ -436,122 +484,169 @@ pub fn view(
         ConnStatus::Error => ("Error", 0xf87171),
     };
     let family = snap.device_family();
-    let (device_title, detail): (String, String) = if let Some(c) = &snap.carta {
-        (
-            if c.name.trim().is_empty() { "CARTA".into() } else { c.name.clone() },
-            match (c.connected, c.stale, c.sample.is_some()) {
-                (false, _, _) => "CARTA · disconnected",
-                (_, true, _) => "CARTA · status paused",
-                (_, _, false) => "CARTA · waiting for status",
-                _ => "CARTA · Bluetooth LE · read only",
-            }.into(),
-        )
-    } else if let Some(d) = &snap.device {
-        (
-            if d.name.trim().is_empty() { d.family.label().into() } else { d.name.clone() },
-            format!("{} · Bluetooth LE · firmware {}", d.model, d.fw),
-        )
-    } else if family == dewpoint_core::fields::DeviceFamily::Carta {
-        (
-            "CARTA not connected".into(),
-            if live {
-                "Last connected: CARTA · open the device picker and choose Monitor.".into()
-            } else {
-                "Last connected: CARTA · read-only monitor.".into()
-            },
-        )
-    } else if family == dewpoint_core::fields::DeviceFamily::Proxy {
-        (
-            "No Proxy connected".into(),
-            if live {
-                "Select Open device picker, then Scan to find your Proxy.".into()
-            } else if simulated {
-                "Open the device picker to choose an in-memory simulator.".into()
-            } else {
-                "Preview: Proxy settings and wording · no hardware.".into()
-            },
-        )
-    } else {
-        (
-            "No Peak Pro connected".into(),
-            if live {
-                "Select Open device picker, then Scan to find your Peak Pro.".into()
-            } else if simulated {
-                "Open the device picker to choose an in-memory simulator.".into()
-            } else {
-                "Preview: open the device picker to inspect available controls.".into()
-            },
-        )
-    };
-    let mut device = card(p, "DEVICE")
-        .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(tile("◉", p.primary, 40.0))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(3.0)
-                        .min_w(0.0)
-                        .child(label(device_title, 15.0, 600.0, TEXT).wrap().min_w(0.0))
-                        .child(label(detail, 12.0, 400.0, MUTED).wrap().min_w(0.0)),
-                )
-                .child(pill(
-                    if live || simulated {
-                        status.to_owned()
-                    } else {
-                        format!("Snapshot: {status}")
-                    },
-                    status_color,
-                )),
-        )
-        .child(picker_button(p, "settings-device-picker"));
-    if let Some(details) = device_details(snap) {
-        device = device.child(details);
-    }
     let carta_family = family == dewpoint_core::fields::DeviceFamily::Carta;
-    let mut safety = if carta_family {
-        card(p, "MONITOR & APP")
+    if x.section.is_none() {
+        let (device_title, detail): (String, String) = if let Some(c) = &snap.carta {
+            (
+                if c.name.trim().is_empty() {
+                    "CARTA".into()
+                } else {
+                    c.name.clone()
+                },
+                match (c.connected, c.stale, c.sample.is_some()) {
+                    (false, _, _) => "CARTA · disconnected",
+                    (_, true, _) => "CARTA · status paused",
+                    (_, _, false) => "CARTA · waiting for status",
+                    _ => "CARTA · Bluetooth LE · read only",
+                }
+                .into(),
+            )
+        } else if let Some(d) = &snap.device {
+            (
+                if d.name.trim().is_empty() {
+                    d.family.label().into()
+                } else {
+                    d.name.clone()
+                },
+                format!("{} · Bluetooth LE · firmware {}", d.model, d.fw),
+            )
+        } else if family == dewpoint_core::fields::DeviceFamily::Carta {
+            (
+                "CARTA not connected".into(),
+                if live {
+                    "Last connected: CARTA · open the device picker and choose Monitor.".into()
+                } else {
+                    "Last connected: CARTA · read-only monitor.".into()
+                },
+            )
+        } else if family == dewpoint_core::fields::DeviceFamily::Proxy {
+            (
+                "No Proxy connected".into(),
+                if live {
+                    "Select Open device picker, then Scan to find your Proxy.".into()
+                } else if simulated {
+                    "Open the device picker to choose an in-memory simulator.".into()
+                } else {
+                    "Preview: Proxy settings and wording · no hardware.".into()
+                },
+            )
+        } else {
+            (
+                "No Peak Pro connected".into(),
+                if live {
+                    "Select Open device picker, then Scan to find your Peak Pro.".into()
+                } else if simulated {
+                    "Open the device picker to choose an in-memory simulator.".into()
+                } else {
+                    "Preview: open the device picker to inspect available controls.".into()
+                },
+            )
+        };
+        let mut device = card(p, "BLUETOOTH & DEVICES")
+            .child(
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .child(tile("◉", p.primary, 40.0))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(3.0)
+                            .min_w(0.0)
+                            .child(label(device_title, 15.0, 600.0, TEXT).wrap().min_w(0.0))
+                            .child(label(detail, 12.0, 400.0, MUTED).wrap().min_w(0.0)),
+                    )
+                    .child(pill(
+                        if live || simulated {
+                            status.to_owned()
+                        } else {
+                            format!("Snapshot: {status}")
+                        },
+                        status_color,
+                    )),
+            )
+            .child(picker_button(p, "settings-device-picker"))
+            .child(setting(p,"\u{E0DA}","Remember device","Reconnect on startup.",
+                model.confirmed.startup_device.is_some(),None,state));
+        if let Some(details) = device_details(snap) {
+            device = device.child(details);
+        }
+        let mut safety = if carta_family {
+            card(p, "MONITOR & APP")
             .child(prose("CARTA monitoring is read only. Dewpoint does not control heating, provide a thermal cutoff or governor, record CARTA sessions, or calculate live scores.", 11.0, 400.0, DIM))
-    } else {
-        card(p, "RECORDING & SAFETY")
-            .child(prose("Overheating protection is always on.", 11.0, 400.0, DIM))
-            .child(setting(
-                p, "●", "Auto-record sessions", "Save temperature readings and scores automatically.",
-                model.toggle_value(Toggle::AutoRecord), Some(Toggle::AutoRecord), state,
-            ))
-            .child(rule())
-            .child(setting(
-                p, "●", "Live scoring overlay", "Display the live scoring breakdown.",
-                model.toggle_value(Toggle::LiveScoring), Some(Toggle::LiveScoring), state,
-            ))
-            .child(rule())
-    };
-    // Notifications and tray behavior are application preferences, not
-    // device controls; retain them regardless of the active device family.
-    safety = safety
+        } else {
+            card(p, "SESSION & APP PREFERENCES")
+                .child(prose(
+                    "Supervise every session. Use Stop if a reading looks wrong.",
+                    11.0,
+                    400.0,
+                    DIM,
+                ))
+                .child(setting(
+                    p,
+                    "\u{E1A0}",
+                    "Auto-record sessions",
+                    "Save temperature traces and scores to History.",
+                    model.toggle_value(Toggle::AutoRecord),
+                    Some(Toggle::AutoRecord),
+                    state,
+                ))
+                .child(rule())
+                .child(setting(
+                    p,
+                    "\u{E156}",
+                    "Live scoring overlay",
+                    "Show how the score changes during a session.",
+                    model.toggle_value(Toggle::LiveScoring),
+                    Some(Toggle::LiveScoring),
+                    state,
+                ))
+                .child(rule())
+        };
+        // Notifications and tray behavior are application preferences, not
+        // device controls; retain them regardless of the active device family.
+        safety = safety
         .child(setting(
-            p, "●", "Celebrate unlocks",
+            p, "\u{E67E}", "Celebrate unlocks",
             if carta_family { "Global app preference; CARTA monitoring does not generate session achievements." } else { "Show results and new achievements." },
             model.toggle_value(Toggle::NotifyUnlocks), Some(Toggle::NotifyUnlocks), state,
         ))
         .child(rule())
         .child(setting(
-            p, "–", "Minimize to tray when closed", "Keep Dewpoint connected in the background.",
+            p, "\u{E64C}", "Minimize to tray when closed", "Keep Dewpoint connected in the background.",
             model.toggle_value(Toggle::MinimizeToTray), Some(Toggle::MinimizeToTray), state,
         ));
-    let startup = {
-        use dewpoint_rune_preview::windows_startup::Status;
-        let (detail, button, enabled, target) = match &state.windows_startup {
-            Some(Ok(Status::Enabled)) => ("Registered for this Windows user".to_owned(), "On", true, false),
-            Some(Ok(Status::Disabled)) => ("Not registered for this Windows user".to_owned(), "Off", true, true),
-            Some(Ok(Status::OtherCommand)) => ("A different Dewpoint installation is registered.".to_owned(), "Use this copy", true, true),
-            Some(Err(error)) => (error.clone(), "Retry status", true, false),
-            None => ("Available in the live Windows application.".to_owned(), "Unavailable", false, false),
-        };
-        let retry = matches!(state.windows_startup, Some(Err(_)));
-        card(p, "APPLICATION")
+        let startup = {
+            use dewpoint_rune_preview::windows_startup::Status;
+            let (detail, button, enabled, target) = match &state.windows_startup {
+                Some(Ok(Status::Enabled)) => (
+                    "Registered for this Windows user".to_owned(),
+                    "On",
+                    true,
+                    false,
+                ),
+                Some(Ok(Status::Disabled)) => (
+                    "Not registered for this Windows user".to_owned(),
+                    "Off",
+                    true,
+                    true,
+                ),
+                Some(Ok(Status::OtherCommand)) => (
+                    "A different Dewpoint installation is registered.".to_owned(),
+                    "Use this copy",
+                    true,
+                    true,
+                ),
+                Some(Err(error)) => (error.clone(), "Retry status", true, false),
+                None => (
+                    "Available in the live Windows application.".to_owned(),
+                    "Unavailable",
+                    false,
+                    false,
+                ),
+            };
+            let retry = matches!(state.windows_startup, Some(Err(_)));
+            card(p, "APPLICATION")
             .child(prose("Open with Windows", 13.0, 600.0, TEXT))
             .child(prose(detail, 12.0, 400.0, MUTED))
             .child(action(button, p, enabled)
@@ -563,8 +658,26 @@ pub fn view(
                     else if enabled { s.set_windows_startup(target); }
                 }))
             .child(prose("Registers this copy of Dewpoint. Windows Startup Apps may separately disable it.", 11.0, 400.0, DIM))
-    };
-    let mut storage = card(p, "DATA & STORAGE")
+        };
+        let body = if width >= 1160. && p.arrangement != 1 {
+            let w = (width - 240.) / 2.;
+            row()
+                .gap(12.)
+                .w_full()
+                .child(col().w(w).gap(12.).child(safety).child(startup))
+                .child(col().w(w).gap(12.).child(device))
+        } else {
+            col()
+                .w_full()
+                .gap(12.)
+                .child(safety)
+                .child(startup)
+                .child(device)
+        };
+        return shell(body);
+    }
+    if x.section == Some(5) {
+        let storage = card(p, "DATA & STORAGE")
         .child(prose(
             if carta_family { "Local app data and history saved from supported recording devices; CARTA is read only." } else { "Local session history, settings and stored profiles" },
             12.5,
@@ -593,132 +706,90 @@ pub fn view(
                         .on_press(|s: &mut crate::State| s.request_history_confirmation(true)),
                 ),
         );
-    if let Some(warning) = snap.activity.iter().find(|entry| entry.kind == "storage") {
-        storage = storage.child(
-            prose(&warning.message, 12.0, 550.0, 0xffbd71)
-                .key("settings-storage-warning")
-                .role("status"),
+        let recover = action("Recover sessions on restart", p, live)
+            .key("settings-recover-history")
+            .role("button")
+            .label("Recover sessions on restart")
+            .focusable(live)
+            .on_press(|s: &mut crate::State| {
+                if s.live_launch && s.can_curve_persist() {
+                    s.experience.note = history_recovery_notice(
+                        dewpoint_core::store::Store::request_history_recovery(
+                            &dewpoint_core::store::default_store_path(),
+                        ),
+                    );
+                }
+            });
+        return shell(
+            storage
+                .child(recover)
+                .child(prose(
+                    "Recovery merges missing sessions from the previous history file.",
+                    12.,
+                    400.,
+                    MUTED,
+                ))
+                .child(crate::flow::flow_panel(p, state)),
         );
     }
-    let api = card(p, "REST API SERVER")
-        .child(pill(
-            if model.api_running && live {
-                "Running"
-            } else if model.api_running {
-                "Snapshot reports running"
-            } else {
-                "Offline"
-            },
-            if model.api_running { p.primary } else { DIM },
-        ))
-        .child(mono(
-            api_url(model, false).unwrap_or_else(|| "No valid local API URL".into()),
-            13.0,
-            MUTED,
-        ))
-        .child(rule())
-        .child(setting(
-            p,
-            "◉",
-            "Saved API preference",
-            "Saved choice does not start the service automatically.",
-            model.toggle_value(Toggle::ApiEnabled),
-            None,
-            state,
-        ))
-        .child(crate::service_controls::api_controls(p, state))
-        .child(crate::service_controls::api_port_editor(p, state, snap))
-        .child(
-            row()
-                .gap(6.0)
-                .child(copy_api_button(p, model, false))
-                .child(copy_api_button(p, model, true)),
-        );
-    let api = api.child(prose(if model.api_running {"Copying an address never opens a browser or calls the service. The reference is the local OpenAPI JSON endpoint."}else{"Configured address only; the API must be explicitly started before it serves the reference."},11.0,400.0,DIM));
-    let voice = card(p, "VOICE & AI")
-        .child(prose(
-            model
-                .confirmed
-                .voice_input
-                .as_ref()
-                .map(|v| v.name.as_str())
-                .unwrap_or("Windows default microphone"),
-            13.0,
-            600.0,
-            TEXT,
-        ))
-        .child(prose(
-            if live { "Choose your microphone, then turn on voice control." } else { "Preview/simulator does not open a microphone." },
-            12.0,
-            400.0,
-            MUTED,
-        ))
-        .child(crate::service_controls::mic_picker(p,state,snap))
-        .child(crate::service_controls::voice_controls(p, state))
-        .child(crate::ai_controls::view(p, state));
-    let bluetooth = card(p, "BLUETOOTH & DEVICES")
-        .child(setting(
-            p,
-            "◉",
-            "Remember device",
-            "Reconnect to the chosen device on startup.",
-            model.confirmed.startup_device.is_some(),
-            None,
-            state,
-        ))
-        .child(picker_button(p, "settings-bluetooth-picker"));
-    let page = col()
-        .w_full()
-        .min_w(0.0)
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(12.0)
-        .scroll(ScrollSpec::default())
-        .py(4.0);
-    let page=page.child(crate::experience::settings(p,state,snap));
-    let voice=voice.key("section-voice");
-    let api=api.key("section-api");
-    let safety=safety.key("section-safety");
-    let bluetooth=bluetooth.key("section-bluetooth");
-    let startup=startup.key("section-startup");
-    let storage=storage.key("section-storage");
-    if width < 1000.0 || p.arrangement == 1 {
-        // At smaller sizes show the same cards top to bottom; no horizontal scrolling.
-        page.child(device)
-            .child(safety)
-            .child(storage)
-            .child(startup)
-            .child(api)
-            .child(voice)
-            .child(bluetooth)
-    } else {
-        let column_width = (width - 12.0) / 2.0;
-        page.child(
-            row()
-                .gap(12.0)
-                .w_full()
-                .min_w(0.0)
-                .child(
-                    col()
-                        .w(column_width)
-                        .min_w(0.0)
-                        .gap(12.0)
-                        .child(device)
-                        .child(safety)
-                        .child(storage)
-                        .child(startup),
-                )
-                .child(
-                    col()
-                        .w(column_width)
-                        .min_w(0.0)
-                        .gap(12.0)
-                        .child(api)
-                        .child(voice)
-                        .child(bluetooth),
-                ),
-        )
+    if x.section == Some(API) {
+        let api = card(p, "REST API SERVER")
+            .child(pill(
+                if model.api_running && live {
+                    "Running"
+                } else if model.api_running {
+                    "Snapshot reports running"
+                } else {
+                    "Offline"
+                },
+                if model.api_running { p.primary } else { DIM },
+            ))
+            .child(mono(
+                api_url(model, false).unwrap_or_else(|| "No valid local API URL".into()),
+                13.0,
+                MUTED,
+            ))
+            .child(rule())
+            .child(setting(
+                p,
+                "◉",
+                "Saved API preference",
+                "Saved choice does not start the service automatically.",
+                model.toggle_value(Toggle::ApiEnabled),
+                None,
+                state,
+            ))
+            .child(crate::service_controls::api_controls(p, state))
+            .child(crate::service_controls::api_port_editor(p, state, snap))
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(copy_api_button(p, model, false))
+                    .child(copy_api_button(p, model, true)),
+            );
+        let api = api.child(prose(if model.api_running {"Copying an address never opens a browser or calls the service. The reference is the local OpenAPI JSON endpoint."}else{"Configured address only; the API must be explicitly started before it serves the reference."},11.0,400.0,DIM));
+        return shell(api.key("section-api"));
     }
+    debug_assert_eq!(x.section, Some(VOICE));
+    let mut tabs=row().gap(6.).flex_wrap().w_full();
+    for (i,(key,title)) in [("input","Microphone & commands"),("replies","Spoken replies"),("ai","Local AI")].into_iter().enumerate(){
+        let active=x.voice_panel==i;
+        tabs=tabs.child(chip(p,title).key(format!("voice-tab-{key}")).checked(active)
+            .fill(ca(if active{p.primary}else{p.tint},if active{0.17}else{0.07}))
+            .border(1.,ca(p.primary,if active{0.52}else{0.}))
+            .on_press(move |s:&mut crate::State,tx:&mut rune::Tx|crate::settings_nav::voice_tab(s,i,tx)));
+    }
+    let content=match x.voice_panel{
+        1=>crate::experience::speech_preferences(p,x).key("voice-replies"),
+        2=>crate::ai_controls::view(p,state),
+        _=>col().w_full().gap(10.)
+            .child(prose(model.confirmed.voice_input.as_ref().map(|v|v.name.as_str())
+                .unwrap_or("Windows default microphone"),15.,600.,TEXT))
+            .child(crate::service_controls::mic_picker(p,state,snap))
+            .child(crate::service_controls::voice_controls(p,state))
+    };
+    let voice=panel(p).w_full().padding(18.).gap(14.).child(tabs).child(content);
+    shell(voice.key("section-voice"))
 }
 
 #[cfg(test)]
@@ -848,7 +919,8 @@ mod interaction_tests {
         assert!(rt.state.last_action.is_none());
         rt.update(|s, _| s.overlay(Overlay::None));
         rt.frame(0.0);
-        rt.click("settings-bluetooth-picker");
+        assert!(rt.find("settings-bluetooth-picker").is_none());
+        rt.click("open-device-picker");
         assert_eq!(rt.state.navigation.overlay, Overlay::DevicePicker);
         assert_eq!(*rt.state.bridge.snapshot(), *before);
         assert_eq!(rt.state.bridge.pending_count(), 0);
@@ -861,6 +933,7 @@ mod interaction_tests {
         let before = state.bridge.snapshot();
         let configured = before.settings.api_port;
         let mut rt = Runtime::new(state, view, (1440., 1800.), rune::Env::new(true, 1.));
+        rt.click("nav-api");
         rt.click("settings-copy-api-url");
         let write = rt.take_copy_request().expect("local clipboard request");
         assert_eq!(&*write, format!("http://127.0.0.1:{configured}"));
@@ -886,6 +959,7 @@ mod interaction_tests {
         assert_eq!(rt.state.bridge.pending_count(), 0);
         assert!(rt.state.last_action.is_none());
         assert!(rt.state.service_ui.status.is_none());
+        rt.click("nav-voice");
         rt.click("service-mic-enumerate");
         assert!(rt.state.service_ui.status.is_none());
         assert_eq!(rt.state.bridge.pending_count(), 0);
@@ -1082,4 +1156,22 @@ mod family_language_tests {
         assert_eq!(rt.state.bridge.pending_count(), 0);
     }
 
+}
+
+
+#[cfg(test)]
+mod recovery_feedback_tests {
+    use super::history_recovery_notice;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn queued_recovery_is_idempotent_in_feedback() {
+        assert!(history_recovery_notice(Ok(())).starts_with("Recovery queued."));
+        assert!(history_recovery_notice(Err(Error::from(ErrorKind::AlreadyExists)))
+            .starts_with("A recovery marker already exists."));
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound, ErrorKind::InvalidData] {
+            assert!(history_recovery_notice(Err(Error::from(kind)))
+                .starts_with("Cannot queue recovery:"));
+        }
+    }
 }

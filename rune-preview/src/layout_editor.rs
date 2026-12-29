@@ -6,6 +6,17 @@ use crate::{
 use rune::{El, ScrollSpec, col, el, row};
 use serde_json::{Value, json};
 
+pub const WORKSPACE_SCALE_MIN: u64 = 25;
+pub const WORKSPACE_SCALE_MAX: u64 = 250;
+pub const WORKSPACE_SCALE_DEFAULT: u64 = 100;
+const WORKSPACE_SCALE_STEP: u64 = 5;
+
+fn normalized_scale(value: &Value) -> u64 {
+    value.as_u64()
+        .filter(|n| (WORKSPACE_SCALE_MIN..=WORKSPACE_SCALE_MAX).contains(n))
+        .unwrap_or(WORKSPACE_SCALE_DEFAULT)
+}
+
 pub const MODULES: [(&str, &str); 4] = [
     ("profiles_size", "Profiles"),
     ("target_size", "Target"),
@@ -157,16 +168,19 @@ impl Experience {
     }
     pub fn preview_layout(&mut self, field: &str, value: Value) {
         if let Some(layout) = &mut self.layout {
-            layout[field] = value
+            layout[field] = if field == "scale" { json!(normalized_scale(&value)) } else { value };
         }
     }
     pub fn finish_layout(&mut self, save: bool, live: bool) {
         self.moving_card = None;
+        self.dashboard_drag = None;
+        self.dashboard_module_rects = [None;4];
         self.atmosphere_drag_start = None;
         if let Some(Value::Object(values)) = self.layout.take()
             && save
         {
             for (field, value) in values {
+                let value = if field == "scale" { json!(normalized_scale(&value)) } else { value };
                 self.prefs[&self.key][field] = value;
             }
             self.save(live);
@@ -175,10 +189,18 @@ impl Experience {
     pub fn begin_layout(&mut self) {
         self.layout.get_or_insert_with(|| json!({}));
     }
+    pub fn workspace_scale_percent(&self) -> u64 {
+        normalized_scale(self.layout_value("scale"))
+    }
     pub fn zoom(&self) -> f32 {
-        match self.setting("scale") {
-            85..=125 => self.setting("scale") as f32 / 100.,
-            _ => 1.,
+        self.workspace_scale_percent() as f32 / 100.
+    }
+    pub fn reset_workspace_scale(&mut self, live: bool) {
+        let reset = json!(WORKSPACE_SCALE_DEFAULT);
+        if self.layout.is_some() {
+            self.preview_layout("scale", reset);
+        } else {
+            self.set("scale", reset, live);
         }
     }
     pub fn gutter(&self) -> f32 {
@@ -249,7 +271,7 @@ fn swatches(p: Palette, x: &Experience, theme: usize) -> El {
 
 pub fn inspector(s: &State, p: Palette, nav: El) -> El {
     let x = &s.experience;
-    let scale = (x.zoom() * 100.).round() as i32;
+    let scale = x.workspace_scale_percent();
     let heading = |name: &str| label(name.to_owned(), 12., 600., p.primary).pt(6.);
     let mut tools = col()
         .gap(7.)
@@ -267,21 +289,29 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                     chip(p, "−")
                         .key("layout-smaller")
                         .label("Shrink interface")
-                        .disabled(scale <= 85)
-                        .on_press(move |s: &mut State| {
-                            s.experience
-                                .preview_layout("scale", json!((scale - 5).max(85)))
+                        .disabled(scale <= WORKSPACE_SCALE_MIN)
+                        .aria_disabled(scale <= WORKSPACE_SCALE_MIN)
+                        .focusable(scale > WORKSPACE_SCALE_MIN)
+                        .on_press(|s: &mut State| {
+                            let scale = s.experience.workspace_scale_percent();
+                            s.experience.preview_layout("scale", json!(scale.saturating_sub(WORKSPACE_SCALE_STEP).max(WORKSPACE_SCALE_MIN)))
                         }),
                 )
-                .child(label(format!("{scale}%"), 14., 600., TEXT))
+                .child(chip(p, format!("{scale}%"))
+                    .key("layout-reset-scale")
+                    .label(format!("Workspace scale {scale}%; reset to 100%"))
+                    .help("Reset workspace scale to 100% (Ctrl+0)")
+                    .on_press(|s: &mut State| s.experience.reset_workspace_scale(false)))
                 .child(
                     chip(p, "+")
                         .key("layout-larger")
                         .label("Enlarge interface")
-                        .disabled(scale >= 125)
-                        .on_press(move |s: &mut State| {
-                            s.experience
-                                .preview_layout("scale", json!((scale + 5).min(125)))
+                        .disabled(scale >= WORKSPACE_SCALE_MAX)
+                        .aria_disabled(scale >= WORKSPACE_SCALE_MAX)
+                        .focusable(scale < WORKSPACE_SCALE_MAX)
+                        .on_press(|s: &mut State| {
+                            let scale = s.experience.workspace_scale_percent();
+                            s.experience.preview_layout("scale", json!((scale + WORKSPACE_SCALE_STEP).min(WORKSPACE_SCALE_MAX)))
                         }),
                 ),
         )
@@ -344,7 +374,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                             field,
                             if field == "order" {
                                 json!([0, 1, 2, 3])
-                            } else if field == "atmosphere" {
+                            } else if field == "atmosphere" || field == "scale" {
                                 json!(100)
                             } else {
                                 json!(0)
@@ -407,6 +437,79 @@ mod tests {
         rt.pointer_up(x + dx, y);
         *time += 0.05;
         rt.frame(*time);
+    }
+
+    #[test]
+    fn workspace_scale_bounds_default_and_saved_json_roundtrip() {
+        let mut state = State::from_preview_snapshot(Snapshot::default());
+        let x = &mut state.experience;
+        assert_eq!(x.zoom(), 1.0);
+        for (value, zoom) in [(25, 0.25), (250, 2.5)] {
+            x.begin_layout();
+            x.preview_layout("scale", json!(value));
+            assert_eq!(x.zoom(), zoom);
+            x.finish_layout(true, false);
+            let serialized = serde_json::to_vec(&x.prefs).unwrap();
+            let loaded: Value = serde_json::from_slice(&serialized).unwrap();
+            assert_eq!(loaded[&x.key]["scale"], json!(value));
+            x.prefs = loaded;
+            assert_eq!(x.zoom(), zoom);
+        }
+        x.begin_layout();
+        x.reset_workspace_scale(false);
+        assert_eq!(x.zoom(), 1.0);
+        x.finish_layout(false, false);
+        assert_eq!(x.zoom(), 2.5);
+        x.reset_workspace_scale(false);
+        assert_eq!(x.zoom(), 1.0);
+        for invalid in [json!(0), json!(24), json!(251), json!(-1), json!("250"), json!(25.5), Value::Null] {
+            x.prefs[&x.key]["scale"] = invalid.clone();
+            assert_eq!(x.zoom(), 1.0);
+            x.begin_layout();
+            x.preview_layout("scale", invalid);
+            assert_eq!(x.zoom(), 1.0);
+            x.finish_layout(false, false);
+        }
+    }
+
+    #[test]
+    fn zoom_extremes_keep_real_workspace_scroll_and_reset_reachable() {
+        for size in [(720., 520.), (1440., 900.)] {
+            let mut rt = rune::App::new(crate::AppSpec {
+                on_key: Some(crate::on_key),
+                ..crate::AppSpec::new("Workspace zoom fixture", size, State::default, crate::view)
+            }).headless_runtime(size, Env::new(true, 1.));
+            rt.frame(0.);
+            rt.update(|s, _| {
+                s.experience.begin_layout();
+                s.experience.preview_layout("scale", json!(250));
+            });
+            rt.frame(0.2);
+            rt.frame(0.4);
+            assert_eq!(rt.zoom(), 2.5);
+            let elements = rt.elements();
+            let canvas = elements.iter().find(|e| e.key.as_deref() == Some("workspace-scroll")).expect("scrollable minimum canvas");
+            assert_eq!(canvas.scroll_axes, [true, true]);
+            let save = elements.iter().find(|e| e.key.as_deref() == Some("layout-save")).unwrap();
+            assert!(save.visible[2] > 0. && save.visible[3] > 0., "save still visible at {size:?}");
+            assert!(elements.iter().any(|e| e.key.as_deref() == Some("layout-larger") && e.disabled));
+            rt.key(rune::KeyEvent { key: rune::Key::Command('0'), mods: rune::Mods { cmd: true, ..Default::default() } });
+            rt.frame(0.6);
+            rt.frame(0.8);
+            assert_eq!(rt.zoom(), 1.0);
+            assert!(rt.state.experience.layout.is_some(), "reset is a draft within editor");
+            assert!(rt.find("workspace-scroll").is_none());
+            rt.update(|s, _| s.experience.preview_layout("scale", json!(25)));
+            rt.frame(1.0);
+            rt.frame(1.2);
+            assert_eq!(rt.zoom(), 0.25);
+            assert!(rt.find("workspace-scroll").is_none());
+            assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("layout-smaller") && e.disabled));
+            rt.click("layout-larger");
+            rt.frame(1.4);
+            assert_eq!(rt.state.experience.workspace_scale_percent(), 30);
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+        }
     }
 
     #[test]

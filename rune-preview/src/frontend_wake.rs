@@ -94,6 +94,7 @@ mod tests {
             epoch: 1,
             sequence: 2,
             temp_f: 500.0,
+            state: dewpoint_core::fields::OpState::Idle,
             received_at: at,
         };
         assert_eq!(deadline(Some(sample)), at.checked_add(DISPLAY_TEMP_MAX_AGE));
