@@ -58,9 +58,32 @@ pub fn resolve_ai_dir(override_dir: Option<OsString>, local_appdata: Option<OsSt
     std::env::temp_dir().join("dewpoint").join("ai")
 }
 
+// The legacy catalog/default stays Tiny so old configs with an absent or
+// invalid tier retain their previous interpretation. Only a pristine AI store
+// gets the new desktop recommendation; any existing artifact is legacy evidence.
+fn pristine_ai_store(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn fresh_config() -> Config {
+    Config {
+        speech_model: if cfg!(all(windows, target_arch = "x86_64")) {
+            SpeechModel::BaseBalanced
+        } else {
+            SpeechModel::TinyFast
+        },
+        ..Config::default()
+    }
+}
+
 pub fn load_config_in(dir: &Path) -> Config {
-    let Ok(text) = fs::read_to_string(dir.join(CONFIG_FILE)) else {
-        return Config::default();
+    let text = match fs::read_to_string(dir.join(CONFIG_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && pristine_ai_store(dir) => return fresh_config(),
+        Err(_) => return Config::default(),
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return Config::default();
@@ -75,8 +98,30 @@ pub fn load_config_in(dir: &Path) -> Config {
 
 pub fn save_config_in(dir: &Path, config: &Config) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let body = json!({ "enabled": config.enabled, "speech_enabled": config.speech_enabled, "vision_enabled": config.speech_enabled && config.vision_enabled, "speech_model": config.speech_model.id(), "vision_model": config.vision_model.id(), "vision_backend": config.vision_backend.id() }).to_string();
-    write_atomic(&dir.join(CONFIG_FILE), body.as_bytes())
+    write_atomic(&dir.join(CONFIG_FILE), config_json(config).as_bytes())
+}
+
+fn config_json(config: &Config) -> String {
+    json!({ "enabled": config.enabled, "speech_enabled": config.speech_enabled, "vision_enabled": config.speech_enabled && config.vision_enabled, "speech_model": config.speech_model.id(), "vision_model": config.vision_model.id(), "vision_backend": config.vision_backend.id() }).to_string()
+}
+
+// An explicit installer may create model/runtime files before enabling speech.
+// Pin the pristine recommendation first so a partial or cancelled setup cannot
+// be mistaken for legacy assets on subsequent status refreshes. Never write it
+// during passive inspection, and never replace a pre-existing configuration.
+fn pin_pristine_config_before_install(dir: &Path) -> Result<(), String> {
+    if pristine_ai_store(dir) {
+        let config = fresh_config();
+        let body = config_json(&config);
+        // Publish the already-written and synced staging file only if the
+        // destination is still absent (e.g. a concurrent CLI preference save).
+        write_atomic_with(&dir.join(CONFIG_FILE), body.as_bytes(), |tmp, target| {
+            fs::hard_link(tmp, target)?;
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 pub fn set_enabled_in(dir: &Path, enabled: bool) -> Result<Config, String> {
@@ -614,6 +659,8 @@ fn install_ids_in_with_force(dir: &Path, ids: &[&str], force: bool, progress: &m
             installed_bytes: status.installed_bytes,
         });
     }
+    if cancel() { return Err(InstallError::Cancelled); }
+    pin_pristine_config_before_install(dir).map_err(InstallError::Failed)?;
     let overall_total: u64 = pending.iter().map(|c| c.size).sum();
     fs::create_dir_all(dir).map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
     let tmp = InstallScratch::new(dir).map_err(InstallError::Failed)?;
@@ -1041,11 +1088,54 @@ mod tests {
     #[test]
     fn config_roundtrip_and_defaults() {
         let dir = scratch("config");
-        assert_eq!(load_config_in(&dir), Config::default());
+        assert_eq!(load_config_in(&dir), fresh_config());
+        assert!(!dir.join(CONFIG_FILE).exists(), "passive status must not persist a setting");
         save_config_in(&dir, &Config { enabled: true, ..Config::default() }).unwrap();
         assert!(load_config_in(&dir).enabled);
         fs::write(dir.join(CONFIG_FILE), "not json").unwrap();
         assert!(!load_config_in(&dir).enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_speech_default_is_pinned_only_by_explicit_setup() {
+        let dir = scratch("fresh-speech-tier");
+        let expected = fresh_config().speech_model;
+        let fresh = status_in(&dir);
+        assert_eq!(fresh.speech_model, expected);
+        assert!(!fresh.feature_enabled(Feature::Speech));
+        assert!(!dir.join(CONFIG_FILE).exists());
+        assert_eq!(fresh.feature_download_bytes(Feature::Speech),
+            if cfg!(all(windows, target_arch = "x86_64")) { 157_132_639 } else { 52_719_223 });
+        assert_eq!(install_feature_in(&dir, Feature::Speech, &mut |_| {}, &|| true).unwrap_err(), InstallError::Cancelled);
+        assert!(!dir.join(CONFIG_FILE).exists(), "pre-cancel must not persist a preference");
+        pin_pristine_config_before_install(&dir).unwrap();
+        fs::create_dir_all(dir.join("models/whisper")).unwrap();
+        fs::write(dir.join("models/whisper/partial"), b"fixture").unwrap();
+        assert_eq!(load_config_in(&dir).speech_model, expected);
+        assert!(!load_config_in(&dir).speech_enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_and_explicit_speech_tiers_never_get_implicitly_upgraded() {
+        let dir = scratch("legacy-speech-tier");
+        fs::create_dir_all(dir.join("models/whisper")).unwrap();
+        fs::write(dir.join(SpeechModel::TinyFast.model_dest()), b"legacy fixture").unwrap();
+        assert_eq!(load_config_in(&dir).speech_model, SpeechModel::TinyFast);
+        pin_pristine_config_before_install(&dir).unwrap();
+        assert!(!dir.join(CONFIG_FILE).exists());
+        for text in ["{}", r#"{"speech_enabled":true}"#, r#"{"speech_model":"unknown"}"#, "not json"] {
+            fs::write(dir.join(CONFIG_FILE), text).unwrap();
+            assert_eq!(load_config_in(&dir).speech_model, SpeechModel::TinyFast);
+        }
+        for tier in SpeechModel::ALL {
+            let config = Config { speech_model: tier, speech_enabled: true, ..Config::default() };
+            save_config_in(&dir, &config).unwrap();
+            pin_pristine_config_before_install(&dir).unwrap();
+            assert_eq!(load_config_in(&dir), config);
+            assert_eq!(selected_speech_model_path(&dir), dir.join(tier.model_dest()));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1120,7 +1210,8 @@ mod tests {
         let s = status_in(&dir);
         assert_eq!(s.state, InstallState::NotInstalled);
         assert_eq!(s.ok_count, 0);
-        assert_eq!(s.missing_bytes, 359_335_858);
+        let expected = if cfg!(all(windows, target_arch = "x86_64")) { 463_749_274 } else { 359_335_858 };
+        assert_eq!(s.missing_bytes, expected);
         assert_eq!(s.installed_bytes, 0);
 
         // A model file with the wrong size and no manifest is only partial.

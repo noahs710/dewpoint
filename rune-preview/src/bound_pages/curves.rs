@@ -245,16 +245,9 @@ fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
 }
 fn open_shape_draft(state:&mut State,shape:CurveShape) {
     let snap=state.bridge.snapshot();
-    // Materialize into the existing neutral local draft; nothing is installed,
-    // persisted or sent to a device. The values remain editable placeholders.
-    if let Err(error)=state.curve_model.begin_new(&snap){
-        state.action_note=Some(format!("Cannot open draft: {error:?}"));return;
-    }
-    let Some(d)=state.curve_model.draft() else{return};
-    let (low,high,duration)=(d.min_temp(),d.max_temp(),d.duration_s);
-    let high=if shape==CurveShape::Level {low}else{high};
-    if let Err(error)=state.curve_model.apply_shape(shape,low,high,duration){
-        let _=state.curve_model.cancel();
+    // Materialize one shape-named draft with existing editable placeholders;
+    // nothing is installed, persisted or sent to a device.
+    if let Err(error)=state.curve_model.begin_starter_shape(&snap,shape){
         state.action_note=Some(format!("Cannot create shape draft: {error:?}"));
     }else{state.action_note=None;}
     state.curve_text.sync(&state.curve_model);
@@ -1192,6 +1185,7 @@ mod interaction_tests {
             rt.click(&key);rt.frame(0.2);
             let draft=rt.state.curve_model.draft().expect("starter opens inert draft");
             assert!(!draft.builtin&&draft.id.is_empty()&&draft.validate().is_ok());
+            assert_eq!(draft.name,shape.label());
             assert_eq!(draft.keyframes.len(),shape.normalized_points().len());
             assert!(rt.find("curve-run").is_none());
             assert_eq!(rt.state.bridge.pending_count(),0);

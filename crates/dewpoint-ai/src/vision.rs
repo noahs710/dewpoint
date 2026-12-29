@@ -32,26 +32,69 @@ const VULKAN_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 struct VulkanAdapter { id: String, name: String }
 
-/// Accept only one identifiable discrete AMD Radeon RX device with conservative
-/// current free-memory headroom. Multiple eligible (even insufficient-memory)
-/// Radeon devices are ambiguous and must not be silently substituted.
-fn select_vulkan_adapter(raw: &str, model: VisionModel) -> Result<VulkanAdapter, String> {
-    let mut candidates = Vec::new();
-    for line in raw.lines() {
-        let Some((id, details)) = line.trim().split_once(": ") else { continue };
-        let Some(index) = id.strip_prefix("Vulkan") else { continue };
-        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) { continue; }
-        let Some((name, memory)) = details.rsplit_once(" (") else { continue };
-        if !name.starts_with("AMD Radeon RX ") { continue; }
-        let Some((total, free)) = memory.strip_suffix(" MiB free)").and_then(|m| m.split_once(" MiB, ")) else { continue };
-        let (Ok(total), Ok(free)) = (total.parse::<u64>(), free.parse::<u64>()) else { continue };
-        if free > total { continue; }
-        candidates.push((VulkanAdapter { id: id.to_owned(), name: name.to_owned() }, free));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VulkanMemoryKind { NonUma, Uma, Unknown }
+
+/// b13731 emits this optional device-index witness on stderr. It is not a
+/// requirement: missing diagnostics use conservative unknown-memory limits.
+/// UMA capacity includes shared heaps, never claim that it is dedicated VRAM.
+fn vulkan_memory_kind(log: &str, id: &str, name: &str) -> Result<VulkanMemoryKind, String> {
+    let index = id.strip_prefix("Vulkan").ok_or("Invalid Vulkan adapter ID.")?;
+    let marker = format!("ggml_vulkan: {index} = ");
+    let name_prefix = format!("{name} (");
+    let mut kind = VulkanMemoryKind::Unknown;
+    for line in log.lines() {
+        let Some((_, details)) = line.split_once(&marker) else { continue };
+        let (description, fields) = details.split_once(" | uma: ")
+            .ok_or("Malformed Vulkan memory witness.")?;
+        if !description.starts_with(&name_prefix) || !description.ends_with(')') {
+            return Err("Vulkan discovery adapter identity disagrees with diagnostics.".into());
+        }
+        let current = match fields.split(" | ").next() {
+            Some("0") => VulkanMemoryKind::NonUma,
+            Some("1") => VulkanMemoryKind::Uma,
+            _ => return Err("Malformed Vulkan memory witness.".into()),
+        };
+        if kind != VulkanMemoryKind::Unknown && kind != current {
+            return Err("Conflicting Vulkan memory witnesses.".into());
+        }
+        kind = current;
     }
-    if candidates.len() != 1 { return Err("Vulkan requires exactly one discoverable AMD Radeon RX GPU. Select CPU explicitly if unavailable or ambiguous.".into()); }
-    let (adapter, free) = candidates.pop().ok_or("Vulkan adapter unavailable.")?;
-    let minimum = match model { VisionModel::CompactExperimental => 2048, VisionModel::DetailedExperimental => 4096 };
-    if free < minimum { return Err(format!("Vulkan GPU has insufficient free VRAM ({free} MiB; requires {minimum} MiB headroom). Close other GPU jobs or select CPU explicitly.")); }
+    Ok(kind)
+}
+
+/// The pinned runtime lists IDs and memory, not reliable vendor/class names.
+/// Require precisely one adapter before deciding whether its budget is adequate.
+fn select_vulkan_adapter(raw: &str, diagnostics: &str, model: VisionModel) -> Result<VulkanAdapter, String> {
+    let mut candidates = Vec::new();
+    for line in raw.lines().map(str::trim) {
+        if !line.starts_with("Vulkan") { continue; }
+        let malformed = "Malformed Vulkan discovery row; adapter identity or memory is unknown.";
+        let (id, details) = line.split_once(": ").ok_or(malformed)?;
+        let index = id.strip_prefix("Vulkan").and_then(|v| v.parse::<u32>().ok()).ok_or(malformed)?;
+        if format!("Vulkan{index}") != id { return Err(malformed.into()); }
+        let (name, memory) = details.rsplit_once(" (").ok_or(malformed)?;
+        if name.trim().is_empty() || name.chars().any(char::is_control) { return Err(malformed.into()); }
+        let (total, free) = memory.strip_suffix(" MiB free)").and_then(|m| m.split_once(" MiB, ")).ok_or(malformed)?;
+        let (total, free) = (total.parse::<u64>().map_err(|_| malformed)?, free.parse::<u64>().map_err(|_| malformed)?);
+        if total == 0 || free > total { return Err(malformed.into()); }
+        candidates.push((VulkanAdapter { id: id.to_owned(), name: name.to_owned() }, total, free));
+    }
+    if candidates.len() != 1 { return Err("Vulkan requires exactly one discoverable Vulkan adapter. Select CPU explicitly if unavailable or ambiguous.".into()); }
+    let (adapter, total, free) = candidates.pop().ok_or("Vulkan adapter unavailable.")?;
+    // b13731 reports total as free if VK_EXT_memory_budget is absent. An
+    // identical reported pair cannot establish a current available budget.
+    if free == total {
+        return Err("Vulkan did not establish an available-memory budget. Select CPU explicitly.".into());
+    }
+    let kind = vulkan_memory_kind(diagnostics, &adapter.id, &adapter.name)?;
+    let minimum = match (model, kind) {
+        (VisionModel::CompactExperimental, VulkanMemoryKind::NonUma) => 2048,
+        (VisionModel::DetailedExperimental, VulkanMemoryKind::NonUma) => 4096,
+        (VisionModel::CompactExperimental, _) => 4096,
+        (VisionModel::DetailedExperimental, _) => 6144,
+    };
+    if free < minimum { return Err(format!("Vulkan adapter reports insufficient available memory ({free} MiB; requires {minimum} MiB headroom). Shared or unknown memory uses conservative limits. Close other GPU jobs or select CPU explicitly.")); }
     Ok(adapter)
 }
 
@@ -59,18 +102,27 @@ fn verify_vulkan_offload(log: &str, adapter: &VulkanAdapter) -> Result<(), Strin
     let device = format!("llama_prepare_model_devices: using device {} ({})", adapter.id, adapter.name);
     let projector = format!("mtmd_backends: using {} backend", adapter.id);
     let mut model_ok = false;
+    let mut conflicting = false;
     let mut device_ok = false;
     let mut projector_ok = false;
     for line in log.lines() {
-        if line.contains(&device) { device_ok = true; }
-        if line.ends_with(&projector) { projector_ok = true; }
+        if line.contains("llama_prepare_model_devices: using device ") {
+            if line.split_once(&device).is_some_and(|(_, suffix)| suffix.is_empty() || suffix.starts_with(' ')) { device_ok = true; }
+            else { conflicting = true; }
+        }
+        if line.contains("mtmd_backends: using ") {
+            if line.ends_with(&projector) { projector_ok = true; }
+            else { conflicting = true; }
+        }
         if let Some(counts) = line.split_once("load_tensors: offloaded ").and_then(|(_, s)| s.strip_suffix(" layers to GPU")) {
             if let Some((done, total)) = counts.split_once('/') {
-                if let (Ok(done), Ok(total)) = (done.parse::<u32>(), total.parse::<u32>()) { model_ok = done == total && total > 0; }
+                if let (Ok(done), Ok(total)) = (done.parse::<u32>(), total.parse::<u32>()) {
+                    if done == total && total > 0 { model_ok = true; } else { conflicting = true; }
+                } else { conflicting = true; }
             }
         }
     }
-    if device_ok && projector_ok && model_ok { Ok(()) } else { Err("Vulkan model/projector GPU placement was not confirmed. No CPU fallback was used; check the runtime or select CPU explicitly.".into()) }
+    if !conflicting && device_ok && projector_ok && model_ok { Ok(()) } else { Err("Vulkan model/projector GPU placement was not confirmed. No CPU fallback was used; check the runtime or select CPU explicitly.".into()) }
 }
 
 fn owned_runtime_command(cli: &Path) -> Result<Command, String> {
@@ -532,9 +584,9 @@ fn interpret_with_budget(dir: &Path, transcript: &str, screenshot: Option<&Path>
     let adapter = if backend == VisionBackend::Vulkan {
         store::verify_vulkan_runtime(&dir, cancel)?;
         let mut discovery = owned_runtime_command(&cli)?;
-        discovery.arg("--list-devices");
-        let raw = crate::process::run(&mut discovery, VULKAN_DISCOVERY_TIMEOUT, cancel)?;
-        Some(select_vulkan_adapter(&raw, tier)?)
+        discovery.args(["--log-verbosity", "4", "--list-devices"]);
+        let (raw, diagnostics) = crate::process::run_with_diagnostics(&mut discovery, VULKAN_DISCOVERY_TIMEOUT, cancel)?;
+        Some(select_vulkan_adapter(&raw, &diagnostics, tier)?)
     } else { None };
     let blank_path: Option<BlankImage> = match screenshot {
         Some(path) if path.is_file() => None,
@@ -653,19 +705,54 @@ mod tests {
         std::fs::remove_dir(root).unwrap();
     }
 
+    fn discovery_fixture(name: &str, free: u32) -> String {
+        format!("Available devices:\r\n  Vulkan0: {name} (16304 MiB, {free} MiB free)\r\n")
+    }
+    fn memory_fixture(name: &str, uma: u8) -> String {
+        format!("D ggml_vulkan: 0 = {name} (driver) | uma: {uma} | rebar: 1 | fp16: 1")
+    }
     #[test]
-    fn vulkan_selection_requires_unambiguous_radeon_and_full_offload() {
-        let raw = "Available devices:\r\n  Vulkan0: AMD Radeon RX 9060 XT (16304 MiB, 15419 MiB free)\r\n";
-        let adapter = select_vulkan_adapter(raw, VisionModel::DetailedExperimental).unwrap();
-        assert_eq!(adapter.id, "Vulkan0");
-        assert_eq!(adapter.name, "AMD Radeon RX 9060 XT");
-        assert!(select_vulkan_adapter(&raw.replace("15419", "1200"), VisionModel::DetailedExperimental).is_err());
-        assert!(select_vulkan_adapter(&format!("{raw} Vulkan1: AMD Radeon RX 7600 (8192 MiB, 1024 MiB free)"), VisionModel::DetailedExperimental).is_err());
-        assert!(select_vulkan_adapter("", VisionModel::CompactExperimental).is_err());
-        let log = "I llama_prepare_model_devices: using device Vulkan0 (AMD Radeon RX 9060 XT) (unknown id) - 15414 MiB free\nI load_tensors: offloaded 25/25 layers to GPU\nI mtmd_backends: using Vulkan0 backend";
-        assert!(verify_vulkan_offload(log, &adapter).is_ok());
-        for bad in [log.replace("25/25", "0/25"), log.replace("25/25", "24/25"), log.replace("using Vulkan0 backend", "using CPU backend"), log.replace("AMD Radeon RX 9060 XT", "Other GPU")] {
-            assert!(verify_vulkan_offload(&bad, &adapter).is_err());
+    fn vulkan_selection_uses_witness_not_vendor_name() {
+        for name in ["AMD Radeon RX 9060 XT", "NVIDIA GeForce RTX 4070", "Intel Arc A770"] {
+            let raw = discovery_fixture(name, 4500);
+            let witness = memory_fixture(name, 0);
+            let adapter = select_vulkan_adapter(&raw, &witness, VisionModel::DetailedExperimental).unwrap();
+            assert_eq!(adapter.id, "Vulkan0");
+            assert_eq!(adapter.name, name);
+            assert!(select_vulkan_adapter(&discovery_fixture(name, 1200), &witness, VisionModel::CompactExperimental).is_err());
+            let log = format!("I llama_prepare_model_devices: using device Vulkan0 ({name}) (unknown id) - 4495 MiB free\nI load_tensors: offloaded 25/25 layers to GPU\nI mtmd_backends: using Vulkan0 backend");
+            assert!(verify_vulkan_offload(&log, &adapter).is_ok());
+            for bad in [log.replace("25/25", "0/25"), log.replace("25/25", "24/25"), log.replace("using Vulkan0 backend", "using CPU backend"), log.replace(name, "Other GPU"), format!("{log}\nI mtmd_backends: using CPU backend"), format!("{log}\nI load_tensors: offloaded 24/25 layers to GPU")] {
+                assert!(verify_vulkan_offload(&bad, &adapter).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_shared_or_unknown_memory_uses_conservative_limits() {
+        let name = "Intel(R) Graphics";
+        let witness = memory_fixture(name, 1);
+        assert!(select_vulkan_adapter(&discovery_fixture(name, 7000), &witness, VisionModel::DetailedExperimental).is_ok());
+        assert!(select_vulkan_adapter(&discovery_fixture(name, 5000), &witness, VisionModel::DetailedExperimental).is_err());
+        assert!(select_vulkan_adapter(&discovery_fixture(name, 5000), &witness, VisionModel::CompactExperimental).is_ok());
+        assert!(select_vulkan_adapter(&discovery_fixture(name, 7000), "", VisionModel::DetailedExperimental).is_ok());
+        assert!(select_vulkan_adapter(&discovery_fixture(name, 5000), "", VisionModel::DetailedExperimental).is_err());
+        assert!(select_vulkan_adapter(&discovery_fixture(name, 7000), &memory_fixture("Other GPU", 0), VisionModel::DetailedExperimental).is_err());
+        assert!(select_vulkan_adapter(&discovery_fixture(name, 7000), &format!("{witness}\n{}", memory_fixture(name, 0)), VisionModel::DetailedExperimental).is_err());
+    }
+
+    #[test]
+    fn vulkan_rejects_ambiguous_malformed_or_unestablished_budget() {
+        let raw = discovery_fixture("AMD Radeon RX 9060 XT", 15419);
+        for invalid in [
+            format!("{raw} Vulkan1: Intel Graphics (8192 MiB, 1024 MiB free)"),
+            format!("{raw} Vulkan1: malformed"),
+            format!("{raw}{raw}"),
+            String::new(),
+            discovery_fixture("AMD Radeon", 16304),
+            discovery_fixture("AMD Radeon", 20000),
+        ] {
+            assert!(select_vulkan_adapter(&invalid, "", VisionModel::CompactExperimental).is_err());
         }
     }
 

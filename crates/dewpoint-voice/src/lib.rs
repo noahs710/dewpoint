@@ -47,6 +47,8 @@
 pub mod engine;
 pub mod capture_owner;
 #[cfg(any(windows, test))]
+mod auto_input;
+#[cfg(any(windows, test))]
 mod whisper_live;
 pub mod parser;
 mod phrasebook;
@@ -60,7 +62,7 @@ pub mod sapi;
 
 pub use engine::{VoiceEngine,VoiceStopReceipt};
 #[cfg(any(windows, test))]
-pub use whisper_live::{exact_direct_start_phrase,practice};
+pub use whisper_live::{LocalCaptionMode,exact_direct_start_phrase,practice};
 pub use parser::{
     parse_command, parse_number_words, parse_wake_phrase, wake_word, WakePhrase, WakeWord,
     DEFAULT_TIME_STEP, DEFAULT_WAKE_WORD, WAKE_WORDS,
@@ -72,7 +74,7 @@ pub use types::{
     MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS,
 };
 #[cfg(windows)]
-pub use sapi::{input_devices, input_devices_checked};
+pub use sapi::{auto_input_endpoint_checked, input_devices, input_devices_checked};
 
 /// One active Windows audio capture endpoint verified by WASAPI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +107,11 @@ pub(crate) fn native_input_endpoint_id(id: &str) -> &str {
 pub fn same_input_endpoint(left: &str, right: &str) -> bool {
     !left.trim().is_empty() && !right.trim().is_empty()
         && native_input_endpoint_id(left).eq_ignore_ascii_case(native_input_endpoint_id(right))
+}
+
+#[cfg(not(windows))]
+pub fn auto_input_endpoint_checked() -> Result<String, String> {
+    Err("Automatic audio endpoint selection is available on Windows only.".into())
 }
 
 #[cfg(not(windows))]

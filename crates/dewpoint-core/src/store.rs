@@ -18,7 +18,7 @@ pub struct StartupDevice {
     pub name: String,
 }
 
-/// Microphone the user picked for speech control. None follows the Windows default input.
+/// Exact microphone the user picked for speech control. None selects Auto at the explicit live voice start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceInput {
     pub id: String,

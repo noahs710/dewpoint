@@ -913,10 +913,18 @@ impl VoiceEngine {
         endpoint: String, prefs: VoicePrefs,
         decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
     ) -> Result<VoiceEngine, String> {
+        Self::start_local_transcriber_with_captions(endpoint, prefs, crate::LocalCaptionMode::LongPhrases, decoder)
+    }
+
+    #[cfg(windows)]
+    pub fn start_local_transcriber_with_captions(
+        endpoint: String, prefs: VoicePrefs, caption_mode: crate::LocalCaptionMode,
+        decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Result<VoiceEngine, String> {
         if endpoint.trim().is_empty() { return Err("Choose an exact microphone endpoint before starting local voice.".into()); }
         let inner = Arc::new(Inner::new_local(prefs));
         Ok(Self::spawn_worker(inner, move || Box::new(OwnedMicrophoneBackend {
-            backend: Box::new(crate::whisper_live::WhisperLive { endpoint, decoder: Arc::new(decoder) }),
+            backend: Box::new(crate::whisper_live::WhisperLive { endpoint, decoder: Arc::new(decoder), caption_mode }),
             lease: None,
         })))
     }
@@ -924,6 +932,14 @@ impl VoiceEngine {
     #[cfg(not(windows))]
     pub fn start_local_transcriber(
         _endpoint: String, _prefs: VoicePrefs,
+        _decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Result<VoiceEngine, String> {
+        Err("Local voice capture is available on Windows only.".into())
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_local_transcriber_with_captions(
+        _endpoint: String, _prefs: VoicePrefs, _caption_mode: crate::LocalCaptionMode,
         _decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
     ) -> Result<VoiceEngine, String> {
         Err("Local voice capture is available on Windows only.".into())

@@ -787,7 +787,7 @@ pub fn view(
         2=>crate::ai_controls::view(p,state),
         _=>col().w_full().gap(10.)
             .child(prose(model.confirmed.voice_input.as_ref().map(|v|v.name.as_str())
-                .unwrap_or("Windows default microphone"),15.,600.,TEXT))
+                .unwrap_or("Auto microphone (active input)"),15.,600.,TEXT))
             .child(crate::service_controls::mic_picker(p,state,snap))
             .child(crate::service_controls::voice_controls(p,state))
     };

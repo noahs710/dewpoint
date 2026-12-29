@@ -69,12 +69,11 @@ fn path() -> std::path::PathBuf {
 
 impl Experience {
     pub fn reply(&self, text:String)->String{
-        let mut response=match self.setting("length"){
+        let response=match self.setting("length"){
             1=>text.split_once(": ").map_or(text.clone(),|(_,v)|v.to_owned()),
-            2=>format!("{text} This is the most recent device reading."),
+            2=>text,
             _=>text
         };
-        if self.setting("humor")==1{response.push_str(" My crystal ball runs on Bluetooth.")}
         response
     }
     pub fn set(&mut self,field:&str,value:Value,live:bool){ self.prefs[&self.key][field]=value; self.save(live); }

@@ -153,6 +153,18 @@ const SPEECH_TIMEOUT: Duration = Duration::from_secs(30);
 const CANCELLED: &str = "Local speech request cancelled.";
 const TIMED_OUT: &str = "Speech worker timed out.";
 
+/// The response frame has already been consumed, so framing is synchronized
+/// even if the owner invalidated the transcript just as decoding completed.
+/// Keep the resident model, but never deliver stale/cancelled speech.
+fn finish_consumed_reply<T>(
+    cache: &mut Option<T>, process: T, text: String, cancelled: bool, timed_out: bool,
+) -> Result<String, String> {
+    *cache = Some(process);
+    if cancelled { return Err(CANCELLED.into()); }
+    if timed_out { return Err(TIMED_OUT.into()); }
+    Ok(text)
+}
+
 /// Caption and final-decoder users share a resident worker. Waiting for its
 /// slot must honor cancellation and the original deadline, not block on a
 /// Mutex until another inference finishes or submit an already-stale request.
@@ -248,22 +260,21 @@ impl Decoder {
             .map_err(|_| "Speech worker stopped.")?;
         loop {
             let reply = process.replies.recv_timeout(Duration::from_millis(20));
-            if cancel() {
-                return Err("Local speech request cancelled.".into());
-            }
-            if start.elapsed() >= SPEECH_TIMEOUT {
-                return Err(TIMED_OUT.into());
-            }
             match reply {
                 Ok(text) => {
-                    *cache = Some(process);
-                    return Ok(text);
+                    // Exactly one complete reply was consumed. A cancelled
+                    // or expired response is discarded, not retried; the
+                    // owner may reuse this synchronized verified process.
+                    return finish_consumed_reply(&mut cache, process, text,
+                        cancel(), start.elapsed() >= SPEECH_TIMEOUT);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => {
-                    return Err(
-                        "Verified speech decoder stopped. Check local speech components.".into(),
-                    );
+                Err(error) => {
+                    // No response frame: keep the established hard boundary,
+                    // since a cancelled request cannot be reused safely yet.
+                    if cancel() { return Err(CANCELLED.into()); }
+                    if start.elapsed() >= SPEECH_TIMEOUT { return Err(TIMED_OUT.into()); }
+                    if error == mpsc::RecvTimeoutError::Timeout { continue; }
+                    return Err("Verified speech decoder stopped. Check local speech components.".into());
                 }
             }
         }
@@ -272,6 +283,19 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn consumed_frame_keeps_worker_but_discards_cancelled_or_expired_transcript() {
+        let mut cache = None;
+        assert_eq!(finish_consumed_reply(&mut cache, 7, "Puffco start".into(), true, false),
+            Err(CANCELLED.into()));
+        assert_eq!(cache.take(), Some(7));
+        assert_eq!(finish_consumed_reply(&mut cache, 8, "Puffco start".into(), false, true),
+            Err(TIMED_OUT.into()));
+        assert_eq!(cache.take(), Some(8));
+        assert_eq!(finish_consumed_reply(&mut cache, 9, "current".into(), false, false),
+            Ok("current".into()));
+        assert_eq!(cache.take(), Some(9));
+    }
     #[test]
     fn resident_worker_lock_honors_cancel_and_original_timeout() {
         let mutex = Mutex::new(7);

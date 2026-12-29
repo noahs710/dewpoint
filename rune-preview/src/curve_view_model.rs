@@ -9,6 +9,12 @@ use dewpoint_core::{
     snapshot::Snapshot,
 };
 
+// Existing editable local New Curve placeholders. Starter shapes reuse these
+// values but do not create a preset, save, or start a device session.
+const NEW_DRAFT_LOW_F: f64 = 470.0;
+const NEW_DRAFT_HIGH_F: f64 = 505.0;
+const NEW_DRAFT_DURATION_S: f64 = 45.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CurveToken(u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,16 +259,26 @@ impl CurveViewModel {
             "",
             unique_name(s, "New Curve"),
             vec![
-                Keyframe::new(0.0, 470.0, Interp::Smooth),
-                Keyframe::new(20.0, 505.0, Interp::Linear),
+                Keyframe::new(0.0, NEW_DRAFT_LOW_F, Interp::Smooth),
+                Keyframe::new(20.0, NEW_DRAFT_HIGH_F, Interp::Linear),
             ],
-            45.0,
+            NEW_DRAFT_DURATION_S,
         );
         self.draft = Some(Draft {
             curve,
             base: None,
             point: 0,
         });
+        Ok(())
+    }
+    /// Open a uniquely shape-named local draft with the same editable
+    /// placeholders used by New Curve, without exposing an intermediate draft.
+    pub fn begin_starter_shape(&mut self, s: &Snapshot, shape: CurveShape) -> Result<(), Denied> {
+        let high = if shape == CurveShape::Level { NEW_DRAFT_LOW_F } else { NEW_DRAFT_HIGH_F };
+        self.begin_from_shape(s, shape, NEW_DRAFT_LOW_F, high, NEW_DRAFT_DURATION_S)?;
+        // The catalogue already describes the shape. Preserve the existing
+        // starter's blank editable notes rather than filling them on selection.
+        self.edit()?.curve.description.clear();
         Ok(())
     }
     /// Materialize a generic shape with explicit caller-provided parameters.
@@ -281,6 +297,9 @@ impl CurveViewModel {
     }
     /// Replace just the geometry of an open draft. Its name, notes, existing
     /// identifier, creation evidence and baseline for Save stay untouched.
+    /// Used by the existing draft geometry regression; the current picker
+    /// creates fresh drafts only.
+    #[cfg(test)]
     pub fn apply_shape(
         &mut self, shape: CurveShape, low_f: f64, high_f: f64, duration_s: f64,
     ) -> Result<(), Denied> {
@@ -377,6 +396,8 @@ impl CurveViewModel {
         d.point = point;
         Ok(())
     }
+    /// Strict duration-only validation regression. UI uses proportional resize.
+    #[cfg(test)]
     pub fn set_duration(&mut self, seconds: f64) -> Result<(), Denied> {
         self.update_geometry(|c, i| {
             c.duration_s = seconds;

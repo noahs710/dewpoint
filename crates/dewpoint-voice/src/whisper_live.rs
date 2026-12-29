@@ -36,17 +36,43 @@ fn estimate_utterance_start(now: std::time::Instant, remaining_pcm: usize, captu
 const MAX_FRAMES: usize = 8 * RATE / FRAME;
 const MAX_PACKET: usize = RATE;
 
-#[derive(Default)]
+/// Interim captions are display-only and share the same resident local model
+/// as completed phrases. Keep short commands on the final-only fast path, and
+/// do not speculate with the slowest tier. No change to wake/intent admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalCaptionMode {
+    Responsive,
+    LongPhrases,
+    FinalOnly,
+}
+impl LocalCaptionMode {
+    /// Minimum captured PCM (including preroll) and additional PCM between
+    /// previews. Captions never start during the quiet endpoint.
+    fn schedule(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Responsive => Some((RATE * 5 / 2, RATE * 2)),
+            Self::LongPhrases => Some((RATE * 4, RATE * 3)),
+            Self::FinalOnly => None,
+        }
+    }
+}
+const ENDPOINT_DRAIN: std::time::Duration = std::time::Duration::from_millis(150);
+
 struct CaptionPreview {
     job: Option<std::thread::JoinHandle<Option<String>>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     next: usize,
+    mode: LocalCaptionMode,
 }
 impl CaptionPreview {
+    fn new(mode: LocalCaptionMode) -> Self {
+        Self { job: None, cancel: Default::default(), next: 0, mode }
+    }
     fn update(&mut self, samples:&[i16], decoder:&std::sync::Arc<Decoder>, wake:impl FnOnce()->String)->Option<String>{
         let line = self.collect_finished();
-        if self.job.is_none() && samples.len()>=self.next.max(RATE*8/5){
-            self.next=samples.len()+RATE*3/2;
+        let Some((minimum, interval)) = self.mode.schedule() else { return line; };
+        if self.job.is_none() && samples.len()>=self.next.max(minimum){
+            self.next=samples.len()+interval;
             let pcm=samples.to_vec();
             let stop=self.cancel.clone();
             let decode=decoder.clone();
@@ -61,6 +87,19 @@ impl CaptionPreview {
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             self.job.take()?.join().ok().flatten()
         } else { None }
+    }
+    /// Capture has already paused. A caption finishing within this short,
+    /// cancellable grace consumes its framed reply normally, keeping the
+    /// resident model warm for final inference. The text is discarded here.
+    /// Do not wait on discontinuities, owner invalidation or arbitrary work.
+    fn drain_before_final(&mut self, grace: std::time::Duration, current: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while self.job.as_ref().is_some_and(|job| !job.is_finished()) && current() {
+            let remaining = grace.saturating_sub(start.elapsed());
+            if remaining.is_zero() { break; }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+        }
+        let _ = self.collect_finished();
     }
 }
 impl Drop for CaptionPreview {
@@ -533,6 +572,7 @@ impl Segmenter {
 pub(crate) struct WhisperLive {
     pub endpoint: String,
     pub decoder: std::sync::Arc<Decoder>,
+    pub caption_mode: LocalCaptionMode,
 }
 #[cfg(windows)]
 impl crate::engine::Backend for WhisperLive {
@@ -573,7 +613,7 @@ impl crate::engine::Backend for WhisperLive {
         let capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
         let mut utterance_started_at = None;
         let mut segmenter = Segmenter::new();
-        let mut preview=CaptionPreview::default();
+        let mut preview=CaptionPreview::new(self.caption_mode);
         let mut pending = Vec::with_capacity(MAX_PACKET + FRAME);
         let mut packet = Vec::with_capacity(MAX_PACKET);
         let mut last_packet = std::time::Instant::now();
@@ -597,7 +637,7 @@ impl crate::engine::Backend for WhisperLive {
                     packet.clear();
                     utterance_started_at = None;
                     segmenter.discard_until_quiet();
-                    preview = CaptionPreview::default();
+                    preview = CaptionPreview::new(self.caption_mode);
                     inner.local_discard(epoch, "Microphone audio or timing gap; waiting for a fresh phrase.");
                     continue;
                 }
@@ -623,7 +663,7 @@ impl crate::engine::Backend for WhisperLive {
                     Some(Segment::Utterance(samples)) => { utterance = Some(samples); break; }
                     Some(Segment::TooLong) => {
                         utterance_started_at = None;
-                        preview=CaptionPreview::default();
+                        preview=CaptionPreview::new(self.caption_mode);
                         inner.local_discard(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
                     }
                     None if !was_active && !segmenter.speech.is_empty() => {
@@ -649,7 +689,7 @@ impl crate::engine::Backend for WhisperLive {
             };
             // An unprovable onset is never passed as a fresh confirmation.
             let Some(started_at) = utterance_started_at.take() else {
-                preview = CaptionPreview::default();
+                preview = CaptionPreview::new(self.caption_mode);
                 inner.local_discard(epoch, "Cannot establish utterance capture timing; audio discarded.");
                 continue;
             };
@@ -662,9 +702,12 @@ impl crate::engine::Backend for WhisperLive {
             }
             pending.clear();
             packet.clear();
-            // Cancel any unfinished display-only caption after capture stops,
-            // so no audio accumulates while waiting for its worker to exit.
-            preview = CaptionPreview::default();
+            // Give an almost-finished display-only request a bounded chance
+            // to consume its reply without killing the warm model. Then hard
+            // cancel any remaining request before the full utterance decode.
+            // Audio cannot accumulate because capture has already paused.
+            preview.drain_before_final(ENDPOINT_DRAIN, || inner.local_current(epoch));
+            preview = CaptionPreview::new(self.caption_mode);
             inner.on_local_partial(epoch, "");
             inner.on_level(0.0);
             inner.local_notice(epoch, "Transcribing the bounded utterance locally...");
@@ -706,20 +749,84 @@ mod tests {
     use super::*;
     #[test]
     fn caption_preview_is_bounded_and_cancelled_before_final_decode(){
-        let mut preview=CaptionPreview::default();
+        let mut preview=CaptionPreview::new(LocalCaptionMode::Responsive);
         let (send,recv)=std::sync::mpsc::channel();
         let decoder:std::sync::Arc<Decoder>=std::sync::Arc::new(move|pcm,_,wake,cancel|{
             send.send((pcm.len(),wake.to_string())).unwrap();
             while !cancel(){std::thread::yield_now();}
             Ok("Puffco start".into())
         });
-        let audio=vec![0;RATE*2];
-        assert!(preview.update(&audio[..RATE],&decoder,||panic!()).is_none());
+        let audio=vec![0;RATE*5/2];
+        assert!(preview.update(&audio[..RATE*2],&decoder,||panic!()).is_none());
         assert!(preview.update(&audio,&decoder,||"puffco".into()).is_none());
-        assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),(RATE*2,"puffco".into()));
+        assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),(RATE*5/2,"puffco".into()));
         assert!(preview.update(&audio,&decoder,||panic!()).is_none());
         drop(preview);
         assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_commands_and_slow_tiers_do_not_submit_speculative_decodes() {
+        let decoder: std::sync::Arc<Decoder> = std::sync::Arc::new(|_,_,_,_| panic!("unexpected preview decode"));
+        let audio = vec![0; RATE * 8];
+        let mut fast = CaptionPreview::new(LocalCaptionMode::Responsive);
+        assert!(fast.update(&audio[..RATE*5/2-1], &decoder, || panic!()).is_none());
+        let mut balanced = CaptionPreview::new(LocalCaptionMode::LongPhrases);
+        assert!(balanced.update(&audio[..RATE*4-1], &decoder, || panic!()).is_none());
+        let mut slow = CaptionPreview::new(LocalCaptionMode::FinalOnly);
+        assert!(slow.update(&audio, &decoder, || panic!()).is_none());
+        assert!(fast.job.is_none() && balanced.job.is_none() && slow.job.is_none());
+    }
+
+    #[test]
+    fn endpoint_drain_discards_completed_caption_without_cancelling_decoder() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let release = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let (r, c) = (release.clone(), saw_cancel.clone());
+        let (send, recv) = std::sync::mpsc::channel();
+        let decoder: Arc<Decoder> = Arc::new(move |_,_,_,cancel| {
+            send.send(()).unwrap();
+            while !r.load(Ordering::Acquire) {
+                if cancel() { c.store(true, Ordering::Release); return Err("cancelled".into()); }
+                std::thread::yield_now();
+            }
+            c.store(cancel(), Ordering::Release);
+            Ok("Puffco start".into()) // must never become final command evidence
+        });
+        let audio = vec![0; RATE*5/2];
+        let mut preview = CaptionPreview::new(LocalCaptionMode::Responsive);
+        assert!(preview.update(&audio,&decoder,||"puffco".into()).is_none());
+        recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        preview.drain_before_final(std::time::Duration::from_secs(2), || {
+            release.store(true, Ordering::Release);
+            true
+        });
+        assert!(preview.job.is_none());
+        assert!(preview.collect_finished().is_none(), "caption text discarded");
+        drop(preview);
+        assert!(!saw_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stale_owner_skips_endpoint_wait_and_hard_cancels() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let c = saw_cancel.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let decoder: Arc<Decoder> = Arc::new(move |_,_,_,cancel| {
+            send.send(()).unwrap();
+            while !cancel() { std::thread::yield_now(); }
+            c.store(true, Ordering::Release);
+            Err("cancelled".into())
+        });
+        let mut preview = CaptionPreview::new(LocalCaptionMode::Responsive);
+        assert!(preview.update(&vec![0;RATE*5/2], &decoder, ||"puffco".into()).is_none());
+        recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        preview.drain_before_final(ENDPOINT_DRAIN, || false);
+        assert!(preview.job.is_some(), "owner invalidation cannot wait for inference");
+        drop(preview);
+        assert!(saw_cancel.load(Ordering::Acquire));
     }
 
     fn active() -> [i16; FRAME] {
@@ -816,7 +923,7 @@ mod tests {
             "Puffco start heating for 30 seconds", "Puffco start heating at 500 degrees",
             "Puffco start the blue profile", "Puffco starting a dab", "Puffco start heating stop",
             "Puffco start now stop", "Puffco start and stop", "Puffco heat it up and stop.",
-            "Puffco start dev", "Puffco start dab start sesh", "Puffco start dab for 60 seconds",
+            "Puffco start dev", "Puffco stir a dab", "Puffco started dab", "Puffco start dab start sesh", "Puffco start dab for 60 seconds",
             "Puffco start a dab at five fifty", "Puffco start a dab at five fifty for two minutes",
             "Puffco start a dab now at 550", "Puffco start a dab for...", "start dab", "Carta start dab",
             "Puffcoo start dab", "Puffco don't start dab", "Puffco should I start dab", "Puffco can you start a dab",

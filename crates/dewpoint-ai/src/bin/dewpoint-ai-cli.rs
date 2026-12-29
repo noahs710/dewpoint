@@ -22,7 +22,7 @@ Usage: dewpoint-ai-cli <command> [options]
       tiers: compact-experimental | detailed-experimental
   install-vision-runtime <backend> Install or verify one runtime only
   select-vision-runtime <backend> Select an installed runtime
-      backends: cpu | vulkan-radeon
+      backends: cpu | vulkan (legacy alias: vulkan-radeon)
   enable speech|vision           Enable a ready feature for explicit local requests
   disable speech|vision          Disable a feature (speech off also disables vision)
   clear-legacy-preference        Clear the historical automatic-AI flag only
@@ -138,7 +138,7 @@ fn parse_vision_model(args: &[String]) -> Result<VisionModel, &'static str> {
 
 fn parse_vision_backend(args: &[String]) -> Result<VisionBackend, &'static str> {
     match args {
-        [backend] => VisionBackend::from_id(backend).ok_or("Choose cpu or vulkan-radeon."),
+        [backend] => VisionBackend::from_id(backend).ok_or("Choose cpu or vulkan."),
         _ => Err("Specify exactly one vision runtime backend."),
     }
 }
@@ -563,6 +563,8 @@ mod tests {
     #[test]
     fn vision_backend_args_are_explicit() {
         assert_eq!(parse_vision_backend(&["vulkan-radeon".into()]), Ok(VisionBackend::Vulkan));
+        assert_eq!(parse_vision_backend(&["vulkan".into()]), Ok(VisionBackend::Vulkan));
+        assert_eq!(VisionBackend::Vulkan.id(), "vulkan-radeon");
         assert_eq!(parse_vision_backend(&["cpu".into()]), Ok(VisionBackend::Cpu));
         assert!(parse_vision_backend(&[]).is_err());
         assert!(parse_vision_backend(&["auto".into()]).is_err());

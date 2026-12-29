@@ -918,7 +918,7 @@ fn mib(bytes: u64) -> String {
 }
 
 /// Admission is intentionally false for preview, simulator, muted recognizers,
-/// unknown releases, pending control, and default microphone (not explicitly chosen).
+/// unknown releases, pending control, and Auto microphone (review recording requires an exact manual choice).
 pub(crate) fn push_to_talk(s:&mut State,held:bool,enabled:bool){
     if !held {
         if s.experience.ptt {
@@ -1147,7 +1147,12 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     };
                     let installed = status.speech_model_ready(tier);
                     let selected = tier == status.speech_model;
-                    card = card.child(copy(format!("{} | {}", tier.label(), if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }), 11., 450., TEXT));
+                    let recommendation = match tier {
+                        SpeechModel::BaseBalanced => " (recommended)",
+                        SpeechModel::TinyFast => " (smaller, faster)",
+                        SpeechModel::SmallAccuracy => " (larger, slower)",
+                    };
+                    card = card.child(copy(format!("{}{} | {}", tier.label(), recommendation, if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }), 11., 450., TEXT));
                     if installed {
                         card = card.child(button(p, select_key, if selected { "Selected" } else { "Select tier" }, !selected).checked(selected)
                             .on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_select_speech_model(tier); }));
@@ -1155,7 +1160,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         card = card.child(button(p, install_key, "Install this tier", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_speech_model(tier); }));
                     }
                 }
-                card = card.child(copy("Installing a tier never changes the selected model. Larger English models can improve accuracy but may be slower; actual speed and accuracy on your recordings are unverified.", 11., 400., MUTED));
+                card = card.child(copy("Fresh Windows desktop setup recommends Base Balanced (~150 MiB download including runtime). Tiny Fast is available for a smaller, faster setup. Installing a tier never changes the selected model; existing choices remain yours.", 11., 400., MUTED));
             } else {
                 card = card.child(copy("VISION QUALITY TIERS (EXPERIMENTAL)", 11., 600., MUTED));
                 for tier in VisionModel::ALL {
@@ -1190,7 +1195,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         card = card.child(button(p, install_key, "Install runtime only", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_vision_backend(backend); }));
                     }
                 }
-                card = card.child(copy("Vulkan explicitly checks a single Radeon RX adapter, memory headroom and actual model/projector GPU placement at each request. No automatic CPU fallback; CPU remains available by explicit selection.", 11., 400., MUTED));
+                card = card.child(copy("Vulkan checks a single compatible adapter, available-memory headroom (including shared memory where applicable) and actual model/projector GPU placement at every request. No automatic CPU fallback; CPU remains available by explicit selection.", 11., 400., MUTED));
                 card = card.child(copy("Compact vision failed a synthetic accuracy test. Detailed vision is an optional larger, unbenchmarked model (~1.59 GiB model/projector); neither is proven accurate. Installing does not select or enable it.", 11., 400., MUTED));
             }
         }
