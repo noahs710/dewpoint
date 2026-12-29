@@ -271,9 +271,7 @@ fn same_lighting_capture_context(before:&Snapshot,after:&Snapshot)->bool {
             ==after.device.as_ref().map(|d|(d.brightness,d.stealth,d.fw_api))
 }
 fn local_voice_prefs(prefs:VoicePrefs)->VoicePrefs {
-    let mut prefs=prefs.sanitized();
-    prefs.wake_enabled=true;
-    prefs
+    prefs.sanitized()
 }
 struct LiveDriver {
     engine: Engine,
@@ -1508,16 +1506,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_disabled_wake_migrates_without_changing_other_preferences() {
+    fn optional_wake_preference_is_preserved_with_other_preferences() {
         let mut old=VoicePrefs::default();
         old.wake_enabled=false;
         old.wake_word="jarvis".into();
         old.hud_offset=[-12,34];
         old.start_mode=dewpoint_voice::VoiceStartMode::Direct;
-        let mut expected=old.clone();
-        expected.wake_enabled=true;
-        assert_eq!(local_voice_prefs(old),expected);
-        assert_eq!(local_voice_prefs(expected.clone()),expected);
+        let applied=local_voice_prefs(old.clone());
+        assert!(!applied.wake_enabled);
+        assert_eq!(applied.wake_word,"jarvis");
+        assert_eq!(applied.hud_offset,[-12,34]);
+        assert_eq!(applied.start_mode,dewpoint_voice::VoiceStartMode::Direct);
+        assert!(local_voice_prefs(VoicePrefs::default()).wake_enabled);
     }
 
     #[test]

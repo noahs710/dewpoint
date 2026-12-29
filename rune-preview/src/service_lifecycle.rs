@@ -831,7 +831,7 @@ impl LocalVoiceReview {
         Self {
             generation,command:event.command.clone(),emitted_at:event.emitted_at,
             start_mode:event.start_mode,stop_evidence:event.stop_evidence,acknowledged_wake:wake.map(str::to_owned),
-            exact_wake_start:event.start_evidence==VoiceStartEvidence::ExactLiteral&&wake.is_some_and(|w|dewpoint_voice::exact_direct_start_phrase(&event.phrase,w)),
+            exact_wake_start:event.start_evidence==VoiceStartEvidence::ExactLiteral&&(wake.is_some_and(|w|dewpoint_voice::exact_direct_start_phrase(&event.phrase,w))||dewpoint_voice::exact_direct_start_phrase(&event.phrase,"")),
             device:dewpoint_core::engine::PhysicalDeviceScope::from_snapshot(s),
             active:TimedVoiceScope::capture(s,std::time::Instant::now(),wall),
             lighting_basis,requested_profile,observed_active_slot:s.active_slot,observed_ms:s.live.updated_ms,

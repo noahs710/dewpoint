@@ -193,6 +193,7 @@ struct PendingVoiceStart {
     armed_at:Instant,
     action_revision:u64,
     wake_word:String,
+    wake_required:bool,
     mode:VoiceStartMode,
     last_seconds:u64,
 }
@@ -207,7 +208,11 @@ impl PendingVoiceStart {
             && now.saturating_duration_since(emitted_at)<=Duration::from_secs(2)
     }
     fn message(&self,now:Instant)->String {
-        format!("Confirm active-profile start: {}. Say \"{}, confirm start\" within {} s, or say \"{}, cancel start\". Nothing has started.",self.scope.summary(),self.wake_word,self.seconds(now),self.wake_word)
+        if self.wake_required {
+            format!("Confirm active-profile start: {}. Say \"{}, confirm start\" within {} s, or say \"{}, cancel start\". Nothing has started.",self.scope.summary(),self.wake_word,self.seconds(now),self.wake_word)
+        } else {
+            format!("Confirm active-profile start: {}. Say \"confirm start\" within {} s, or say \"cancel start\". Nothing has started.",self.scope.summary(),self.seconds(now))
+        }
     }
 }
 /// A stop-only lease exists only after the app queued the exact scoped
@@ -959,7 +964,8 @@ impl State {
         let mode=host.voice_prefs.start_mode;
         if wake_word.trim().is_empty()||!review.start_mode_matches(mode,&wake_word){return None;}
         let armed_at=Instant::now();
-        let mut p=PendingVoiceStart {scope,armed_at,action_revision:self.bridge.action_revision()?,wake_word,mode,last_seconds:0};
+        let wake_required=host.voice_prefs.wake_enabled;
+        let mut p=PendingVoiceStart {scope,armed_at,action_revision:self.bridge.action_revision()?,wake_word,wake_required,mode,last_seconds:0};
         if !self.voice_start_still_current(&p,s,armed_at){return None;}
         p.last_seconds=p.seconds(armed_at);
         let message=p.message(armed_at);
@@ -1115,7 +1121,7 @@ impl State {
                     if !review.start_mode_matches(mode,&wake)||host.voice_prefs.effective_wake(carta_family(self))!=wake {
                         return "Voice mode or wake changed before Start. Nothing was started.".into();
                     }
-                    if review.permits_direct_start(mode,&wake)&&host.voice_prefs.wake_enabled {
+                    if review.permits_direct_start(mode,&wake) {
                         // Explicit persisted Direct mode and literal addressed
                         // Start. Never open/focus/navigate a window as a side effect.
                         let Some(scope)=review.start_scope(&snapshot,now,now_ms()) else {
@@ -1133,7 +1139,11 @@ impl State {
                         self.action_note=Some(message.clone());return message;
                     }
                     if mode==VoiceStartMode::Direct {
-                        let message=format!("Could not verify an exact Start phrase. Repeat \"{wake}, start dab\" or \"{wake}, start session\". Nothing was started.");
+                        let message=if host.voice_prefs.wake_enabled {
+                            format!("Could not verify an exact Start phrase. Repeat \"{wake}, start dab\" or \"{wake}, start session\". Nothing was started.")
+                        } else {
+                            "Could not verify an exact Start phrase. Repeat \"start a dab\" or \"start session\". Nothing was started.".into()
+                        };
                         self.action_note=Some(message.clone());return message;
                     }
                     // Confirmation belongs only to the deliberately selected
@@ -1233,6 +1243,7 @@ fn voice_next_step(
     input_state: Option<VoiceState>,
     ai_present: bool,
     eligible: bool,
+    wake_enabled: bool,
 ) -> (String, GuidanceTone) {
     if !live {
         return ("Voice controls need the live service. Preview and simulator never open a microphone.".into(), GuidanceTone::Note);
@@ -1258,7 +1269,7 @@ fn voice_next_step(
     if running {
         let (text, tone) = match input_state {
             Some(VoiceState::Listening) =>
-                ("Listening. Say the wake phrase and your command in one sentence.", GuidanceTone::Good),
+                (if wake_enabled { "Listening. Say the wake phrase and your command in one sentence." } else { "Listening. Say your command directly; no wake phrase is needed." }, GuidanceTone::Good),
             Some(VoiceState::Muted) =>
                 ("Microphone is muted and not capturing. Select Unmute to listen again.", GuidanceTone::Attention),
             Some(VoiceState::Starting) =>
@@ -1288,7 +1299,13 @@ fn voice_next_step(
     ("Voice control is off. Select Turn on voice control to get started.".into(), GuidanceTone::Note)
 }
 /// Exact phrase examples use the active wake label and saved Start mode.
-fn voice_examples(wake_label: &str, mode: VoiceStartMode) -> String {
+fn voice_examples(wake_label: &str, mode: VoiceStartMode, wake_enabled: bool) -> String {
+    if !wake_enabled {
+        return match mode {
+            VoiceStartMode::Direct => "Try \"start a dab\" or \"start\" to heat the active profile (safety checks apply), \"mute\", or \"stop\".".into(),
+            VoiceStartMode::Confirm => "Try \"start a dab\" (or \"start\"), then \"confirm start\". One-sentence UI commands: \"mute\" or \"open settings\".".into(),
+        };
+    }
     match mode {
         VoiceStartMode::Direct => format!(
             "Try \"{wake_label}, start a dab\" or \"{wake_label} start\" to heat the active profile (safety checks apply), \"{wake_label} mute\", or \"{wake_label} stop\"."
@@ -1360,6 +1377,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         input_state,
         s.ai.is_some(),
         default_eligible || running,
+        prefs.wake_enabled,
     );
     let next_color = match next_tone {
         GuidanceTone::Good => p.primary,
@@ -1372,8 +1390,10 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         .child(pill(format!("Microphone: {input_label}"), input_color))
         .child(label(next_step, 11.5, 550., next_color).role("status").key("service-voice-next-step"))
         .child(label(
-            if local_owned {
+            if local_owned && prefs.wake_enabled {
                 "Voice control works on this PC. Say the wake phrase and a command. Commands stay on this device and never start heating until confirmed. Stop voice control before changing the speech model."
+            } else if local_owned {
+                "Voice control works on this PC. The wake phrase is optional, so you can say a command directly. Commands stay on this device and never start heating until confirmed. Stop voice control before changing the speech model."
             } else if running {
                 "Voice control needs a restart. Stop it, then turn it on again."
             } else {
@@ -1423,7 +1443,11 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             _ => "Local Whisper | release not yet confirmed".into(),
         };
         body = body.child(label(name, 12., 600., p.primary))
-            .child(label("Local voice processes short speech locally. Say the wake phrase and your command in one utterance; a wake-only phrase allows a short UI-command follow-up. Device requests require the same-utterance wake; Start uses the saved Confirm or Direct mode. Stop uses scoped controls; profile changes require review; other requests remain manual. An exact stop-only follow-up is available briefly after a wake Start.", 11.5, 400., MUTED));
+            .child(label(if prefs.wake_enabled {
+                "Local voice processes short speech locally. Say the wake phrase and your command in one utterance; a wake-only phrase allows a short UI-command follow-up. Device requests require the same-utterance wake; Start uses the saved Confirm or Direct mode. Stop uses scoped controls; profile changes require review; other requests remain manual. An exact stop-only follow-up is available briefly after a wake Start."
+            } else {
+                "Local voice processes short speech locally. The wake phrase is optional: say a command directly, for example mute, stop or open settings. Device requests still need review and the usual safety checks; Start uses the saved Confirm or Direct mode. Stop uses scoped controls; profile changes require review; other requests remain manual."
+            }, 11.5, 400., MUTED));
     } else if let Some(setup) = &s.service_ui.voice_auto_setup {
         let progress = s.ai.as_ref().and_then(|ai| ai.voice_auto_setup_progress(setup.ticket));
         let caption = progress.map(|p| format!("Preparing {} | {}%", p.label, p.percent()))
@@ -1446,20 +1470,24 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let wake_label = wake_word(effective_wake).map(|w| w.label).unwrap_or(effective_wake);
     let window_s = prefs.phrase_window_ms as f32 / 1000.;
     let (caption, caption_color) = if s.can_live_services() && s.service_ui.status.is_none() {
-        ("Checking saved voice options; wake phrase not yet confirmed.".to_string(), 0xfbbf24)
+        ("Checking saved voice options; voice is not yet confirmed.".to_string(), 0xfbbf24)
     } else if running && muted {
         ("Microphone is muted. Select Unmute before speaking.".to_string(), 0xfbbf24)
     } else if running && capture_failed {
-        (format!("Wake phrase: \"{wake_label}\". Capture is not ready, so nothing is being heard."), 0xfbbf24)
+        (if prefs.wake_enabled { format!("Wake phrase: \"{wake_label}\". Capture is not ready, so nothing is being heard.") } else { "Capture is not ready, so nothing is being heard.".into() }, 0xfbbf24)
     } else if running && status.is_some_and(|v|v.state==VoiceState::Starting) {
-        (format!("Wake phrase: \"{wake_label}\". Microphone is starting..."), 0xfbbf24)
-    } else if running && status.is_some_and(|v|v.wake_armed) {
+        (if prefs.wake_enabled { format!("Wake phrase: \"{wake_label}\". Microphone is starting...") } else { "Microphone is starting...".into() }, 0xfbbf24)
+    } else if running && prefs.wake_enabled && status.is_some_and(|v|v.wake_armed) {
         let remaining = status.map(|v|v.wake_armed_remaining_ms).unwrap_or(0) as f32/1000.;
         (format!("{wake_label} heard: say one UI command now ({remaining:.1} s left). Device requests need the wake and command together."),p.primary)
-    } else if running {
+    } else if running && prefs.wake_enabled {
         (format!("Say \"{wake_label}\" with the command, or say \"{wake_label}\" alone and then one UI command. Device requests always need the wake and command in the same sentence."),p.primary)
-    } else {
+    } else if running {
+        ("Listening for a command. No wake phrase needed.".to_string(), p.primary)
+    } else if prefs.wake_enabled {
         (format!("Wake phrase: \"{wake_label}\". Voice is off; nothing is being heard."),MUTED)
+    } else {
+        ("Voice is off; nothing is being heard.".to_string(), MUTED)
     };
     body = body.child(
         label(caption, 11.5, 550., caption_color)
@@ -1468,7 +1496,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     );
     if running && matches!(input_state, Some(VoiceState::Listening)) {
         body = body.child(
-            label(voice_examples(&wake_label, prefs.start_mode), 11.5, 450., MUTED)
+            label(voice_examples(&wake_label, prefs.start_mode, prefs.wake_enabled), 11.5, 450., MUTED)
                 .key("service-voice-examples"),
         );
     }
@@ -1534,25 +1562,44 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                 s.request_live_service(HostRequest::VoicePrefs(next));
             }))
             .child(choice_chip(p,"service-voice-start-direct","Start right away",prefs_eligible,prefs.start_mode==VoiceStartMode::Direct,|s:&mut State|{
-                let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Direct;next.wake_enabled=true;
+                let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Direct;
                 s.request_live_service(HostRequest::VoicePrefs(next));
             })))
         .child(label(format!("Session start by voice: {}",if prefs.start_mode==VoiceStartMode::Direct {"Start right away"} else {"Ask me first"}),11.5,550.,p.primary).role("status"));
-    body = body.child(row().w_full().min_w(0.).gap(6.).center_y()
-        .child(pill("Wake phrase needed",p.primary).key("service-voice-wake-required"))
-        .child(label("Start with the wake phrase, then say what you want. For example: start, stop or change lights.",11.,400.,MUTED).grow(1.)));
+    body = body.child(row().w_full().min_w(0.).gap(6.).center_y().flex_wrap()
+        .child(pill(if prefs.wake_enabled { "Wake phrase required" } else { "Wake phrase optional" }, p.primary))
+        .child(label(if prefs.wake_enabled {
+            "Start with the wake phrase, then say what you want. For example: start, stop or change lights."
+        } else {
+            "Say commands directly, for example: start, stop or change lights."
+        }, 11., 400., MUTED).grow(1.)));
+    body = body.child(row().gap(6.).center_y().flex_wrap()
+        .child(choice_chip(p, "service-voice-wake-required", "Required", prefs_eligible, prefs.wake_enabled, |s: &mut State| {
+            let mut next = current_voice_prefs(s);
+            next.wake_enabled = true;
+            s.request_live_service(HostRequest::VoicePrefs(next));
+        }))
+        .child(choice_chip(p, "service-voice-wake-optional", "Optional", prefs_eligible, !prefs.wake_enabled, |s: &mut State| {
+            let mut next = current_voice_prefs(s);
+            next.wake_enabled = false;
+            s.request_live_service(HostRequest::VoicePrefs(next));
+        })));
     let default_wake = VoicePrefs::family_default(carta);
     let default_label = if carta { "Carta" } else { "Puffco" };
     let default_key = if carta { "service-voice-wake-carta" } else { "service-voice-wake-puffco" };
     let saved_wake_label = wake_word(&requested_wake).map(|w| w.label.to_owned()).unwrap_or_else(|| requested_wake.clone());
-    body = body.child(label(format!("Wake phrase: {saved_wake_label} (saved for {default_label})"), 11.5, 600., TEXT));
+    body = body.child(label(if prefs.wake_enabled {
+        format!("Wake phrase: {saved_wake_label} (saved for {default_label})")
+    } else {
+        format!("Wake phrase: {saved_wake_label} (optional; saved for {default_label})")
+    }, 11.5, 600., TEXT));
     if running && effective_wake != requested_wake {
         body = body.child(label("Waiting for the recognizer to apply the selected wake phrase.", 11., 400., 0xfbbf24));
     }
     body = body.child(row().gap(6.).center_y()
         .child(choice_chip(p, default_key, default_label, prefs_eligible, requested_wake == default_wake, move |s: &mut State| {
             let mut next = current_voice_prefs(s);
-            if next.set_family_wake(carta, default_wake) { next.wake_enabled=true; s.request_live_service(HostRequest::VoicePrefs(next)); }
+            if next.set_family_wake(carta, default_wake) { s.request_live_service(HostRequest::VoicePrefs(next)); }
             s.service_ui.wake_editor = None;
         }))
         .child(button(p, "service-voice-wake-custom", "Choose your own words", draft_eligible).on_press(move |s: &mut State| {
@@ -1578,7 +1625,6 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                     let Some(editor) = s.service_ui.wake_editor.as_ref().filter(|e| e.carta == carta) else { return; };
                     let mut next = current_voice_prefs(s);
                     if next.set_family_wake(carta, &editor.edit.text) {
-                        next.wake_enabled=true;
                         s.request_live_service(HostRequest::VoicePrefs(next.clone()));
                         if matches!(&s.service_ui.pending_control,Some(HostRequest::VoicePrefs(wanted)) if *wanted==next) {
                             if let Some(editor)=&mut s.service_ui.wake_editor {editor.pending=Some(next);}
@@ -2171,7 +2217,7 @@ mod tests {
         assert!(note.contains("510")&&note.contains("60 seconds")&&note.contains("Not executed"));
     }
     #[test]
-    fn voice_settings_offer_only_whisper_and_mandatory_wake() {
+    fn voice_settings_offer_optional_whisper_wake() {
         use rune::{Env,Runtime};
         fn render(state:&State,_:&mut rune::Cx<State>)->El {
             voice_controls(crate::palette::THEMES[0],state).w(620.)
@@ -2180,6 +2226,8 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("service-voice-toggle").is_some());
         assert!(rt.find("service-voice-wake-required").is_some());
+        assert!(rt.find("service-voice-wake-optional").is_some());
+        assert!(rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t.contains("Wake phrase required")));
         assert!(rt.find("service-voice-windows-fallback").is_none());
         assert!(rt.find("service-voice-wake-toggle").is_none());
         assert!(rt.find("service-voice-window-inc").is_some());
@@ -2245,7 +2293,7 @@ mod tests {
         let review=LocalVoiceReview::fixture(g,dewpoint_voice::VoiceCommand::StartSession,&snap,emitted);
         let armed=Instant::now();
         let scope=review.start_scope(&snap,armed,now_ms()).unwrap();
-        let pending=PendingVoiceStart{scope,armed_at:armed,action_revision:1,wake_word:"puffco".into(),mode:VoiceStartMode::Confirm,last_seconds:8};
+        let pending=PendingVoiceStart{scope,armed_at:armed,action_revision:1,wake_word:"puffco".into(),wake_required:true,mode:VoiceStartMode::Confirm,last_seconds:8};
         assert!(pending.message(armed).contains("slot 3")&&pending.message(armed).contains("Nothing has started"));
         let onset=armed+Duration::from_millis(500);
         let decoded=onset+Duration::from_secs(1);
@@ -2621,42 +2669,48 @@ mod tests {
     #[test]
     fn voice_next_step_examples_and_editor_hints_cover_human_states() {
         use GuidanceTone::*;
-        let preview = voice_next_step(false, false, false, false, None, false, None, false, false);
+        let preview = voice_next_step(false, false, false, false, None, false, None, false, false, true);
         assert!(preview.0.contains("live service") && preview.0.contains("Preview") && preview.1 == Note, "{preview:?}");
-        let setting_up = voice_next_step(true, true, true, false, Some(&Phase::Off), false, None, true, false);
+        let setting_up = voice_next_step(true, true, true, false, Some(&Phase::Off), false, None, true, false, true);
         assert!(setting_up.0.contains("not listening yet") && setting_up.1 == Attention, "{setting_up:?}");
-        let loading = voice_next_step(true, false, false, false, None, false, None, true, false);
+        let loading = voice_next_step(true, false, false, false, None, false, None, true, false, true);
         assert!(loading.0.contains("Checking saved voice options") && loading.1 == Attention, "{loading:?}");
-        let off = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, true, true);
+        let off = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, true, true, true);
         assert!(off.0.contains("Turn on voice control") && off.1 == Note, "{off:?}");
-        let no_ai = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, false, true);
+        let no_ai = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, false, true, true);
         assert!(no_ai.0.contains("Whisper is not ready") && no_ai.1 == Attention, "{no_ai:?}");
-        let held = voice_next_step(true, true, false, true, Some(&Phase::Off), false, None, true, false);
+        let held = voice_next_step(true, true, false, true, Some(&Phase::Off), false, None, true, false, true);
         assert!(held.0.contains("still releasing") && held.1 == Attention, "{held:?}");
-        let unconfirmed = voice_next_step(true, true, false, false, Some(&Phase::Unconfirmed { message: "x".into() }), false, None, true, true);
+        let unconfirmed = voice_next_step(true, true, false, false, Some(&Phase::Unconfirmed { message: "x".into() }), false, None, true, true, true);
         assert!(unconfirmed.0.contains("Verify microphone release"), "{unconfirmed:?}");
-        let failed = voice_next_step(true, true, false, false, Some(&Phase::Failed { message: "x".into() }), false, None, true, true);
+        let failed = voice_next_step(true, true, false, false, Some(&Phase::Failed { message: "x".into() }), false, None, true, true, true);
         assert!(failed.0.contains("Reset voice service to Off"), "{failed:?}");
-        let listening = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Listening), true, true);
+        let listening = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Listening), true, true, true);
         assert!(listening.0.contains("one sentence") && listening.1 == Good, "{listening:?}");
-        let muted = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Muted), true, true);
+        let muted = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Muted), true, true, true);
         assert!(muted.0.contains("Unmute") && muted.1 == Attention, "{muted:?}");
-        let no_mic = voice_next_step(true, true, false, false, None, true, Some(VoiceState::NoMic), true, true);
+        let no_mic = voice_next_step(true, true, false, false, None, true, Some(VoiceState::NoMic), true, true, true);
         assert!(no_mic.0.contains("Stop the microphone below") && no_mic.1 == Error, "{no_mic:?}");
-        let denied = voice_next_step(true, true, false, false, None, true, Some(VoiceState::PermissionDenied), true, true);
+        let denied = voice_next_step(true, true, false, false, None, true, Some(VoiceState::PermissionDenied), true, true, true);
         assert!(denied.0.contains("Windows blocked microphone access") && denied.0.contains("privacy settings") && denied.1 == Error, "{denied:?}");
-        let unsupported = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Unsupported), true, true);
+        let unsupported = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Unsupported), true, true, true);
         assert!(unsupported.0.contains("cannot be used for speech capture") && unsupported.1 == Error, "{unsupported:?}");
-        let error = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Error), true, true);
+        let error = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Error), true, true, true);
         assert!(error.0.contains("hit an error") && error.1 == Error, "{error:?}");
-        let worker = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Off), true, true);
+        let worker = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Off), true, true, true);
+        let optional = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Listening), true, true, false);
+        assert!(optional.0.contains("no wake phrase is needed"), "{optional:?}");
         assert!(worker.0.contains("capture is not confirmed") && worker.1 == Attention, "{worker:?}");
-        let direct = voice_examples("Puffco", VoiceStartMode::Direct);
+        let direct = voice_examples("Puffco", VoiceStartMode::Direct, true);
         assert!(direct.contains("\"Puffco, start a dab\"") && direct.contains("\"Puffco start\"") && direct.contains("\"Puffco mute\"") && direct.contains("\"Puffco stop\""), "{direct}");
-        let confirm = voice_examples("Puffco", VoiceStartMode::Confirm);
+        let confirm = voice_examples("Puffco", VoiceStartMode::Confirm, true);
         assert!(confirm.contains("\"Puffco, start a dab\"") && confirm.contains("\"Puffco start\"") && confirm.contains("\"Puffco confirm start\"") && !confirm.contains("mute\" /"), "{confirm}");
-        let custom = voice_examples("hello deck", VoiceStartMode::Direct);
+        let custom = voice_examples("hello deck", VoiceStartMode::Direct, true);
         assert!(custom.contains("\"hello deck start\"") && custom.contains("\"hello deck stop\""), "{custom}");
+        let optional = voice_examples("Puffco", VoiceStartMode::Direct, false);
+        assert!(optional.contains("\"start a dab\"") && optional.contains("\"mute\"") && !optional.contains("Puffco"), "{optional}");
+        let optional_confirm = voice_examples("Puffco", VoiceStartMode::Confirm, false);
+        assert!(optional_confirm.contains("\"confirm start\"") && optional_confirm.contains("\"open settings\""), "{optional_confirm}");
         for (wake, phrase) in [("Puffco", "Puffco, start a dab"), ("Puffco", "Puffco start"), ("hello deck", "hello deck, start a dab"), ("hello deck", "hello deck start")] {
             assert!(dewpoint_voice::exact_direct_start_phrase(phrase, wake), "UI example not admitted as exact Direct Start: {phrase}");
         }
@@ -2748,6 +2802,19 @@ mod tests {
         rt.frame(0.);
         assert_eq!(rt.state.service_ui.wake_editor.as_ref().unwrap().edit.text, "ahello");
         assert!(text(&rt, "service-voice-wake-help").unwrap().contains("Ready to save"));
+        rt.update(|s, _| {
+            let host = s.service_ui.status.as_mut().unwrap();
+            host.voice_prefs.wake_enabled = false;
+            let mut status = fake_status(VoiceState::Listening, "Listening");
+            status.wake_enabled = false;
+            host.voice_status = Some(status);
+        });
+        rt.frame(0.3);
+        assert!(text(&rt, "service-voice-next-step").unwrap().contains("no wake phrase is needed"));
+        assert!(text(&rt, "service-voice-caption").unwrap().contains("No wake phrase needed"));
+        let optional_examples = text(&rt, "service-voice-examples").unwrap();
+        assert!(optional_examples.contains("\"start a dab\"") && !optional_examples.contains("Puffco"), "{optional_examples}");
+        assert!(text(&rt, "service-voice-wake-optional").is_some() || rt.find("service-voice-wake-optional").is_some());
         drop(rt);
         assert_eq!(owner.shutdown(Duration::from_secs(2)).unwrap().services, ServiceShutdown::Verified);
     }

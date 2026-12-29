@@ -139,7 +139,8 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
     const LEADING_ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "please"];
     let Some(tokens) = direct_tokens(text) else { return false; };
     let wake = wake_word.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
-    if wake.is_empty() || wake.iter().any(|word| word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic())) {
+    let wake_required = !wake_word.trim().is_empty();
+    if wake_required && (wake.is_empty() || wake.iter().any(|word| word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic()))) {
         return false;
     }
     let mut i = 0;
@@ -152,17 +153,19 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
         leading.push(tokens[i].word.as_str());
         i += 1;
     }
-    if i.checked_add(wake.len()).is_none_or(|end| end > tokens.len()) { return false; }
-    for (offset, expected) in wake.iter().enumerate() {
-        let token = &tokens[i + offset];
-        if token.word != *expected { return false; }
-        let last_wake = offset + 1 == wake.len();
-        if !last_wake && token.punctuation != DirectPunctuation::None { return false; }
-        if last_wake && !matches!(token.punctuation, DirectPunctuation::None | DirectPunctuation::Comma | DirectPunctuation::Period) {
-            return false;
+    if wake_required {
+        if i.checked_add(wake.len()).is_none_or(|end| end > tokens.len()) { return false; }
+        for (offset, expected) in wake.iter().enumerate() {
+            let token = &tokens[i + offset];
+            if token.word != *expected { return false; }
+            let last_wake = offset + 1 == wake.len();
+            if !last_wake && token.punctuation != DirectPunctuation::None { return false; }
+            if last_wake && !matches!(token.punctuation, DirectPunctuation::None | DirectPunctuation::Comma | DirectPunctuation::Period) {
+                return false;
+            }
         }
+        i += wake.len();
     }
-    i += wake.len();
     if i >= tokens.len() { return false; }
     // One polite lead-in after the wake; hesitation fillers never qualify.
     if matches!(tokens[i].word.as_str(), "please" | "kindly") {
@@ -219,9 +222,14 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
 /// direct start. Repaired words, hesitation fillers, repeated starts and
 /// numeric/time requests are always manual-review proposals.
 pub(crate) fn start_evidence(text: &str, prefs: &VoicePrefs, command: &VoiceCommand) -> VoiceStartEvidence {
-    if !prefs.wake_enabled || *command != VoiceCommand::StartSession { return VoiceStartEvidence::ReviewOnly; }
-    if exact_direct_start_phrase(text, &prefs.wake_word) { VoiceStartEvidence::ExactLiteral }
-    else { VoiceStartEvidence::ReviewOnly }
+    if *command != VoiceCommand::StartSession { return VoiceStartEvidence::ReviewOnly; }
+    let direct = if prefs.wake_enabled {
+        exact_direct_start_phrase(text, &prefs.wake_word)
+    } else {
+        // Optional wake: accept the exact start phrase with or without the saved wake.
+        exact_direct_start_phrase(text, "") || exact_direct_start_phrase(text, &prefs.wake_word)
+    };
+    if direct { VoiceStartEvidence::ExactLiteral } else { VoiceStartEvidence::ReviewOnly }
 }
 
 /// A short, exact stop imperative only. This never parses other commands,
@@ -253,30 +261,10 @@ fn addressed_start_then_stop(text: &str, prefs: &VoicePrefs) -> bool {
 /// A complete addressed command must contain the exact current family/custom
 /// wake as leading word(s). The engine can also admit a one-shot UI-only
 /// follow-up through `local_followup_intent`; never allow wake-disabled mode.
-pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
-    if addressed_start_then_stop(text, prefs) { return LocalIntent::PhysicalReview(VoiceCommand::StopSession); }
-    let wake = prefs.wake_word.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
-    let words = text.split_whitespace().map(|word| {
-        // Preserve an explicitly spoken/decoded percentage rather than silently
-        // turning 50% into a raw 0..255 brightness value. Other outer sentence
-        // punctuation still follows the existing conservative parser path.
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '%');
-        word.to_ascii_lowercase()
-    }).filter(|s| !s.is_empty()).collect::<Vec<_>>();
-    // Tolerate a short bounded conversational address, not arbitrary preceding
-    // conversation. Use exact wake tokens (no phonetic or fuzzy substitution).
-    const ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "um", "uh", "please"];
-    let mut pos = 0;
-    while pos < 3 && words.get(pos).is_some_and(|s| ADDRESS.contains(&s.as_str())) { pos += 1; }
-    if wake.is_empty() || !words.get(pos..).is_some_and(|rest| rest.starts_with(&wake)) {
-        return LocalIntent::NoWake;
-    }
-    let mut body = &words[pos + wake.len()..];
-    if body.is_empty() { return LocalIntent::WakeOnly; }
+fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decision: bool) -> LocalIntent {
     // A second review decision is a tighter grammar than a proposal. It must
-    // begin with the active wake itself, contain only two exact command words,
-    // and never use the conversational filler or alias path.
-    if pos == 0 && body.len() == 2 && body[1] == "start" {
+    // contain only two exact command words, never the general alias/filler path.
+    if allow_review_decision && body.len() == 2 && body[1] == "start" {
         match body[0].as_str() {
             "confirm" => return LocalIntent::ReviewDecision(VoiceReviewDecision::ConfirmStart),
             "cancel" => return LocalIntent::ReviewDecision(VoiceReviewDecision::CancelStart),
@@ -284,8 +272,8 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
         }
     }
     // The raw local ASR sometimes transcribes dab as dev. Correct only this
-    // exact active-wake start phrase, only to a manual start proposal. Never
-    // add dev to the shared parser, an executable command, or confirmation.
+    // exact start phrase, only to a manual start proposal. Never add dev to
+    // the shared parser, an executable command, or confirmation.
     if body.len() == 2 && body[0] == "start" && body[1] == "dev" {
         return LocalIntent::PhysicalReview(VoiceCommand::StartSession);
     }
@@ -294,12 +282,14 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     if body.iter().any(|s| matches!(s.as_str(), "puffco" | "puffcoo" | "carta" | "cartah" | "not" | "never" | "don't" | "dont" | "no" | "or" | "instead" | "unless")) {
         return LocalIntent::Unsupported;
     }
+    const ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "um", "uh", "please"];
     // Only remove utterance-edge fillers. Never truncate arbitrary background
     // chatter or try to extract a command from a larger sentence.
     while body.first().is_some_and(|s| ADDRESS.contains(&s.as_str())) { body = &body[1..]; }
     while body.last().is_some_and(|s| matches!(s.as_str(), "please" | "kindly" | "thanks" | "um" | "uh")) { body = &body[..body.len()-1]; }
-    if body.ends_with(&["thank".to_string(), "you".to_string()]) { body = &body[..body.len()-2]; }
-    let phrase=body.join(" ");
+    if body.len() >= 2 && body[body.len()-2] == "thank" && body[body.len()-1] == "you" { body = &body[..body.len()-2]; }
+    if body.is_empty() { return LocalIntent::Unsupported; }
+    let phrase = body.join(" ");
     if let Some(target)=prefs.aliases.get(&phrase).filter(|t|VoicePrefs::valid_alias(&phrase,t)){
         if let Some(i)=["slot one","slot two","slot three","slot four"].iter().position(|s|s==target){
             return LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::SavedSlot(i as u8)))
@@ -332,6 +322,35 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     }
 }
 
+pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
+    if addressed_start_then_stop(text, prefs) { return LocalIntent::PhysicalReview(VoiceCommand::StopSession); }
+    let wake = prefs.wake_word.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let words = text.split_whitespace().map(|word| {
+        // Preserve an explicitly spoken/decoded percentage rather than silently
+        // turning 50% into a raw 0..255 brightness value. Other outer sentence
+        // punctuation still follows the existing conservative parser path.
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '%');
+        word.to_ascii_lowercase()
+    }).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    // Tolerate a short bounded conversational address, not arbitrary preceding
+    // conversation. Use exact wake tokens (no phonetic or fuzzy substitution).
+    const ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "um", "uh", "please"];
+    let mut pos = 0;
+    while pos < 3 && words.get(pos).is_some_and(|s| ADDRESS.contains(&s.as_str())) { pos += 1; }
+    let body: &[String] = if prefs.wake_enabled {
+        if wake.is_empty() || !words.get(pos..).is_some_and(|rest| rest.starts_with(&wake)) {
+            return LocalIntent::NoWake;
+        }
+        &words[pos + wake.len()..]
+    } else {
+        let mut rest = &words[pos..];
+        if !wake.is_empty() && rest.starts_with(&wake) { rest = &rest[wake.len()..]; }
+        rest
+    };
+    if body.is_empty() { return if prefs.wake_enabled { LocalIntent::WakeOnly } else { LocalIntent::Unsupported }; }
+    local_body_intent(body, prefs, pos == 0)
+}
+
 /// A wake-only result permits exactly one subsequent UI command. No explicit
 /// (including split or wrong-family) built-in wake may be stripped as a plain
 /// command. Review proposals and persistence/device actions always require
@@ -352,6 +371,7 @@ pub fn practice(text:&str,wake:&str)->String{
     }
 }
 pub(crate) fn local_followup_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
+    if !prefs.wake_enabled { return local_intent(text, prefs); }
     if crate::parser::starts_with_builtin_wake(text) { return LocalIntent::Unsupported; }
     match local_intent(&format!("{} {text}", prefs.wake_word), prefs) {
         LocalIntent::Ui(command) => LocalIntent::Ui(command),
@@ -513,7 +533,12 @@ impl crate::engine::Backend for WhisperLive {
             Err(error) => return SessionOutcome::Failed { state: VoiceState::NoMic, detail: format!("Cannot open the selected local voice microphone: {error}") },
         };
         if !inner.local_current(epoch) { return changed(); }
-        inner.set_listening("Local Whisper (experimental)", "Say the exact wake and command together, or say the wake alone then one UI command within 3 seconds. Physical actions require the same utterance and manual review. Capture pauses during local decoding.");
+        let detail = if inner.prefs().wake_enabled {
+            "Say the exact wake and command together, or say the wake alone then one UI command within 3 seconds. Physical actions require the same utterance and manual review. Capture pauses during local decoding."
+        } else {
+            "Wake phrase is optional. Say a command directly, for example mute, stop or open settings. Physical actions require manual review. Capture pauses during local decoding."
+        };
+        inner.set_listening("Local Whisper (experimental)", detail);
         let mut capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
         let mut utterance_started_at = None;
         let mut segmenter = Segmenter::new();
@@ -652,7 +677,7 @@ mod tests {
         std::array::from_fn(|i| if i % 2 == 0 { 2000 } else { -2000 })
     }
     #[test]
-    fn exact_same_utterance_ui_or_review_only_and_no_legacy_ungated_mode() {
+    fn exact_same_utterance_ui_or_review_only_and_optional_ungated_mode() {
         let mut prefs = VoicePrefs::default();
         prefs.wake_word="puffco".into();
         assert_eq!(local_intent("Puffco, open Appearance.", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("appearance".into())));
@@ -676,7 +701,14 @@ mod tests {
             assert_eq!(local_followup_intent(rejected, &prefs), LocalIntent::Unsupported, "{rejected}");
         }
         prefs.wake_enabled=false;
-        assert_eq!(local_intent("open settings", &prefs), LocalIntent::NoWake);
+        assert_eq!(local_intent("open settings", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("settings".into())));
+        assert_eq!(local_intent("Puffco, open HUD", &prefs), LocalIntent::Ui(VoiceCommand::OpenHud));
+        assert_eq!(local_intent("start session", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(local_intent("confirm start", &prefs), LocalIntent::ReviewDecision(VoiceReviewDecision::ConfirmStart));
+        assert_eq!(local_intent("stop", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+        assert_eq!(local_intent("", &prefs), LocalIntent::Unsupported);
+        assert_eq!(start_evidence("start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("start a dab at 500", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
         prefs.wake_word="opal assistant".into();
         assert!(matches!(local_intent("Opal assistant, open HUD", &prefs), LocalIntent::Ui(VoiceCommand::OpenHud)));
     }
@@ -742,8 +774,10 @@ mod tests {
         assert_eq!(start_evidence("Hey, Opal assistant, start the session please.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
         assert_eq!(start_evidence("Opal assistant start a dab.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
         prefs.wake_enabled = false;
-        assert_eq!(start_evidence("Jarvis start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
-        assert_eq!(start_evidence("Jarvis start dab", &prefs, &VoiceCommand::StopSession), VoiceStartEvidence::ReviewOnly);
+        assert_eq!(start_evidence("start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("Opal assistant start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("start dab at 550", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+        assert_eq!(start_evidence("start dab", &prefs, &VoiceCommand::StopSession), VoiceStartEvidence::ReviewOnly);
     }
 
     #[test]
