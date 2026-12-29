@@ -2,6 +2,7 @@ use dewpoint_ai::{
     catalog::{self, SpeechModel},
     speech, store,
 };
+use dewpoint_voice::types::{LocalTokenScores, LocalTranscript};
 use std::{
     ffi::CString,
     io::{self, Read, Write},
@@ -23,6 +24,9 @@ unsafe extern "C" {
         count: i32,
         out: *mut u8,
         capacity: i32,
+        score_mean: *mut f32,
+        score_min: *mut f32,
+        score_count: *mut i32,
     ) -> i32;
 }
 
@@ -75,6 +79,7 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
             .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.)
             .collect();
         let mut buf = [0u8; 16384];
+        let (mut mean, mut minimum, mut count) = (0.0f32, 0.0f32, 0i32);
         let n = unsafe {
             decode_pcm(
                 wide.as_ptr(),
@@ -87,18 +92,38 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
                 pcm.len() as i32,
                 buf.as_mut_ptr(),
                 buf.len() as i32,
+                &mut mean, &mut minimum, &mut count,
             )
         };
         let n = usize::try_from(n).map_err(|_| "decode failed")?;
         if n > buf.len() { return Err("decoder output exceeded its bound".into()); }
-        send(&mut out, &buf[..n])?;
+        let mut reply = Vec::with_capacity(12 + n);
+        reply.extend_from_slice(&mean.to_le_bytes());
+        reply.extend_from_slice(&minimum.to_le_bytes());
+        reply.extend_from_slice(&count.to_le_bytes());
+        reply.extend_from_slice(&buf[..n]);
+        send(&mut out, &reply)?;
     }
+}
+
+fn decode_reply(reply: &[u8]) -> io::Result<LocalTranscript> {
+    if reply.len() < 12 || reply.len() > 16384 + 12 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mean = f32::from_le_bytes(reply[..4].try_into().expect("fixed width"));
+    let minimum = f32::from_le_bytes(reply[4..8].try_into().expect("fixed width"));
+    let count = i32::from_le_bytes(reply[8..12].try_into().expect("fixed width"));
+    let text = std::str::from_utf8(&reply[12..]).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(LocalTranscript {
+        text: speech::clean_transcript(text),
+        scores: LocalTokenScores::checked(mean, minimum, count.max(0) as u32),
+    })
 }
 
 struct Process {
     child: Child,
     requests: mpsc::Sender<(String, String, Vec<u8>)>,
-    replies: mpsc::Receiver<String>,
+    replies: mpsc::Receiver<LocalTranscript>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -137,13 +162,13 @@ impl Process {
                     {
                         break;
                     }
-                    let Ok(reply) = frame(&mut output, 16384) else {
+                    let Ok(reply) = frame(&mut output, 16384 + 12) else {
                         break;
                     };
-                    let Ok(text) = String::from_utf8(reply) else {
+                    let Ok(transcript) = decode_reply(&reply) else {
                         break;
                     };
-                    if tx.send(speech::clean_transcript(&text)).is_err() {
+                    if tx.send(transcript).is_err() {
                         break;
                     }
                 }
@@ -159,9 +184,9 @@ const TIMED_OUT: &str = "Speech worker timed out.";
 /// The response frame has already been consumed, so framing is synchronized
 /// even if the owner invalidated the transcript just as decoding completed.
 /// Keep the resident model, but never deliver stale/cancelled speech.
-fn finish_consumed_reply<T>(
-    cache: &mut Option<T>, process: T, text: String, cancelled: bool, timed_out: bool,
-) -> Result<String, String> {
+fn finish_consumed_reply<T, R>(
+    cache: &mut Option<T>, process: T, text: R, cancelled: bool, timed_out: bool,
+) -> Result<R, String> {
     *cache = Some(process);
     if cancelled { return Err(CANCELLED.into()); }
     if timed_out { return Err(TIMED_OUT.into()); }
@@ -210,7 +235,7 @@ impl Decoder {
         rate: u32,
         wake: &str,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<String, String> {
+    ) -> Result<LocalTranscript, String> {
         if rate != 16000 {
             return speech::transcribe_pcm_for_model_with_wake_cancellable_in(
                 dir,
@@ -219,7 +244,7 @@ impl Decoder {
                 rate,
                 Some(wake),
                 cancel,
-            );
+            ).map(LocalTranscript::from);
         }
         if pcm.is_empty() || pcm.len() > 960000 || wake.len() > 256 {
             return Err("Invalid speech request.".into());
@@ -228,7 +253,7 @@ impl Decoder {
             return Err("Local speech request cancelled.".into());
         }
         if pcm.iter().all(|v| *v == pcm[0]) {
-            return Ok(String::new());
+            return Ok(String::new().into());
         }
         let status = store::status_in(dir);
         if status.speech_model != model || !status.feature_available(store::Feature::Speech) {
@@ -289,13 +314,13 @@ mod tests {
     #[test]
     fn consumed_frame_keeps_worker_but_discards_cancelled_or_expired_transcript() {
         let mut cache = None;
-        assert_eq!(finish_consumed_reply(&mut cache, 7, "Puffco start".into(), true, false),
+        assert_eq!(finish_consumed_reply(&mut cache, 7, "Puffco start".to_string(), true, false),
             Err(CANCELLED.into()));
         assert_eq!(cache.take(), Some(7));
-        assert_eq!(finish_consumed_reply(&mut cache, 8, "Puffco start".into(), false, true),
+        assert_eq!(finish_consumed_reply(&mut cache, 8, "Puffco start".to_string(), false, true),
             Err(TIMED_OUT.into()));
         assert_eq!(cache.take(), Some(8));
-        assert_eq!(finish_consumed_reply(&mut cache, 9, "current".into(), false, false),
+        assert_eq!(finish_consumed_reply(&mut cache, 9, "current".to_string(), false, false),
             Ok("current".into()));
         assert_eq!(cache.take(), Some(9));
     }
@@ -313,6 +338,23 @@ mod tests {
         }).unwrap_err(), CANCELLED);
         drop(held);
         assert_eq!(*lock_cancellable(&mutex, Instant::now(), SPEECH_TIMEOUT, &|| false).unwrap(), 7);
+    }
+
+    #[test]
+    fn metadata_frame_does_not_change_text_or_invent_confidence() {
+        fn reply(mean: f32, minimum: f32, count: i32) -> Vec<u8> {
+            [mean.to_le_bytes().as_slice(), minimum.to_le_bytes().as_slice(),
+             count.to_le_bytes().as_slice(), b"Puffco stir a dab."].concat()
+        }
+        let valid = decode_reply(&reply(0.9, 0.45, 5)).unwrap();
+        assert_eq!(valid.text, speech::clean_transcript("Puffco stir a dab."));
+        assert_eq!(valid.scores.unwrap().count, 5);
+        for malformed in [reply(f32::NAN, 0.1, 5), reply(0.1, 0.9, 5), reply(0.9, 0.1, 0), reply(0.9, 0.1, -1)] {
+            let decoded = decode_reply(&malformed).unwrap();
+            assert_eq!(decoded.text, valid.text);
+            assert_eq!(decoded.scores, None);
+        }
+        assert!(decode_reply(&[0; 11]).is_err());
     }
 
     #[test]

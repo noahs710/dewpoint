@@ -409,7 +409,7 @@ impl ServiceDriver for LiveDriver {
                         SpeechModel::BaseBalanced => dewpoint_voice::LocalCaptionMode::LongPhrases,
                         SpeechModel::SmallAccuracy => dewpoint_voice::LocalCaptionMode::FinalOnly,
                     };
-                    VoiceEngine::start_local_transcriber_with_captions(endpoint, prefs, caption_mode, move |pcm, rate, wake, cancel| {
+                    VoiceEngine::start_local_scored_transcriber_with_captions(endpoint, prefs, caption_mode, move |pcm, rate, wake, cancel| {
                         let _held_verified_files = &verified_files;
                         // The app prevents model changes while this worker is
                         // owned. Also reject an external model/preference change

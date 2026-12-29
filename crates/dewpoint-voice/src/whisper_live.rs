@@ -7,7 +7,7 @@ use crate::{parser::parse_command, types::{VoiceCommand, VoicePrefs, VoiceReview
 /// model; physical proposals still need an exact same-utterance wake and command.
 const RATE: usize = 16_000;
 const FRAME: usize = 320;
-const PRE_ROLL: usize = 15; // 300 ms
+const PRE_ROLL: usize = 25; // 500 ms, includes 80 ms onset debounce
 const ONSET: usize = 4; // 80 ms consecutive activity
 const END_SILENCE: usize = 30; // 600 ms; reset fixed suppression boundary
 const MAX_END_SILENCE: usize = 35; // 700 ms
@@ -78,7 +78,7 @@ impl CaptionPreview {
             let decode=decoder.clone();
             let hint=wake();
             self.job=std::thread::Builder::new().name("caption-preview".into()).spawn(move||{
-                decode(&pcm,RATE as u32,&hint,&||stop.load(std::sync::atomic::Ordering::Acquire)).ok()
+                decode(&pcm,RATE as u32,&hint,&||stop.load(std::sync::atomic::Ordering::Acquire)).ok().map(|result|result.text)
             }).ok();
         }
         line
@@ -108,7 +108,7 @@ impl Drop for CaptionPreview {
         if let Some(job)=self.job.take(){let _=job.join();}
     }
 }
-pub(crate) type Decoder = dyn Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync;
+pub(crate) type Decoder = dyn Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<crate::types::LocalTranscript, String> + Send + Sync;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum LocalIntent {
@@ -720,7 +720,7 @@ impl crate::engine::Backend for WhisperLive {
             let result = (self.decoder)(&samples, RATE as u32, &active_wake, &cancel);
             if !inner.local_current(epoch) { return changed(); }
             match result {
-                Ok(text) => inner.on_local_capture_result(epoch, &text, started_at),
+                Ok(result) => inner.on_local_capture_result(epoch, &result, started_at),
                 Err(error) => {
                     // No raw audio/transcript in a log. Decoder error detail
                     // may be displayed as a local status only.
@@ -1094,15 +1094,28 @@ mod tests {
     }
 
     #[test]
+    fn preroll_retains_soft_leading_speech_before_onset_debounce() {
+        let mut vad = Segmenter::new();
+        // 360ms leading low-energy speech below the start threshold, then
+        // 80ms of clearly voiced frames. Old 300ms ring lost its first 7 frames.
+        let soft = std::array::from_fn(|i| if i % 2 == 0 { 30 } else { -30 });
+        for _ in 0..40 { assert!(vad.feed([0; FRAME]).is_none()); }
+        for _ in 0..18 { assert!(vad.feed(soft).is_none()); }
+        for _ in 0..ONSET { assert!(vad.feed(active()).is_none()); }
+        assert_eq!(vad.speech.len(), PRE_ROLL * FRAME);
+        assert_eq!(vad.speech.chunks_exact(FRAME).filter(|f| *f == soft).count(), 18);
+    }
+
+    #[test]
     fn conservative_utterance_timestamp_includes_pcm_and_endpoint_buffer() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
         let start = estimate_utterance_start(now, 1600, 3200).unwrap();
-        assert_eq!(now.duration_since(start), Duration::from_millis(600));
+        assert_eq!(now.duration_since(start), Duration::from_millis(800));
         assert!(estimate_utterance_start(now, usize::MAX, 3200).is_none());
         // Decoder completion notably later does not change this timestamp.
         let completion = now + Duration::from_secs(2);
-        assert_eq!(completion.duration_since(start), Duration::from_millis(2600));
+        assert_eq!(completion.duration_since(start), Duration::from_millis(2800));
     }
 
     #[test]
