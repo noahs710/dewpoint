@@ -3137,21 +3137,10 @@ impl Host {
     }
 
     fn op_import_curve(&mut self, code: &str) -> Result<(), CoreError> {
-        let mut c = Curve::from_share_code(code)?;
         let now = now_rfc3339();
-        c.builtin = false;
-        c.created_at = now;
-        c.id.clear();
         let saved = self.with_store(|s| -> Result<Curve, CoreError> {
-            let base = crate::curve::slug(&c.name);
-            let mut id = base.clone();
-            let mut n = 2;
-            while s.data.curves.iter().any(|x| x.id == id) || Curve::builtin_presets().iter().any(|b| b.id == id) {
-                id = format!("{base}-{n}");
-                n += 1;
-            }
-            c.id = id;
-            c.name = s.data.unique_curve_name(&c.name, Some(&c.id));
+            let mut c = Curve::prepare_import_code(code, &s.data.all_curves())?;
+            c.created_at = now;
             s.data.upsert_curve(c.clone())?;
             s.data.counters.curves_imported += 1;
             s.mark_dirty();

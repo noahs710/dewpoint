@@ -5,6 +5,7 @@ pub mod carta_protocol;
 pub mod carta_transport;
 pub mod codec;
 pub mod curve;
+pub mod curve_shapes;
 pub mod daily;
 pub mod device;
 pub mod display_temp;

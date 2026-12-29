@@ -2084,7 +2084,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Overlay::None => None,
         Overlay::Shortcuts => Some(overlays::shortcuts(p)),
         Overlay::CurveImport => Some(curve_transfer::import_view(p, s)),
-        Overlay::CurveShare => Some(curve_transfer::share_view(p, s)),
         Overlay::CurveRunConfirm => s
             .curve_review()
             .as_ref()
@@ -3733,6 +3732,10 @@ mod tests {
         fn click(rt: &mut Runtime<State>, key: &str) {
             rt.frame(0.0);
             let (x, y) = rt.find(key).expect(key);
+            let element = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
+            assert!(x >= element.visible[0] && x <= element.visible[0] + element.visible[2]
+                && y >= element.visible[1] && y <= element.visible[1] + element.visible[3]
+                && element.visible[2] > 0. && element.visible[3] > 0., "{key} is offscreen: {:?} {:?}", element.rect, element.visible);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.0);
@@ -3771,6 +3774,10 @@ mod tests {
         rt.frame(0.0);
         let initial = rt.state.bridge.snapshot().curves.len();
         click(&mut rt, "curve-new");
+        // Chart-first editing puts metadata beneath the full-width plot.
+        // Scroll to the fields just as a user would before sending pointer events.
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("curves-page"));
+        rt.frame(0.0);
         click(&mut rt, "curve-name-input");
         rt.key(rune::KeyEvent {
             key: rune::Key::Command('a'),
@@ -3806,6 +3813,8 @@ mod tests {
             "Native editable metadata"
         );
         assert!(rt.state.curve_text.permit_save(&rt.state.curve_model));
+        rt.update(|_, tx| tx.scroll_to_instant("curves-page", 0., 0.));
+        rt.frame(0.0);
         click(&mut rt, "curve-save");
         wait(&mut rt);
         let id = match rt.state.last_tracked.as_ref().unwrap() {

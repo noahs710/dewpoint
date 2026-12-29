@@ -1114,6 +1114,7 @@ impl HudSubtitleState {
         // Advance the watermark without displaying unseen muted/off text,
         // and prevent its cached last phrase from reappearing on unmute.
         if st.state != dewpoint_voice::VoiceState::Listening {
+            if st.state == dewpoint_voice::VoiceState::Muted { self.clear_coach(); }
             self.partial = None;
             self.seen_phrase_seq=self.seen_phrase_seq.max(st.last_phrase_seq);
             if st.state!=dewpoint_voice::VoiceState::Muted {
@@ -1127,6 +1128,8 @@ impl HudSubtitleState {
             return;
         }
         if st.last_phrase_seq > self.seen_phrase_seq {
+            // Never allow a coach line to cover a newly recognized phrase.
+            self.clear_coach();
             self.seen_phrase_seq = st.last_phrase_seq;
             self.partial=None;
             self.voice_result=None;
@@ -1137,6 +1140,7 @@ impl HudSubtitleState {
             let started = self.partial.as_ref().is_none_or(|p| p.text != text);
             let at = if started { now } else { self.partial.as_ref().map_or(now, |p| p.at) };
             if started {self.voice_result=None;}
+            self.clear_coach();
             self.partial = Some(TimedLine { text, at });
         } else {
             self.partial = None;
@@ -1148,6 +1152,7 @@ impl HudSubtitleState {
     pub fn set_voice_result(&mut self,generation:u64,text:&str,now:Instant) {
         if self.voice_generation!=Some(generation) {return;}
         let text=bounded_line_limit(text,MAX_VOICE_RESULT_CHARS);
+        if !text.is_empty() { self.clear_coach(); }
         self.voice_result=(!text.is_empty()).then_some(TimedLine{text,at:now});
     }
 
@@ -1162,7 +1167,16 @@ impl HudSubtitleState {
     }
     /// Display-only voice coach cue with reply-style emphasis.
     pub fn set_coach(&mut self,text:String,now:Instant) {
+        // Lower priority than every user transcript, route result or AI reply.
+        if self.current(now).is_some_and(|line| line.kind != HudSubtitleKind::Coach) { return; }
         self.set_ai_caption(HudSubtitleKind::Coach,text.as_str(),now);
+    }
+    /// Withdraw only coach content, never the user's transcript or AI reply.
+    pub fn clear_coach(&mut self) -> bool {
+        if self.ai.as_ref().is_some_and(|(kind,_)| *kind == HudSubtitleKind::Coach) {
+            self.ai = None;
+            true
+        } else { false }
     }
     fn set_ai_caption(&mut self,kind:HudSubtitleKind,text:&str,now:Instant) {
         let text=bounded_line(text);
@@ -1176,7 +1190,8 @@ impl HudSubtitleState {
     /// Current subtitle line, or None when nothing is fresh.
     pub fn current(&self, now: Instant) -> Option<HudSubtitle> {
         let fresh=|line:&TimedLine|now.checked_duration_since(line.at).is_some_and(|age|age<HUD_SUBTITLE_HOLD);
-        if let Some((kind,line))=self.ai.as_ref().filter(|(_,line)|fresh(line)) {
+        let ai = self.ai.as_ref().filter(|(_,line)|fresh(line));
+        if let Some((kind,line))=ai.filter(|(kind,_)|*kind != HudSubtitleKind::Coach) {
             return Some(HudSubtitle {kind:*kind,text:line.text.clone(),partial:false});
         }
         if let Some(partial) = self.partial.as_ref().filter(|l| fresh(l)) {
@@ -1185,8 +1200,10 @@ impl HudSubtitleState {
         if let Some(result)=self.voice_result.as_ref().filter(|l|fresh(l)) {
             return Some(HudSubtitle {kind:HudSubtitleKind::VoiceResult,text:result.text.clone(),partial:false});
         }
-        let heard = self.heard.as_ref().filter(|l| fresh(l))?;
-        Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: heard.text.clone(), partial: false })
+        if let Some(heard) = self.heard.as_ref().filter(|l| fresh(l)) {
+            return Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: heard.text.clone(), partial: false });
+        }
+        ai.map(|(kind,line)| HudSubtitle {kind:*kind,text:line.text.clone(),partial:false})
     }
 }
 
@@ -1557,7 +1574,7 @@ mod tests {
         assert!(rt.take_shell_request().is_none());
     }
 
-    fn voice_status(state: dewpoint_voice::VoiceState, phrase: Option<&str>, seq: u64, partial: Option<&str>) -> dewpoint_voice::VoiceStatus {
+    pub(super) fn voice_status(state: dewpoint_voice::VoiceState, phrase: Option<&str>, seq: u64, partial: Option<&str>) -> dewpoint_voice::VoiceStatus {
         dewpoint_voice::VoiceStatus {
             state,
             detail: "test".into(),
@@ -1929,6 +1946,9 @@ mod hud_geometry_observation_tests {
         let t=Instant::now();
         let mut state=HudSubtitleState::default();
         state.set_ai_reply("Old response",t);
+        state.set_coach("Suppressed".into(),t+Duration::from_millis(1));
+        assert_eq!(state.current(t+Duration::from_millis(1)).unwrap().kind,HudSubtitleKind::AiReply);
+        state.clear_ai_reply();
         state.set_coach("  Breathe slowly\nand sip evenly. ".to_string(),t+Duration::from_millis(1));
         let now=t+Duration::from_millis(1);
         assert_eq!(state.current(now),Some(HudSubtitle{
@@ -1947,6 +1967,31 @@ mod hud_geometry_observation_tests {
         assert!(!line.text.contains('\n') && line.text.ends_with('…'));
         state.set_ai_reply("New reply",now);
         assert_eq!(state.current(now).unwrap().kind,HudSubtitleKind::AiReply);
+    }
+
+    #[test]
+    fn coach_does_not_hide_or_replay_over_live_voice_captions() {
+        use dewpoint_voice::VoiceState;
+        let t=Instant::now();
+        let mut state=HudSubtitleState::default();
+        state.observe_voice(Some(7),Some(&super::tests::voice_status(VoiceState::Listening,None,0,None)),t);
+        state.set_coach("Warm-up update".into(),t);
+        assert_eq!(state.current(t).unwrap().kind,HudSubtitleKind::Coach);
+        let t1=t+Duration::from_millis(1);
+        state.observe_voice(Some(7),Some(&super::tests::voice_status(VoiceState::Listening,None,0,Some("Puffco open settings"))),t1);
+        assert_eq!(state.current(t1).unwrap().kind,HudSubtitleKind::Heard);
+        state.set_coach("No overlap".into(),t1);
+        assert_eq!(state.current(t1).unwrap().text,"Puffco open settings");
+        let t2=t1+Duration::from_millis(1);
+        state.observe_voice(Some(7),Some(&super::tests::voice_status(VoiceState::Listening,Some("Puffco open settings"),1,None)),t2);
+        state.set_voice_result(7,"Opened settings",t2);
+        state.set_coach("No overlap".into(),t2);
+        assert_eq!(state.current(t2).unwrap().kind,HudSubtitleKind::VoiceResult);
+        assert!(state.current(t2+HUD_SUBTITLE_HOLD).is_none(),"old coach must not replay");
+        state.set_coach("New update".into(),t2+HUD_SUBTITLE_HOLD);
+        assert!(state.clear_coach());
+        assert!(!state.clear_coach());
+        assert!(state.current(t2+HUD_SUBTITLE_HOLD).is_none());
     }
 
     #[test]

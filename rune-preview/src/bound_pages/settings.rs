@@ -449,7 +449,7 @@ pub fn view(
             let mut tools = card(
                 p,
                 [
-                    "COACH & DISPLAY",
+                    "SESSION COACH & DISPLAY",
                     "JOURNAL & CARDS",
                     "PROFILES & THEMES",
                     "PROGRESS",
@@ -458,7 +458,7 @@ pub fn view(
             );
             match x.section {
                 Some(0) => {
-                    tools = tools.child(choice(p, x, "coach", "Voice coach", &["Off", "On"]))
+                    tools = tools.child(choice(p, x, "coach", "Voice coach (automatic prompts)", &["Off", "On"]))
                 }
                 Some(3) => tools = tools.child(crate::intelligence::preferences(p, x)),
                 Some(4) => tools = tools.child(crate::experience::health_panel(p, x, snap)),

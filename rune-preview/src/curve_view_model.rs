@@ -2,8 +2,10 @@
 //! explicit local library SaveCurve/DeleteCurve operations. It never runs a curve,
 //! touches hardware, accesses files or dispatches an operation.
 use dewpoint_core::{
-    curve::{CURVE_DESC_MAX, CURVE_NAME_MAX, Curve, Interp, Keyframe},
+    curve::{CURVE_DESC_MAX, CURVE_NAME_MAX, KEYFRAME_MAX_T, Curve, Interp, Keyframe},
+    curve_shapes::CurveShape,
     engine::Op,
+    fields::{SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F, UI_DURATION_MAX_S, UI_DURATION_MIN_S},
     snapshot::Snapshot,
 };
 
@@ -37,6 +39,16 @@ struct Draft {
     base: Option<Curve>,
     point: usize,
 }
+
+/// One local gesture owns a single point until commit or cancellation.
+/// Keeping the original f64 data (not rounded display/pixel values) makes
+/// cancellation exact, even for a previously saved high-precision curve.
+#[derive(Debug, Clone)]
+struct KeyframeDrag {
+    index: usize,
+    before: Keyframe,
+    prior_point: usize,
+}
 #[derive(Debug, Clone)]
 enum Action {
     Save(Curve),
@@ -52,6 +64,7 @@ struct Pending {
 pub struct CurveViewModel {
     selected: Option<String>,
     draft: Option<Draft>,
+    drag: Option<KeyframeDrag>,
     pending: Option<Pending>,
     next_token: u64,
 }
@@ -148,16 +161,22 @@ impl CurveViewModel {
         if self.pending.is_some() || self.draft.is_some() {
             return;
         }
+        // The starter catalogue is now geometry-only. Keep old factory records
+        // in core (imports/overrides/reset still rely on their stable IDs), but
+        // don't implicitly select a pristine predefined heat profile.
+        let factories = Curve::builtin_presets();
+        let listed = |c: &Curve| !c.builtin || factories.iter()
+            .find(|factory| factory.id == c.id).is_some_and(|factory| factory != c);
         if self
             .selected
             .as_deref()
             .and_then(|id| find(s, id))
-            .is_none()
+            .is_none_or(|c| !listed(c))
         {
             self.selected = s
                 .curves
                 .iter()
-                .find(|c| find(s, &c.id).is_some())
+                .find(|c| listed(c) && find(s, &c.id).is_some())
                 .map(|c| c.id.clone());
         }
     }
@@ -175,6 +194,9 @@ impl CurveViewModel {
     }
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
     }
     pub fn is_dirty(&self) -> bool {
         self.draft
@@ -243,6 +265,33 @@ impl CurveViewModel {
         });
         Ok(())
     }
+    /// Materialize a generic shape with explicit caller-provided parameters.
+    /// This creates only an unsaved local draft: no identifier is allocated
+    /// until explicit Save, and no existing curve is selected or changed.
+    pub fn begin_from_shape(
+        &mut self, s: &Snapshot, shape: CurveShape, low_f: f64, high_f: f64, duration_s: f64,
+    ) -> Result<(), Denied> {
+        self.open_guard()?;
+        let mut curve = shape.materialize(low_f, high_f, duration_s)
+            .map_err(|e| Denied::Invalid(e.to_string()))?;
+        curve.name = unique_name(s, &curve.name);
+        let curve = canonical(&curve)?;
+        self.draft = Some(Draft { curve, base: None, point: 0 });
+        Ok(())
+    }
+    /// Replace just the geometry of an open draft. Its name, notes, existing
+    /// identifier, creation evidence and baseline for Save stay untouched.
+    pub fn apply_shape(
+        &mut self, shape: CurveShape, low_f: f64, high_f: f64, duration_s: f64,
+    ) -> Result<(), Denied> {
+        self.update_geometry(|c, _| {
+            let shape = shape.materialize(low_f, high_f, duration_s)
+                .map_err(|e| Denied::Invalid(e.to_string()))?;
+            c.duration_s = shape.duration_s;
+            c.keyframes = shape.keyframes;
+            Ok(0)
+        })
+    }
     fn edit_base<'a>(&self, s: &'a Snapshot) -> Result<&'a Curve, Denied> {
         self.open_guard()?;
         let base = self.selected(s).ok_or(Denied::MissingCurve)?;
@@ -281,14 +330,14 @@ impl CurveViewModel {
         Ok(())
     }
     pub fn cancel(&mut self) -> Result<(), Denied> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.drag.is_some() {
             return Err(Denied::Busy);
         }
         self.draft.take().ok_or(Denied::NoDraft)?;
         Ok(())
     }
     fn edit(&mut self) -> Result<&mut Draft, Denied> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.drag.is_some() {
             return Err(Denied::Busy);
         }
         self.draft.as_mut().ok_or(Denied::NoDraft)
@@ -333,6 +382,88 @@ impl CurveViewModel {
             c.duration_s = seconds;
             Ok(i)
         })
+    }
+    /// Resize an existing draft horizontally, retaining each relative keyframe
+    /// position, all temperatures and interpolation modes. An invalid duration
+    /// or unrepresentable/collapsed geometry changes nothing.
+    pub fn rescale_duration(&mut self, seconds: f64) -> Result<(), Denied> {
+        self.update_geometry(|c, i| {
+            if !seconds.is_finite() || !(UI_DURATION_MIN_S..=UI_DURATION_MAX_S).contains(&seconds)
+                || !c.duration_s.is_finite() || c.duration_s <= 0.0 {
+                return Err(Denied::Invalid("Duration unavailable".into()));
+            }
+            let old = c.duration_s;
+            if old != seconds {
+                for point in &mut c.keyframes {
+                    point.t = if point.t == old { seconds } else { (point.t / old * seconds).min(seconds) };
+                }
+                c.duration_s = seconds;
+            }
+            Ok(i)
+        })
+    }
+    /// Capture exact draft geometry before a pointer gesture. No other editor
+    /// mutation or Save may occur until this gesture commits or is cancelled.
+    pub fn begin_keyframe_drag(&mut self, index: usize) -> Result<(), Denied> {
+        let d = self.edit()?;
+        let before = d.curve.keyframes.get(index).cloned()
+            .ok_or_else(|| Denied::Invalid("Keyframe unavailable".into()))?;
+        let prior_point = d.point;
+        d.point = index;
+        self.drag = Some(KeyframeDrag { index, before, prior_point });
+        Ok(())
+    }
+    /// Pointer motion cannot reorder keyframes or change which keyframe owns
+    /// the gesture. Constrain it to the representable interior between its
+    /// neighbors and the established duration/temperature ranges. Unlike
+    /// direct numeric edits, out-of-bounds pointer travel saturates at the edge.
+    pub fn drag_keyframe(&mut self, index: usize, t: f64, temp_f: f64) -> Result<(), Denied> {
+        if self.pending.is_some() {
+            return Err(Denied::Busy);
+        }
+        let original_t = self.drag.as_ref().filter(|drag| drag.index == index)
+            .map(|drag| drag.before.t).ok_or(Denied::Changed)?;
+        if !t.is_finite() || !temp_f.is_finite() {
+            return Err(Denied::Invalid("Keyframe values must be finite".into()));
+        }
+        let d = self.draft.as_mut().ok_or(Denied::NoDraft)?;
+        let mut curve = d.curve.clone();
+        // Keep a small, fixed separation from neighbors so ordinary drags
+        // don't create two times that collapse when exported to hundredths.
+        // Older curves with closer spacing retain their original allowable
+        // interval; never force a temperature-only gesture to shift time.
+        const DRAG_GAP_S: f64 = 0.05;
+        let lower = index.checked_sub(1)
+            .and_then(|i| curve.keyframes.get(i))
+            .map_or(0.0, |p| (p.t + DRAG_GAP_S).min(original_t).max(p.t.next_up()));
+        let endpoint = curve.duration_s.min(KEYFRAME_MAX_T);
+        let upper = curve.keyframes.get(index + 1)
+            .map_or(endpoint, |p| (p.t - DRAG_GAP_S).max(original_t).min(p.t.next_down()))
+            .min(endpoint);
+        if !lower.is_finite() || !upper.is_finite() || lower > upper {
+            return Err(Denied::Invalid("No space between keyframes".into()));
+        }
+        let point = curve.keyframes.get_mut(index)
+            .ok_or_else(|| Denied::Invalid("Keyframe unavailable".into()))?;
+        point.t = t.clamp(lower, upper);
+        point.temp_f = temp_f.clamp(SAFE_TEMP_MIN_F, SAFE_TEMP_MAX_F);
+        geometry_valid(&curve)?;
+        d.curve = curve;
+        d.point = index;
+        Ok(())
+    }
+    /// End a local drag. Cancellation restores the precise original values
+    /// and selection, not a rounded inverse pointer transform.
+    pub fn finish_keyframe_drag(&mut self, cancel: bool) -> Result<(), Denied> {
+        let drag = self.drag.take().ok_or(Denied::Changed)?;
+        let d = self.draft.as_mut().ok_or(Denied::NoDraft)?;
+        if cancel {
+            let point = d.curve.keyframes.get_mut(drag.index)
+                .ok_or_else(|| Denied::Invalid("Keyframe unavailable".into()))?;
+            *point = drag.before;
+            d.point = drag.prior_point;
+        }
+        Ok(())
     }
     pub fn add_keyframe(&mut self, t: f64, temp_f: f64, interp: Interp) -> Result<(), Denied> {
         self.update_geometry(|c, _| {
@@ -388,7 +519,7 @@ impl CurveViewModel {
         Ok(CurveToken(self.next_token))
     }
     pub fn request_save(&mut self, s: &Snapshot) -> Result<(CurveToken, Op), Denied> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.drag.is_some() {
             return Err(Denied::Busy);
         }
         let mut c = self.validate_draft()?;
@@ -505,7 +636,8 @@ mod tests {
     fn builtin_editable_but_not_deletable_but_duplicate_is_separate() {
         let s = fixture();
         let mut vm = CurveViewModel::default();
-        vm.sync(&s);
+        // Legacy factory records remain explicitly addressable for compatibility.
+        vm.select(&s, &s.curves[0].id).unwrap();
         assert_eq!(vm.edit_denial(&s), None);
         vm.begin_edit(&s).unwrap();
         vm.set_name("Edited".into()).unwrap();
@@ -521,6 +653,133 @@ mod tests {
         let (_, op) = vm.request_save(&s).unwrap();
         let c = wanted(op);
         assert!(!taken(&s, &c.id));
+    }
+    #[test]
+    fn catalogue_default_selects_custom_or_edited_override_not_pristine_factory_heat() {
+        let mut s = Snapshot::default();
+        s.curves = Curve::builtin_presets();
+        let mut vm = CurveViewModel::default();
+        vm.sync(&s);
+        assert_eq!(vm.selected_id(), None);
+        assert!(vm.preview_curve(&s).is_none());
+        let factory = s.curves[0].clone();
+        s.curves[0].description = "My edited override".into();
+        vm.sync(&s);
+        assert_eq!(vm.selected_id(), Some(factory.id.as_str()));
+        s.curves[0] = factory;
+        vm.sync(&s); // reset of a previously visible override
+        assert_eq!(vm.selected_id(), None);
+        let custom = fixture();
+        vm.sync(&custom);
+        assert_eq!(vm.selected_id(), Some("custom-one"));
+    }
+    #[test]
+    fn generic_shape_starters_are_unsaved_explicit_drafts_and_never_mutate_library() {
+        let s = fixture();
+        let before = s.curves.clone();
+        let lo = SAFE_TEMP_MIN_F;
+        let hi = SAFE_TEMP_MAX_F;
+        let mut vm = CurveViewModel::default();
+        vm.select(&s, "custom-one").unwrap();
+        for shape in CurveShape::ALL {
+            let high = if shape == CurveShape::Level { lo } else { hi };
+            vm.begin_from_shape(&s, shape, lo, high, 60.).unwrap();
+            let c = vm.draft().unwrap();
+            assert!(c.id.is_empty() && c.created_at.is_empty() && !c.builtin);
+            assert_eq!(c.duration_s, 60.);
+            assert!(c.validate().is_ok());
+            assert_eq!(vm.selected_id(), Some("custom-one"));
+            assert!(!vm.is_pending());
+            assert_eq!(s.curves, before);
+            assert!(matches!(vm.begin_from_shape(&s, shape, lo, high, 60.), Err(Denied::DraftOpen)));
+            vm.cancel().unwrap();
+        }
+        assert!(vm.begin_from_shape(&s, CurveShape::Rise, hi, lo, 60.).is_err());
+        assert!(vm.draft().is_none());
+        // Saving through the existing explicit receipt path still allocates
+        // a unique custom ID and waits for confirmed readback.
+        vm.begin_from_shape(&s, CurveShape::Arch, lo, hi, 60.).unwrap();
+        let (_, op) = vm.request_save(&s).unwrap();
+        let saved = wanted(op);
+        assert!(!saved.id.is_empty() && !taken(&s, &saved.id) && !saved.builtin);
+        assert_eq!(s.curves, before);
+    }
+    #[test]
+    fn applying_shape_and_duration_reshape_preserve_existing_saved_identity() {
+        let s = fixture();
+        let mut vm = CurveViewModel::default();
+        vm.select(&s, "custom-one").unwrap();
+        vm.begin_edit(&s).unwrap();
+        let previous = vm.draft().unwrap().clone();
+        let lo = SAFE_TEMP_MIN_F;
+        let hi = SAFE_TEMP_MAX_F;
+        assert!(vm.apply_shape(CurveShape::Valley, hi, lo, 60.).is_err());
+        assert_eq!(vm.draft(), Some(&previous));
+        vm.apply_shape(CurveShape::Valley, lo, hi, 60.).unwrap();
+        let shaped = vm.draft().unwrap().clone();
+        assert_eq!(shaped.id, previous.id);
+        assert_eq!(shaped.name, previous.name);
+        assert_eq!(shaped.description, previous.description);
+        assert_eq!(shaped.tags, previous.tags);
+        assert_eq!(shaped.created_at, previous.created_at);
+        vm.rescale_duration(120.).unwrap();
+        let scaled = vm.draft().unwrap().clone();
+        for (a, b) in shaped.keyframes.iter().zip(&scaled.keyframes) {
+            assert!((a.t / shaped.duration_s - b.t / scaled.duration_s).abs() < 1e-12);
+            assert_eq!(a.temp_f, b.temp_f);
+            assert_eq!(a.interp, b.interp);
+        }
+        assert!(vm.rescale_duration(f64::NAN).is_err());
+        assert!(vm.rescale_duration(UI_DURATION_MIN_S - 1.).is_err());
+        assert_eq!(vm.draft(), Some(&scaled));
+        vm.rescale_duration(UI_DURATION_MIN_S).unwrap();
+        assert!(vm.draft().unwrap().validate().is_ok());
+        let (_, op) = vm.request_save(&s).unwrap();
+        assert_eq!(wanted(op).id, previous.id);
+        assert_eq!(s.curves.last(), Some(&previous));
+    }
+    #[test]
+    fn keyframe_drag_is_atomic_stable_index_and_precisely_cancelable() {
+        let s = fixture();
+        let mut vm = CurveViewModel::default();
+        vm.begin_new(&s).unwrap();
+        vm.add_keyframe(10.123456789, 480.123456789, Interp::Hold).unwrap();
+        vm.select_keyframe(0).unwrap();
+        let previous = vm.draft().unwrap().clone();
+        assert!(matches!(vm.drag_keyframe(1, 11., 500.), Err(Denied::Changed)));
+        vm.begin_keyframe_drag(1).unwrap();
+        assert!(vm.is_dragging());
+        assert_eq!(vm.selected_keyframe(), Some(1));
+        assert!(matches!(vm.begin_keyframe_drag(2), Err(Denied::Busy)));
+        assert!(matches!(vm.drag_keyframe(2, 11., 500.), Err(Denied::Changed)));
+        assert!(vm.drag_keyframe(1, f64::NAN, 500.).is_err());
+        assert_eq!(vm.draft(), Some(&previous));
+        vm.drag_keyframe(1, 999., SAFE_TEMP_MAX_F + 1.).unwrap();
+        let moved = vm.draft().unwrap();
+        assert!(moved.keyframes[1].t < moved.keyframes[2].t);
+        assert_eq!(moved.keyframes[1].temp_f, SAFE_TEMP_MAX_F);
+        assert_eq!(moved.keyframes[1].interp, Interp::Hold);
+        assert_eq!(moved.keyframes[0], previous.keyframes[0]);
+        assert_eq!(moved.keyframes[2], previous.keyframes[2]);
+        assert_eq!(vm.selected_keyframe(), Some(1));
+        assert!(matches!(vm.move_keyframe(1, 15., 500.), Err(Denied::Busy)));
+        assert!(matches!(vm.rescale_duration(60.), Err(Denied::Busy)));
+        assert!(matches!(vm.request_save(&s), Err(Denied::Busy)));
+        assert!(matches!(vm.cancel(), Err(Denied::Busy)));
+        vm.finish_keyframe_drag(true).unwrap();
+        assert!(!vm.is_dragging());
+        assert_eq!(vm.draft(), Some(&previous));
+        assert_eq!(vm.selected_keyframe(), Some(0));
+        vm.begin_keyframe_drag(1).unwrap();
+        vm.drag_keyframe(1, -999., SAFE_TEMP_MIN_F - 1.).unwrap();
+        let committed = vm.draft().unwrap().clone();
+        assert!(committed.keyframes[1].t > committed.keyframes[0].t);
+        assert_eq!(committed.keyframes[1].temp_f, SAFE_TEMP_MIN_F);
+        vm.finish_keyframe_drag(false).unwrap();
+        assert_eq!(vm.draft(), Some(&committed));
+        assert_eq!(vm.selected_keyframe(), Some(1));
+        assert!(matches!(vm.drag_keyframe(1, 11., 500.), Err(Denied::Changed)));
+        assert!(!vm.is_pending());
     }
     #[test]
     fn edit_admission_matches_action_and_rejects_builtin_id_alias() {

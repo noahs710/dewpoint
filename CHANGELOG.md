@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.5.0] - Unreleased
 
 - Dewpoint Connect: improve Bluetooth host responsiveness, model detection and recovery, HUD presentation, local voice handling and connection diagnostics.
+- Remove passive-card hover movement and bright flashes; unify single-line vertical alignment and multiline editor spacing; simplify picker model labels while retaining verification evidence.
+- Heat Curve Studio v2: five generic shape starters, responsive custom-first chart editing and keyframe dragging, duration rescaling, and one-click code sharing. Preserve existing edited/custom curves and legacy share-code compatibility.
+- Improve explicit addressed voice command punctuation, Coach setup/status, and visual cue priority. Keep Coach captions compatible with listening while requiring confirmed mic-off for spoken Coach output.
 - Local-only development candidate; physical-device, microphone and installed-update acceptance tracked separately.
 
 ## [1.4.1] - 2026-12-29

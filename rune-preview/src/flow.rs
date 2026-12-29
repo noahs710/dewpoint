@@ -2944,6 +2944,58 @@ fn share_signature(record: &SessionRecord, opts: &ShareOptions) -> String {
     )
 }
 
+/// Explain the existing cue admission rules without changing any sampling,
+/// command, caption or speech behavior. The status is descriptive, not a safety gate.
+fn coach_status_message(
+    snap: &Snapshot,
+    enabled: bool,
+    live: bool,
+    ptt: bool,
+    error_popup: bool,
+    sample_too_old: bool,
+    voice_state: Option<dewpoint_voice::VoiceState>,
+    another_caption: bool,
+) -> &'static str {
+    use dewpoint_core::fields::{ChamberType, OpState};
+    use dewpoint_voice::VoiceState;
+    if !enabled { return "Off. Turn Voice coach on to enable automatic prompts."; }
+    if !live { return "Preview only. Open the live app and connect your device for real prompts and audio."; }
+    if snap.connection.status != ConnStatus::Connected || snap.device.as_ref().is_none_or(|d| d.is_demo || d.serial.trim().is_empty()) {
+        return "On, waiting for a connected device.";
+    }
+    if snap.device.as_ref().is_none_or(|d| matches!(d.chamber, ChamberType::None | ChamberType::Unknown)) {
+        return "On, waiting for a recognized chamber.";
+    }
+    if sample_too_old || snap.live.stale || snap.live.updated_ms == 0
+        || matches!(snap.live.state, OpState::Unknown | OpState::Version | OpState::Bonding | OpState::FactoryTest)
+        || !snap.live.temp_f.is_finite()
+        || !(if snap.live.session_target_f > 1.0 { snap.live.session_target_f } else { snap.live.target_f }).is_finite()
+    { return "On, waiting for current device readings."; }
+    if ptt { return "On, paused during push-to-talk."; }
+    if error_popup { return "On, paused while an error is displayed."; }
+    if voice_state == Some(VoiceState::Muted) {
+        return "On, paused because the microphone service is muted.";
+    }
+    if another_caption { return "On, waiting for another reply or caption to finish."; }
+    if snap.live.heating && snap.live.state.is_heating() {
+        "On, watching the heating session. Prompts appear at selected device-state changes."
+    } else {
+        "On, waiting for heating or a session transition. No command or microphone is needed."
+    }
+}
+
+fn coach_audio_ready(known_off: bool, status_present: bool, voice_busy: bool) -> bool {
+    // Never announce coach audio into a listening, starting, stopping or
+    // unconfirmed microphone. Treat an unobserved owner state as unavailable.
+    known_off && !status_present && !voice_busy
+}
+fn coach_can_speak(s: &State) -> bool {
+    let host = s.service_ui.status.as_ref();
+    coach_audio_ready(host.is_some_and(|h| !h.closing && matches!(h.voice, crate::service_lifecycle::Phase::Off)),
+        host.is_some_and(|h| h.voice_status.is_some()),
+        s.bridge.service_pending() || s.local_whisper_voice_owned() || s.voice_auto_setup_pending())
+}
+
 pub fn flow_panel(p: Palette, s: &State) -> El {
     let snap = s.bridge.snapshot();
     let now = chrono::Utc::now();
@@ -2961,6 +3013,20 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         return card;
     };
     if section == 0 {
+        let enabled = x.setting("coach") == 1;
+        let voice_state = s.service_ui.status.as_ref().and_then(|v| v.voice_status.as_ref()).map(|st| st.state);
+        let another_caption = dewpoint_rune_preview::speaking() || s.hud_subtitle.current(monotonic)
+            .is_some_and(|subtitle| subtitle.kind != crate::hud_native::HudSubtitleKind::Coach);
+        let status = coach_status_message(&snap, enabled, s.live_launch, x.ptt, s.error_popup.is_some(),
+            s.live_launch && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000,
+            voice_state, another_caption);
+        card = card
+            .child(head(p, "HOW TO USE VOICE COACH", "coach-how-to"))
+            .child(line("Voice coach is an optional automatic status announcer, separate from voice commands. It uses device readings for short prewritten prompts around warm-up, target reached and session transitions. It never listens to you, starts a session or changes the device."))
+            .child(line("1. Connect your device first; these preferences are saved separately per device. 2. Set Voice coach to On above. 3. Open the HUD and watch for the Voice coach caption during a session."))
+            .child(label(status, 12., 650., if enabled { p.primary } else { MUTED }).w_full().wrap().key("coach-status").role("status"))
+            .child(line("You can leave the microphone listening for voice commands; coach captions still appear between your own phrases and replies. Coach audio requires the microphone to be fully stopped, not just muted. Prompts pause during microphone mute, push-to-talk, other captions or replies, and errors."))
+            .child(line("Coach captions do not measure your breathing or draw and are not a health or device-safety warning. Keep using the device's own indicators."));
         card = card.child(
             row()
                 .gap(6.)
@@ -2969,7 +3035,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                     p,
                     x,
                     "coach_breath",
-                    "Breathing pace",
+                    "Timed breathing prompts",
                     &["Off", "On"],
                 ))
                 .child(crate::experience::choice(
@@ -2980,7 +3046,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                     &COACH_STYLES,
                 )),
         );
-        card = card.child(line("Coach shows live tips. Choose a spoken voice for audio. Coach never uses the mic or controls heat."));
+        card = card.child(line("Timed breathing prompts add a fixed timer sequence only during an active heating session. They are optional and do not detect breathing. Calm and Playful change prompt wording."));
         card = card.child(crate::experience::choice(
             p,
             x,
@@ -2988,8 +3054,13 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             "Spoken replies",
             &["Off", "Minimal", "Friendly", "Professional", "Playful"],
         ));
-        if let Some((text, _)) = &x.last_coach {
-            card = card.child(line(format!("Coach caption: {text}")));
+        let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
+            else if coach_can_speak(s) { "Coach audio: Available when a prompt is shown." }
+            else { "Coach audio: Paused until the microphone is confirmed stopped. Captions can still appear while listening." };
+        card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
+            .child(line("Spoken replies Off means HUD captions only. Other modes also affect voice-command replies. Choose the Windows voice in Settings > Voice & AI > Spoken replies."));
+        if enabled && let Some((text, _)) = &x.last_coach {
+            card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }
         if let Some(hint) = conversation_hint(x, monotonic) {
             card = card.child(line(hint).key("flow-conversation"));
@@ -3095,7 +3166,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                     ),
             );
         card = card.child(line(
-            "Use Tab to move between controls and Enter to select. Coach captions always stay on.",
+            "Use Tab to move between controls and Enter to select. Eligible coach prompts remain visible independently of voice-command captions.",
         ));
     }
     if section == 1 {
@@ -4077,21 +4148,21 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     let enabled = s.experience.setting("coach") == 1;
     let breath = s.experience.setting("coach_breath") == 1;
     let playful = s.experience.setting("coach_style") == 1;
+    let voice_status = s.service_ui.status.as_ref().and_then(|v| v.voice_status.as_ref());
     let muted = s.experience.ptt
         || s.error_popup.is_some()
         || (live && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000)
-        || s.service_ui
-            .status
-            .as_ref()
-            .and_then(|v| v.voice_status.as_ref())
-            .is_some_and(|st| {
-                st.state == dewpoint_voice::VoiceState::Listening
-                    || st.state == dewpoint_voice::VoiceState::Muted
-            });
+        || voice_status.is_some_and(|st| st.state == dewpoint_voice::VoiceState::Muted);
     let another_caption = dewpoint_rune_preview::speaking()
+        || voice_status.is_some_and(|st| st.partial_phrase.as_deref().is_some_and(|v| !v.trim().is_empty()))
         || s.hud_subtitle
             .current(now)
             .is_some_and(|h| h.kind != crate::hud_native::HudSubtitleKind::Coach);
+    #[cfg(windows)]
+    let audio_ready = coach_can_speak(s);
+    if !enabled || muted || another_caption || snap.live.stale || snap.connection.status != ConnStatus::Connected {
+        changed |= s.hud_subtitle.clear_coach();
+    }
     let mut cue_out: Option<(String, String)> = None;
     if live
         && s.experience.coach.sample == Some(snap.live.updated_ms)
@@ -4116,7 +4187,7 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     if let Some((text, reply)) = cue_out {
         s.hud_subtitle.set_coach(text, now);
         #[cfg(windows)]
-        if live && enabled && !muted && s.experience.setting("voice") != 0 {
+        if live && enabled && !muted && audio_ready && s.experience.setting("voice") != 0 {
             dewpoint_rune_preview::speak(reply, s.experience.setting("speaker"));
         }
         changed = true;
@@ -4188,6 +4259,35 @@ mod tests {
     }
     fn pref(x: &mut crate::experience::Experience, key: &str, v: Value) {
         x.set(key, v, false);
+    }
+
+    #[test]
+    fn coach_status_distinguishes_enabled_from_paused_and_ready() {
+        use dewpoint_voice::VoiceState;
+        let mut snap = device_snapshot();
+        let status = |snap: &Snapshot, enabled, live, voice, ptt, popup, stale, other| {
+            coach_status_message(snap, enabled, live, ptt, popup, stale, voice, other)
+        };
+        assert!(status(&snap, false, true, None, false, false, false, false).starts_with("Off"));
+        assert!(status(&snap, true, false, None, false, false, false, false).starts_with("Preview"));
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("watching"));
+        assert!(status(&snap, true, true, Some(VoiceState::Listening), false, false, false, false).contains("watching"));
+        assert!(status(&snap, true, true, Some(VoiceState::Muted), false, false, false, false).contains("muted"));
+        assert!(coach_audio_ready(true, false, false));
+        for (off, present, busy) in [(false,false,false), (true,true,false), (true,false,true), (false,true,true)] {
+            assert!(!coach_audio_ready(off,present,busy));
+        }
+        assert!(status(&snap, true, true, None, true, false, false, false).contains("push-to-talk"));
+        assert!(status(&snap, true, true, None, false, true, false, false).contains("error"));
+        assert!(status(&snap, true, true, None, false, false, true, false).contains("current device readings"));
+        assert!(status(&snap, true, true, None, false, false, false, true).contains("another reply"));
+        snap.live.heating = false;
+        snap.live.state = OpState::Idle;
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("waiting for heating"));
+        snap.device.as_mut().unwrap().chamber = ChamberType::Unknown;
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("recognized chamber"));
+        snap.connection.status = ConnStatus::Disconnected;
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("connected device"));
     }
 
     #[test]

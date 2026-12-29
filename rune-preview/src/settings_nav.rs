@@ -30,11 +30,11 @@ const TOPICS: &[Topic] = &[
         terms: "microphone mic whisper wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker windows transcription transcribe humor length text to speech tts record audio",
     },
     Topic {
-        title: "Coach & display",
+        title: "Voice coach & display",
         key: "tools-0",
         section: Some(0),
         group: "",
-        terms: "voice breathing pace accessibility contrast motion reduced captions keyboard forecast spoken replies",
+        terms: "voice coach automatic session prompts status warmup warming ready breathing pace accessibility contrast motion reduced captions keyboard forecast spoken replies",
     },
     Topic {
         title: "Dashboard & HUD",
