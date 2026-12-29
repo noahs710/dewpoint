@@ -36,6 +36,32 @@ mod tests {
     }
 
     #[test]
+    fn first_streamed_device_is_focusable_without_waiting_for_scan_end() {
+        let mut s=Snapshot::default();
+        s.scan.scanning=true;
+        s.scan.bluetooth_on=true;
+        s.scan.devices=vec![ScannedDevice{id:"first".into(),name:"First discovered".into(),address:"fixture".into(),rssi:Some(-60),is_puffco:true,hint:"lorax".into(),model_label:None,services:vec![]}];
+        fn render(state:&State,_:&mut rune::Cx<State>)->El {
+            let snap=state.bridge.snapshot();
+            // Visual fixture only; caller-owned mode enables render admission but
+            // this preview State does not own a live engine or Bluetooth service.
+            view(crate::palette::THEMES[0],&snap,Some(SessionMode::CallerOwnedStore),state.bridge.pending_count(),&state.remember_flow).unwrap()
+        }
+        let mut rt=rune::Runtime::new(State::from_preview_snapshot(s.clone()),render,(720.,620.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        let elements=rt.elements();
+        for key in ["live-device-first","live-device-remember-before-first"] {
+            let e=elements.iter().find(|e|e.key.as_deref()==Some(key)).unwrap();
+            assert!(e.focusable && !e.disabled,"{key} must be actionable during scan");
+        }
+        let scan=elements.iter().find(|e|e.key.as_deref()==Some("live-device-scan")).unwrap();
+        assert!(scan.disabled && !scan.focusable);
+        assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("no need to wait"))));
+        rt.click("live-device-first");
+        assert_eq!(rt.state.bridge.pending_count(),0,"preview fixture must never dispatch Bluetooth");
+        assert_eq!(*rt.state.bridge.snapshot(),s);
+    }
+    #[test]
     fn carta_disconnect_survives_link_loss_but_not_reconnect() {
         let mut s = crate::synthetic_fixture();
         s.connection.status = ConnStatus::Connected;
@@ -96,7 +122,7 @@ fn action(
         .key(key)
         .role("button")
         .label(title.to_owned())
-        .aria_disabled(!allowed);
+        .aria_disabled(!allowed).disabled(!allowed);
     if allowed {
         e = crate::interactive_feedback(e, p.primary, true)
             .focusable(true)
@@ -319,6 +345,9 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
                         "live-device-scan".into(), DeviceChoice::Scan)
                 }),
         )
+        .child(if s.scan.scanning && s.scan.devices.iter().any(|device| intent(mode,s,pending,DeviceChoice::Connect{ scanned_id:device.id.clone() }).is_ok()) {
+            label("Select a discovered device now; no need to wait for the scan to finish.",11.5,400.,MUTED).wrap().w_full()
+        } else { el() })
         .child(list);
     if let Some(id) = &s.connection.device_id {
         let mut actions = row().center_y().gap(6.0).child(action(

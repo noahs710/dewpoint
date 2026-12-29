@@ -39,7 +39,12 @@ pub fn intent(
     if pending != 0 {
         return Err(DeviceGate::Pending);
     }
-    if s.connection.status == ConnStatus::Connecting {
+    // A remembered-device search may report Connecting before a physical
+    // connection attempt begins. An explicit current discovered row may replace
+    // that search, but never interrupt an actual transport handshake.
+    let choosing_during_auto_scan = matches!(&choice, DeviceChoice::Connect { .. })
+        && s.scan.scanning && s.scan.auto_connecting;
+    if s.connection.status == ConnStatus::Connecting && !choosing_during_auto_scan {
         return Err(DeviceGate::Connecting);
     }
     match choice {
@@ -56,10 +61,11 @@ pub fn intent(
             if active(s) {
                 return Err(DeviceGate::SessionActive);
             }
-            if s.scan.scanning {
-                return Err(DeviceGate::Scanning);
-            }
-            if s.scan.last_scan.is_none() || s.scan.error.is_some() {
+            // The engine clears its row list on every scan start and publishes
+            // current-generation discovery results incrementally. A discovered
+            // row is actionable before ScanDone; never require the previous
+            // scan's completion timestamp to authorize a current streamed row.
+            if s.scan.error.is_some() || if s.scan.scanning { !s.scan.bluetooth_on } else { s.scan.last_scan.is_none() } {
                 return Err(DeviceGate::NoScan);
             }
             if scanned_id.is_empty()
@@ -443,6 +449,50 @@ mod tests {
             ),
             Err(DeviceGate::StaleIdentity)
         ));
+    }
+    #[test]
+    fn streamed_discovery_admits_exact_row_before_scan_finishes() {
+        let mode=Some(SessionMode::CallerOwnedStore);
+        let mut s=Snapshot::default();
+        s.scan.scanning=true;
+        s.scan.bluetooth_on=true;
+        let connect=|id:&str| DeviceChoice::Connect { scanned_id:id.into() };
+        assert_eq!(s.scan.last_scan,None);
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::StaleIdentity)));
+        s.scan.devices=vec![dev("A","lorax",true),dev("C","carta",false),dev("U","ble",false)];
+        for id in ["A","C"] {
+            assert!(matches!(intent(mode,&s,0,connect(id)),Ok(Op::Connect{id:got}) if got==id));
+        }
+        assert!(RememberFlow::can_preselect(mode,&s,0,"A"));
+        assert!(!RememberFlow::can_preselect(mode,&s,0,"C"));
+        assert!(matches!(intent(mode,&s,0,connect("U")),Err(DeviceGate::Unsupported)));
+        assert!(matches!(intent(mode,&s,0,DeviceChoice::Scan),Err(DeviceGate::Scanning)));
+        assert!(matches!(intent(mode,&s,1,connect("A")),Err(DeviceGate::Pending)));
+        assert!(matches!(intent(None,&s,0,connect("A")),Err(DeviceGate::NotCallerOwned)));
+        s.scan.devices.push(dev("A","lorax",true));
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::StaleIdentity)));
+        s.scan.devices.pop();
+        s.scan.error=Some("adapter failed".into());
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::NoScan)));
+        s.scan.error=None; s.scan.bluetooth_on=false;
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::NoScan)));
+        s.scan.bluetooth_on=true;
+        s.session.active=true;
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::SessionActive)));
+        s.session.active=false;
+        s.connection.status=ConnStatus::Connecting;
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::Connecting)));
+        s.scan.auto_connecting=true;
+        assert!(matches!(intent(mode,&s,0,connect("A")),Ok(Op::Connect{id}) if id=="A"));
+        assert!(matches!(intent(mode,&s,0,DeviceChoice::Scan),Err(DeviceGate::Connecting)));
+        s.connection.status=ConnStatus::Disconnected;
+        s.scan.auto_connecting=false;
+        s.scan.scanning=false;
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::NoScan)));
+        s.scan.last_scan=Some("prior scan complete".into());
+        s.scan.devices.clear();
+        s.scan.scanning=true;
+        assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::StaleIdentity)));
     }
     #[test]
     fn remembered_device_requires_real_puffco_identity_not_demo() {

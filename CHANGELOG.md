@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve 200 ms more buffered speech onset and expose uncalibrated Whisper token diagnostics from the same inference. Confidence is descriptive, not physical-action authorization; ambiguous requests do not gain a heating route.
 - Keep the verified Pocket TTS voice resident while hands-free voice is enabled and unmuted, release on mute, and stream bounded PCM for faster first audio. Separate local-candidate helper and complete notices; no model bundled.
 - Add Auto/CPU/GPU Whisper preference for a separately pinned, locally qualified Vulkan Tiny/Base runtime; verify physical adapter, dedicated budget, actual model placement and discarded synthetic prewarm before opening the microphone. Explicit GPU reports unavailable rather than substituting CPU. This is a local development qualification, not a supported broadly distributed GPU runtime yet.
+- Enable connection as soon as a unique compatible device is streamed by the active scan. An explicit selection retires discovery, waits for confirmed adapter stop, and invalidates stale scan-generation events; active-session and device capability gates remain in place.
+- Recognize exact addressed `heat up a dab` and an ordinary bounded lead-in hesitation before an explicit session request. Existing explicit wake, Direct preference, cancellation priority and physical admission remain unchanged; ambiguous or conflicting words are not promoted to a start.
 - Local-only development candidate; physical-device, microphone and installed-update acceptance tracked separately.
 
 ## [1.4.1] - 2026-12-29

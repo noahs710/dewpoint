@@ -763,8 +763,8 @@ fn command_latency_kind(op: &Op) -> &'static str {
 }
 
 enum Internal {
-    ScanUpdate(Vec<ScannedDevice>),
-    ScanDone(Result<Vec<ScannedDevice>, CoreError>),
+    ScanUpdate(u64, Vec<ScannedDevice>),
+    ScanDone(u64, Result<Vec<ScannedDevice>, CoreError>),
     CartaStatus(u64, CartaMonitorState),
 }
 
@@ -1131,6 +1131,13 @@ async fn forward_carta(
     }
 }
 
+/// Exactly one discovery owns its radio until stop_scan has completed.
+struct ScanTask {
+    generation: u64,
+    cancel: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<Result<Vec<ScannedDevice>, CoreError>>,
+}
+
 struct Host {
     store: Arc<StdMutex<Store>>,
     snap_tx: watch::Sender<Arc<Snapshot>>,
@@ -1183,6 +1190,9 @@ struct Host {
     led_show_progress: f64,
     led_brightness_applied: Option<u8>,
     scan: ScanInfo,
+    scan_generation: u64,
+    scan_stop_unconfirmed: bool,
+    scan_task: Option<ScanTask>,
     startup_pending: Option<String>,
     activity: Vec<ActivityEntry>,
     storage_warning: Option<ActivityEntry>,
@@ -1259,6 +1269,9 @@ impl Host {
             led_show_progress: 0.0,
             led_brightness_applied: None,
             scan: ScanInfo::default(),
+            scan_generation: 0,
+            scan_stop_unconfirmed: false,
+            scan_task: None,
             startup_pending: None,
             activity: Vec::new(),
             storage_warning,
@@ -1565,23 +1578,20 @@ impl Host {
                                 self.publish();
                             }
                         }
-                        Some(Internal::ScanUpdate(devices)) => {
-                            if self.scan.scanning {
-                                self.scan.devices = devices;
+                        Some(Internal::ScanUpdate(generation, devices)) => {
+                            if self.accept_scan_update(generation, devices) {
                                 self.publish();
                             }
                         }
-                        Some(Internal::ScanDone(res)) => {
-                            self.scan.scanning = false;
-                            match res {
-                                Ok(devices) => {
-                                    self.scan.devices = devices;
-                                    self.scan.error = None;
-                                    self.scan.last_scan = Some(now_rfc3339());
+                        Some(Internal::ScanDone(generation, res)) => {
+                            if !self.accept_scan_done(generation, res) { continue; }
+                            if self.scan_stop_unconfirmed {
+                                self.cancel_automatic_acquisition();
+                                if self.no_device_owner() {
+                                    self.set_connection(ConnStatus::Error, "Bluetooth discovery did not finish cleanly. Rescan before connecting.");
                                 }
-                                Err(e) => {
-                                    self.scan.error = Some(friendly_error(&e));
-                                }
+                                self.publish();
+                                continue;
                             }
                             if let Some((id, attempts)) = self.recovery.take() {
                                 // The user may have forgotten, switched or opened
@@ -1647,6 +1657,7 @@ impl Host {
                 }
             }
         }
+        let _ = self.retire_scan().await;
         if self.carta_identity.is_some() { self.close_carta().await; }
     }
 
@@ -2044,7 +2055,7 @@ impl Host {
 
 
     async fn handle_op(&mut self, op: Op) -> Result<(), CoreError> {
-        if matches!(&op, Op::Scan | Op::Connect { .. } | Op::ConnectSimulator { .. } | Op::Disconnect | Op::RememberDevice(_)) {
+        if matches!(&op, Op::Scan | Op::ConnectSimulator { .. } | Op::Disconnect | Op::RememberDevice(_)) {
             self.cancel_automatic_acquisition();
         }
         match op {
@@ -2477,8 +2488,105 @@ impl Host {
         self.dev.clone().ok_or(CoreError::NotConnected)
     }
 
+    fn scan_event_current(&self, generation: u64) -> bool {
+        self.scan.scanning && self.scan_task.as_ref().is_some_and(|task| task.generation == generation)
+    }
+
+    fn accept_scan_update(&mut self, generation: u64, devices: Vec<ScannedDevice>) -> bool {
+        if !self.scan_event_current(generation) { return false; }
+        self.scan.devices = devices;
+        true
+    }
+
+    fn install_scan_result(&mut self, res: Result<Vec<ScannedDevice>, CoreError>) {
+        self.scan.scanning = false;
+        // A failing scan may have failed while stopping the radio. Keep
+        // connection admission closed until another successful scan/stop.
+        self.scan_stop_unconfirmed = res.is_err();
+        match res {
+            Ok(devices) => {
+                self.scan.devices = devices;
+                self.scan.error = None;
+                self.scan.last_scan = Some(now_rfc3339());
+            }
+            Err(e) => self.scan.error = Some(friendly_error(&e)),
+        }
+    }
+
+    fn accept_scan_done(&mut self, generation: u64, res: Result<Vec<ScannedDevice>, CoreError>) -> bool {
+        if !self.scan_event_current(generation) { return false; }
+        // ScanDone is sent after the owned adapter stop has completed; the
+        // task performs no radio work after this event.
+        self.scan_task.take();
+        self.install_scan_result(res);
+        true
+    }
+
+    fn selected_scan_candidate(&self, id: &str) -> bool {
+        if self.scan.error.is_some() || !self.scan.bluetooth_on || id.trim().is_empty() { return false; }
+        let mut matching = self.scan.devices.iter().filter(|candidate| candidate.id == id);
+        matching.next().is_some_and(ScannedDevice::is_compatible_candidate) && matching.next().is_none()
+    }
+
+    /// Retire a discovery before starting a new transport operation. A timeout
+    /// leaves its task owned and no connect occurs; its eventual completion may
+    /// still update the active scan. Never abort an in-flight radio stop.
+    async fn retire_scan(&mut self) -> Result<(), CoreError> {
+        let Some(mut task) = self.scan_task.take() else {
+            return if self.scan.scanning {
+                Err(CoreError::Invalid("Bluetooth discovery ownership is unavailable. Rescan before connecting.".into()))
+            } else { Ok(()) };
+        };
+        task.cancel.send_replace(true);
+        match tokio::time::timeout(Duration::from_secs(2), &mut task.join).await {
+            Ok(Ok(res)) => {
+                // A queued completion from this task is now retired, even if
+                // a new scan starts before the actor receives that event.
+                let outcome = res.as_ref().map(|_| ()).map_err(Clone::clone);
+                self.install_scan_result(res);
+                self.publish();
+                outcome
+            }
+            Ok(Err(_)) => {
+                let err = CoreError::Ble("Bluetooth discovery could not confirm that it stopped. Rescan before connecting.".into());
+                self.install_scan_result(Err(err.clone()));
+                self.publish();
+                Err(err)
+            }
+            Err(_) => {
+                self.scan_task = Some(task);
+                let err = CoreError::Ble("Bluetooth discovery is still stopping. Wait for it to finish before connecting.".into());
+                self.scan.error = Some(friendly_error(&err));
+                self.publish();
+                Err(err)
+            }
+        }
+    }
+
+    async fn prepare_manual_connect(&mut self, id: &str) -> Result<(), CoreError> {
+        self.ensure_connection_switch_idle()?;
+        if self.scan.scanning || self.scan_task.is_some() {
+            if !self.selected_scan_candidate(id) {
+                return Err(CoreError::Invalid("Select a unique supported device already discovered by this scan.".into()));
+            }
+            self.cancel_automatic_acquisition();
+            self.retire_scan().await?;
+            // Final discovery may have changed the selected advertisement
+            // while its stop was pending. Never connect an obsolete row.
+            if !self.selected_scan_candidate(id) {
+                return Err(CoreError::Invalid("Selected device changed during discovery. Scan again.".into()));
+            }
+        } else {
+            if self.scan_stop_unconfirmed {
+                return Err(CoreError::Invalid("Bluetooth discovery did not confirm its stop. Rescan before connecting.".into()));
+            }
+            self.cancel_automatic_acquisition();
+        }
+        Ok(())
+    }
+
     async fn op_scan(&mut self) -> Result<(), CoreError> {
-        if self.scan.scanning {
+        if self.scan.scanning || self.scan_task.is_some() {
             return Ok(());
         }
         self.scan.devices.clear();
@@ -2498,15 +2606,19 @@ impl Host {
         let show_all = std::env::var("DEWPOINT_SHOW_ALL_BLE").map(|v| v != "0").unwrap_or(false);
         let mode = if show_all { ble::ScanMode::All } else { ble::ScanMode::PuffcoOnly };
         let ev_tx = self.ev_tx.clone();
-        tokio::spawn(async move {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        let generation = self.scan_generation;
+        let (cancel, rx) = watch::channel(false);
+        let join = tokio::spawn(async move {
             let stream_tx = ev_tx.clone();
             let res = ble::scan_until(
                 Duration::from_secs(6),
                 mode,
                 Duration::from_secs(6),
                 target.as_deref(),
+                Some(rx),
                 move |list| {
-                    let _ = stream_tx.send(Internal::ScanUpdate(list));
+                    let _ = stream_tx.send(Internal::ScanUpdate(generation, list));
                 },
             )
             .await;
@@ -2515,8 +2627,10 @@ impl Host {
                     crate::carta_log::brief(err.to_string()),
                 ));
             }
-            let _ = ev_tx.send(Internal::ScanDone(res));
+            let _ = ev_tx.send(Internal::ScanDone(generation, res.clone()));
+            res
         });
+        self.scan_task = Some(ScanTask { generation, cancel, join });
         Ok(())
     }
 
@@ -2618,7 +2732,7 @@ impl Host {
     }
 
     async fn op_connect(&mut self, id: String) -> Result<(), CoreError> {
-        self.ensure_connection_switch_idle()?;
+        self.prepare_manual_connect(&id).await?;
         if ble::is_carta_candidate(&id).await? {
             return self.op_connect_carta(id).await;
         }
@@ -2654,6 +2768,7 @@ impl Host {
     /// In-process Puffco simulator used by the automated tests and the UI screenshot harness.
     async fn op_connect_simulator(&mut self, family: Family) -> Result<(), CoreError> {
         self.ensure_connection_switch_idle()?;
+        self.retire_scan().await?;
         if self.carta_identity.is_some() { self.close_carta().await; }
         if self.dev.is_some() {
             self.drop_device(ConnStatus::Disconnected, String::new()).await;
@@ -6699,6 +6814,91 @@ mod tests {
         assert_eq!(host.live.temp_f, preview.temp_f);
         host.drop_device(ConnStatus::Disconnected, "Preview test complete".into()).await;
         assert!(preview_rx.borrow().visible(true, initial.epoch(), Some(preview.sequence), Instant::now()).is_none());
+    }
+
+    fn scan_fixture(id: &str, hint: &str) -> ScannedDevice {
+        ScannedDevice { id:id.into(), name:"Fixture".into(), address:String::new(), rssi:None,
+            is_puffco: hint != "carta", hint:hint.into(), model_label:None, services:vec![] }
+    }
+
+    #[tokio::test]
+    async fn discovered_connect_interrupts_full_scan_but_waits_for_radio_stop() {
+        let store = Store::load_in_memory();
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        let selected = scan_fixture("selected", "lorax");
+        host.scan.bluetooth_on = true;
+        host.scan.scanning = true;
+        host.scan.devices = vec![selected.clone()];
+        host.scan_generation = 1;
+        let (cancel, mut rx) = watch::channel(false);
+        let (stop_started, stopped) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let final_devices = vec![selected.clone()];
+        let join = tokio::spawn(async move {
+            tokio::select! {
+                _ = rx.changed() => { assert!(*rx.borrow()); }
+                _ = tokio::time::sleep(Duration::from_secs(6)) => panic!("full scan should be interrupted"),
+            }
+            let _ = stop_started.send(());
+            release_rx.await.unwrap();
+            Ok(final_devices)
+        });
+        host.scan_task = Some(ScanTask { generation:1, cancel, join });
+        {
+            let connect = host.prepare_manual_connect("selected");
+            tokio::pin!(connect);
+            tokio::select! {
+                early = &mut connect => panic!("connect admitted before radio stop: {early:?}"),
+                stopped = stopped => stopped.unwrap(),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => panic!("connect did not cancel discovery promptly"),
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(20), &mut connect).await.is_err());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), &mut connect).await.unwrap().unwrap();
+        }
+        assert!(!host.scan.scanning && host.scan_task.is_none());
+        assert_eq!(host.scan.devices, vec![selected.clone()]);
+        assert!(!host.accept_scan_update(1, vec![scan_fixture("stale","lorax")]));
+        assert!(!host.accept_scan_done(1, Ok(vec![scan_fixture("stale","lorax")])));
+        assert_eq!(host.scan.devices, vec![selected.clone()]);
+        // A new scan's visible rows must survive old task events.
+        let (cancel, _rx) = watch::channel(false);
+        let join = tokio::spawn(async { Ok(Vec::<ScannedDevice>::new()) });
+        host.scan_generation = 2;
+        host.scan.scanning = true;
+        host.scan_task = Some(ScanTask { generation:2, cancel, join });
+        let newer = scan_fixture("newer","carta");
+        assert!(host.accept_scan_update(2, vec![newer.clone()]));
+        assert!(!host.accept_scan_done(1, Ok(vec![selected])));
+        assert_eq!(host.scan.devices, vec![newer]);
+        assert!(host.scan.scanning);
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_ambiguous_rows_and_unconfirmed_scan_stop() {
+        let store = Store::load_in_memory();
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        host.scan.bluetooth_on = true;
+        host.scan.scanning = true;
+        let selected = scan_fixture("selected", "lorax");
+        host.scan.devices = vec![selected.clone(), selected.clone()];
+        let (cancel,mut rx) = watch::channel(false);
+        let join = tokio::spawn(async move {
+            rx.changed().await.unwrap();
+            Err(CoreError::Ble("fixture stop failed".into()))
+        });
+        host.scan_task = Some(ScanTask { generation:1, cancel, join });
+        assert!(host.prepare_manual_connect("selected").await.is_err());
+        assert!(!*host.scan_task.as_ref().unwrap().cancel.borrow(), "ambiguous selection must not cancel discovery");
+        host.scan.devices.pop();
+        assert!(host.prepare_manual_connect("unknown").await.is_err());
+        assert!(host.prepare_manual_connect("selected").await.is_err(), "stop error cannot admit connect");
+        assert!(!host.scan.scanning && host.scan_task.is_none());
+        assert!(host.scan.error.is_some());
+        assert!(host.connection.status != ConnStatus::Connecting);
+        assert!(host.prepare_manual_connect("selected").await.is_err(), "a second request cannot bypass uncertain radio stop");
     }
 
     #[tokio::test]

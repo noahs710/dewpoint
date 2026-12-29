@@ -210,9 +210,18 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
         i += wake.len();
     }
     if i >= tokens.len() { return false; }
-    // One polite lead-in after the wake; hesitation fillers never qualify.
-    if matches!(tokens[i].word.as_str(), "please" | "kindly") {
-        if !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+    // One courtesy token plus one harmless hesitation after the exact wake.
+    // Do not tolerate trailing or embedded hesitation, which may indicate a
+    // correction or incomplete request. Never relax unaddressed Direct grammar.
+    let (mut courtesy, mut hesitation) = (false, false);
+    while i < tokens.len() {
+        let seen = match tokens[i].word.as_str() {
+            "please" | "kindly" => &mut courtesy,
+            "um" | "uh" if wake_required => &mut hesitation,
+            _ => break,
+        };
+        if *seen || !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+        *seen = true;
         i += 1;
     }
     let body_start = i;
@@ -259,11 +268,12 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
     ];
     // Already parsed by the ordinary command grammar, but permit these
     // explicit heating aliases only when the selected address is present.
-    const ADDRESSED_HEATING: &[&[&str]] = &[&["begin", "heating"], &["begin", "heat"]];
+    const ADDRESSED_HEATING: &[&[&str]] = &[&["begin", "heating"], &["begin", "heat"], &["heat", "up", "a", "dab"]];
     SHORT_START.iter().chain(ADDRESSED_HEATING.iter().filter(|_| wake_required)).any(|pattern| {
         let end = body_start + pattern.len();
         let allow_comma = verb_comma && matches!(*pattern, ["start" | "begin", "heating" | "heat"]);
-        end <= tokens.len()
+        (!hesitation || matches!(*pattern, ["start" | "begin", "heating" | "heat"] | ["heat", "up", "a", "dab"]))
+            && end <= tokens.len()
             && pattern.iter().enumerate().all(|(offset, word)| tokens[body_start + offset].word == *word)
             && direct_tail_ok(&tokens, body_start, end, allow_comma)
     })
@@ -271,7 +281,7 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
 
 /// Deliberately separate from the flexible command parser. Only the exact
 /// active wake and a complete bounded ordinary start request can qualify for
-/// direct start. Repaired words, hesitation fillers, repeated starts and
+/// direct start. Repaired words, extra/embedded/trailing hesitations, repeated starts and
 /// numeric/time requests are always manual-review proposals.
 pub(crate) fn start_evidence(text: &str, prefs: &VoicePrefs, command: &VoiceCommand) -> VoiceStartEvidence {
     if *command != VoiceCommand::StartSession { return VoiceStartEvidence::ReviewOnly; }
@@ -896,6 +906,30 @@ mod tests {
     }
 
     #[test]
+    fn exact_heat_up_a_dab_is_addressed_only_and_never_overrides_stop() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word = "puffco".into();
+        prefs.wake_enabled = true;
+        for phrase in ["Puffco heat up a dab", "Puffco, heat up a dab!", "Puffco please heat up a dab now."] {
+            assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
+            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral, "{phrase}");
+        }
+        for phrase in [
+            "heat up a dab", "Carta heat up a dab", "Puffcoo heat up a dab",
+            "Puffco don't heat up a dab", "Puffco heat up a dab?",
+            "Puffco should I heat up a dab", "\"Puffco heat up a dab\"",
+            "Puffco heat up a dab or stop", "Puffco heat up a dab wait stop",
+            "Puffco heat up a dab for 60 seconds", "Puffco heat up a dab at 500",
+        ] {
+            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{phrase}");
+        }
+        assert_eq!(local_intent("heat up a dab", &prefs), LocalIntent::NoWake);
+        assert_eq!(local_intent("Puffco heat up a dab wait stop", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+        prefs.wake_enabled = false;
+        assert_eq!(start_evidence("heat up a dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+    }
+
+    #[test]
     fn direct_start_evidence_requires_exact_literal_wake_and_start() {
         let mut prefs = VoicePrefs::default(); prefs.wake_word = "puffco".into();
         for exact in [
@@ -914,6 +948,9 @@ mod tests {
             "Puffco, Start, dab.", "Puffco start, a dab", "Puffco, begin, the session please.",
             "Puffco, start, a fresh sesh now.", "Puffco begin heating.", "Puffco begin heat.",
             "Puffco start, heating.", "Puffco begin, heating.",
+            "Okay, hey Puffco, um start sesh please.", "Puffco, um start a dab.",
+            "Puffco, uh, please start session.", "Puffco, please, um start a dab now.",
+            "Puffco, uh heat up a dab.",
         ] {
             assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{exact}");
             assert_eq!(start_evidence(exact, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral, "{exact}");
@@ -929,8 +966,15 @@ mod tests {
             "Puffcoo start dab", "Puffco don't start dab", "Puffco should I start dab", "Puffco can you start a dab",
             "Puffco could you start a dab", "Puffco start dab?", "Puffco [start] dab", "[Puffco] start dab",
             "Puffco start dab...", "Puffco start dab.?", "Puffco start-dab", "Puffco start. dab",
-            "\"Puffco start dab\"", "Puffco start dab start session", "Okay, hey Puffco, um start sesh please.",
-            "Puffco, um start a dab.", "Puffco start a dab, um.", "Puffco start a dab thanks um.",
+            "\"Puffco start dab\"", "Puffco start dab start session",
+            "Puffco start a dab, um.", "Puffco start a dab thanks um.",
+            "Puffco um uh start a dab", "Puffco um start", "Puffco uh start it up",
+            "Puffco, um. start dab", "Puffco, uh start, um a dab", "Puffco um don't start dab",
+            "Puffco, um start dab wait stop", "Puffco, um start dab or stop",
+            "Puffco, um I heard music start dab", "I heard Puffco um start dab",
+            "Puffco, um could you start dab", "Puffco um start dab?", "\"Puffco um start dab\"",
+            "Puffco, um start dev", "Puffco, um stir a dab", "Puffco, um started dab",
+            "Puffco, um start dab for 30 seconds", "Puffco, um start dab then boost",
             "Puffco, please please start a dab.", "Hey hey Puffco start dab.", "Puffco start an dab.",
             "Puffco start this session.", "Puffco start dab right now.", "Puffco start dab and stop.",
             "Puffco start dab or stop.", "Puffco stop then start dab.", "Puffco start dab no stop.",
@@ -954,6 +998,7 @@ mod tests {
         assert_eq!(start_evidence("Opal assistant start a dab.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
         prefs.wake_enabled = false;
         assert_eq!(start_evidence("start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("um start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
         assert_eq!(start_evidence("start, dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
         assert_eq!(start_evidence("begin heating", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
         assert_eq!(start_evidence("Opal assistant start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
@@ -987,7 +1032,7 @@ mod tests {
             "Puffco start a dab wait stop", "Puffco, start a dab.... wait stop", "Puffco start session stop",
             "Puffco start sesh cancel", "Puffco, start the dab, stop.", "Hey Puffco start my session wait stop",
             "Puffco begin the session cancel", "Puffco, start, dab wait stop", "Puffco, start, a dab, cancel.",
-            "Puffco, begin heating wait stop",
+            "Puffco, begin heating wait stop", "Puffco, um start a dab wait stop", "Puffco, uh heat up a dab cancel",
         ] {
             assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession), "{exact}");
             assert_eq!(start_evidence(exact, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{exact}");

@@ -387,6 +387,17 @@ fn emit_if_changed(
     }
 }
 
+/// Owner drop also cancels ongoing discovery; None preserves public scans.
+async fn wait_scan_cancel(cancel: &mut Option<watch::Receiver<bool>>) {
+    match cancel {
+        Some(rx) => loop {
+            if *rx.borrow_and_update() { return; }
+            if rx.changed().await.is_err() { return; }
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Scan for devices, streaming results through on_update and finishing early once
 /// a compatible candidate has been seen and settle has elapsed since that hit (or timeout
 /// is reached). Returns the final list sorted compatible-first.
@@ -401,7 +412,7 @@ pub async fn scan_streaming(
     settle: Duration,
     on_update: impl FnMut(Vec<ScannedDevice>) + Send,
 ) -> Result<Vec<ScannedDevice>, CoreError> {
-    scan_until(timeout, mode, settle, None, on_update).await
+    scan_until(timeout, mode, settle, None, None, on_update).await
 }
 
 pub(crate) async fn scan_until(
@@ -409,6 +420,7 @@ pub(crate) async fn scan_until(
     mode: ScanMode,
     settle: Duration,
     target: Option<&str>,
+    mut cancel: Option<watch::Receiver<bool>>,
     mut on_update: impl FnMut(Vec<ScannedDevice>) + Send,
 ) -> Result<Vec<ScannedDevice>, CoreError> {
     let adapter = adapter().await?;
@@ -427,58 +439,69 @@ pub(crate) async fn scan_until(
     flush_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     flush_tick.tick().await;
 
-    loop {
-        let now = Instant::now();
-        if now >= deadline || target.is_some_and(|id| state.found.contains_key(id))
-            || (target.is_none() && settle_deadline.is_some_and(|s| now >= s)) {
-            break;
-        }
-        let wake = settle_deadline.filter(|_| target.is_none()).map_or(deadline, |s| s.min(deadline));
-        tokio::select! {
-            ev = events.next(), if !poll_mode => match ev {
-                Some(ev) => {
-                    if let Some(id) = advertisement_id(&ev) {
-                        if let Ok(p) = adapter.peripheral(id).await {
-                            let first = state.consider(&p, mode).await;
-                            if first {
-                                settle_deadline = Some(Instant::now() + settle);
-                            }
-                            if state.compatible_changed {
-                                state.compatible_changed = false;
-                                state.dirty = false;
-                                emit_if_changed(&state, &mut last_emitted, &mut on_update);
-                            }
-                        }
-                    }
-                }
-                None => poll_mode = true,
-            },
-            _ = flush_tick.tick() => {
-                if state.dirty {
-                    state.dirty = false;
-                    emit_if_changed(&state, &mut last_emitted, &mut on_update);
-                }
+    // Cancellation may retire a read-only advertisement lookup or a wait for
+    // additional advertisements, but never the owned start/stop operations.
+    // The caller may connect only after this function returns successfully.
+    let scan_work = async {
+        loop {
+            let now = Instant::now();
+            if now >= deadline || target.is_some_and(|id| state.found.contains_key(id))
+                || (target.is_none() && settle_deadline.is_some_and(|s| now >= s)) {
+                break;
             }
-            _ = poll_tick.tick(), if poll_mode => {
-                if let Ok(peripherals) = adapter.peripherals().await {
-                    for p in peripherals {
-                        if state.consider(&p, mode).await {
-                            settle_deadline.get_or_insert_with(|| Instant::now() + settle);
+            let wake = settle_deadline.filter(|_| target.is_none()).map_or(deadline, |s| s.min(deadline));
+            tokio::select! {
+                ev = events.next(), if !poll_mode => match ev {
+                    Some(ev) => {
+                        if let Some(id) = advertisement_id(&ev) {
+                            if let Ok(p) = adapter.peripheral(id).await {
+                                let first = state.consider(&p, mode).await;
+                                if first {
+                                    settle_deadline = Some(Instant::now() + settle);
+                                }
+                                if state.compatible_changed {
+                                    state.compatible_changed = false;
+                                    state.dirty = false;
+                                    emit_if_changed(&state, &mut last_emitted, &mut on_update);
+                                }
+                            }
                         }
                     }
-                    if state.dirty || state.compatible_changed {
+                    None => poll_mode = true,
+                },
+                _ = flush_tick.tick() => {
+                    if state.dirty {
                         state.dirty = false;
-                        state.compatible_changed = false;
                         emit_if_changed(&state, &mut last_emitted, &mut on_update);
                     }
                 }
-            }
-            _ = tokio::time::sleep_until(wake) => {
-                // Deadline wake-up; completion is checked at the top of the loop.
+                _ = poll_tick.tick(), if poll_mode => {
+                    if let Ok(peripherals) = adapter.peripherals().await {
+                        for p in peripherals {
+                            if state.consider(&p, mode).await {
+                                settle_deadline.get_or_insert_with(|| Instant::now() + settle);
+                            }
+                        }
+                        if state.dirty || state.compatible_changed {
+                            state.dirty = false;
+                            state.compatible_changed = false;
+                            emit_if_changed(&state, &mut last_emitted, &mut on_update);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(wake) => {
+                    // Deadline wake-up; completion is checked at the top of the loop.
+                }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = wait_scan_cancel(&mut cancel) => {}
+        _ = scan_work => {}
     }
-    let _ = adapter.stop_scan().await;
+    // A failed stop is not evidence that the radio is released.
+    adapter.stop_scan().await.map_err(map_ble_error)?;
     drop(events);
     emit_if_changed(&state, &mut last_emitted, &mut on_update);
     if !state.saw_carta {
