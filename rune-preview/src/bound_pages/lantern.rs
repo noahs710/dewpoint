@@ -107,14 +107,16 @@ fn simulator_action(
             .aria_disabled(true)
             .disabled(true);
     }
+    let prominent = matches!(which, LightingAction::Start | LightingAction::Stop);
+    let accent = if matches!(which, LightingAction::Stop) { 0xff776f } else { p.primary };
     el().key(key.to_string())
-        .h(34.0)
-        .px(11.0)
-        .radius(9.0)
+        .h(36.)
+        .px(12.)
+        .radius(9.)
         .center()
-        .fill(ca(p.primary, 0.12))
-        .border(1.0, ca(p.primary, 0.46))
-        .with_feedback(p.primary, true)
+        .fill(ca(if prominent { accent } else { TEXT }, if prominent { 0.23 } else { 0.055 }))
+        .border(1., ca(if prominent { accent } else { TEXT }, if prominent { 0.48 } else { 0.10 }))
+        .with_feedback(accent, true)
         .role("button")
         .label(title)
         .focusable(true)
@@ -231,13 +233,12 @@ fn show_action(
     })
     .child(label(title, 11.5, 600.0, TEXT))
 }
-fn section(p: Palette, title: &str, status: impl Into<String>) -> El {
-    row()
-        .center_y()
-        .gap(6.0)
-        .child(label(title, 14.0, 650.0, TEXT))
-        .child(el().grow(1.0))
-        .child(pill(status, p.iris))
+fn section(_p: Palette, title: &str, status: impl Into<String>) -> El {
+    row().w_full().min_w(0.).flex_wrap()
+        .center_y().gap(8.)
+        .child(label(title, 17., 650., TEXT).wrap())
+        .child(el().grow(1.))
+        .child(pill(status, MUTED))
 }
 
 fn strip(colors: &[u32]) -> El {
@@ -260,9 +261,9 @@ fn slider(name: &str, val: impl Into<String>, fraction: f32, accent: u32) -> El 
         .child(
             row()
                 .center_y()
-                .child(label(name, 12.0, 500.0, MUTED))
+                .child(label(name, 13., 500., TEXT).wrap())
                 .child(el().grow(1.0))
-                .child(mono(val, 12.0, accent)),
+                .child(mono(val, 13., TEXT)),
         )
         .child(
             row()
@@ -293,11 +294,11 @@ fn bump(value: &mut dewpoint_core::lantern::LedParams, param: Param, direction: 
     }
 }
 fn local_step(title: &str, param: Param, direction: f32, p: Palette) -> El {
-    el().size(24.0, 24.0)
-        .radius(7.0)
+    el().size(30., 30.)
+        .radius(8.)
         .center()
-        .fill(ca(p.tint, 0.06))
-        .border(1.0, ca(p.tint, 0.18))
+        .fill(ca(TEXT, 0.055))
+        .border(1., ca(TEXT, 0.10))
         .role("button")
         .label(format!(
             "{} local {title}",
@@ -405,7 +406,7 @@ fn hero(
             kind.map(|k| k.name()).unwrap_or("Active effect"),
             kind.map(|k| k.description())
                 .unwrap_or("Current effect not identified"),
-            "OBSERVED ACTIVE",
+            "Observed Active",
             rgb24(a.frame_rgb.unwrap_or(a.color)),
         )
     } else {
@@ -413,7 +414,7 @@ fn hero(
         (
             k.name(),
             k.description(),
-            "LOCAL PREVIEW",
+            "Local Preview",
             rgb24(m.preview(0).rgb),
         )
     };
@@ -433,8 +434,8 @@ fn hero(
         crate::core_bridge::PendingDevice::MoodColor | crate::core_bridge::PendingDevice::MoodParams |
         crate::core_bridge::PendingDevice::Brightness | crate::core_bridge::PendingDevice::Stealth |
         crate::core_bridge::PendingDevice::ShowStart | crate::core_bridge::PendingDevice::ShowStop));
-    let mut info = col()
-        .min_w(0.0)
+    let mut info = col().key("lantern-preview-summary")
+        .min_w(0.)
         .gap(9.0)
         .child(
             row()
@@ -442,11 +443,11 @@ fn hero(
                 .flex_wrap()
                 .gap(8.0)
                 .child(pill(
-                    if verified_demo&&active.is_some(){"SIMULATOR ACTIVE"}else{source},
+                    if verified_demo&&active.is_some(){"Simulator Active"}else{source},
                     if active.is_some() { p.primary } else { p.iris },
                 )),
         )
-        .child(label(title, 27.0, 700.0, TEXT).min_w(0.0).wrap())
+        .child(label(title, 24., 650., TEXT).min_w(0.0).wrap())
         .child(label(description, 13.0, 400.0, MUTED).min_w(0.0).wrap())
         .child(strip(&if active.is_some() {
             vec![color]
@@ -466,7 +467,7 @@ fn hero(
             label(format!("{}… waiting for device response", action.caption()), 12.0, 650.0, p.secondary).min_w(0.0).wrap()
         } else { el().h(0.0) })
         .child(label(
-            if verified_live {"Live color follows the device."}else if verified_demo {"Changes apply to the simulator only."}else if s.carta.as_ref().is_some_and(|c|c.connected){"Change lighting on your CARTA."}else{"Connect a Puffco device to apply a lighting effect."},
+            if verified_live {"Live color follows the device."}else if verified_demo {"Changes apply to the simulator only."}else if s.carta.as_ref().is_some_and(|c|c.connected){"CARTA lighting is preview-only here."}else{"Connect a Puffco device to apply a lighting effect."},
             11.0,
             400.0,
             DIM,
@@ -534,24 +535,25 @@ fn hero(
         .w_full()
         .child(content)
 }
-fn effects(p: Palette, m: &LanternViewModel) -> El {
-    let mut grid = col().gap(8.0).w_full();
-    for chunk in vm::effects().chunks(3) {
-        let mut line = row().w_full().gap(7.0);
+fn effect_columns(width: f32) -> usize {
+    if width >= 570. { 3 } else if width >= 370. { 2 } else { 1 }
+}
+fn effects(p: Palette, m: &LanternViewModel, width: f32) -> El {
+    let columns = effect_columns(width);
+    let mut grid = col().key("lantern-effects-grid").gap(6.).w_full().min_w(0.);
+    for chunk in vm::effects().chunks(columns) {
+        let mut line = row().w_full().min_w(0.).gap(6.);
         for &kind in chunk {
             let name = kind.name();
             let accent = effect_accent(kind, p);
             let selected = kind == m.selected_kind();
             line = line.child(
                 row()
-                    .grow(1.0)
-                    .h(46.0)
-                    .gap(7.0)
-                    .px(8.0)
-                    .center_y()
-                    .radius(9.0)
-                    .fill(ca(accent, if selected { 0.22 } else { 0.06 }))
-                    .border(1.0, ca(accent, if selected { 0.64 } else { 0.15 }))
+                    .grow(1.).min_w(0.)
+                    .min_h(46.)
+                    .gap(8.).px(9.).center_y().radius(9.)
+                    .fill(ca(if selected { p.primary } else { TEXT }, if selected { 0.16 } else { 0.035 }))
+                    .border(1., ca(if selected { p.primary } else { TEXT }, if selected { 0.48 } else { 0.08 }))
                     .key(format!("lantern-effect-{}", kind.id()))
                     .role("button")
                     .label(format!("Preview {}", kind.name()))
@@ -561,29 +563,19 @@ fn effects(p: Palette, m: &LanternViewModel) -> El {
                     .on_press(move |s: &mut State| {
                         let _ = s.lantern_model.set_effect(kind.id());
                     })
-                    .child(tile("*", accent, 23.0))
-                    .child(label(name, 11.0, 500.0, TEXT)),
+                    .child(el().size(17.,17.).radius(8.5).fill(ca(accent,0.9)).a11y_hidden())
+                    .child(col().grow(1.).min_w(0.).gap(1.)
+                        .child(label(name, 13., 550., TEXT).wrap())
+                        .child(if selected { label("Selected", 11., 500., MUTED) } else { el().h(0.) })),
             );
         }
+        for _ in chunk.len()..columns { line=line.child(el().grow(1.).min_w(0.)); }
         grid = grid.child(line);
     }
-    panel(p)
-        .padding(14.0)
-        .gap(10.0)
-        .w_full()
-        .child(section(
-            p,
-            "Effect library",
-            format!("{} EFFECTS", vm::effects().len()),
-        ))
-        .child(
-            row()
-                .gap(4.0)
-                .child(pill("All", p.primary))
-                .child(pill("Ambient", DIM))
-                .child(pill("Color flow", DIM))
-                .child(pill("Dynamic", DIM)),
-        )
+    panel(p).key("lantern-effect-library")
+        .padding(16.).gap(10.).w_full().min_w(0.)
+        .child(section(p, "Effect Library", format!("{} effects", vm::effects().len())))
+        .child(label("Choose an effect to preview. Apply it to a verified device with the controls above.",12.,400.,MUTED).wrap())
         .child(grid)
 }
 fn color_card(
@@ -591,15 +583,17 @@ fn color_card(
     m: &LanternViewModel,
     simulator_enabled: bool,
     live_key: Option<&ControlKey>,
+    width: f32,
 ) -> El {
-    let mut grid = col().gap(8.0).w_full();
-    for chunk in COLORS.chunks(8) {
+    let columns = if width >= 420. { 8 } else { 4 };
+    let mut grid = col().gap(8.).w_full().min_w(0.);
+    for chunk in COLORS.chunks(columns) {
         let mut line = row().gap(7.0).w_full();
         for &v in chunk {
             line = line.child(
                 el().grow(1.0)
-                    .h(25.0)
-                    .radius(9.0)
+                    .h(34.)
+                    .radius(8.)
                     .key(format!("lantern-color-{v:06X}"))
                     .fill(ca(v, 0.85))
                     .border(
@@ -626,10 +620,8 @@ fn color_card(
         .padding(14.0)
         .gap(10.0)
         .w_full()
-        .child(section(p, "Color studio", "SWATCHES"))
-        .child(strip(&[
-            0xff4646, 0xffd36e, 0x8cffbe, 0x46c8ff, 0x785aff, 0xff5cb0, 0xff4646,
-        ]))
+        .child(section(p, "Color", "Local preview"))
+        .child(label("Choose a color, then apply it to a verified device.",12.,400.,MUTED).wrap())
         .child(grid)
         .child(
             row()
@@ -652,8 +644,9 @@ fn color_card(
                 )),
         )
 }
-fn scene_card(p: Palette, s: &Snapshot) -> El {
-    let mut list = col().gap(7.0).w_full();
+fn scene_card(p: Palette, s: &Snapshot, width: f32) -> El {
+    let columns = if width >= 400. { 2 } else { 1 };
+    let mut list = col().gap(7.).w_full().min_w(0.);
     for category in vm::categories() {
         let scenes: Vec<_> = vm::scenes(s)
             .iter()
@@ -663,21 +656,17 @@ fn scene_card(p: Palette, s: &Snapshot) -> El {
             continue;
         }
         list = list.child(label(*category, 11.0, 650.0, DIM));
-        for pair in scenes.chunks(2) {
+        for pair in scenes.chunks(columns) {
             let mut line = row().w_full().gap(7.0);
             for scene in pair {
                 let color = rgb24(scene.color);
                 let id = scene.id.clone();
                 line = line.child(
                     row()
-                        .grow(1.0)
-                        .h(42.0)
-                        .px(8.0)
-                        .radius(9.0)
-                        .gap(6.0)
-                        .center_y()
-                        .fill(ca(color, 0.07))
-                        .border(1.0, ca(color, 0.15))
+                        .grow(1.).min_w(0.)
+                        .min_h(42.).px(8.).radius(9.).gap(8.).center_y()
+                        .fill(ca(TEXT, 0.035))
+                        .border(1., ca(TEXT, 0.08))
                         .role("button")
                         .label(format!("Preview scene {}", scene.name))
                         .focusable(true)
@@ -686,10 +675,11 @@ fn scene_card(p: Palette, s: &Snapshot) -> El {
                             let snapshot = s.bridge.snapshot();
                             let _ = s.lantern_model.load_scene(&snapshot, &id);
                         })
-                        .child(tile("*", color, 23.0))
-                        .child(label(scene.name.as_str(), 11.0, 500.0, TEXT)),
+                        .child(el().size(19.,19.).radius(9.5).fill(ca(color,0.9)).a11y_hidden())
+                        .child(label(scene.name.as_str(), 13., 500., TEXT).min_w(0.).wrap()),
                 );
             }
+            for _ in pair.len()..columns { line=line.child(el().grow(1.).min_w(0.)); }
             list = list.child(line);
         }
     }
@@ -855,22 +845,22 @@ fn studio_button(
     enabled: bool,
     cb: impl Fn(&mut State) + 'static,
 ) -> El {
-    let node = el()
-        .key(key.into())
-        .h(30.0)
-        .px(8.0)
+    let primary = matches!(title, "Save show" | "New light show" | "Save schedule");
+    let destructive = matches!(title, "Remove" | "Delete" | "Confirm delete");
+    let accent = if destructive { 0xff776f } else { p.primary };
+    let node = el().key(key.into()).min_h(32.).px(10.)
         .radius(8.0)
         .center()
         .role("button")
         .label(title)
         .aria_disabled(!enabled)
         .disabled(!enabled)
-        .fill(ca(TEXT, 0.035))
-        .border(1.0, ca(p.secondary, if enabled { 0.36 } else { 0.06 }))
-        .child(label(title, 11.5, 600.0, if enabled { TEXT } else { DIM }));
+        .fill(ca(if primary { accent } else { TEXT }, if enabled && primary { 0.23 } else { 0.045 }))
+        .border(1., ca(if primary || destructive { accent } else { TEXT }, if enabled && primary { 0.48 } else { 0.10 }))
+        .child(label(title, 12., 600., if !enabled { DIM } else if destructive { 0xffb1ac } else { TEXT }));
     if enabled {
         node.focusable(true)
-            .with_feedback(p.secondary, true)
+            .with_feedback(accent, true)
             .on_press(cb)
     } else {
         node
@@ -938,17 +928,36 @@ fn editor_controls(
     d: &LedShow,
 ) -> El {
     let on = !editor.locked();
+    let expected = d.clone();
+    let scope = key.cloned();
+    let save = on && scope.is_some() && editor.accepts_text(m) && m.request_save_show(s).is_ok();
     let mut body = col()
         .w_full()
         .gap(5.0)
         .child(label(
-            "Show draft – local edits only until Save",
-            12.0,
-            600.0,
-            p.primary,
+            "Edit Light Show",
+            17.,
+            650.,
+            TEXT,
         ))
+    .child(
+        row().key("show-draft-toolbar").w_full().min_w(0.).flex_wrap()
+            .gap(6.)
+            .child(studio_button(p, "show-save", "Save show", save, move |s| {
+                if let Some(k) = &scope {
+                    s.request_lantern_studio(k, Intent::Save(expected.clone()));
+                }
+            }))
+            .child(studio_button(p, "show-cancel", "Cancel", on, |s| {
+                if !s.lantern_editor.locked() {
+                    s.lantern_model.discard_show();
+                    s.lantern_editor.reset_show(&s.lantern_model);
+                }
+            })),
+    )
         .child(local_text(p, editor, Field::Name))
-        .child(local_text(p, editor, Field::Description));
+        .child(local_text(p, editor, Field::Description))
+        .child(label("Steps",15.,650.,TEXT));
     for (i, step) in d.steps.iter().enumerate() {
         let mut next = step.clone();
         let kinds = LanternKind::ALL;
@@ -990,8 +999,8 @@ fn editor_controls(
                         .child(mono(format!("{:.1}s", step.hold_s), 11.0, MUTED)),
                 )
                 .child(
-                    row()
-                        .gap(3.0)
+                    row().w_full().min_w(0.).flex_wrap()
+                        .gap(5.)
                         .child(change_step(
                             p,
                             d,
@@ -1021,8 +1030,8 @@ fn editor_controls(
                         )),
                 )
                 .child(
-                    row()
-                        .gap(3.0)
+                    row().w_full().min_w(0.).flex_wrap()
+                        .gap(5.)
                         .child(change_step(
                             p,
                             d,
@@ -1058,8 +1067,8 @@ fn editor_controls(
                         )),
                 )
                 .child(
-                    row()
-                        .gap(3.0)
+                    row().w_full().min_w(0.).flex_wrap()
+                        .gap(5.)
                         .child(change_step(
                             p,
                             d,
@@ -1084,8 +1093,8 @@ fn editor_controls(
                         )),
                 )
                 .child(
-                    row()
-                        .gap(3.0)
+                    row().w_full().min_w(0.).flex_wrap()
+                        .gap(5.)
                         .child(change_step(
                             p,
                             d,
@@ -1119,12 +1128,9 @@ fn editor_controls(
         intensity: m.params().intensity,
         hold_s: 4.0,
     };
-    let expected = d.clone();
-    let scope = key.cloned();
-    let save = on && scope.is_some() && editor.accepts_text(m) && m.request_save_show(s).is_ok();
     body.child(
-        row()
-            .gap(4.0)
+        row().w_full().min_w(0.).flex_wrap()
+            .gap(6.)
             .child(change_step(
                 p,
                 d,
@@ -1145,21 +1151,6 @@ fn editor_controls(
                 p,
                 d.loop_forever,
             )),
-    )
-    .child(
-        row()
-            .gap(4.0)
-            .child(studio_button(p, "show-save", "Save show", save, move |s| {
-                if let Some(k) = &scope {
-                    s.request_lantern_studio(k, Intent::Save(expected.clone()));
-                }
-            }))
-            .child(studio_button(p, "show-cancel", "Cancel", on, |s| {
-                if !s.lantern_editor.locked() {
-                    s.lantern_model.discard_show();
-                    s.lantern_editor.reset_show(&s.lantern_model);
-                }
-            })),
     )
     .child(label(
         if key.is_some() {
@@ -1591,44 +1582,14 @@ fn shows(
                 },
             )
             .w_full(),
-        )
-        .child(list);
+        );
     if let Some(draft) = m.show() {
         body = body
             .child(editor_controls(p, s, m, editor, key.as_ref(), draft).key("show-editor-draft"));
     }
+    body = body.child(list);
     if let Some(note) = editor.note.as_deref() {
         body = body.child(label(note, 10.5, 400.0, DIM).w_full().wrap());
-    }
-    if editor.unverified {
-        body = body
-            .child(
-                studio_button(
-                    p,
-                    "studio-review",
-                    "Restore lighting controls",
-                    true,
-                    |s| {
-                        if s.lantern_editor.unverified {
-                            s.lantern_editor.unverified = false;
-                            s.lantern_model.discard_show();
-                            s.lantern_model.revert_schedule();
-                            s.lantern_editor.reset_show(&s.lantern_model);
-                        }
-                    },
-                )
-                .w_full(),
-            )
-            .child(
-                label(
-                    "A lighting change was not confirmed. Restore the controls to refresh and try again.",
-                    10.5,
-                    400.0,
-                    DIM,
-                )
-                .w_full()
-                .wrap(),
-            );
     }
     body
 }
@@ -1705,13 +1666,14 @@ pub fn view(
 ) -> El {
     let simulator_enabled =
         simulator_enabled && connected(snap) && snap.device.as_ref().is_some_and(|d| d.is_demo);
-    let scenes_effects = col()
-        .min_w(0.0)
-        .gap(12.0)
-        .child(scene_card(p, snap))
-        .child(effects(p, model));
+    let ratio = [1.6_f32, 1.0, 2.0][p.arrangement.min(2)];
+    let left_width = if width < 900. { width } else { (width - 12.) * ratio / (1. + ratio) };
+    let right_width = if width < 900. { width } else { width - 12. - left_width };
+    let scenes_effects = col().min_w(0.).gap(12.)
+        .child(effects(p, model, left_width - 32.))
+        .child(scene_card(p, snap, left_width - 28.));
     let tuning_card = tuning(p, snap, model, simulator_enabled, live_key);
-    let color = color_card(p, model, simulator_enabled, live_key);
+    let color = color_card(p, model, simulator_enabled, live_key, right_width - 28.);
     let key = studio::render_key(snap, simulator_enabled, live_key);
     let schedule_card = schedule(p, snap, model, editor, key.as_ref());
     let shows_card = shows(p, snap, model, simulator_enabled, live_key, editor, width);
@@ -1758,6 +1720,28 @@ pub fn view(
         .gap(12.0)
         .scroll(ScrollSpec::default())
         .py(4.0)
+        .child(if editor.unverified {
+            // An unconfirmed operation affects the entire editor. Put recovery
+            // above its controls, not after the potentially long show library.
+            panel(p).key("lighting-recovery-banner").w_full().min_w(0.)
+                .padding(14.).gap(8.)
+                .child(label("Lighting change not confirmed", 16., 650., TEXT).wrap())
+                .child(label(
+                    "Restore the controls to refresh and try again. Unsaved show and schedule drafts will be discarded.",
+                    12., 400., MUTED,
+                ).wrap())
+                .child(studio_button(
+                    p, "studio-review", "Restore lighting controls", true,
+                    |s| {
+                        if s.lantern_editor.unverified {
+                            s.lantern_editor.unverified = false;
+                            s.lantern_model.discard_show();
+                            s.lantern_model.revert_schedule();
+                            s.lantern_editor.reset_show(&s.lantern_model);
+                        }
+                    },
+                ).w_full())
+        } else { el().h(0.) })
         .child(hero(
             p,
             snap,
@@ -1774,6 +1758,25 @@ pub fn view(
 mod pointer_tests {
     use super::*;
     use rune::Runtime;
+    #[test]
+    fn effect_library_selects_safe_column_count_for_available_pane_width() {
+        assert_eq!([effect_columns(250.), effect_columns(400.), effect_columns(600.)], [1,2,3]);
+        let snap = Snapshot::default();
+        for size in [(760., 1800.), (1440., 1800.)] {
+            let mut state = State::from_preview_snapshot(snap.clone());
+            state.page(3);
+            let mut rt = Runtime::new(state, crate::view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let elements=rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref()==Some(key)).expect(key).rect;
+            let library=rect("lantern-effects-grid");
+            let effect=rect("lantern-effect-aurora");
+            assert!(effect[0] >= library[0] && effect[0]+effect[2] <= library[0]+library[2]+1.);
+            assert_eq!(rt.state.bridge.pending_count(),0);
+            assert_eq!(*rt.state.bridge.snapshot(),snap);
+        }
+    }
+
     #[test]
     fn studio_simulator_pointer_edit_save_delete_and_schedule_readback() {
         use crate::engine_session::{DisconnectReceipt, EngineSession};
@@ -2277,6 +2280,9 @@ mod layout_tests {
             .join(" | ");
         assert!(text.contains("Restore lighting controls"), "{text}");
         assert!(!text.contains("Reviewed catalogue"), "{text}");
+        let (_, y) = rt.find("studio-review").unwrap();
+        let (_, preview_y) = rt.find("lantern-preview-summary").unwrap();
+        assert!(y < preview_y, "Recovery must remain in view above the preview and long catalogue");
         let (x, y) = rt.find("studio-review").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);

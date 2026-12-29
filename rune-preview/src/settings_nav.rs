@@ -1,5 +1,5 @@
 use crate::{
-    DIM, MUTED, Palette, State, TEXT, c, ca, experience::chip, interactive_feedback, label, panel,
+    DIM, MUTED, Palette, State, TEXT, c, ca, experience::chip, interactive_feedback, label,
 };
 use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row};
 
@@ -7,6 +7,17 @@ pub const VOICE: usize = 6;
 pub const API: usize = 7;
 pub const HUD: usize = 8;
 pub const DIAGNOSTICS: usize = 9;
+/// Quiet rules group settings without competing with translucent navigation.
+pub(crate) fn separator() -> El { el().h(1.).w_full().fill(ca(0xffffff, 0.10)) }
+
+/// A common desktop push-button treatment. Only the principal action is tinted.
+pub(crate) fn control_surface(node: El, p: Palette, prominent: bool, enabled: bool) -> El {
+    let surface = node.radius(7.)
+        .fill(if prominent && enabled { ca(p.primary, 0.20) } else { ca(0xffffff, if enabled { 0.075 } else { 0.035 }) })
+        .border(1., ca(if prominent && enabled { p.primary } else { 0xffffff }, if prominent && enabled { 0.45 } else if enabled { 0.13 } else { 0.06 }));
+    interactive_feedback(surface, p.primary, enabled)
+}
+
 /// A presentation-only section that keeps optional settings out of the way.
 /// It never dispatches, persists, or starts an app service.
 pub(crate) fn disclosure(p: Palette, s: &State, key: &'static str, title: &'static str,
@@ -14,23 +25,22 @@ pub(crate) fn disclosure(p: Palette, s: &State, key: &'static str, title: &'stat
     let open = s.experience.settings_expanded.contains(key);
     let summary = summary.into();
     let mut content = col().w_full().min_w(0.).gap(8.)
-        .padding(10.).radius(12.).fill(ca(p.base, 0.22))
-        .border(1., ca(p.tint, 0.20));
-    let header = row().w_full().min_w(0.).gap(10.).center_y().radius(8.).padding(4.)
+        .child(separator());
+    let header = row().w_full().min_w(0.).gap(12.).center_y().radius(7.).px(6.).py(7.)
         .key(format!("settings-disclosure-{key}")).role("button")
         .label(format!("{} {title}", if open { "Hide" } else { "Show" }))
         .checked(open).focusable(true)
         .child(col().grow(1.).min_w(0.).gap(3.)
             .child(label(title, 13., 650., TEXT).wrap().min_w(0.))
             .child(label(summary, 11.5, 400., MUTED).wrap().min_w(0.)))
-        .child(label(if open { "Hide  −" } else { "Show  +" }, 11.5, 600., p.secondary));
+        .child(label(if open { "Hide  \u{25BE}" } else { "Show  \u{203A}" }, 12., 550., MUTED));
     content = content.child(interactive_feedback(header, p.primary, true)
         .on_press(move |s: &mut State| {
             if !s.experience.settings_expanded.remove(key) {
                 s.experience.settings_expanded.insert(key);
             }
         }));
-    if open { content = content.child(details()); }
+    if open { content = content.child(col().w_full().min_w(0.).px(6.).pb(8.).child(details())); }
     content
 }
 
@@ -259,9 +269,19 @@ fn section_summary(section: Option<usize>) -> &'static str {
     }
 }
 
+/// Keep reading and control travel comfortable on ultrawide desktops while
+/// reusing all available room at smaller sizes. General alone benefits from
+/// two adjacent form groups; other topics are deliberately one reading column.
+pub(crate) fn content_width(width: f32, section: Option<usize>, stacked: bool) -> f32 {
+    let available = if width < 760. { width } else { width - 228. };
+    let cap = if section.is_none() && !stacked && width >= 1160. { 1040. } else { 800. };
+    available.max(1.).min(cap)
+}
+
 pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
     let x = &s.experience;
     let compact = width < 760.;
+    let form_width = content_width(width, x.section, p.arrangement == 1);
     let empty = TextEdit::new("");
     let search = x.search.as_ref().unwrap_or(&empty);
     let q = search.text.trim().to_lowercase();
@@ -295,12 +315,13 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
             .max_len(80)
             .grow(1.)
             .min_w(0.)
-            .h(36.)
-            .py(8.)
+            .h(34.)
+            .py(6.)
             .px(10.)
             .focus_ring(2., 1., ca(p.secondary, 0.8))
-            .radius(10.)
-            .fill(ca(p.base, 0.55))
+            .radius(9.)
+            .fill(ca(0xffffff, 0.06))
+            .border(1.,ca(0xffffff,0.14))
             .color(c(TEXT))
             .placeholder("Search settings", c(MUTED))
             .on_edit_opt(|s: &mut State| {
@@ -341,7 +362,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
             }
         };
         if !compact && !topic.group.is_empty() && q.is_empty() {
-            list = list.child(label(topic.group, 10., 700., DIM).mt(9.).ml(10.));
+            list = list.child(label(topic.group, 10.5, 650., MUTED).mt(10.).ml(10.));
         }
         let mut btn = row()
             .key(key)
@@ -352,29 +373,14 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
             .h(34.)
             .center_y()
             .px(10.)
-            .gap(9.)
-            .radius(11.)
-            .fill(ca(
-                if on { p.primary } else { p.tint },
-                if on {
-                    0.14
-                } else if compact {
-                    0.10
-                } else {
-                    0.0
-                },
-            ))
-            .border(1., ca(p.primary, if on { 0.36 } else { 0.0 }));
+            .gap(8.)
+            .radius(8.)
+            .fill(if on { ca(p.primary, 0.16) } else if compact { ca(0xffffff, 0.06) } else { ca(0xffffff, 0.) })
+            .border(1., ca(if on {p.primary} else {0xffffff}, if on {0.35} else if compact {0.08} else {0.}));
         if !compact {
-            btn = btn.w_full().child(
-                el().w(4.)
-                    .animated_height(if on { 18. } else { 4. }, rune::Spring::new(0.24, 0.))
-                    .radius(2.)
-                    .fill(ca(
-                        if on { p.primary } else { p.secondary },
-                        if on { 1. } else { 0.18 },
-                    )),
-            );
+            // A checked row has a geometric selection marker, not just color.
+            btn = btn.w_full().child(el().w(3.).h(17.).radius(1.5)
+                .fill(ca(p.primary, if on { 0.95 } else { 0. })));
         }
         list = list.child(
             interactive_feedback(
@@ -382,7 +388,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
                     topic.title,
                     12.5,
                     if on { 650. } else { 500. },
-                    if on { TEXT } else { MUTED },
+                    TEXT,
                 )),
                 p.primary,
                 true,
@@ -410,27 +416,27 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
         .min_w(0.)
         .gap(10.)
         .scroll(ScrollSpec::default())
-        .py(4.)
+        .py(4.).items_start()
         .child(
             col()
-                .w_full()
+                .w_full().max_w(form_width)
                 .key(format!(
                     "settings-content-{:?}-{}",
                     x.section, x.voice_panel
                 ))
-                .gap(8.)
-                .child(col().w_full().min_w(0.).gap(3.).px(4.)
-                    .child(label(current.title, 19., 700., TEXT).wrap().min_w(0.))
+                .gap(12.)
+                .child(col().key("settings-section-heading").w_full().min_w(0.).gap(4.).px(8.).pt(4.).pb(6.)
+                    .child(label(current.title, 22., 650., TEXT).wrap().min_w(0.))
                     .child(label(section_summary(x.section), 12., 400., MUTED).wrap().min_w(0.)))
                 .child(body)
                 .mount_whole()
                 .transition(rune::Transition::asymmetric(
-                    rune::Transition::offset(0., 5.).combined(rune::Transition::opacity()),
+                    rune::Transition::opacity(),
                     rune::Transition::none(),
                 )),
         );
     if compact {
-        let mut header = panel(p).w_full().padding(10.).gap(8.).child(head);
+        let mut header = crate::glass_surface_candidate::chrome(p).key("settings-navigation-chrome").w_full().padding(10.).gap(8.).child(head);
         if x.settings_menu || !q.is_empty() {
             header = header.child(list.w_full());
         }
@@ -442,7 +448,8 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
             .child(header)
             .child(page.w_full())
     } else {
-        let mut nav = panel(p)
+        let mut nav = crate::glass_surface_candidate::chrome(p)
+            .key("settings-navigation-chrome")
             .w(216.)
             .padding(12.)
             .gap(8.)
@@ -477,6 +484,38 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn glass_navigation_has_separate_content_heading_and_preserves_state() {
+        for size in [(720., 650.), (1440., 900.), (3440., 1440.)] {
+            let mut state=State::default();
+            state.page(6);
+            let mut rt=Runtime::new(state,crate::view,size,Env::new(true,1.));
+            rt.frame(0.);
+            let rect=|rt:&Runtime<State>, key:&str| rt.elements().into_iter()
+                .find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key).rect;
+            let nav=rect(&rt,"settings-navigation-chrome");
+            let heading=rect(&rt,"settings-section-heading");
+            assert!(heading[2]<=1041.,"General form width {} at {size:?}",heading[2]);
+            if size.0==720. { assert!(heading[1]+1.>=nav[1]+nav[3]); }
+            else { assert!(heading[0]+1.>=nav[0]+nav[2]); }
+            let before=rt.state.experience.prefs.clone();
+            let snapshot=rt.state.bridge.snapshot();
+            if size.0==720. {
+                rt.click("settings-menu");rt.frame(0.1);
+            }
+            rt.click("nav-voice");rt.frame(0.25);
+            assert_eq!(rt.state.experience.section,Some(VOICE));
+            assert!(rect(&rt,"settings-section-heading")[2]<=801.,"Voice form exceeds readable width at {size:?}");
+            assert!(rt.find("voice-tab-input").is_some());
+            assert!(rt.find("voice-tab-replies").is_some());
+            assert!(rt.find("settings-disclosure-voice-advanced").is_some());
+            assert_eq!(rt.state.bridge.snapshot(),snapshot);
+            assert_eq!(rt.state.experience.prefs,before);
+            assert_eq!(rt.state.bridge.pending_count(),0);
+            assert!(!rt.state.bridge.service_pending());
+        }
+    }
 
     #[test]
     fn settings_search_matches_labels_without_substring_false_positives() {

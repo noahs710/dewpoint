@@ -146,16 +146,16 @@ pub fn ratings(
     enabled: bool,
 ) -> El {
     let mut card = col()
-        .w_full()
-        .gap(5.)
-        .child(label("SESSION DNA", 11., 700., p.primary))
+        .w_full().min_w(0.)
+        .gap(8.)
+        .child(label("Session ratings", 16., 600., TEXT))
         .child(label(insight(x, r, rows), 12., 450., MUTED).w_full().wrap());
     for name in DIMENSIONS {
         let current = x.prefs["ratings"][&r.id][name].as_u64();
-        let mut line = row()
-            .gap(4.)
+        let mut line = row().w_full().min_w(0.)
+            .gap(4.).flex_wrap()
             .center_y()
-            .child(label(name, 12., 500., TEXT).w(84.));
+            .child(label(name, 12., 500., TEXT).w(84.).wrap());
         for value in 1..=5u64 {
             let id = r.id.clone();
             let selected = current == Some(value);
@@ -163,7 +163,9 @@ pub fn ratings(
                 chip(p, value.to_string())
                     .key(format!("rating-{name}-{value}"))
                     .label(format!("{name} {value} of 5"))
-                    .border(1., crate::ca(p.primary, if selected { 1. } else { 0.08 }))
+                    .checked(selected)
+                    .fill(crate::ca(0xffffff, if selected {0.16} else {0.035}))
+                    .border(1., crate::ca(p.primary, if selected { 0.7 } else { 0.08 }))
                     .disabled(!enabled)
                     .on_press(move |s: &mut State| {
                         if !s.can_curve_persist()

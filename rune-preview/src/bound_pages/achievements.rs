@@ -2,7 +2,7 @@
 use crate::bound_pages::PageFeedback;
 use crate::palette::Palette;
 use crate::read_views::{ACH_CATEGORIES, AchievementCard, AchievementFilter, AchievementsView};
-use crate::{DIM, MUTED, TEXT, State, c, ca, label, mono, panel};
+use crate::{MUTED, TEXT, State, c, ca, label, mono, panel};
 use dewpoint_core::achievements::Tier;
 use rune::{El, ScrollSpec, col, el, row};
 use dewpoint_core::{achievements::Category, snapshot::Snapshot};
@@ -17,16 +17,16 @@ fn tier_color(t: Tier) -> u32 {
 }
 fn stat(name: &str, val: impl Into<String>, accent: u32) -> El {
     row()
-        .h(28.0)
-        .gap(6.0)
-        .px(12.0)
-        .center_y()
-        .radius(14.0)
-        .fill(ca(0xffffff, 12.0 / 255.0))
-        .border(1.0, ca(0xffffff, 0.10))
-        .child(el().size(5.0, 5.0).radius(2.5).fill(c(accent)))
-        .child(label(name, 11.5, 400.0, MUTED))
-        .child(mono(val, 12.0, TEXT))
+        .min_h(48.)
+        .min_w(112.)
+        .gap(3.)
+        .padding(8.)
+        .radius(8.)
+        .fill(ca(0xffffff,0.035))
+        .child(col().grow(1.).min_w(0.).gap(3.)
+            .child(label(name,12.,400.,MUTED).wrap())
+            .child(mono(val,16.,TEXT).wrap()))
+        .child(el().size(4.,20.).radius(2.).fill(ca(accent,0.55)))
 }
 fn track(frac: Option<f64>, accent: u32) -> El {
     let t = frac.unwrap_or(0.0).clamp(0., 1.) as f32;
@@ -60,24 +60,14 @@ fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: Achievement
         .on_press(move |state: &mut crate::State| state.achievement_filter = filter)
         .h(30.0)
         .px(14.0)
-        .radius(15.0)
+        .radius(8.0)
         .center()
-        .fill(ca(
-            if selected { p.primary } else { 0xffffff },
-            if selected { 0.13 } else { 0.05 },
-        ))
-        .border(
-            1.0,
-            ca(
-                if selected { p.primary } else { 0xffffff },
-                if selected { 0.52 } else { 0.10 },
-            ),
-        )
+        .fill(ca(0xffffff,if selected { 0.14 } else { 0.0 }))
         .child(label(
             name,
             12.5,
             500.0,
-            if selected { p.primary } else { MUTED },
+            if selected { TEXT } else { MUTED },
         ))
 }
 fn glyph(name: &str) -> &'static str {
@@ -132,19 +122,19 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool, pinned: bool) -> El {
     let archived = !creative_badge(&a.id);
     let unlocked = a.unlocked;
     let mut head = row().w_full().min_w(0.).gap(10.).center_y()
-        .child(el().size(44.,44.).radius(14.).fill(ca(t,if unlocked{0.20}else{0.07})).center()
-            .child(crate::icon(glyph(&a.icon), 21.,t,true)))
+        .child(el().size(42.,42.).radius(10.).fill(ca(t,if unlocked{0.12}else{0.045})).center()
+            .child(crate::icon(glyph(&a.icon), 21.,if unlocked {t}else{MUTED},true)))
         .child(col().grow(1.).min_w(0.).gap(4.)
-            .child(label(if archived {"HISTORICAL".into()}else{a.tier.label().to_uppercase()},10.5,600.,if unlocked{t}else{DIM}))
+            .child(label(if archived {"Historical badge".into()}else{format!("{} · {}",a.tier.label(),if unlocked {"Earned"} else {"In progress"})},11.,500.,MUTED).w_full().wrap())
             .child(label(&a.name,14.5,650.,TEXT).w_full().min_w(0.).wrap_anywhere()));
     if unlocked { head=head.child(label("\u{2713}",18.,650.,t)); }
     let detail = if archived { "Retained from an earlier progression system. Not an active goal." }
         else if carta && a.id == "dual_wielder" { "CARTA monitoring does not count toward this badge." }
         else { a.description.as_str() };
     let mut content = col().key(format!("achievement-{}",a.id)).grow(1.).min_w(0.).min_h(154.)
-        .radius(20.).padding(16.).gap(8.)
-        .fill(ca(if unlocked{t}else{0xffffff},if unlocked{0.065}else{0.04}))
-        .border(1.,ca(if unlocked{t}else{0xffffff},if unlocked{0.40}else{0.10}))
+        .radius(12.).padding(16.).gap(10.)
+        .fill(ca(0xffffff,0.035))
+        .border(1.,ca(0xffffff,0.08))
         .child(head).child(label(detail,12.,400.,MUTED).w_full().min_w(0.).wrap_anywhere())
         .child(el().grow(1.));
     if archived {
@@ -159,7 +149,7 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool, pinned: bool) -> El {
     if unlocked {
         let id=a.id.clone();
         content=content.child(crate::experience::chip(p,if pinned{"Unpin badge"}else{"Pin badge"})
-            .key(format!("pin-{id}")).on_press(move|s:&mut State|{
+            .key(format!("pin-{id}")).checked(pinned).on_press(move|s:&mut State|{
                 // Pinning is cosmetic and never a device action or a reward claim.
                 let value=if s.experience.profile()["pin"]==id {serde_json::Value::Null}else{serde_json::json!(id)};
                 s.experience.set("pin",value,s.live_launch)
@@ -170,15 +160,14 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool, pinned: bool) -> El {
 
 fn tab(p: Palette, title:&'static str, progress:bool, selected:bool) -> El {
     el().key(if progress {"achievements-tab-progress"}else{"achievements-tab-badges"})
-        .role("button").label(title).checked(selected).focusable(true).h(36.).px(18.).radius(13.).center()
-        .fill(ca(if selected{p.primary}else{0xffffff},if selected{0.13}else{0.045}))
-        .border(1.,ca(if selected{p.primary}else{0xffffff},if selected{0.55}else{0.10}))
-        .child(label(title,13.,650.,if selected{p.primary}else{MUTED}))
+        .role("button").label(title).checked(selected).focusable(true).h(34.).px(18.).radius(9.).center()
+        .fill(ca(0xffffff,if selected{0.15}else{0.0}))
+        .child(label(title,13.,600.,if selected{TEXT}else{MUTED}))
         .with_feedback(p.primary,true).on_press(move|s:&mut State|s.achievement_progress=progress)
 }
 
 pub fn view(p:Palette, model:&AchievementsView<'_>, width:f32, s:&State, snap:&Snapshot) -> El {
-    let tabs=row().key("achievements-tabs").w_full().min_w(0.).gap(8.).flex_wrap()
+    let tabs=row().key("achievements-tabs").min_w(0.).gap(2.).padding(3.).radius(11.).fill(ca(0xffffff,0.045)).flex_wrap()
         .child(tab(p,"Achievements",false,!s.achievement_progress))
         .child(tab(p,"Progress",true,s.achievement_progress));
     let body=if s.achievement_progress {
@@ -194,9 +183,9 @@ fn badges(p:Palette, model:&AchievementsView<'_>, width:f32, s:&State, snap:&Sna
     let earned=model.unlocked;
     let historic=snap.achievements.iter().filter(|a|a.unlocked&&!creative_badge(&a.id)).count();
     let mut page=col().key("achievements-page").grow(1.).min_h(0.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.)
-        .child(panel(p).w_full().radius(22.).padding(18.).child(col().w_full().min_w(0.).gap(10.)
-            .child(label("YOUR BADGE COLLECTION",11.,700.,p.primary))
-            .child(label(format!("{earned} collected badges"),22.,700.,TEXT).w_full().min_w(0.).wrap_anywhere())
+        .child(panel(p).w_full().radius(12.).padding(18.).child(col().w_full().min_w(0.).gap(10.)
+            .child(label("Badge collection",21.,650.,TEXT))
+            .child(label(format!("{earned} collected badges"),16.,550.,MUTED).w_full().min_w(0.).wrap_anywhere())
             .child(label("Creative tools and cosmetics are the active paths. Historical badges and XP stay intact; no goal asks you to heat, consume more, or use the device longer.",12.5,400.,MUTED).w_full().wrap_anywhere())
             .child(row().w_full().min_w(0.).gap(8.).flex_wrap()
                 .child(stat("Historical XP",model.level.xp_total.to_string(),p.secondary))
@@ -204,7 +193,7 @@ fn badges(p:Palette, model:&AchievementsView<'_>, width:f32, s:&State, snap:&Sna
                 .child(stat("Historical badges",historic.to_string(),0xffd36e))
                 .child(stat("HUD looks",format!("{}/5",crate::studio::rank(earned)+1),p.primary)))));
     if n>0 {
-        let mut cats=row().w_full().min_w(0.).gap(8.).center_y().flex_wrap()
+        let mut cats=row().w_full().min_w(0.).gap(3.).padding(4.).radius(10.).fill(ca(0xffffff,0.04)).center_y().flex_wrap()
             .child(chip(format!("All  {n}"),model.filter==AchievementFilter::All,p,AchievementFilter::All));
         for cat in ACH_CATEGORIES {
             let count=snap.achievements.iter().filter(|a|a.category==cat&&visible_badge(a)).count();
@@ -222,7 +211,7 @@ fn badges(p:Palette, model:&AchievementsView<'_>, width:f32, s:&State, snap:&Sna
         if shown.is_empty(){continue;}
         displayed=true;
         if group.heading.is_some() {
-            page=page.child(label(category_label(group.category),12.,650.,MUTED));
+            page=page.child(label(category_label(group.category),15.,600.,TEXT));
         }
         for chunk in shown.chunks(columns) {
             let mut line=row().w_full().min_w(0.).gap(12.);

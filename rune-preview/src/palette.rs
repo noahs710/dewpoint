@@ -38,11 +38,55 @@ macro_rules! palette {
     };
 }
 impl Palette {
+    /// Quiet content surface independent of the optical navigation layer.
+    /// A small contribution from the original theme keeps every palette distinct.
+    pub fn content_surface(&self) -> u32 {
+        mix(self.base, 0x272a30, 0.58)
+    }
+    /// Dark backing for functional overlays, preserving theme identity while
+    /// keeping labels readable when the wallpaper or desktop is bright.
+    pub fn chrome_surface(&self) -> u32 {
+        mix(self.base, 0x24272e, 0.63)
+    }
+    /// Display-only adaptation for low-contrast custom accents. The source
+    /// preference/hex and raw device-light colors are never rewritten.
+    pub fn with_readable_accents(mut self) -> Self {
+        let base = self.content_surface();
+        let surface_l = 0.955 * luminance(base) + 0.045 * luminance(self.tint);
+        let readable = |accent: u32| -> u32 {
+            let qualifies = |color| (luminance(color) + 0.05) / (surface_l + 0.05) >= 4.5;
+            if qualifies(accent) { return accent; }
+            // Minimum useful white mix, rather than overwriting a custom hue.
+            (1..=100).map(|n| mix(accent, 0xffffff, n as f32 / 100.))
+                .find(|&color| qualifies(color)).unwrap_or(0xffffff)
+        };
+        self.primary = readable(self.primary);
+        self.secondary = readable(self.secondary);
+        self.iris = readable(self.iris);
+        self
+    }
     /// Shared pearl specular highlight for glass rims and top sheen.
     pub fn pearl(&self) -> u32 {
         mix(self.tint, 0xffffff, 0.82)
     }
 }
+/// WCAG relative luminance calculated from sRGB, not from byte averages.
+fn luminance(color: u32) -> f32 {
+    let channel = |shift| {
+        let v = ((color >> shift) & 255u32) as f32 / 255.;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+fn contrast(a: u32, b: u32) -> f32 {
+    let (a,b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+/// Choose the legible label on a filled accent button, even for dark custom accents.
+pub(crate) fn accent_foreground(accent: u32) -> u32 {
+    if contrast(accent, 0x000000) >= contrast(accent, 0xffffff) { 0x000000 } else { 0xffffff }
+}
+
 pub const THEMES: [Palette; 16] = [
     palette!(
         "aurora",
@@ -269,3 +313,43 @@ pub const THEMES: [Palette; 16] = [
         0x5194a1
     ),
 ];
+
+#[cfg(test)]
+mod hig_contrast_tests {
+    use super::*;
+    #[test]
+    fn all_stock_content_layers_meet_normal_text_contrast() {
+        for p in THEMES {
+            // Worst authored tint at the brightest content gradient stop,
+            // in the renderer's linear-light composition domain.
+            let surface_l = 0.955 * luminance(p.content_surface()) + 0.045 * luminance(p.tint);
+            for color in [crate::TEXT, crate::MUTED, crate::DIM, p.primary, p.secondary] {
+                assert!((luminance(color)+0.05)/(surface_l+0.05) >= 4.5, "{}: #{color:06x}", p.name);
+            }
+            let safe = p.with_readable_accents();
+            assert_eq!((safe.primary,safe.secondary,safe.iris),(p.primary,p.secondary,p.iris));
+        }
+    }
+    #[test]
+    fn render_adapts_dark_custom_accent_without_mutating_the_source_palette() {
+        let source = Palette { primary: 0x000021, ..THEMES[0] };
+        let safe = source.with_readable_accents();
+        assert_eq!(source.primary, 0x000021);
+        assert_ne!(safe.primary, source.primary);
+        assert!(contrast(safe.primary, source.content_surface()) >= 4.5);
+        assert_eq!(safe.base, source.base);
+        assert_eq!(safe.glass, source.glass);
+        assert_eq!(safe.atmosphere, source.atmosphere);
+    }
+    #[test]
+    fn custom_action_accent_foreground_preserves_contrast() {
+        for r in (0u32..=255).step_by(17) {
+            for g in (0u32..=255).step_by(17) {
+                for b in (0u32..=255).step_by(17) {
+                    let accent = (r << 16) | (g << 8) | b;
+                    assert!(contrast(accent, accent_foreground(accent)) >= 4.5);
+                }
+            }
+        }
+    }
+}

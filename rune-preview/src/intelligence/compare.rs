@@ -60,8 +60,8 @@ fn chart(p: Palette, lab: &Lab, only: Option<usize>, end: f64) -> El {
                         .min_w(0.)
                         .h(h)
                         .shape(shape.view_box(w, h))
-                        .fill(ca(p.base, 0.46))
-                        .radius(9.)
+                        .fill(ca(0xffffff,0.025))
+                        .radius(8.)
                         .role("slider")
                         .label("Drag to scrub all traces")
                         .no_window_drag()
@@ -233,26 +233,25 @@ fn metrics(p: Palette, i: usize, r: &SessionRecord, lab: &Lab) -> El {
     };
     let mut body = col()
         .w_full()
-        .gap(6.)
+        .gap(9.)
         .padding(12.)
-        .radius(14.)
-        .fill(ca(p.base, 0.32))
-        .border(1., ca(tint, 0.24))
+        .radius(8.)
+        .fill(ca(0xffffff,0.035))
         .child(
             row()
                 .w_full()
-                .center_y()
+                .center_y().min_w(0.).flex_wrap()
                 .gap(8.)
                 .child(
                     label(
                         format!("{}   {}", i + 1, r.display_title()),
                         14.,
-                        650.,
-                        tint,
+                        600.,
+                        TEXT,
                     )
                     .grow(1.)
                     .min_w(0.)
-                    .truncate(),
+                    .wrap_anywhere(),
                 )
                 .child(mono(reading(r, lab.time), 11., tint))
                 .child(
@@ -444,7 +443,7 @@ pub(super) fn compare(p: Palette, s: &State, width: f32) -> El {
     let end = duration(&lab.pins);
     let mut body = card(p).key("compare-sessions").child(
         line()
-            .child(label("Cloud Lab", 17., 650., TEXT))
+            .child(label("Compare sessions", 20., 650., TEXT))
             .child(mono(format!("{} / 4 sessions", lab.pins.len()), 11., DIM))
             .child(el().grow(1.))
             .child(
@@ -481,8 +480,14 @@ pub(super) fn compare(p: Palette, s: &State, width: f32) -> El {
                     .key("lab-split")
                     .on_press(|s: &mut State| s.experience.lab.split = true),
             )
-            .child(label("Drag a chart to scrub", 11., 500., MUTED));
-        body = body.child(actions);
+            .child(label("Drag a chart to scrub", 12., 400., MUTED));
+        let mut legend = row().w_full().min_w(0.).gap(10.).flex_wrap();
+        for (i,record) in lab.pins.iter().enumerate() {
+            legend = legend.child(row().gap(5.).center_y()
+                .child(el().size(12.,3.).radius(1.5).fill(c(color(p,i))))
+                .child(label(format!("{} · {}",i+1,record.display_title()),12.,500.,TEXT).wrap()));
+        }
+        body = body.child(actions).child(legend);
         if !lab.split {
             body = body.child(chart(p, lab, None, end));
         }

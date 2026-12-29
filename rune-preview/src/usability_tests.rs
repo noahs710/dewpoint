@@ -96,8 +96,8 @@ fn toast_paints_above_static_sidebar_and_hovered_active_navigation() {
         let toast = entry("action-feedback-toast");
         let sidebar = entry("sidebar");
         let nav = entry("nav-settings");
-        assert!((sidebar.scale - 1.).abs() < 0.00001 && nav.scale > 1.0001,
-            "passive sidebar stays static; clickable navigation still lifts: {} {}", sidebar.scale, nav.scale);
+        assert!((sidebar.scale - 1.).abs() < 0.00001 && (nav.scale - 1.).abs() < 0.00001,
+            "passive sidebar and selected navigation stay geometrically stable: {} {}", sidebar.scale, nav.scale);
         let same_rect = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(v, w)| (*v-w).abs() < 2.);
         assert!(rt.drawn_above("sidebar").iter().any(|surface| same_rect(surface.rect, toast.visible)),
             "the sidebar must have the actual toast painted over it");

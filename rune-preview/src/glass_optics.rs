@@ -1,6 +1,6 @@
-//! Shared large-card optics, sampling actual already-painted application pixels.
-//! The material paints before a panel's fill and text, so foreground controls
-//! remain sharp. Small buttons retain their existing cheap material.
+//! Functional navigation/toolbar glass sampling already-painted application pixels.
+//! The material paints before the chrome fill and text, so foreground controls
+//! remain sharp; passive content has no optical pass.
 use crate::glass_surface_candidate::Glass;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectPhase;
@@ -30,14 +30,14 @@ fn lens_parameters(data: [f32; 4]) -> LensParams {
     let sigma = data[0].clamp(0.0, 12.0);
     let light = data[1].clamp(0.0, 1.0);
     LensParams {
-        bevel: 10.0,
-        depth: 6.0 + light * 3.0,
-        dispersion: 0.025 + light * 0.045,
+        bevel: 8.0,
+        depth: 3.5 + light * 2.0,
+        dispersion: 0.008 + light * 0.018,
         magnification: 1.0,
         frost: if sigma > 0.0 { 1.0 } else { 0.0 },
         frost_sigma: sigma,
         shadow: 0.0,
-        rim: 0.45 + light * 0.80,
+        rim: 0.25 + light * 0.42,
         light_angle: -2.09,
         preserve_backdrop_alpha: true,
         ..LensParams::default()

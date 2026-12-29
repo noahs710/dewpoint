@@ -7,13 +7,15 @@ use rune::{Align, El, TextEdit, TextStyle};
 /// profile fields and wake phrase). No SDK-wide default or editing behavior changes.
 pub(crate) fn single_line(edit: &TextEdit, style: TextStyle) -> El {
     rune::text_input(edit, style).single_line().align(Align::Start)
-        .align_y(Align::Center).px(10.)
+        .align_y(Align::Center).px(10.).radius(7.)
+        .focus_ring(1.5,1.,rune::Color::WHITE)
 }
 
 /// Real multiline editors begin at the top of an inset content box, not in the
 /// center of their viewport. Preserve natural wrapping and editing behavior.
 pub(crate) fn multiline(edit: &TextEdit, style: TextStyle) -> El {
-    rune::text_input(edit, style).align(Align::Start).align_y(Align::Start).padding(10.)
+    rune::text_input(edit, style).align(Align::Start).align_y(Align::Start).padding(10.).radius(7.)
+        .focus_ring(1.5,1.,rune::Color::WHITE)
 }
 
 #[cfg(test)]

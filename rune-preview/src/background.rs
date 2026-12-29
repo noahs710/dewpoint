@@ -64,7 +64,9 @@ fn wallpaper_bytes(p: Palette) -> [Vec<u8>; 3] {
                             1. => weight,
                             _ => weight * (2. - weight),
                         };
-                        channel += (color[k] - channel) * weight;
+                        // Theme blooms remain adjustable, but are subdued enough
+                        // to keep desktop chrome legible and content dominant.
+                        channel += (color[k] - channel) * weight * 0.32;
                     }
                     frame[offset + k] = channel.round().clamp(0., 255.) as u8;
                 }

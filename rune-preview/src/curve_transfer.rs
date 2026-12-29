@@ -1,6 +1,6 @@
 //! Explicit local transfer dialogs. No service, filesystem or physical device operation.
 use crate::{
-    DIM, MUTED, State, TEXT, c, ca,
+    MUTED, State, TEXT, c, ca,
     core_bridge::{ActionEvidence, ActionId, ActionOutcome},
     label,
     navigation_model::Overlay,
@@ -11,7 +11,8 @@ use dewpoint_core::{
     engine::Op,
     snapshot::Snapshot,
 };
-use rune::{El, TextEdit, TextStyle, col, el, row};
+use rune::{El, TextEdit, TextStyle, col, row};
+use crate::overlays::{sheet_action, sheet_separator, sheet_title, SheetAction};
 const MAX_CODE: usize = MAX_SHARE_CODE_BYTES;
 #[derive(Clone, Debug)]
 struct PendingImport {
@@ -167,29 +168,6 @@ impl State {
         });
     }
 }
-fn panel() -> El {
-    col()
-        .w(568.)
-        .padding(24.)
-        .gap(10.)
-        .radius(28.)
-        .fill(ca(0x151627, 240. / 255.))
-        .border(1., ca(0xffffff, 0.14))
-        .shadow(24., 72., ca(0, 190. / 255.))
-}
-fn button(p: Palette, key: &'static str, title: &str, enabled: bool) -> El {
-    el().key(key)
-        .role("button")
-        .focusable(enabled)
-        .aria_disabled(!enabled)
-        .disabled(!enabled)
-        .h(40.)
-        .px(18.)
-        .center()
-        .radius(10.)
-        .fill(ca(p.primary, if enabled { 0.19 } else { 0.06 }))
-        .child(label(title, 13., 600., if enabled { TEXT } else { DIM }))
-}
 pub fn import_view(p: Palette, s: &State) -> El {
     let preview = candidate(&s.bridge.snapshot(), &s.curve_transfer.input.text).ok();
     let enabled = s.can_curve_persist()
@@ -203,8 +181,8 @@ pub fn import_view(p: Palette, s: &State) -> El {
         .h(100.)
         .w_full()
         .radius(10.)
-        .fill(ca(p.base, 0.60))
-        .border(1., ca(p.tint, 0.2))
+        .fill(ca(0x000000, 0.2))
+        .border(1., ca(p.tint, 0.18))
         .focus_border(c(p.primary))
         .color(c(TEXT))
         .disabled(s.curve_transfer.pending())
@@ -221,28 +199,18 @@ pub fn import_view(p: Palette, s: &State) -> El {
         .clone()
         .or_else(|| preview.map(|c| format!("Detected: {} · {:.0}s", c.name, c.duration_s)))
         .unwrap_or_else(|| "Share codes start with DEW1- and carry a checksum.".into());
-    panel()
-        .child(label("Import curve", 21., 600., TEXT))
-        .child(label(
-            "Paste a Dewpoint share code to import a heat curve.",
-            12.5,
-            400.,
-            MUTED,
-        ))
+    col().w(540.).padding(20.).gap(12.)
+        .child(sheet_title("Import Curve", "Paste a Dewpoint share code to import a heat curve."))
+        .child(label("Share code", 12.5, 600., TEXT))
         .child(input)
-        .child(label(info, 12., 400., MUTED))
-        .child(
-            row()
-                .gap(8.)
-                .child(
-                    button(p, "curve-import-confirm", "Import", enabled)
-                        .on_press(|s: &mut State| s.import_curve_code()),
-                )
-                .child(
-                    button(p, "curve-import-cancel", "Cancel", true)
-                        .on_press(|s: &mut State| s.overlay(Overlay::None)),
-                ),
-        )
+        .child(label(info, 12., 400., MUTED).wrap_anywhere().min_w(0.).role("status"))
+        .child(sheet_separator())
+        .child(row().w_full().gap(8.).justify_end().flex_wrap()
+            .child(sheet_action(p, "curve-import-cancel", "Cancel", SheetAction::Secondary, true)
+                .on_press(|s: &mut State| s.overlay(Overlay::None)))
+            .child(sheet_action(p, "curve-import-confirm", "Import", SheetAction::Primary, enabled)
+                .on_press(|s: &mut State| s.import_curve_code())))
+
 }
 #[cfg(test)]
 mod tests {

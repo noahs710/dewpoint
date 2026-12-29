@@ -290,17 +290,11 @@ fn action(
         .aria_disabled(!enabled)
         .disabled(!enabled)
         .focusable(enabled)
-        .h(31.)
-        .px(8.)
-        .radius(7.)
+        .h(32.)
+        .px(10.)
         .center()
-        .fill(ca(p.tint, 0.12))
         .child(label(title, 11.5, 550., if enabled { TEXT } else { DIM }));
-    let node = interactive_feedback(
-        node.border(1.0, ca(0xffffff, if enabled { 0.19 } else { 0.08 })),
-        p.primary,
-        enabled,
-    );
+    let node = crate::settings_nav::control_surface(node, p, false, enabled);
     if enabled { node.on_press(cb) } else { node }
 }
 fn choice_action(
@@ -330,21 +324,21 @@ fn choice_action(
     let node = row()
         .w_full()
         .min_w(0.0)
-        .gap(7.0)
-        .px(9.0)
-        .py(7.0)
+        .gap(10.0)
+        .px(10.0)
+        .py(8.0)
         .radius(7.0)
         .center_y()
         .fill(if selected {
-            ca(p.primary, 0.22)
+            ca(p.primary, 0.12)
         } else {
-            ca(p.tint, 0.12)
+            ca(0xffffff, 0.025)
         })
         .border(
             1.0,
             ca(
                 if selected { p.primary } else { 0xffffff },
-                if selected { 0.65 } else { 0.12 },
+                if selected { 0.42 } else { 0.07 },
             ),
         )
         .child(indicator)
@@ -354,14 +348,14 @@ fn choice_action(
                 11.5,
                 550.0,
                 if selected {
-                    p.primary
+                    TEXT
                 } else if enabled {
                     TEXT
                 } else {
                     DIM
                 },
             )
-            .grow(1.0),
+            .grow(1.0).min_w(0.).wrap(),
         )
         .key(key.into())
         .role("radio")
@@ -464,7 +458,7 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
     let g = model.generation();
     let eligible = s.mic_selectable();
     let base = snapshot.settings.voice_input.clone();
-    let mut body = col().w_full().gap(5.).child(action(
+    let mut body = col().w_full().min_w(0.).gap(4.).child(action(
         p,
         "service-mic-enumerate",
         if matches!(model.catalog, Catalog::Confirmed(_) | Catalog::Unavailable(_)) { "Refresh microphone choices" } else { "List microphone choices" },
@@ -522,7 +516,7 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
                     move |s| s.choose_mic(g, Some(displayed.clone()), before.clone()),
                 ));
                 if rows.iter().filter(|r| r.name == d.name).count() > 1 {
-                    body = body.child(mono(d.id.as_str(), 10., DIM));
+                    body = body.child(mono(d.id.as_str(), 10., DIM).wrap_anywhere().min_w(0.));
                 }
             }
         }

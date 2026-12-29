@@ -22,48 +22,19 @@ fn presets_modified(snap: &Snapshot) -> bool {
 fn saved_curve(s: &Snapshot, curve: &Curve) -> bool {
     !curve.builtin || preset_edited(s, curve)
 }
-fn glass_panel(p: Palette) -> El {
-    panel(p).radius(22.)
-        .linear_gradient(2.35, [
-            (0., ca(p.pearl(), 0.10)),
-            (0.28, ca(p.tint, 0.035)),
-            (0.72, ca(p.blooms[0], 0.035)),
-            (1., ca(p.secondary, 0.055)),
-        ])
-        .border_linear_gradient(1., 2.1, [
-            (0., ca(p.pearl(), 0.30)),
-            (0.34, ca(p.tint, 0.12)),
-            (0.70, ca(p.secondary, 0.14)),
-            (1., ca(p.pearl(), 0.20)),
-        ])
-}
+// Content surfaces stay quiet; only interactive controls have a separate material.
+fn glass_panel(p: Palette) -> El { panel(p) }
 fn control(p: Palette, title: &str, primary: bool, w: f32) -> El {
-    let accent = if primary { p.primary } else { p.tint };
+    let destructive = title == "Stop Curve" || title == "Delete" || title == "Remove";
+    let accent = if destructive { 0xff776f } else { p.primary };
     el().w(w)
-        .h(38.0)
-        .radius(14.0)
+        .min_h(34.)
+        .radius(9.)
         .center()
-        .linear_gradient(2.4, [
-            (0., ca(if primary { p.primary } else { p.pearl() }, if primary { 0.26 } else { 0.13 })),
-            (0.55, ca(accent, 0.09)),
-            (1., ca(p.secondary, if primary { 0.14 } else { 0.06 })),
-        ])
-        .border_linear_gradient(1.0, 2.1, [
-            (0., ca(if primary { p.primary } else { p.pearl() }, if primary { 0.72 } else { 0.30 })),
-            (0.55, ca(accent, 0.22)),
-            (1., ca(p.secondary, if primary { 0.42 } else { 0.18 })),
-        ])
-        .hover_brightness(1.06)
-        .hover_border(ca(accent, if primary { 0.85 } else { 0.48 }))
-        .hover_motion(rune::Curve::tween(0.14, rune::Easing::EASE_OUT), rune::Curve::tween(0.22, rune::Easing::EASE_IN_OUT))
-        .box_shadow(rune::Shadow { inset: true, y: 1., blur: 1.4, color: ca(p.pearl(), if primary { 0.26 } else { 0.14 }), ..Default::default() })
-        .shadow(2., 6., ca(0x02040c, 0.18))
-        .child(label(
-            title,
-            12.5,
-            700.0,
-            if primary { mix(p.primary, 0xffffff, 0.18) } else { mix(TEXT, p.tint, 0.12) },
-        ))
+        .fill(ca(if primary { accent } else { TEXT }, if primary { 0.24 } else { 0.055 }))
+        .border(1., ca(if primary { accent } else { TEXT }, if primary { 0.48 } else { 0.10 }))
+        .child(label(title, 13., if primary { 650. } else { 550. },
+            if destructive { 0xffb1ac } else { TEXT }))
 }
 fn local_control(
     p: Palette,
@@ -149,7 +120,7 @@ fn editor_controls(p: Palette, m: &CurveViewModel) -> El {
     let pending = m.is_pending() || m.is_dragging();
     let active = selected_point(m);
     let active_text = active
-        .map(|(i,k)|format!("POINT {}  /  {:.1}s  /  {:.0} F",i+1,k.t,k.temp_f))
+        .map(|(i,k)|format!("Point {}  ·  {:.1} s  ·  {:.0}°F",i+1,k.t,k.temp_f))
         .unwrap_or_else(||"Select a point on the chart".into());
     let can_remove=m.draft().is_some_and(|c|c.keyframes.len()>2) && active.is_some() && !pending;
     let mut interpolation=row().w_full().gap(6.).flex_wrap().center_y()
@@ -162,20 +133,21 @@ fn editor_controls(p: Palette, m: &CurveViewModel) -> El {
         }).checked(selected));
     }
     let time=row().w_full().gap(5.).flex_wrap()
-        .child(local_control(p,"curve-time-minus","Time -1s",false,90.,!pending && can_move(m,-1.,0.),|s|move_point(s,-1.,0.)))
-        .child(local_control(p,"curve-time-plus","Time +1s",false,90.,!pending && can_move(m,1.,0.),|s|move_point(s,1.,0.)))
-        .child(local_control(p,"curve-temp-minus","Temp -5F",false,90.,!pending && can_move(m,0.,-5.),|s|move_point(s,0.,-5.)))
-        .child(local_control(p,"curve-temp-plus","Temp +5F",false,90.,!pending && can_move(m,0.,5.),|s|move_point(s,0.,5.)))
+        .child(local_control(p,"curve-time-minus","Time −1 s",false,90.,!pending && can_move(m,-1.,0.),|s|move_point(s,-1.,0.)))
+        .child(local_control(p,"curve-time-plus","Time +1 s",false,90.,!pending && can_move(m,1.,0.),|s|move_point(s,1.,0.)))
+        .child(local_control(p,"curve-temp-minus","Temp −5°F",false,90.,!pending && can_move(m,0.,-5.),|s|move_point(s,0.,-5.)))
+        .child(local_control(p,"curve-temp-plus","Temp +5°F",false,90.,!pending && can_move(m,0.,5.),|s|move_point(s,0.,5.)))
         .child(local_control(p,"curve-remove","Remove",false,84.,can_remove,|s|{
             if let Some(i)=s.curve_model.selected_keyframe(){let _=s.curve_model.remove_keyframe(i);}
         }));
     let duration=row().w_full().gap(6.).flex_wrap().center_y()
-        .child(label(format!("Duration: {:.0}s",m.draft().map_or(0.,|c|c.duration_s)),12.,600.,TEXT))
+        .child(label(format!("Duration: {:.0} s",m.draft().map_or(0.,|c|c.duration_s)),12.,600.,TEXT))
         .child(local_control(p,"curve-duration-minus","-5s",false,68.,!pending&&can_duration(m,-5.),|s|step_duration(s,-5.)))
         .child(local_control(p,"curve-duration-plus","+5s",false,68.,!pending&&can_duration(m,5.),|s|step_duration(s,5.)))
         .child(label("Rescales point times together",11.,400.,DIM).wrap());
     glass_panel(p).key("curve-editor-controls").w_full().padding(12.).gap(8.)
-        .child(label(active_text,13.,700.,p.primary))
+         .child(label("Point Inspector",15.,650.,TEXT))
+        .child(label(active_text,13.,550.,MUTED).wrap())
         .child(time).child(interpolation).child(duration)
 }
 fn summary(curve: &Curve) -> String {
@@ -189,7 +161,7 @@ fn summary(curve: &Curve) -> String {
     if curve.keyframes.len() > 4 {
         text.push_str(" > ...");
     }
-    format!("{text} / {:.0}s", curve.duration_s)
+    format!("{text} °F · {:.0} s", curve.duration_s)
 }
 fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
     let kind = if c.builtin {
@@ -199,33 +171,22 @@ fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
     let accent = if c.builtin { p.primary } else { p.secondary };
     let card = row()
         .w_full()
+        .min_w(0.)
         .min_h(60.0)
         .gap(9.0)
         .center_y()
         .radius(15.0)
         .px(10.0)
         .py(8.0)
-        .linear_gradient(2.35, [
-            (0., ca(if selected { accent } else { p.pearl() }, if selected { 0.22 } else { 0.07 })),
-            (0.55, ca(p.tint, if selected { 0.08 } else { 0.025 })),
-            (1., ca(p.secondary, if selected { 0.12 } else { 0.04 })),
-        ])
-        .border_linear_gradient(if selected { 1.4 } else { 1.0 }, 2.15, [
-            (0., ca(if selected { accent } else { p.pearl() }, if selected { 0.78 } else { 0.20 })),
-            (0.55, ca(p.tint, if selected { 0.36 } else { 0.10 })),
-            (1., ca(p.secondary, if selected { 0.48 } else { 0.14 })),
-        ])
-        .hover_brightness(1.045)
-        .hover_border(ca(accent, if selected { 0.82 } else { 0.42 }))
-        .hover_motion(rune::Curve::tween(0.14, rune::Easing::EASE_OUT), rune::Curve::tween(0.22, rune::Easing::EASE_IN_OUT))
-        .box_shadow(rune::Shadow { inset: true, y: 1., blur: 1.3, color: ca(p.pearl(), if selected { 0.22 } else { 0.10 }), ..Default::default() })
-        .child(el().w(4.).h(34.).radius(2.).fill(ca(accent, if selected { 0.95 } else { 0.62 })))
+        .fill(ca(if selected { p.primary } else { TEXT }, if selected { 0.16 } else { 0.025 }))
+        .border(1., ca(if selected { p.primary } else { TEXT }, if selected { 0.40 } else { 0.06 }))
+        .child(el().w(3.).h(32.).radius(1.5).fill(ca(accent, if selected { 0.9 } else { 0.24 })))
         .child(col().grow(1.).gap(2.).min_w(0.)
-            .child(label(&c.name, 12.5, 700.0, if selected { mix(TEXT, accent, 0.14) } else { TEXT }).wrap())
-            .child(mono(summary(c), 8.8, if selected { mix(DIM, accent, 0.22) } else { DIM }))
+            .child(label(&c.name, 13., 650., TEXT).wrap())
+            .child(label(summary(c), 11., 450., MUTED).wrap())
             .child(row().gap(5.)
                 .child(pill(kind, if c.builtin { p.iris } else { p.secondary }))
-                .child(label(format!("{} pts", c.keyframes.len()), 9.0, 600.0, DIM))))
+                .child(label(format!("{} points", c.keyframes.len()), 11., 450., MUTED).wrap())))
         .key(format!("curve-card-{}", c.id))
         .role("button")
         .label(&c.name)
@@ -262,20 +223,20 @@ fn starter_card(p:Palette,shape:CurveShape,enabled:bool)->El {
         .child(el().size(74.,32.).shape(graphic).a11y_hidden())
         .child(col().grow(1.).min_w(0.).gap(1.)
             .child(label(shape.label(),13.,700.,TEXT))
-            .child(label(shape.description(),9.5,450.,MUTED).w_full().wrap()));
+            .child(label(shape.description(),11.,450.,MUTED).w_full().wrap()));
     if enabled {card.focusable(true).with_feedback(p.primary,true).on_press(move |s:&mut State|open_shape_draft(s,shape))}else{card}
 }
 fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel, width: f32) -> El {
     let enabled=m.draft().is_none()&&!m.is_pending();
     let mut cards=col().w_full().gap(6.)
-        .child(label("MY CURVES",10.5,700.,p.primary));
+        .child(label("My Curves",15.,650.,TEXT));
     for c in s.curves.iter().filter(|c|saved_curve(s,c)) {
         cards=cards.child(curve_card(p,c,m.selected_id()==Some(c.id.as_str()),enabled));
     }
     if !s.curves.iter().any(|c|saved_curve(s,c)) {
         cards=cards.child(label("Nothing saved yet. Create your own curve or choose a starter below.",11.,450.,MUTED).w_full().wrap());
     }
-    cards=cards.child(label("FIVE STARTING SHAPES",10.5,700.,p.secondary).pt(6.))
+    cards=cards.child(label("Starter Shapes",15.,650.,TEXT).pt(8.))
         .child(label("Every shape opens a local editable draft, not a device session.",10.5,450.,DIM).w_full().wrap());
     for shape in CurveShape::ALL {cards=cards.child(starter_card(p,shape,enabled));}
     glass_panel(p).w(width).min_w(0.).padding(13.).gap(9.).key("curve-catalogue").child(cards)
@@ -371,10 +332,10 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
     let x=|t:f64|mapping.map_or(inset,|map|map.point(t,PLOT_LOW)[0]);
     let y=|v:f64|mapping.map_or(inset,|map|map.point(0.,v)[1]);
     let mut grid = Shape::new();
-    // Soft plotting field with a baseline band so the trace reads as a glass surface.
+    // Neutral plotting field preserves contrast for the data traces.
     grid = grid.fill_path(
         &Path::new().polygon(vec![[inset, inset], [inset + plot_w, inset], [inset + plot_w, inset + plot_h], [inset, inset + plot_h]]),
-        ca(mix(p.base, p.tint, 0.08), 0.55),
+        ca(mix(p.base, 0x090c12, 0.50), 0.9),
     );
     for i in 0..=6 {
         let t = duration * i as f64 / 6.0;
@@ -400,9 +361,7 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
                 .fill_path(&Path::new().polygon(lower), ca(p.secondary, 0.045));
         }
         grid = grid
-            .stroke(path.clone(), 9.0, ca(p.primary, 0.08))
-            .stroke(path.clone(), 5.0, ca(p.primary, 0.14))
-            .stroke(path, 2.2, ca(mix(p.primary, 0xffffff, 0.12), 0.98));
+            .stroke(path, 2.6, ca(mix(p.primary, 0xffffff, 0.12), 0.98));
         if let Some(curve) = m.preview_curve(s) {
             let selected = m.selected_keyframe();
             for (index, k) in curve.sorted().into_iter().enumerate() {
@@ -454,8 +413,7 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
             }
             if actual.len() >= 2 {
                 grid = grid
-                    .stroke(actual.clone(), 5.0, ca(p.secondary, 0.16))
-                    .stroke(actual, 1.8, ca(mix(p.secondary, 0xffffff, 0.15), 0.98));
+                    .stroke(actual, 2.2, ca(mix(p.secondary, 0xffffff, 0.15), 0.98));
             }
         }
     }
@@ -496,25 +454,12 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32), generat
         .min_h(size.1)
         .padding(12.0)
         .gap(5.0)
-        .radius(18.0)
-        .fill(ca(mix(p.base, 0x050914, 0.35), 0.78))
-        .linear_gradient(2.3, [
-            (0., ca(p.pearl(), 0.10)),
-            (0.22, ca(p.tint, 0.035)),
-            (0.78, ca(p.blooms[0], 0.035)),
-            (1., ca(p.primary, 0.06)),
-        ])
-        .border_linear_gradient(1.0, 2.15, [
-            (0., ca(p.pearl(), 0.34)),
-            (0.40, ca(p.tint, 0.14)),
-            (0.78, ca(p.secondary, 0.14)),
-            (1., ca(p.pearl(), 0.22)),
-        ])
-        .box_shadow(rune::Shadow { inset: true, y: 1.2, blur: 1.5, color: ca(p.pearl(), 0.20), ..Default::default() })
-        .shadow(4., 14., ca(0x02040c, 0.22))
+        .radius(12.)
+        .fill(ca(mix(p.base, 0x090c12, 0.50), 0.91))
+        .border(1., ca(TEXT, 0.09))
         .child(row().w_full().center_y().gap(8.)
             .child(el().w(3.).h(12.).radius(1.5).fill(ca(if live.is_some() { p.secondary } else { p.primary }, 0.92)))
-            .child(label(if m.draft().is_some(){"DRAG POINTS TO EDIT"}else if live.is_some() { "LIVE CURVE TELEMETRY" } else { "CURVE PREVIEW" }, 9.5, 700., mix(TEXT, p.primary, 0.10)))
+            .child(label(if m.draft().is_some(){"Drag Points to Edit"}else if live.is_some() { "Live Curve Telemetry" } else { "Curve Preview" }, 12., 600., TEXT))
             .child(el().grow(1.))
             .child(label(curve.map(|c| format!("{} pts", c.keyframes.len())).unwrap_or_else(|| "no curve".into()), 9.5, 600., DIM)))
         .child(
@@ -525,22 +470,21 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32), generat
         )
         .child(row().gap(4.0).child(el().w(35.0)).child(ts))
 }
-fn stat(p: Palette, name: &str, value: &str, color: u32) -> El {
-    glass_panel(p)
-        .grow(1.0)
-        .radius(14.0)
-        .padding(10.0)
-        .gap(5.0)
-        .box_shadow(rune::Shadow { inset: true, y: 1., blur: 1.2, color: ca(p.pearl(), 0.16), ..Default::default() })
+fn stat(_p: Palette, name: &str, value: &str, color: u32) -> El {
+    col().grow(1.0).min_w(102.)
+        .radius(8.)
+        .fill(ca(TEXT, 0.04))
+        .padding(10.)
+        .gap(5.)
         .child(row().gap(5.).center_y()
             .child(el().size(5., 5.).radius(2.5).fill(ca(color, 0.92)))
-            .child(label(name, 9.0, 700., DIM)))
+            .child(label(name, 11., 550., MUTED).wrap()))
         .child(mono(value, 20.0, color))
 }
 fn temp(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
-        .map(|v| format!("{v:.0} F"))
+        .map(|v| format!("{v:.0} °F"))
         .unwrap_or_else(|| "--".into())
 }
 fn duration(value: Option<f64>) -> String {
@@ -623,10 +567,9 @@ fn stage(
         .gap(14.0)
         .child(
             row()
-                .w_full()
-                .gap(11.0)
+                .w_full().min_w(0.).flex_wrap()
+                .gap(10.)
                 .center_y()
-                .child(el().w(4.).h(42.).radius(2.).fill(ca(if edited { p.secondary } else { p.primary }, 0.92)))
                 .child(col().grow(1.).gap(3.).min_w(0.)
                     .child(label(title, 23.0, 700.0, TEXT).wrap())
                     .child(if m.draft().is_some() {
@@ -635,7 +578,7 @@ fn stage(
                         label(desc, 12.0, 400.0, MUTED).wrap()
                     }))
                 .child(
-                    row().gap(5.0).child(pill(kind, if edited { p.secondary } else { p.iris })).child(pill(
+                    row().gap(5.0).flex_wrap().child(pill(kind, if edited { p.secondary } else { p.iris })).child(pill(
                         curve
                             .map(|c| format!("{:.0}s", c.duration_s))
                             .unwrap_or_else(|| "--".into()),
@@ -689,6 +632,66 @@ fn stage(
                         },
                     )),
             );
+    }
+
+    if m.draft().is_none() {
+        body = body.child(
+            row().key("curve-run-toolbar").w_full().gap(7.).flex_wrap()
+                .center_y()
+                .child(if s.curve_run.is_some() || s.session.curve_run {
+                    curve_stop(p,stop_control)
+                }else{
+                    let expected=m.selected(s).cloned();
+                    let displayed=std::sync::Arc::new(s.clone());
+                    let enabled=can_run&&!m.is_pending()&&expected.as_ref().is_some_and(|c|c.validate().is_ok());
+                    local_control(p,"curve-run","Run Curve",true,160.0,enabled,move |state|{
+                        if let Some(curve)=expected.clone(){state.request_curve_run(displayed.clone(),curve);}
+                    })
+                })
+                .child(local_control(
+                    p,
+                    "curve-edit",
+                    "Edit",
+                    false,
+                    75.0,
+                    m.edit_denial(s).is_none(),
+                    |state| state.request_curve_edit(),
+                ))
+                .child(local_control(
+                    p,
+                    "curve-duplicate",
+                    "Duplicate",
+                    false,
+                    105.0,
+                    !m.is_pending() && m.selected(s).is_some(),
+                    |state| {
+                        let snap = state.bridge.snapshot();
+                        match state.curve_model.begin_duplicate(&snap) {
+                            Ok(()) => {
+                                state.curve_text.sync(&state.curve_model);
+                                state.action_note = None;
+                            }
+                            Err(error) => state.action_note = Some(format!("Curve could not be duplicated: {error:?}")),
+                        }
+                    },
+                ))
+                .child(local_control(
+                    p,
+                    "curve-delete",
+                    "Delete",
+                    false,
+                    78.0,
+                    can_persist && !m.is_pending() && m.selected(s).is_some_and(|c| !c.builtin),
+                    |state| state.request_curve_persistence(false),
+                ))
+                .child({
+                    let enabled=!m.is_pending()&&m.selected(s).is_some();
+                    let node=control(p,"Copy share code",false,132.).key("curve-share").role("button")
+                        .label("Copy selected curve share code").disabled(!enabled);
+                    if enabled {node.focusable(true).with_feedback(p.primary,true)
+                        .on_press(|s:&mut State,tx:&mut rune::Tx|s.copy_selected_curve_code(tx))}else{node}
+                }),
+        );
     }
 
     body = body
@@ -753,64 +756,6 @@ fn stage(
                 0xffaa88,
             ));
         }
-    } else {
-        body = body.child(
-            row().w_full().flex_wrap()
-                .gap(7.0)
-                .child(if s.curve_run.is_some() || s.session.curve_run {
-                    curve_stop(p,stop_control)
-                }else{
-                    let expected=m.selected(s).cloned();
-                    let displayed=std::sync::Arc::new(s.clone());
-                    let enabled=can_run&&!m.is_pending()&&expected.as_ref().is_some_and(|c|c.validate().is_ok());
-                    local_control(p,"curve-run","Run Curve",true,160.0,enabled,move |state|{
-                        if let Some(curve)=expected.clone(){state.request_curve_run(displayed.clone(),curve);}
-                    })
-                })
-                .child(local_control(
-                    p,
-                    "curve-edit",
-                    "Edit",
-                    false,
-                    75.0,
-                    m.edit_denial(s).is_none(),
-                    |state| state.request_curve_edit(),
-                ))
-                .child(local_control(
-                    p,
-                    "curve-duplicate",
-                    "Duplicate",
-                    false,
-                    105.0,
-                    !m.is_pending() && m.selected(s).is_some(),
-                    |state| {
-                        let snap = state.bridge.snapshot();
-                        match state.curve_model.begin_duplicate(&snap) {
-                            Ok(()) => {
-                                state.curve_text.sync(&state.curve_model);
-                                state.action_note = None;
-                            }
-                            Err(error) => state.action_note = Some(format!("Curve could not be duplicated: {error:?}")),
-                        }
-                    },
-                ))
-                .child(local_control(
-                    p,
-                    "curve-delete",
-                    "Delete",
-                    false,
-                    78.0,
-                    can_persist && !m.is_pending() && m.selected(s).is_some_and(|c| !c.builtin),
-                    |state| state.request_curve_persistence(false),
-                ))
-                .child({
-                    let enabled=!m.is_pending()&&m.selected(s).is_some();
-                    let node=control(p,"Copy share code",false,132.).key("curve-share").role("button")
-                        .label("Copy selected curve share code").disabled(!enabled);
-                    if enabled {node.focusable(true).with_feedback(p.primary,true)
-                        .on_press(|s:&mut State,tx:&mut rune::Tx|s.copy_selected_curve_code(tx))}else{node}
-                }),
-        );
     }
     body = body
         .child(label(
@@ -828,7 +773,8 @@ fn stage(
             400.0,
             MUTED,
         ))
-        .child(el().w_full().h(1.0).fill(ca(p.tint, 0.16)));
+        .child(el().w_full().h(1.0).fill(ca(TEXT, 0.10)))
+        .child(label("Keyframes",15.,650.,TEXT));
     if let Some(curve) = curve {
         let keyframes = curve.sorted();
         let columns=((size.0-32.)/145.).floor().clamp(1.,4.)as usize;
@@ -838,7 +784,7 @@ fn stage(
                 let n = group * columns + i;
                 let active = m.selected_keyframe() == Some(n);
                 let title = format!(
-                    "#{} / {:.1}s / {:.0}F / {}",
+                    "Point {} · {:.1} s · {:.0}°F · {}",
                     n + 1,
                     k.t,
                     k.temp_f,
@@ -852,21 +798,13 @@ fn stage(
                     .radius(12.0)
                     .px(9.0)
                     .py(6.0)
-                    .linear_gradient(2.4, [
-                        (0., ca(if active { p.primary } else { p.pearl() }, if active { 0.24 } else { 0.07 })),
-                        (0.6, ca(p.tint, if active { 0.08 } else { 0.03 })),
-                        (1., ca(p.secondary, if active { 0.12 } else { 0.04 })),
-                    ])
-                    .border_linear_gradient(if active { 1.25 } else { 1.0 }, 2.2, [
-                        (0., ca(if active { p.primary } else { p.pearl() }, if active { 0.78 } else { 0.18 })),
-                        (0.55, ca(p.tint, if active { 0.34 } else { 0.09 })),
-                        (1., ca(p.secondary, if active { 0.42 } else { 0.13 })),
-                    ])
+                    .fill(ca(if active { p.primary } else { TEXT }, if active { 0.15 } else { 0.025 }))
+                    .border(1., ca(if active { p.primary } else { TEXT }, if active { 0.42 } else { 0.08 }))
                     .child(el().size(6., 6.).radius(3.).fill(ca(if active { p.primary } else { DIM }, if active { 0.95 } else { 0.55 })))
                     .child(mono(format!("#{}", n + 1), 9.5, if active { mix(TEXT, p.primary, 0.25) } else { DIM }))
                     .child(col().grow(1.).gap(1.).min_w(0.)
-                        .child(mono(format!("{:.1}s", k.t), 10.5, if active { TEXT } else { mix(TEXT, DIM, 0.25) }))
-                        .child(label(format!("{:.0}F / {}", k.temp_f, k.interp.label()), 9.0, 500.0, DIM)))
+                        .child(mono(format!("{:.1} s", k.t), 11.5, if active { TEXT } else { mix(TEXT, DIM, 0.25) }))
+                        .child(label(format!("{:.0}°F · {}", k.temp_f, k.interp.label()), 11., 500., MUTED).wrap()))
                     .key(format!("curve-keyframe-{n}"));
                 r = r.child(if m.draft().is_some() && !m.is_pending() && !m.is_dragging() {
                     chip.role("button")
@@ -926,7 +864,7 @@ pub fn view(
             p,
             "curve-new",
             "+ New Curve",
-            true,
+            model.selected(snap).is_none(),
             117.0,
             model.draft().is_none() && !model.is_pending(),
             |state| {
@@ -946,11 +884,11 @@ pub fn view(
             |s| s.open_curve_import(),
         ))};
     let header = if stacked {
-        col().w_full().gap(8.0)
+        col().key("curve-page-toolbar").w_full().gap(8.0)
             .child(header_left)
             .child(header_actions)
     } else {
-        row().w_full().center_y().justify_between()
+        row().key("curve-page-toolbar").w_full().center_y().justify_between().gap(8.)
             .child(header_left)
             .child(header_actions)
     };
@@ -996,6 +934,25 @@ mod interaction_tests {
         assert!(preset_edited(&snap, &snap.curves[0]));
         assert!(presets_modified(&snap));
         assert!(!preset_edited(&snap, snap.curves.last().unwrap()));
+    }
+
+    #[test]
+    fn saved_curve_toolbar_precedes_large_chart_at_each_width() {
+        let mut snap = Snapshot::default();
+        snap.curves = vec![custom_fixture()];
+        for size in [(1180., 760.), (1440.,900.), (3440., 1440.)] {
+            let mut state = State::from_preview_snapshot(snap.clone());
+            state.page(1);
+            let mut rt = Runtime::new(state, view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref()==Some(key)).expect(key).rect;
+            let toolbar = rect("curve-run-toolbar");
+            let chart = rect("curve-chart");
+            assert!(toolbar[1] + toolbar[3] <= chart[1] + 1.);
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+            assert_eq!(*rt.state.bridge.snapshot(), snap);
+        }
     }
 
     #[test]

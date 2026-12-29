@@ -2440,8 +2440,9 @@ pub fn voice_profile_lines(
 fn line(v: impl Into<String>) -> El {
     label(v.into(), 11.5, 500., MUTED).w_full().wrap()
 }
-fn head(p: Palette, title: &str, key: &str) -> El {
-    label(title, 11.5, 700., p.primary).key(key).w_full()
+fn head(_p: Palette, title: &str, key: &str) -> El {
+    col().w_full().min_w(0.).gap(7.).child(crate::settings_nav::separator())
+        .child(label(title, 12., 650., TEXT).key(key).w_full().wrap())
 }
 
 fn current_share_options(x: &crate::experience::Experience) -> ShareOptions {
@@ -2563,12 +2564,8 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
     let monotonic = Instant::now();
     let x = &s.experience;
     let mut card = col()
-        .gap(8.)
-        .w_full()
-        .padding(12.)
-        .radius(16.)
-        .fill(ca(p.base, 0.35))
-        .border(1., ca(p.tint, 0.22))
+        .gap(9.)
+        .w_full().min_w(0.)
         .key("flow-panel");
     let Some(section) = x.section else {
         return card;

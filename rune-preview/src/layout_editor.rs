@@ -1,7 +1,7 @@
 use crate::{
     MUTED, Palette, State, TEXT, c, ca,
     experience::{Experience, chip},
-    label, panel,
+    label,
 };
 use rune::{El, ScrollSpec, col, el, row};
 use serde_json::{Value, json};
@@ -109,7 +109,8 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
         .gap(4.)
         .padding(5.)
         .radius(10.)
-        .fill(ca(p.tint, 0.08))
+        .fill(ca(p.base, 0.35))
+        .border(1., ca(0xffffff, 0.10))
         .no_window_drag()
         .child(
             col()
@@ -207,9 +208,9 @@ impl Experience {
     }
     pub fn gutter(&self) -> f32 {
         match self.setting("spacing") {
-            1 => 12.,
-            2 => 24.,
-            _ => 38.,
+            1 => 8.,
+            2 => 12.,
+            _ => 18.,
         }
     }
 }
@@ -224,15 +225,19 @@ pub fn enter(p: Palette, key: &'static str) -> El {
 fn option(p: Palette, x: &Experience, field: &'static str, name: &str, choices: &[&str]) -> El {
     let current = (x.setting(field) as usize).min(choices.len() - 1);
     let next = (current + 1) % choices.len();
-    chip(p, format!("{name}: {}", choices[current]))
+    let control = chip(p, format!("{}  \u{203a}", choices[current]))
         .key(format!("layout-{field}"))
-        .w_full()
+        .label(format!("{name}: {}. Choose next option", choices[current]))
+        .help(format!("Available: {}", choices.join(", ")))
         .on_press(move |s: &mut State| {
             if field == "split" {
                 s.experience.preview_layout("column_percent", json!(0));
             }
             s.experience.preview_layout(field, json!(next));
-        })
+        });
+    row().w_full().min_w(0.).center_y().gap(6.)
+        .child(label(name.to_owned(), 12., 500., TEXT).grow(1.).min_w(0.).wrap())
+        .child(control)
 }
 
 fn swatches(p: Palette, x: &Experience, theme: usize) -> El {
@@ -265,6 +270,8 @@ fn swatches(p: Palette, x: &Experience, theme: usize) -> El {
                 .focusable(true)
                 .checked(selected)
                 .key(format!("layout-color-{i}"))
+                .focus_ring(2.,1.,c(p.primary))
+                .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut State| s.experience.preview_layout("gradient", json!(i))),
         );
     }
@@ -274,7 +281,9 @@ fn swatches(p: Palette, x: &Experience, theme: usize) -> El {
 pub fn inspector(s: &State, p: Palette, nav: El) -> El {
     let x = &s.experience;
     let scale = x.workspace_scale_percent();
-    let heading = |name: &str| label(name.to_owned(), 12., 600., p.primary).pt(6.);
+    let heading = |name: &str| col().w_full().gap(6.).pt(7.)
+        .child(el().h(1.).w_full().fill(ca(0xffffff,0.09)))
+        .child(label(name.to_owned(), 13., 650., TEXT));
     let mut tools = col()
         .gap(7.)
         .w_full()
@@ -282,6 +291,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
         .grow(1.)
         .min_h(0.)
         .child(heading("Workspace"))
+        .child(label("Interface scale",12.,500.,MUTED))
         .child(
             row()
                 .w_full()
@@ -343,7 +353,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
     if s.page == 0 {
         tools = tools
             .child(deck_preview(p, x))
-            .child(label("Drag to resize columns", 11., 500., MUTED))
+            .child(label("Drag the divider to resize columns.", 11., 500., MUTED).wrap())
             .child(option(
                 p,
                 x,
@@ -387,21 +397,24 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
         )
         .child(heading("Preview a page"))
         .child(nav);
-    panel(p)
+    crate::glass_surface_candidate::chrome(p)
         .key("layout-editor")
         .w(220.)
         .h_full()
         .padding(12.)
         .gap(10.)
-        .child(label("Layout editor", 19., 650., TEXT))
+        .child(label("Customize layout", 18., 650., TEXT).wrap())
         .child(
             row()
                 .gap(6.)
                 .w_full()
                 .child(
-                    chip(p, "Save")
-                        .grow(1.)
-                        .fill(ca(p.primary, 0.32))
+                    crate::interactive_feedback(
+                        el().h(32.).grow(1.).radius(9.).center()
+                            .role("button").label("Save layout").focusable(true)
+                            .fill(c(p.primary))
+                            .child(label("Save",12.,650.,crate::bound_pages::dashboard::button_ink(p.primary))),
+                        p.primary, true)
                         .key("layout-save")
                         .on_press(|s: &mut State| s.experience.finish_layout(true, s.live_launch)),
                 )

@@ -1,4 +1,4 @@
-use crate::{ca, mix, palette::Palette};
+use crate::{ca, palette::Palette};
 use rune::{BackdropBlur, El, col};
 use std::path::Path;
 
@@ -58,48 +58,50 @@ fn atmospheric_alpha(p: Palette, alpha: f32) -> f32 {
     alpha * (p.atmosphere as f32 / 100.).clamp(0., 2.)
 }
 
+/// The content layer is intentionally distinct from the floating functional
+/// material. No backdrop capture, strong rim, outer shadow or pointer response
+/// belongs to a passive content group (Apple HIG Layout and Materials).
 pub fn panel(p: Palette) -> El {
+    col()
+        .radius(14.)
+        .fill(ca(p.content_surface(), 1.))
+        .linear_gradient(2.35, [
+            (0., ca(p.tint, 0.045)),
+            (0.70, ca(p.tint, 0.005)),
+            (1., ca(p.base, 0.04)),
+        ])
+        .border(1., ca(p.tint, 0.10))
+        .box_shadow(inset_shadow(0., 0.8, 1., ca(0xffffff, 0.035)))
+}
+
+/// Functional glass: navigation, toolbars and transient controls sit above
+/// the content layer. User-controlled blur/tint/reflection remain meaningful.
+/// The regular dark backing and restrained edge highlights protect text;
+/// reduce the sample count by never applying this to passive content groups.
+pub fn chrome(p: Palette) -> El {
     let g = p.glass;
-    let l = g.light();
+    let light = g.light();
     let pearl = p.pearl();
-    // Passive cards are static glass; neither their color nor geometry is a
-    // pointer affordance. Real controls opt into feedback independently.
     let surface = col()
-        .radius(24.)
-        .fill(ca(mix(p.base, 0x060914, 0.70), (g.tint()+0.09).min(1.)))
-        .linear_gradient(
-            2.45,
-            [
-                (0., ca(pearl, 0.06 + 0.12 * l)),
-                (0.07, ca(pearl, 0.03 + 0.06 * l)),
-                (0.18, ca(p.tint, atmospheric_alpha(p, 0.05 + 0.07 * l))),
-                (0.42, ca(mix(p.base, 0x060914, 0.50), 0.05)),
-                (0.70, ca(p.blooms[0], atmospheric_alpha(p, 0.03 + 0.02 * l))),
-                (0.89, ca(p.secondary, atmospheric_alpha(p, 0.035 + 0.03 * l))),
-                (1., ca(pearl, 0.035 + 0.08 * l)),
-            ],
-        )
-        .border_linear_gradient(
-            1.,
-            2.2,
-            [
-                (0., ca(pearl, 0.14 + 0.34 * l)),
-                (0.14, ca(pearl, 0.08 + 0.10 * l)),
-                (0.34, ca(p.tint, atmospheric_alpha(p, 0.06))),
-                (0.58, ca(p.secondary, atmospheric_alpha(p, 0.08 + 0.06 * l))),
-                (0.82, ca(p.primary, atmospheric_alpha(p, 0.05 + 0.05 * l))),
-                (1., ca(pearl, 0.10 + 0.22 * l)),
-            ],
-        )
-        .box_shadow(inset_shadow(0., 1.2, 1.4, ca(pearl, 0.10 + 0.28 * l)))
-        .box_shadow(inset_shadow(0., 2., 6., ca(0x030512, 0.08 + 0.06 * l)))
-        .box_shadow(inset_shadow(0., -1.2, 2.6, ca(p.primary, 0.05 + 0.10 * l)));
-    // The shared large-card material uses Rune's actual sampled backdrop lens.
-    // The strongest frost choice retains its original blur-only path: a wide
-    // optical sampling halo there would cost more without perceptible refraction.
+        .radius(20.)
+        .fill(ca(p.chrome_surface(), (0.66 + g.tint() * 0.44).min(0.92)))
+        .linear_gradient(2.40, [
+            (0., ca(pearl, 0.04 + 0.07 * light)),
+            (0.18, ca(p.tint, atmospheric_alpha(p, 0.035 + 0.035 * light))),
+            (0.56, ca(p.base, 0.035)),
+            (0.84, ca(p.secondary, atmospheric_alpha(p, 0.018 + 0.015 * light))),
+            (1., ca(pearl, 0.025 + 0.045 * light)),
+        ])
+        .border_linear_gradient(1., 2.20, [
+            (0., ca(pearl, 0.11 + 0.17 * light)),
+            (0.33, ca(p.tint, 0.11)),
+            (0.68, ca(p.secondary, 0.08 + 0.045 * light)),
+            (1., ca(pearl, 0.10 + 0.12 * light)),
+        ])
+        .box_shadow(inset_shadow(0., 1.0, 1.4, ca(pearl, 0.055 + 0.12 * light)))
+        .box_shadow(inset_shadow(0., -1., 3., ca(p.base, 0.15)));
     if let Some(data) = crate::glass_optics::panel_data(g) {
-        surface
-            .effect(crate::glass_optics::PANEL_MARK)
+        surface.effect(crate::glass_optics::PANEL_MARK)
             .effect_data(data)
             .effect_backdrop(true)
             .effect_backdrop_bounded(true)
@@ -108,54 +110,21 @@ pub fn panel(p: Palette) -> El {
             .effect_applies_opacity(true)
             .effect_fallback(rune::Color::TRANSPARENT)
     } else {
-        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.34).contrast(1.018))
+        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.04).contrast(1.0))
     }
 }
 
+/// Stable selection inside the functional layer. Desktop pointer interaction
+/// uses color and focus rather than scale, refraction or bright white flashes.
 pub fn lens(node: El, p: Palette) -> El {
-    let l = p.glass.light();
-    let pearl = p.pearl();
-    let hover_enter = rune::Curve::tween(0.15, rune::Easing::EASE_OUT);
-    let hover_exit = rune::Curve::tween(0.24, rune::Easing::EASE_IN_OUT);
-    let node = node
-        .fill(ca(p.primary, 0.125 + 0.035 * l))
-        .linear_gradient(
-            2.75,
-            [
-                (0., ca(pearl, 0.06 + 0.20 * l)),
-                (0.18, ca(p.primary, 0.07 + 0.08 * l)),
-                (0.48, ca(p.tint, 0.045 + 0.03 * l)),
-                (0.80, ca(p.secondary, 0.035 + 0.04 * l)),
-                (1., ca(p.primary, 0.12 + 0.10 * l)),
-            ],
-        )
-        .border_linear_gradient(
-            1.,
-            2.10,
-            [
-                (0., ca(pearl, 0.18 + 0.48 * l)),
-                (0.16, ca(pearl, 0.12 + 0.22 * l)),
-                (0.40, ca(p.tint, 0.08)),
-                (0.66, ca(p.primary, 0.12 + 0.06 * l)),
-                (0.88, ca(pearl, 0.10 + 0.28 * l)),
-                (1., ca(pearl, 0.14 + 0.34 * l)),
-            ],
-        )
-        .box_shadow(inset_shadow(0.5, 1.2, 1.4, ca(pearl, 0.12 + 0.30 * l)))
-        .box_shadow(inset_shadow(0., 2.5, 7., ca(0x030512, 0.08 + 0.05 * l)))
-        .box_shadow(inset_shadow(-0.8, -1.4, 3., ca(p.primary, 0.10 + 0.14 * l)))
-        .shadow(2., 7., ca(0x030615, 0.20 + 0.06 * l))
-        .hover_border(ca(pearl, 0.28 + 0.34 * l))
-        .hover_brightness(1.03)
-        .hover_scale(1.005)
-        .paint_order(1)
-        .hover_motion(hover_enter, hover_exit)
-        .hover_motion_within(hover_enter, hover_exit);
-    if p.glass.sigma() > 0. {
-        node.backdrop_blur(BackdropBlur::new(p.glass.sigma() * 0.55).saturate(1.42).contrast(1.02))
-    } else {
-        node
-    }
+    let light = p.glass.light();
+    node.fill(ca(p.primary, 0.19))
+        .linear_gradient(2.4, [
+            (0., ca(p.pearl(), 0.025 + 0.035 * light)),
+            (1., ca(p.primary, 0.035)),
+        ])
+        .border(1., ca(p.primary, 0.18 + 0.08 * light))
+        .box_shadow(inset_shadow(0., 0.8, 1., ca(0xffffff, 0.055)))
 }
 
 /// Independent, continuous HUD appearance. These are composited glass styles,

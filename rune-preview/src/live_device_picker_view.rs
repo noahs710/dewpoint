@@ -6,10 +6,11 @@ use crate::{
     engine_session::SessionMode,
     label, mono,
     palette::Palette,
-    panel, pill, tile,
+    pill,
 };
 use dewpoint_core::{ble::{DeviceCandidateSupport, ScannedDevice}, snapshot::{ConnStatus, Snapshot}};
 use rune::{El, ScrollSpec, col, el, row};
+use crate::overlays::{sheet_action, sheet_list_row, sheet_separator, sheet_title, SheetAction};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +61,39 @@ mod tests {
         rt.click("live-device-first");
         assert_eq!(rt.state.bridge.pending_count(),0,"preview fixture must never dispatch Bluetooth");
         assert_eq!(*rt.state.bridge.snapshot(),s);
+    }
+    #[test]
+    fn long_device_identity_wraps_and_picker_controls_keep_accessibility() {
+        let mut s = Snapshot::default();
+        s.scan.bluetooth_on = true;
+        s.scan.scanning = true; // Admit this streamed discovery row without authorizing real hardware.
+        s.scan.devices = vec![ScannedDevice {
+            id: "long".into(), name: "A nearby device with a very long explicitly advertised name ".repeat(3),
+            address: "a".repeat(100), rssi: Some(-50), is_puffco: true,
+            hint: "lorax".into(), model_label: None, services: vec![],
+        }];
+        fn render(state: &State, _: &mut rune::Cx<State>) -> El {
+            view(crate::palette::THEMES[0], &state.bridge.snapshot(), Some(SessionMode::CallerOwnedStore),
+                 0, &state.remember_flow).unwrap().w(360.).key("picker-test")
+        }
+        let mut rt = rune::Runtime::new(State::from_preview_snapshot(s), render, (360.,700.), rune::Env::new(true,1.));
+        rt.frame(0.);
+        let elements = rt.elements();
+        let get = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+        let picker = get("picker-test");
+        let button = get("live-device-long");
+        let remember = get("live-device-remember-before-long");
+        assert_eq!(button.role, "button");
+        assert_eq!(button.label.as_deref(), Some("Connect"));
+        assert!(button.focusable && !button.disabled);
+        assert!(button.rect[0] >= picker.rect[0]
+            && button.rect[0] + button.rect[2] <= picker.rect[0] + picker.rect[2] + 1.,
+            "connect action horizontal overflow: button {:?}, picker {:?}", button.rect, picker.rect);
+        assert!(button.visible[2] + 1. >= button.rect[2] && button.visible[3] + 1. >= button.rect[3],
+            "connect action clipped by picker scroll: {:?}", button.visible);
+        assert_eq!(remember.role, "checkbox");
+        assert!(remember.label.is_some() && remember.focusable);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
     }
     #[test]
     fn carta_disconnect_survives_link_loss_but_not_reconnect() {
@@ -118,15 +152,16 @@ fn action(
         if can_close_carta(s, mode, pending, current_id, generation));
     let allowed =
         carta || (discovery && intent(mode, s, pending, choice.clone()).is_ok()) || scope.is_some();
-    let mut e = pill(title.to_owned(), if allowed { p.primary } else { DIM })
-        .key(key)
-        .role("button")
-        .label(title.to_owned())
-        .aria_disabled(!allowed).disabled(!allowed);
+    // Scanning and connection are contextual actions, not every button a
+    // prominent accent. Each device row remains individually actionable.
+    let emphasis = if matches!(&choice, DeviceChoice::Connect { .. }) {
+        SheetAction::Secondary
+    } else if matches!(&choice, DeviceChoice::Scan) && s.scan.devices.is_empty() {
+        SheetAction::Primary
+    } else { SheetAction::Secondary };
+    let mut e = sheet_action(p, key, title, emphasis, allowed);
     if allowed {
-        e = crate::interactive_feedback(e, p.primary, true)
-            .focusable(true)
-            .on_press(move |state: &mut State| {
+        e = e.on_press(move |state: &mut State| {
                 if carta {
                     let DeviceChoice::Disconnect { current_id } = &choice else { return };
                     if !state.live_launch || state.bridge.is_closed()
@@ -151,12 +186,9 @@ fn action(
 fn cancel_auto_connect_action(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize) -> El {
     let expected_id = s.settings.startup_device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
     let allowed = can_cancel_auto_connect(mode, s, pending, &expected_id);
-    let mut e = pill("Cancel auto-connect", if allowed { p.primary } else { DIM })
-        .key("cancel-auto-connect")
-        .role("button").label("Cancel auto-connect").aria_disabled(!allowed);
+    let mut e = sheet_action(p, "cancel-auto-connect", "Cancel auto-connect", SheetAction::Secondary, allowed);
     if allowed {
-        e = crate::interactive_feedback(e, p.primary, true).focusable(true)
-            .on_press(move |state: &mut State| {
+        e = e.on_press(move |state: &mut State| {
                 if !state.live_launch || state.bridge.is_closed()
                     || !can_cancel_auto_connect(state.bridge.owned_mode(), &state.bridge.snapshot(),
                         state.bridge.pending_count(), &expected_id) {
@@ -209,7 +241,7 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
     if mode != Some(SessionMode::CallerOwnedStore) {
         return None;
     }
-    let mut list = col().w_full().h((s.scan.devices.len() as f32 * 114.).clamp(48., 310.)).gap(8.0).scroll(ScrollSpec::default());
+    let mut list = col().w_full().h((s.scan.devices.len() as f32 * 128.).clamp(54., 320.)).gap(5.).scroll(ScrollSpec::default());
     if s.scan.devices.is_empty() {
         list = list.child(label(
             if s.scan.scanning {
@@ -234,12 +266,13 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
             let control = row().key(format!("live-device-remember-before-{}", d.id))
                 .role("checkbox").label("Remember this device on startup")
                 .checked(checked).aria_disabled(!allowed).disabled(!allowed)
-                .center_y().gap(6.0)
-                .child(el().size(15.0, 15.0).radius(4.0)
+                .w_full().min_w(0.).min_h(30.).center_y().gap(7.).px(4.).radius(6.)
+                .child(el().size(17., 17.).radius(4.)
                     .border(1.0, ca(if checked { p.primary } else { p.tint }, 0.85))
                     .fill(ca(p.primary, if checked { 0.8 } else { 0.0 }))
                     .center().child(label(if checked { "✓" } else { "" }, 11., 700., if checked { 0x0c1105 } else { DIM })))
-                .child(label("Remember on startup", 11.0, 500., if allowed { TEXT } else { DIM }));
+                .child(label("Remember on startup", 12., 500., if allowed { TEXT } else { DIM })
+                    .grow(1.).shrink().min_w(0.).wrap());
             if allowed {
                 crate::interactive_feedback(control, p.primary, true).focusable(true)
                     .on_press(move |state: &mut State| {
@@ -276,67 +309,31 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
         } else {
             pill("Unsupported", DIM)
         };
-        list = list.child(
-            panel(p).padding(10.0).child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(tile("◉", if compatible { p.primary } else { DIM }, 34.0))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .gap(3.0)
-                            .child(label(name, 13.5, 600.0, TEXT))
-                            .child(label(model, 12.0, 500.0, TEXT))
-                            .child(label(evidence, 11.0, 400.0, MUTED))
-                            .child(mono(
-                                format!(
-                                    "{} · {}",
-                                    d.address,
-                                    d.rssi
-                                        .map(|r| format!("{r} dBm"))
-                                        .unwrap_or_else(|| "RSSI unavailable".into())
-                                ),
-                                10.5,
-                                MUTED,
-                            ))
-                            .child(remember_choice),
-                    )
-                    .child(right),
-            ),
-        );
+        // Long untrusted advertisements must not dictate the flex base or
+        // move the connect action beyond the viewport. Reserve its trailing
+        // column first, then lay out wrapped identity lines in the remainder.
+        list = list.child(sheet_list_row().key(format!("live-device-row-{}",d.id)).items_start()
+            .child(col().grow(1.).flex_basis(0.).shrink().min_w(0.).gap(3.)
+                .child(label(name, 14., 600., TEXT).w_full().wrap_anywhere().min_w(0.))
+                .child(label(model, 12.5, 500., TEXT).w_full().wrap_anywhere().min_w(0.))
+                .child(label(evidence, 11.5, 400., MUTED).w_full().wrap_anywhere().min_w(0.))
+                .child(mono(format!("{} · {}",
+                    d.address, d.rssi.map(|r| format!("{r} dBm"))
+                        .unwrap_or_else(|| "RSSI unavailable".into())), 10.5, MUTED)
+                    .w_full().wrap_anywhere().min_w(0.))
+                .child(remember_choice))
+            .child(right.w(104.)));
+
     }
-    let mut card = panel(p)
-        .w(530.0)
-        .padding(20.0)
-        .gap(12.0)
-        .radius(28.0)
-        .fill(ca(p.base, 0.82))
-        .border(1.0, ca(0xffffff, 0.14))
-        .shadow(24.0, 72.0, ca(0x000000, 190.0 / 255.0))
+    let mut card = col().w(530.).padding(20.).gap(12.)
+        .child(sheet_title("Connect a device", "Puffco control or CARTA 2 / Sport monitoring"))
+        .child(sheet_separator())
         .child(
             row()
                 .center_y()
-                .gap(9.0)
-                .child(tile("◉", p.primary, 42.0))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(label("Connect a device", 20.0, 600.0, TEXT))
-                        .child(label(
-                            "Puffco control or CARTA 2 / Sport monitoring",
-                            12.5,
-                            400.0,
-                            MUTED,
-                        )),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .child(label("Bluetooth LE scan", 11.5, 600.0, MUTED))
-                .child(el().grow(1.0))
+                .child(label("Nearby Bluetooth devices", 13., 600., TEXT).key("live-device-heading")
+                    .role("heading").grow(1.).min_w(0.).wrap())
+                .gap(8.).flex_wrap()
                 .child(if s.scan.auto_connecting {
                     cancel_auto_connect_action(p, s, mode, pending)
                 } else {
@@ -350,7 +347,7 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
         } else { el() })
         .child(list);
     if let Some(id) = &s.connection.device_id {
-        let mut actions = row().center_y().gap(6.0).child(action(
+        let mut actions = row().w_full().center_y().gap(8.).flex_wrap().child(action(
             p,
             s,
             mode,
@@ -388,7 +385,7 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
                 },
             ));
         }
-        card = card.child(actions).child(label(
+        card = card.child(sheet_separator()).child(actions).child(label(
             if s.carta.is_some() {
                 "Read only. Close the picker to see the CARTA dashboard."
             } else {
@@ -397,16 +394,16 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
             11.5,
             400.0,
             MUTED,
-        ));
+        ).wrap());
     }
     if let Some(err) = &s.scan.error {
-        card = card.child(label(err, 12.5, 400.0, 0xf87171));
+        card = card.child(label(err, 12.5, 500., 0xf87171).wrap_anywhere().role("status"));
     }
     if matches!(
         s.connection.status,
         ConnStatus::Connecting | ConnStatus::Error
     ) {
-        card = card.child(label(&s.connection.detail, 12.5, 400.0, MUTED));
+        card = card.child(label(&s.connection.detail, 12.5, 400.0, MUTED).wrap_anywhere().role("status"));
     }
     Some(card)
 }

@@ -1,52 +1,76 @@
 //! Native Rune visual content for the shell overlays; the shell owns focus and modal backdrop.
 //! No device actions from view construction. This draft is read-only until explicit shell callbacks.
-use crate::{DIM, MUTED, TEXT, ca, label, mono, palette::Palette, panel, pill, tile};
+use crate::{DIM, MUTED, TEXT, ca, label, mono, palette::Palette, pill};
 use dewpoint_core::snapshot::{ConnStatus, Snapshot};
 use rune::{El, ScrollSpec, col, el, row};
-// Source sheet_frame(24): opaque dark frosted modal, not ordinary 23-alpha content glass.
-fn sheet_panel() -> El {
-    col()
-        .radius(28.0)
-        .fill(ca(0x151627, 240.0 / 255.0))
-        .border(1.0, ca(0xffffff, 0.14))
-        .shadow(24.0, 72.0, ca(0x000000, 190.0 / 255.0))
+/// Regular glass for a transient functional layer, with an opaque fallback
+/// whenever the existing glass preference turns blurring off.
+pub(crate) fn sheet_panel(p: Palette) -> El {
+    crate::glass_surface_candidate::chrome(p)
+        .radius(18.0)
+        .fill(ca(p.chrome_surface(), if p.glass.sigma() == 0. { 1. } else { 0.92 }))
+        .shadow(12.0, 36.0, ca(0x000000, 0.46))
 }
-fn title(p: Palette, icon: &'static str, name: &'static str, detail: &'static str) -> El {
-    row()
-        .center_y()
-        .gap(12.0)
-        .w_full()
-        .child(tile(icon, p.primary, 42.0))
-        .child(
-            col()
-                .gap(3.0)
-                .grow(1.0)
-                .child(label(name, 20.0, 600.0, TEXT))
-                .child(label(detail, 12.5, 400.0, MUTED)),
-        )
-        .child(pill("×", DIM))
+#[derive(Clone, Copy)]
+pub(crate) enum SheetAction { Primary, Secondary, Destructive, Utility }
+
+/// A consistent modal button style. Preserve the actual admission and
+/// dismissal handlers at the caller, and never focus disabled actions.
+pub(crate) fn sheet_action(
+    p: Palette, key: impl Into<String>, title: &str, emphasis: SheetAction, enabled: bool,
+) -> El {
+    let key: String = key.into();
+    let accent = match emphasis { SheetAction::Destructive => 0xe76b78, _ => p.primary };
+    let (fill, text) = if !enabled {
+        (ca(0xffffff, 0.05), DIM)
+    } else {
+        match emphasis {
+            SheetAction::Primary | SheetAction::Destructive =>
+                (ca(accent, 1.), crate::palette::accent_foreground(accent)),
+            SheetAction::Secondary => (ca(0xffffff, 0.09), TEXT),
+            SheetAction::Utility => (ca(0xffffff, 0.025), MUTED),
+        }
+    };
+    crate::interactive_feedback(
+        el().key(key).role("button").label(title.to_owned())
+            .aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
+            .min_h(36.).px(13.).py(7.).center().radius(9.).fill(fill)
+            .child(label(title, 13., 600., text).wrap().min_w(0.)),
+        if matches!(emphasis, SheetAction::Primary | SheetAction::Destructive) { accent } else { MUTED },
+        enabled,
+    )
+}
+
+/// No ornamental close button: the shell owns real dismissal.
+pub(crate) fn sheet_title(name: &str, detail: &str) -> El {
+    col().w_full().min_w(0.).gap(4.)
+        .child(label(name, 19., 650., TEXT).role("heading").wrap_anywhere().min_w(0.))
+        .child(label(detail, 13., 400., MUTED).w_full().wrap().min_w(0.))
+}
+
+pub(crate) fn sheet_separator() -> El { el().h(1.).w_full().fill(ca(0xffffff, 0.10)) }
+
+/// Readable content rows under the functional glass layer.
+pub(crate) fn sheet_list_row() -> El {
+    row().w_full().min_w(0.).padding(10.).gap(10.).center_y()
+        .radius(9.).fill(ca(0xffffff, 0.045))
 }
 fn cap(txt: &str) -> El {
     el().h(22.0)
         .px(7.0)
         .center()
-        .radius(7.0)
-        .fill(ca(0xffffff, 0.10))
-        .border(1.0, ca(0xffffff, 0.16))
+        .radius(5.0)
+        .fill(ca(0xffffff, 0.065))
+        .border(1.0, ca(0xffffff, 0.12))
         .child(mono(txt, 10.0, MUTED))
 }
-fn shortcut(p: Palette, name: &str, caps: &[&str]) -> El {
-    let mut keys = row().gap(5.0).center_y();
+fn shortcut(name: &str, caps: &[&str]) -> El {
+    let mut keys = row().gap(4.0).center_y().flex_wrap();
     for k in caps {
         keys = keys.child(cap(k));
     }
-    row()
-        .h(36.0)
-        .center_y()
-        .gap(10.0)
-        .child(tile("•", p.primary, 27.0))
-        .child(label(name, 13.0, 500.0, TEXT))
-        .child(el().grow(1.0))
+    sheet_list_row().padding(8.).flex_wrap()
+        .child(label(name, 13., 500., TEXT).grow(1.).min_w(0.).wrap())
         .child(keys)
 }
 pub fn shortcuts(p: Palette) -> El {
@@ -61,7 +85,7 @@ pub fn shortcuts(p: Palette) -> El {
         ("Shortcuts sheet", &["?"]),
         ("Close overlay", &["Esc"]),
     ] {
-        nav = nav.child(shortcut(p, n, k));
+        nav = nav.child(shortcut(n, k));
     }
     let mut cmd = col()
         .gap(3.0)
@@ -71,9 +95,12 @@ pub fn shortcuts(p: Palette) -> El {
         ("Move selection", &["Up", "Down"]),
         ("Dismiss palette", &["Esc"]),
     ] {
-        cmd = cmd.child(shortcut(p, n, k));
+        cmd = cmd.child(shortcut(n, k));
     }
-    sheet_panel().w(485.0).padding(20.0).gap(14.0).child(title(p,"⌨","Keyboard shortcuts","Move around Dewpoint without leaving the keyboard.")).child(nav).child(cmd).child(label("On macOS use Cmd instead of Ctrl. Shortcuts pause while you are typing in a text field.",11.0,400.0,DIM))
+    col().w(485.).padding(20.).gap(12.)
+        .child(sheet_title("Keyboard shortcuts", "Move around Dewpoint without leaving the keyboard."))
+        .child(nav).child(sheet_separator()).child(cmd)
+        .child(label("Shortcuts pause while you type in a text field. On macOS, use Cmd instead of Ctrl.",12.,400.,MUTED).wrap())
 }
 pub fn device_picker(p: Palette, s: &Snapshot) -> El {
     let scanning = s.scan.scanning;
@@ -86,9 +113,9 @@ pub fn device_picker(p: Palette, s: &Snapshot) -> El {
         } else if s.scan.last_scan.is_some() {
             "No devices found. Check Bluetooth and try again."
         } else {
-            "Press Scan to find compatible nearby devices."
+            "Open Dewpoint in live mode to scan nearby devices."
         };
-        list = list.child(label(msg, 12.5, 400.0, MUTED));
+        list = list.child(label(msg, 13., 400., MUTED).wrap().role("status"));
     }
     for d in &s.scan.devices {
         let connected = s.connection.status == ConnStatus::Connected
@@ -104,72 +131,33 @@ pub fn device_picker(p: Palette, s: &Snapshot) -> El {
         } else {
             "Bluetooth"
         };
-        list = list.child(
-            panel(p).padding(10.0).child(
-                row()
-                    .center_y()
-                    .gap(8.0)
-                    .child(tile(
-                        "◉",
-                        if d.is_puffco || d.hint == "carta" {
-                            p.primary
-                        } else {
-                            DIM
-                        },
-                        34.0,
-                    ))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .gap(3.0)
-                            .child(label(
-                                if d.name.is_empty() {
-                                    "Unnamed device"
-                                } else {
-                                    &d.name
-                                },
-                                13.5,
-                                600.0,
-                                TEXT,
-                            ))
-                            .child(mono(
-                                d.rssi
-                                    .map(|r| format!("{r} dBm"))
-                                    .unwrap_or("RSSI unavailable".into()),
-                                10.5,
-                                MUTED,
-                            )),
-                    )
-                    .child(pill(mode, if connected { p.primary } else { DIM })),
-            ),
-        );
+        list = list.child(sheet_list_row().flex_wrap()
+            .child(col().grow(1.).min_w(0.).gap(4.)
+                .child(label(if d.name.is_empty() { "Unnamed device" } else { &d.name },
+                    13.5, 600., TEXT).wrap_anywhere().min_w(0.))
+                .child(mono(d.rssi.map(|r| format!("{r} dBm"))
+                    .unwrap_or("RSSI unavailable".into()), 11., MUTED).wrap_anywhere()))
+            .child(pill(mode, if connected { p.primary } else { DIM })));
+
     }
-    let mut dialog = sheet_panel()
+    let mut dialog = col()
         .w(530.0)
         .padding(20.0)
         .gap(12.0)
-        .child(title(
-            p,
-            "◉",
-            "Connect a device",
-            "Puffco or CARTA compatibility preview.",
-        ))
+        .child(sheet_title("Connect a device", "Puffco or CARTA compatibility preview."))
         .child(
             row()
                 .center_y()
                 .child(label("Bluetooth LE scan", 11.5, 600.0, MUTED))
                 .child(el().grow(1.0))
-                .child(pill(
-                    if scanning { "Scanning..." } else { "Scan" },
-                    p.primary,
-                )),
+                .child(pill(if scanning { "Scanning..." } else { "Preview only" }, MUTED)),
         )
         .child(list);
     if let Some(e) = &s.scan.error {
-        dialog = dialog.child(label(e, 12.5, 400.0, 0xf87171));
+        dialog = dialog.child(label(e, 12.5, 500., 0xf87171).wrap_anywhere().role("status"));
     }
     if s.connection.status == ConnStatus::Connecting || s.connection.status == ConnStatus::Error {
-        dialog = dialog.child(label(&s.connection.detail, 12.5, 400.0, p.primary));
+        dialog = dialog.child(label(&s.connection.detail, 12.5, 400.0, p.primary).wrap_anywhere().role("status"));
     }
     dialog
 }
@@ -179,52 +167,31 @@ pub fn command_palette(p: Palette, navigation: &crate::navigation_model::Navigat
     let commands = crate::navigation_model::filtered_commands(&navigation.query);
     let mut entries = col().gap(5.0).w_full().scroll(ScrollSpec::default());
     if commands.is_empty() {
-        entries = entries.child(label("No matching commands", 12.5, 400.0, MUTED));
+        entries = entries.child(label("No matching commands. Try a different phrase.", 13., 400., MUTED).wrap());
     }
     for (i, entry) in commands.iter().enumerate() {
         let selected = i == navigation.selected;
-        let mut item = row()
-            .h(42.0)
-            .px(10.0)
-            .gap(9.0)
-            .center_y()
-            .w_full()
-            .radius(10.0)
-            .fill(if selected {
-                ca(p.primary, 0.16)
-            } else {
-                ca(p.tint, 0.06)
-            })
-            .child(tile("⌘", if selected { p.primary } else { DIM }, 29.0))
-            .child(label(
-                entry.title,
-                13.5,
-                600.0,
-                if selected { p.primary } else { TEXT },
-            ))
-            .child(el().grow(1.0));
+        let mut item = row().min_h(36.).padding(9.).gap(8.).center_y()
+            .w_full().min_w(0.).radius(8.)
+            .fill(if selected { ca(p.primary, 0.15) } else { ca(0xffffff, 0.045) })
+            .child(label(entry.title, 13.5, 550., TEXT).grow(1.).min_w(0.).wrap());
         if selected {
-            item = item.child(cap("Enter"));
+            item = item.child(label("Selected", 11., 600., p.primary)).child(cap("Enter"));
         }
         entries = entries.child(item);
     }
-    sheet_panel()
+    col()
         .w(570.0)
         .padding(18.0)
         .gap(12.0)
-        .child(title(
-            p,
-            "⌕",
-            "Command palette",
-            "Find a page or local application command.",
-        ))
+        .child(sheet_title("Command palette", "Find a page or local application command."))
         .child(
             el().h(40.0)
                 .px(10.0)
                 .center_y()
                 .radius(10.0)
-                .fill(ca(p.tint, 0.10))
-                .border(1.0, ca(p.primary, 0.24))
+                .fill(ca(0x000000, 0.2))
+                .border(1.0, ca(p.primary, 0.40))
                 .child(label(
                     if navigation.query.is_empty() {
                         "Search commands..."
@@ -238,14 +205,14 @@ pub fn command_palette(p: Palette, navigation: &crate::navigation_model::Navigat
                     } else {
                         TEXT
                     },
-                )),
+                ).wrap_anywhere().min_w(0.)),
         )
         .child(entries)
         .child(
-            row()
+            row().w_full().flex_wrap()
                 .gap(5.0)
-                .child(cap("↑"))
-                .child(cap("↓"))
+                .child(cap("Up"))
+                .child(cap("Down"))
                 .child(label("Move selection", 11.0, 400.0, DIM))
                 .child(el().grow(1.0))
                 .child(cap("Esc"))
@@ -255,49 +222,23 @@ pub fn command_palette(p: Palette, navigation: &crate::navigation_model::Navigat
 
 /// Real completed-session result; absent snapshot/record means no modal content.
 fn result_button(
-    title: &'static str,
-    color: u32,
-    id: &str,
+    p: Palette, title: &'static str, id: &str,
     choice: crate::result_overlay_model::ResultChoice,
 ) -> El {
     use crate::result_overlay_model::ResultChoice;
     let id = id.to_owned();
+    let key = format!("result-{choice:?}");
     let button = match choice {
-        ResultChoice::Nice => el()
-            .w(180.0)
-            .h(40.0)
-            .radius(20.0)
-            .center()
-            .fill(crate::c(color))
-            .border(1.0, ca(0xffffff, 0.22))
-            .child(label(title, 13.5, 600.0, 0x101507)),
-        ResultChoice::Sessions => el()
-            .w(146.0)
-            .h(40.0)
-            .radius(20.0)
-            .center()
-            .fill(ca(0xffffff, 0.07))
-            .border(1.0, ca(0xffffff, 0.15))
-            .child(label(title, 13.5, 600.0, TEXT)),
-        ResultChoice::Curves => el()
-            .w(178.0)
-            .h(40.0)
-            .radius(20.0)
-            .center()
-            .child(label(title, 13.5, 600.0, MUTED)),
-        ResultChoice::Close => el()
-            .size(34.0, 32.0)
-            .radius(12.0)
-            .center()
-            .child(label(title, 14.0, 500.0, MUTED)),
+        ResultChoice::Nice => sheet_action(p, key, title, SheetAction::Primary, true),
+        ResultChoice::Sessions | ResultChoice::Curves =>
+            sheet_action(p, key, title, SheetAction::Secondary, true),
+        ResultChoice::Close => crate::interactive_feedback(
+            el().key(key).size(34., 34.).radius(8.).center()
+                .role("button").label("Close session result").focusable(true)
+                .help("Close session result")
+                .child(label("×", 18., 500., MUTED).a11y_hidden()), MUTED, true),
     };
-    button
-        .key(format!("result-{choice:?}"))
-        .role("button")
-        .label(title)
-        .focusable(true)
-        .hover(ca(color, 0.25))
-        .on_press(move |state: &mut crate::State| state.result_choose(&id, choice))
+    button.on_press(move |state: &mut crate::State| state.result_choose(&id, choice))
 }
 pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_height:f32) -> Option<El> {
     let max_width = max_width.clamp(360.0, 648.0);
@@ -365,23 +306,21 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         heading = heading.child(label("Fun grade of device temperature tracking, not extraction or user skill.", 11.5, 400.0, MUTED).wrap());
     }
     let badge = el().key("result-grade-badge")
-        .size(104.0, 104.0)
-        .radius(52.0)
-        .fill(ca(grade_color, 0.10))
-        .border(3.0, ca(grade_color, 0.95))
+        .size(52., 52.)
+        .radius(12.)
+        .fill(ca(grade_color, 0.11))
+        .border(1., ca(grade_color, 0.36))
         .center()
-        .child(mono(grade.clone(), 38.0, grade_color).dim((0.3+0.7*reveal) as f32));
-    let mut top = row().gap(11.0).center_y().flex_wrap();
+        .child(mono(grade.clone(), 24., grade_color).dim((0.3+0.7*reveal) as f32));
+    // Close remains at the top when the result body needs scrolling.
+    let mut top = row().w_full().min_w(0.).gap(9.).center_y();
     if !measured || thermal_grade.is_some() { top = top.child(badge); }
-    let mut modal = sheet_panel().w(max_width).max_h(max_height).scroll(ScrollSpec::default()).padding(24.0).gap(14.0).child(
-        top.child(heading)
-            .child(result_button(
-                "×",
-                DIM,
-                &result.id,
-                crate::result_overlay_model::ResultChoice::Close,
-            )),
-    );
+    let mut modal = sheet_panel(p).w(max_width).max_h(max_height).scroll(ScrollSpec::default()).padding(24.).gap(12.)
+        .child(row().w_full().center_y()
+            .child(label("Session result", 12., 600., MUTED).grow(1.).min_w(0.))
+            .child(result_button(p, "Close", &result.id, crate::result_overlay_model::ResultChoice::Close)))
+        .child(top.child(heading))
+        .child(sheet_separator());
     if let Some(score) = &result.score {
         if measured {
             modal = modal.child(crate::bound_pages::history::measured_details(p, score.measurement.as_ref().filter(|_| score.scoring_version == 3)));
@@ -399,13 +338,12 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
             };
             col()
                 .w(metric_w)
-                .gap(12.0)
+                .gap(6.0)
                 .child(
                     row()
                         .w_full()
                         .center_y()
-                        .child(label(name, 12.5, 500.0, MUTED))
-                        .child(el().grow(1.0))
+                        .child(label(name, 12.5, 500.0, MUTED).grow(1.).min_w(0.).wrap())
                         .child(mono(value, 11.5, TEXT)),
                 )
                 .child(
@@ -528,10 +466,9 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         let mut list = col().gap(6.0).child(label("UNLOCKED", 11.5, 600.0, MUTED));
         for a in &s.celebrations {
             list = list.child(
-                row().dim((2.*reveal-1.).max(0.) as f32)
+                sheet_list_row().dim((2.*reveal-1.).max(0.) as f32)
                     .gap(8.0)
                     .center_y()
-                    .child(tile("★", p.primary, 28.0))
                     .child(
                         col()
                             .grow(1.0)
@@ -544,32 +481,13 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         }
         modal = modal.child(list);
     }
-    Some(
-        modal.child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(result_button(
-                    "Nice",
-                    p.primary,
-                    &result.id,
-                    crate::result_overlay_model::ResultChoice::Nice,
-                ))
-                .child(result_button(
-                    "View in Sessions",
-                    DIM,
-                    &result.id,
-                    crate::result_overlay_model::ResultChoice::Sessions,
-                ))
-                .child(result_button(
-                    "Open Heat Curve Studio",
-                    DIM,
-                    &result.id,
-                    crate::result_overlay_model::ResultChoice::Curves,
-                )),
-        ),
-    )
+    Some(modal.child(sheet_separator()).child(
+        row().w_full().gap(8.).center_y().justify_end().flex_wrap()
+            .child(result_button(p, "View Sessions", &result.id, crate::result_overlay_model::ResultChoice::Sessions))
+            .child(result_button(p, "Open Heat Curve Studio", &result.id, crate::result_overlay_model::ResultChoice::Curves))
+            .child(result_button(p, "Done", &result.id, crate::result_overlay_model::ResultChoice::Nice)),
+    ))
+
 }
 
 #[cfg(test)]
@@ -610,6 +528,30 @@ mod result_modal_tests {
             .find(|(i, e)| under(elements, *i, ancestor) && e.text.as_deref() == Some(text))
             .unwrap_or_else(|| panic!("missing text {text:?}"))
             .1
+    }
+
+    #[test]
+    fn modal_action_roles_keep_disabled_unfocusable_and_cancel_explicit() {
+        fn render(_: &crate::State, _: &mut rune::Cx<crate::State>) -> El {
+            let p = crate::palette::THEMES[0];
+            sheet_panel(p).w(340.).padding(20.).gap(8.)
+                .child(sheet_title("Review", "Check details before continuing."))
+                .child(row().w_full().gap(8.).justify_end().flex_wrap()
+                    .child(sheet_action(p, "review-cancel", "Cancel", SheetAction::Secondary, true))
+                    .child(sheet_action(p, "review-confirm", "Run Curve", SheetAction::Primary, false)))
+        }
+        let mut rt = Runtime::new(crate::State::default(), render, (360.,240.), Env::new(true,1.));
+        rt.frame(0.);
+        let elements = rt.elements();
+        let cancel = elements.iter().find(|e| e.key.as_deref()==Some("review-cancel")).unwrap();
+        let confirm = elements.iter().find(|e| e.key.as_deref()==Some("review-confirm")).unwrap();
+        assert_eq!(cancel.role, "button");
+        assert_eq!(cancel.label.as_deref(), Some("Cancel"));
+        assert!(cancel.focusable && !cancel.disabled);
+        assert_eq!(confirm.label.as_deref(), Some("Run Curve"));
+        assert!(!confirm.focusable && confirm.disabled);
+        assert!(cancel.rect[0] < confirm.rect[0]);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
     }
 
     #[test]

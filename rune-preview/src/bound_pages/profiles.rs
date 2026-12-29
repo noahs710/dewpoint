@@ -104,11 +104,11 @@ fn step_button(
         field_name,
         if dir < 0.0 { "minus" } else { "plus" }
     ))
-    .size(24.0, 24.0)
-    .radius(7.0)
+    .size(30., 30.)
+    .radius(8.)
     .center()
-    .fill(ca(p.tint, 0.06))
-    .border(1.0, ca(p.tint, 0.19))
+    .fill(ca(TEXT, 0.055))
+    .border(1., ca(TEXT, 0.10))
     .with_feedback(p.primary, true)
     .role("button")
     .label(format!(
@@ -139,12 +139,12 @@ fn intensity_preset(slot: u8, value: f64, current: f64, p: Palette, live_key: Op
     let selected = current == value;
     let is_xl = value == PEAK_XL_INTENSITY;
     el().key(format!("profile-{}-intensity-preset-{}", slot, (value * 100.0) as u32))
-        .h(24.0)
-        .px(8.0)
+        .h(30.)
+        .px(10.)
         .radius(7.0)
         .center()
         .fill(ca(if selected { p.primary } else { p.tint }, if selected { 0.20 } else { 0.06 }))
-        .border(1.0, ca(if selected { p.primary } else { p.tint }, if selected { 0.85 } else { 0.19 }))
+        .border(1., ca(if selected { p.primary } else { TEXT }, if selected { 0.48 } else { 0.10 }))
         .with_feedback(p.primary, true)
         .role("button")
         .label(if is_xl { "Select XL vapor mode".into() } else { format!("Set vapor intensity to {:.0}%", value * 100.0) })
@@ -178,11 +178,11 @@ fn editable_field(
     live_key: Option<&ControlKey>,
 ) -> El {
     let mut header = row()
-        .gap(5.0)
-        .center_y()
-        .child(label(title, 12.0, 500.0, MUTED))
+        .gap(6.)
+        .center_y().w_full().min_w(0.).flex_wrap()
+        .child(label(title, 13., 500., TEXT).wrap())
         .child(el().grow(1.0))
-        .child(mono(value, 13.0, color));
+        .child(mono(value, 14., if local { TEXT } else { color }));
     if local {
         header = header
             .child(step_button(slot, kind, -1.0, "-", p, live_key))
@@ -219,8 +219,8 @@ fn simulator_action(
     .px(8.0)
     .radius(8.0)
     .center()
-    .fill(ca(if save { p.primary } else { p.secondary }, 0.12))
-    .border(1.0, ca(if save { p.primary } else { p.secondary }, 0.46))
+    .fill(ca(if save { p.primary } else { TEXT }, if save { 0.23 } else { 0.055 }))
+    .border(1., ca(if save { p.primary } else { TEXT }, if save { 0.48 } else { 0.10 }))
     .with_feedback(if save { p.primary } else { p.secondary }, true)
     .role("button")
     .label(format!("{caption} {}", slot + 1))
@@ -238,7 +238,7 @@ fn simulator_action(
             s.request_profile_select(slot);
         }
     })
-    .child(label(caption, 11.0, 600.0, TEXT))
+    .child(label(caption, 12., 650., TEXT))
 }
 fn editor_field(
     p: Palette,
@@ -274,19 +274,15 @@ fn editor_field(
     .max_len(if field == ProfileField::Name { 29 } else { 7 })
     .required(true)
     .invalid(e.invalid(slot, field))
-    .w(if field == ProfileField::Name {
-        240.0
-    } else {
-        115.0
-    })
-    .h(31.0)
+    .w(if field == ProfileField::Name { 240. } else { 120. })
+    .min_w(0.)
+    .h(34.)
     .px(8.0)
     .radius(8.0)
     .align(rune::Align::Center)
     .align_y(rune::Align::Center)
-    .fill(ca(p.base, 0.38))
-    .border(1.0, ca(p.tint, 0.28))
-    .backdrop_blur(rune::BackdropBlur::new(p.glass.sigma() * 0.55).saturate(1.38))
+    .fill(ca(p.base, 0.85))
+    .border(1., ca(TEXT, 0.14))
     .focus_border(crate::c(p.primary))
     .color(crate::c(TEXT))
     .disabled(!enabled)
@@ -692,7 +688,9 @@ fn profile_card(
     editor: &ProfileTextEditor,
     live_key: Option<&ControlKey>,
     pending: Option<crate::core_bridge::PendingDevice>,
+    card_width: f32,
 ) -> El {
+    let compact = card_width < 520.;
     let slot = index as u8;
     let ui_family = snap.device_family();
     let is_connected = connected(snap);
@@ -702,7 +700,7 @@ fn profile_card(
             .grow(1.0)
             .padding(16.0)
             .gap(12.0)
-            .child(label(format!("SLOT {}", index + 1), 10.0, 600.0, DIM))
+            .child(label(format!("Slot {}", index + 1), 12., 600., MUTED))
             .child(label("Slot readback unavailable", 18.0, 650.0, TEXT))
             .child(label(
                 "No existing device settings are assumed. Explicit controls are unavailable.",
@@ -859,12 +857,12 @@ fn profile_card(
     let native_available = verified_device
         && !saving
         && mood_supported(draft, saved, family, native_kind, &native_params);
-    let mut swatches = row().center_y().gap(7.0).w_full();
+    let mut swatches = row().center_y().gap(8.).w_full().min_w(0.).flex_wrap();
     for swatch in SWATCHES {
         let mut chip = el()
             .key(format!("profile-{slot}-swatch-{swatch:06X}"))
-            .size(20.0, 20.0)
-            .radius(10.0)
+            .size(26., 26.)
+            .radius(13.)
             .fill(ca(swatch, 0.66))
             .border(
                 if swatch == color { 2.0 } else { 1.0 },
@@ -898,16 +896,17 @@ fn profile_card(
         }
         swatches = swatches.child(chip);
     }
-    panel(p)
-        .grow(1.0)
-        .padding(16.0)
-        .gap(12.0)
+    panel(p).key(format!("profile-editor-{slot}"))
+        .grow(1.).min_w(0.)
+        .padding(16.)
+        .gap(12.)
         .child(
-            row()
-                .gap(12.0)
+            row().key(format!("profile-header-{slot}"))
+                .w_full().min_w(0.).flex_wrap()
+                .gap(10.)
                 .center_y()
                 .child(
-                    tile(&(index + 1).to_string(), color, 42.0)
+                    tile(&(index + 1).to_string(), color, 38.)
                         .key(format!("profile-focus-{slot}"))
                         .role("button")
                         .label(if can_select {
@@ -934,7 +933,7 @@ fn profile_card(
                 .child(
                     col()
                         .gap(3.0)
-                        .child(label(format!("SLOT {}", index + 1), 10.0, 600.0, DIM))
+                        .child(label(format!("Slot {}", index + 1), 12., 600., MUTED))
                         .child(if preview_allowed || verified_device {
                             editor_field(
                                 p,
@@ -976,6 +975,59 @@ fn profile_card(
                         .child(el().size(15.0, 15.0).radius(8.0).fill(crate::c(color))),
                 ),
         )
+        .child(
+            row().key(format!("profile-action-toolbar-{slot}"))
+                .w_full().min_w(0.).flex_wrap()
+                .gap(6.)
+                .center_y()
+                .child(pill(
+                    state,
+                    if dirty || saving || conflicted {
+                        p.iris
+                    } else if active {
+                        p.primary
+                    } else {
+                        p.secondary
+                    },
+                ))
+                .child(el().grow(1.0))
+                .child(if local {
+                    let expected = live_key.cloned();
+                    el().h(32.0)
+                        .px(8.0)
+                        .radius(8.0)
+                        .center()
+                        .fill(ca(p.tint, 0.06))
+                        .role("button")
+                        .label(format!("Reset local draft slot {}", slot + 1))
+                        .focusable(true)
+                        .with_feedback(p.primary, true)
+                        .on_press(move |s: &mut State| {
+                            let snap = s.bridge.snapshot();
+                            if !scope_current(s, expected.as_ref(), &snap) {
+                                return;
+                            }
+                            if s.bridge.mode() == BridgeMode::Preview {
+                                let _ = s.profile_model.reset_preview(&snap, slot);
+                            } else {
+                                let _ = s.profile_model.revert(slot);
+                            }
+                            s.profile_text.reset_slot(&s.profile_model, &snap, slot);
+                        })
+                        .child(label("Revert draft", 11.0, 600.0, TEXT))
+                } else {
+                    inactive("Revert draft")
+                })
+                .child(if simulator_enabled || live_key.is_some() {simulator_action(p, slot, true, can_save, live_key)}else{el().w(0.)}),
+        )
+        .child(label(save_note, 11.0, 400.0, DIM).wrap())
+        .child(if let Some(note) = select_note {
+            label(note, 11.0, 400.0, MUTED).wrap()
+        } else {
+            el()
+        })
+        .child(el().w_full().h(1.).fill(ca(TEXT, 0.10)))
+        .child(label("Session Settings", 15., 650., TEXT))
         .child(editable_field(
             "Temperature",
             format!("{temperature:.0}°F"),
@@ -1018,7 +1070,7 @@ fn profile_card(
                 ))
                 .child(if local {
                     col().gap(4.0)
-                        .child(row().gap(6.0).center_y().child(label("Presets", 10.5, 500.0, MUTED))
+                        .child(row().w_full().min_w(0.).flex_wrap().gap(6.).center_y().child(label("Presets", 12., 500., MUTED))
                             .child(intensity_preset(slot, 0.25, draft.intensity, p, live_key))
                             .child(intensity_preset(slot, 0.5, draft.intensity, p, live_key))
                             .child(intensity_preset(slot, 0.75, draft.intensity, p, live_key))
@@ -1037,16 +1089,15 @@ fn profile_card(
         })
         .child(if boost_visible {
             col()
-                .radius(10.0)
-                .padding(11.0)
-                .fill(ca(TEXT, 0.025))
-                .gap(8.0)
-                .child(label("BOOST", 10.0, 600.0, DIM))
+                .w_full().min_w(0.)
+                .gap(8.)
+                .child(el().w_full().h(1.).fill(ca(TEXT, 0.10)))
+                .child(label("BOOST", 13., 650., TEXT))
                 .child(
-                    row()
-                        .gap(14.0)
-                        .child(col().grow(1.0).child(editable_field(
-                            "Temp",
+                    (if compact { col() } else { row() }).w_full().min_w(0.)
+                        .gap(12.)
+                        .child(col().grow(1.).min_w(0.).child(editable_field(
+                            "Temperature",
                             format!("+{:.0}°F", draft.boost_temp_f),
                             (draft.boost_temp_f as f32 - 1.0) / 35.0,
                             p.primary,
@@ -1056,7 +1107,7 @@ fn profile_card(
                             local,
                             live_key,
                         )))
-                        .child(col().grow(1.0).child(editable_field(
+                        .child(col().grow(1.).min_w(0.).child(editable_field(
                             "Time",
                             format!("+{:.0} s", draft.boost_time_s),
                             (draft.boost_time_s as f32 - 1.0) / 59.0,
@@ -1072,21 +1123,19 @@ fn profile_card(
             el()
         })
         .child(
-            col()
-                .radius(10.0)
-                .padding(11.0)
-                .fill(ca(TEXT, 0.025))
-                .gap(8.0)
+            col().w_full().min_w(0.)
+                .gap(8.)
+                .child(el().w_full().h(1.).fill(ca(TEXT, 0.10)))
                 .child(
-                    row()
+                    row().w_full().min_w(0.).flex_wrap()
                         .center_y()
-                        .child(label("FLASH LIGHTING", 10.0, 600.0, DIM))
+                        .child(label("Flash Lighting", 15., 650., TEXT))
                         .child(el().grow(1.0))
                         .child(pill(format_badge, p.iris)),
                 )
                 .child(
-                    row()
-                        .gap(6.0)
+                    row().w_full().min_w(0.).flex_wrap()
+                        .gap(6.)
                         .child(lighting_pick(
                             p,
                             slot,
@@ -1131,7 +1180,7 @@ fn profile_card(
                 .child(swatches)
                 .child(if raw_animation && (color_mode || preview_allowed) {
                     let anims: &[u8] = caps.map(|c| c.animations).unwrap_or(&[]);
-                    let mut row_anims = row().gap(5.0);
+                    let mut row_anims = row().w_full().min_w(0.).flex_wrap().gap(6.);
                     for &anim in anims {
                         row_anims = row_anims.child(animation_pick(
                             p,
@@ -1191,58 +1240,9 @@ fn profile_card(
                 } else {
                     el()
                 })
-                .child(label(format_note, 11.0, 400.0, MUTED)),
+                .child(label(format_note, 11.5, 400., MUTED).wrap()),
         )
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(pill(
-                    state,
-                    if dirty || saving || conflicted {
-                        p.iris
-                    } else if active {
-                        p.primary
-                    } else {
-                        p.secondary
-                    },
-                ))
-                .child(el().grow(1.0))
-                .child(if local {
-                    let expected = live_key.cloned();
-                    el().h(32.0)
-                        .px(8.0)
-                        .radius(8.0)
-                        .center()
-                        .fill(ca(p.tint, 0.06))
-                        .role("button")
-                        .label(format!("Reset local draft slot {}", slot + 1))
-                        .focusable(true)
-                        .with_feedback(p.primary, true)
-                        .on_press(move |s: &mut State| {
-                            let snap = s.bridge.snapshot();
-                            if !scope_current(s, expected.as_ref(), &snap) {
-                                return;
-                            }
-                            if s.bridge.mode() == BridgeMode::Preview {
-                                let _ = s.profile_model.reset_preview(&snap, slot);
-                            } else {
-                                let _ = s.profile_model.revert(slot);
-                            }
-                            s.profile_text.reset_slot(&s.profile_model, &snap, slot);
-                        })
-                        .child(label("Revert draft", 11.0, 600.0, TEXT))
-                } else {
-                    inactive("Revert draft")
-                })
-                .child(if simulator_enabled || live_key.is_some() {simulator_action(p, slot, true, can_save, live_key)}else{el().w(0.)}),
-        )
-        .child(label(save_note, 11.0, 400.0, DIM).wrap())
-        .child(if let Some(note) = select_note {
-            label(note, 11.0, 400.0, MUTED).wrap()
-        } else {
-            el()
-        })
+
 }
 
 fn carta_chip(p: Palette, name: &str, value: &str) -> El {
@@ -1345,17 +1345,18 @@ pub fn view(
     let page = col().key("profiles-page").grow(1.0).w_full().min_h(0.0).min_w(0.0).gap(12.0)
         .scroll(ScrollSpec::default())
         .py(4.0)
-        .child(panel(p).w_full().padding(16.0).gap(9.0)
-            .child(row().center_y().gap(12.0).child(tile("i",p.secondary,40.0))
-                .child(col().grow(1.0).min_w(0.0).gap(4.0)
-                    .child(label(title,18.0,650.0,TEXT).wrap())
-                    .child(label(lead,12.0,400.0,MUTED).wrap()))
-                .child(pill("4 SLOTS",p.secondary))));
-    let card = |i| profile_card(p,i,snap,model,simulator_enabled,editor,live_key,pending);
+        .child(col().w_full().min_w(0.).gap(5.)
+            .child(row().w_full().min_w(0.).center_y().gap(8.).flex_wrap()
+                .child(label(title,22.,650.,TEXT).wrap())
+                .child(pill("4 slots",MUTED)))
+            .child(label(lead,13.,400.,MUTED).wrap()));
+    let stacked = width < 1080. || p.arrangement == 1;
+    let card_width = if stacked { width } else { (width - 12.) / 2. };
+    let card = |i| profile_card(p,i,snap,model,simulator_enabled,editor,live_key,pending,card_width);
     // The detailed slot editor has an approximately 518 point intrinsic minimum.
     // Keep the paired cards at ordinary and large sizes; use full-width stacked cards
     // when two cannot fit, preserving every editor control instead of cropping at the right.
-    if width < 1080.0 || p.arrangement == 1 {
+    if stacked {
         page.child(card(0)).child(card(1)).child(card(2)).child(card(3))
     } else {
         page.child(row().w_full().gap(12.0).child(card(0)).child(card(1)))
@@ -1367,6 +1368,26 @@ pub fn view(
 mod pointer_tests {
     use super::*;
     use rune::Runtime;
+    #[test]
+    fn profile_editor_actions_and_session_fields_are_ordered_on_compact_and_wide() {
+        let snap = Snapshot::default();
+        for size in [(760., 1100.), (1440., 1100.)] {
+            let mut state = State::from_preview_snapshot(snap.clone());
+            state.page(2);
+            let mut rt = Runtime::new(state, crate::view, size, rune::Env::new(true,1.));
+            rt.frame(0.);
+            let elements=rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref()==Some(key)).expect(key).rect;
+            let group=rect("profile-action-toolbar-0");
+            let adjust=rect("profile-0-Temperature-plus");
+            let card=rect("profile-editor-0");
+            assert!(group[1] + group[3] <= adjust[1] + 1.);
+            assert!(adjust[0] >= card[0] && adjust[0]+adjust[2] <= card[0]+card[2]+1.);
+            assert_eq!(rt.state.bridge.pending_count(),0);
+            assert_eq!(*rt.state.bridge.snapshot(), snap);
+        }
+    }
+
     #[test]
     fn profile_pointer_focus_and_adjustment_stay_local() {
         let snap = Snapshot::default();

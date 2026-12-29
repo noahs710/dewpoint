@@ -392,18 +392,10 @@ use dewpoint_rune_preview::shortcut;
 
 pub fn chip(p: Palette, title: impl Into<String>) -> El {
     let name = title.into();
-    crate::interactive_feedback(
-        el().role("button")
-            .label(name.clone())
-            .focusable(true)
-            .h(30.)
-            .px(10.)
-            .radius(9.)
-            .center()
-            .fill(ca(p.primary, 0.12))
-            .child(label(name, 11., 600., TEXT)),
-        p.primary,
-        true,
+    crate::settings_nav::control_surface(
+        el().role("button").label(name.clone()).focusable(true)
+            .h(30.).px(10.).center().child(label(name, 12., 550., TEXT)),
+        p,false,true,
     )
 }
 pub fn choice(
@@ -498,19 +490,21 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
         colors = colors.child(line("Solar unlocks with your first badge").w(220.));
     }
     let widget = widget_editor(p, x);
-    card.child(colors).child(widget)
+    card.child(crate::settings_nav::separator()).child(label("Accent and style",14.,650.,TEXT)).child(colors).child(widget)
 }
 pub fn speech_preferences(p: Palette, s: &State) -> El {
     use dewpoint_rune_preview::local_tts::{self, Provider};
     let x=&s.experience;
     let provider=x.tts_provider(s.live_launch);
     let mut body=col().w_full().gap(8.)
-        .child(label("LOCAL VOICE OUTPUT",12.,700.,p.primary))
+        .child(label("Local speech output",16.,650.,TEXT))
         .child(line("Local neural speech is separate from Whisper microphone recognition. Pocket is the recommended fast voice. No Microsoft synthesizer or cloud voice fallback."))
         .child(line("Pocket and Kokoro speech output use CPU. Choose Auto, CPU or verified GPU for Whisper recognition in Local AI. GPU placement is confirmed before listening."))
-        .child(row().gap(6.).flex_wrap()
-            .child(chip(p,if provider==Provider::Pocket{"Pocket (selected)"}else{"Use Pocket"}).key("tts-provider-pocket").on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
-            .child(chip(p,if provider==Provider::Kokoro{"Kokoro (selected)"}else{"Use Kokoro"}).key("tts-provider-kokoro").on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
+        .child(row().gap(3.).flex_wrap().padding(3.).radius(9.).fill(ca(0x000000,0.18))
+            .child(chip(p,if provider==Provider::Pocket{"Pocket (selected)"}else{"Use Pocket"}).key("tts-provider-pocket").checked(provider==Provider::Pocket).fill(ca(0xffffff,if provider==Provider::Pocket{0.16}else{0.045})).on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
+            .child(chip(p,if provider==Provider::Kokoro{"Kokoro (selected)"}else{"Use Kokoro"}).key("tts-provider-kokoro").checked(provider==Provider::Kokoro).fill(ca(0xffffff,if provider==Provider::Kokoro{0.16}else{0.045})).on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
+        .child(crate::settings_nav::separator())
+        .child(label("Reply style",13.,650.,TEXT))
         .child(row().gap(6.).flex_wrap()
             .child(choice(p,x,"voice","Spoken replies",&["Off","Minimal","Friendly","Professional","Playful"]))
             .child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"]))
@@ -529,7 +523,7 @@ pub fn speech_preferences(p: Palette, s: &State) -> El {
             }));
         }
     } else {body=body.child(line("Preview only. Open the live app to install or use the local voice."));}
-    body.child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
+    body.child(crate::settings_nav::separator()).child(label("Speech practice",13.,650.,TEXT)).child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
         .child(line("Stop live voice first. Hold the shortcut for up to 8 seconds to practice without running a command."))
 }
 pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
@@ -545,15 +539,15 @@ pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
 }
 
 fn widget_editor(p: Palette, x: &Experience) -> El {
-    let mut area=col().gap(6.).child(line("Full HUD · drag across each track to resize. Swap the temperature and score positions using Order."));
+    let mut area=col().w_full().min_w(0.).gap(7.).child(crate::settings_nav::separator()).child(label("HUD widgets",14.,650.,TEXT)).child(line("Full HUD · drag across each track to resize. Swap the temperature and score positions using Order."));
     for (field, title) in [("temp", "Temperature"), ("score", "Score")] {
         let size = x.setting(field).min(2);
         let width = [0.67, 0.34, 1.0][size as usize];
         area = area.child(
-            row()
+            row().w_full().min_w(0.).flex_wrap()
                 .gap(8.)
                 .center_y()
-                .child(label(title, 11., 500., TEXT).w(100.))
+                .child(label(title, 12., 550., TEXT).w(100.))
                 .child(
                     el().w(180.)
                         .h(22.)
@@ -577,7 +571,7 @@ fn widget_editor(p: Palette, x: &Experience) -> El {
         );
     }
     area.child(
-        row()
+        row().w_full().min_w(0.).flex_wrap()
             .gap(8.)
             .child(choice(
                 p,

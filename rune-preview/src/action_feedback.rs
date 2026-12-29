@@ -363,13 +363,18 @@ impl Feedback {
     }
 }
 
-fn toast_copy(n: &Notice) -> String {
+fn notice_copy(n: &Notice) -> String {
     let mut message = n.message.split_whitespace().collect::<Vec<_>>().join(" ");
     if n.kind == Kind::Denied && !message.starts_with("Blocked:") {
         message = format!("Blocked: {message}");
     } else if n.kind == Kind::Preview && !message.starts_with("Preview:") {
         message = format!("Preview: {message}");
     }
+    message
+}
+
+fn toast_copy(n: &Notice) -> String {
+    let mut message = notice_copy(n);
     if let Some((i, _)) = message.char_indices().nth(190) {
         message.truncate(i);
         message.push('…');
@@ -385,9 +390,9 @@ impl ToastStyle {
     }
     fn material(self, sigma: f32) -> (f32, f32, f32) {
         match self {
-            Self::Compact => (if sigma == 0. { 1. } else { 0.92 }, sigma.min(12.), 0.22),
-            Self::ClearGlass => (0.76, sigma.clamp(10., 16.), 0.34),
-            Self::Solid => (1., 0., 0.18),
+            Self::Compact => (if sigma == 0. { 1. } else { 0.95 }, sigma.min(12.), 0.18),
+            Self::ClearGlass => (if sigma == 0. { 1. } else { 0.88 }, if sigma == 0. { 0. } else { sigma.clamp(10., 16.) }, 0.24),
+            Self::Solid => (1., 0., 0.12),
         }
     }
 }
@@ -414,6 +419,7 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
     // changing the toast position beside an anchor.
     let scope = crate::NAV.get(page).map(|nav| format!("nav-{}", nav.0)).unwrap_or_else(|| "sidebar".into());
     let message = toast_copy(n);
+    let full_status = notice_copy(n);
     // One line of actual feedback, without a decorative badge or separate
     // generic heading; long errors wrap without moving the dismissal target
     // outside its accessible hit area.
@@ -447,7 +453,7 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
     let mut lens = col()
         .key("action-feedback-toast")
         .role("status")
-        .label(message)
+        .label(full_status)
         .no_window_drag()
         .anchored_rect([12., 12., 0., 0.], Side::Bottom, Align::Start, 0.)
         .anchored_scope(scope)
@@ -458,11 +464,11 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
         .px(7.)
         .py(4.)
         .gap(3.)
-        .radius(11.)
+        .radius(13.)
         // Restrained near-neutral surface, not a saturated blue/teal card.
-        .fill(ca(mix(p.bottom, 0x0d1117, 0.90), opacity))
-        .border(1., ca(MUTED, border))
-        .shadow(3., 12., ca(0x010413, 0.30))
+        .fill(ca(mix(p.chrome_surface(), 0x171a20, 0.70), opacity))
+        .border(1., ca(0xffffff, border))
+        .shadow(4., 14., ca(0x010413, 0.38))
         .on_hover_change(|s: &mut State, over: bool, tx: &mut rune::Tx| {
             s.action_feedback.reading = over;
             if !over {
@@ -476,7 +482,7 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
             }
         })
         .child(row().center_y().gap(5.).w_full()
-            .child(el().size(2., 15.).radius(1.).fill(ca(accent, 0.82)).a11y_hidden())
+            .child(el().size(2., 15.).radius(1.).fill(ca(accent, 0.76)).a11y_hidden())
             .child(copy)
             .child(close));
     if n.kind == Kind::Pending {
@@ -519,6 +525,22 @@ mod tests {
         assert!(clear.1 > compact.1 && compact.1 > solid.1);
         assert_eq!(solid.0, 1.);
         assert_eq!(solid.1, 0.);
+        // Reduce transparency/no blur applies to all styles, including Clear.
+        for pref in 0..=2 {
+            let material = ToastStyle::from_pref(pref).material(0.);
+            assert_eq!(material.0, 1.);
+            assert_eq!(material.1, 0.);
+        }
+    }
+
+    #[test]
+    fn long_notice_truncates_visible_text_but_not_assistive_description() {
+        let n = Notice { kind: Kind::Denied, message: "verification unavailable. ".repeat(20) + "Check device now.",
+            receipt: None };
+        let visual = toast_copy(&n);
+        assert!(visual.ends_with('…') && visual.chars().count() <= 191);
+        assert!(notice_copy(&n).starts_with("Blocked:"));
+        assert!(notice_copy(&n).ends_with("Check device now."));
     }
 
     #[test]

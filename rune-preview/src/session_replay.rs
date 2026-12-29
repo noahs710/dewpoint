@@ -439,7 +439,7 @@ fn temp_chart_shape(p: Palette, record: &SessionRecord, analysis: &ReplayAnalysi
         let xa = x(a);
         let xb = x(b);
         sh = sh.rect([xa, 0., (xb - xa).max(0.5), 5.], ca(phase.phase.color(p), 0.85));
-        sh = sh.rect([xa, 5., (xb - xa).max(0.5), h - 5.], ca(phase.phase.color(p), 0.045));
+        sh = sh.rect([xa, 5., (xb - xa).max(0.5), h - 5.], ca(phase.phase.color(p), 0.025));
     }
     for v in [100., 200., 300., 400., 500., 600.] {
         sh = sh.stroke(vec![[0., y(v)], [w, y(v)]], 0.8, ca(0xffffff, 24. / 255.));
@@ -493,9 +493,8 @@ fn temp_chart_shape(p: Palette, record: &SessionRecord, analysis: &ReplayAnalysi
             let mut area = actual.clone();
             area.push([actual.last().map_or(0., |p| p[0]), h]);
             area.push([actual.first().map_or(0., |p| p[0]), h]);
-            sh = sh.fill_path(&Path::new().polygon(area), ca(accent, 0.12))
-                .stroke(actual.clone(), 6., ca(accent, 0.10))
-                .stroke(actual, 2.5, c(accent));
+            sh = sh.fill_path(&Path::new().polygon(area), ca(accent, 0.07))
+                .stroke(actual, 2.1, c(accent));
         } else if let Some(point) = actual.first() {
             // Preserve an isolated observation without drawing an invented line.
             sh = sh.fill_path(&Path::new().polygon(disc(*point, 2.)), c(accent));
@@ -610,7 +609,7 @@ pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> 
         if !st.playing && st.position_s >= duration - 0.01 { st.position_s = 0.; }
         st.playing = !st.playing;
         st.last_tick = Some(Instant::now());
-    });
+    }).fill(ca(p.primary, 0.18)).border(1.,ca(p.primary,0.32));
     let id_speed = id.clone();
     let speed_btn = control(p, "replay-speed", format!("Speed {speed}x"), move |s| {
         ensure_state(&mut s.experience, &id_speed).cycle_speed();
@@ -633,9 +632,8 @@ pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> 
     });
     let id_fit = id.clone();
     let fit = control(p, "replay-zoom-reset", "Fit", move |s| ensure_state(&mut s.experience, &id_fit).reset_zoom());
-    let mut controls = row().w_full().min_w(0.).gap(6.).center_y().flex_wrap()
-        .child(label("SESSION REPLAY 2.0", 11., 700., p.primary))
-        .child(el().grow(1.).min_w(8.))
+    let mut controls = row().key("replay-toolbar").w_full().min_w(0.).gap(6.).center_y().flex_wrap()
+        .padding(5.).radius(9.).fill(ca(0xffffff,0.045))
         .child(play)
         .child(speed_btn)
         .child(zoom_out)
@@ -647,9 +645,31 @@ pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> 
 
     let u = (position / duration).clamp(0., 1.) as f32;
     let id_scrub = id.clone();
-    let scrubber = row().key("replay-scrubber").role("slider").label("Replay timeline")
-        .help("Drag to scrub through the recorded session")
-        .w_full().h(26.).center_y().no_window_drag()
+    let id_keyboard = id.clone();
+    let scrubber = row().key("replay-scrubber").role("slider")
+        .label(format!("Replay timeline, {position:.1} of {duration:.1} seconds"))
+        .help("Drag or use arrow keys to seek; Home and End move to the start or end")
+        .focusable(true).focus_ring(2.,1.,ca(p.primary,0.8))
+        .w_full().h(28.).center_y().no_window_drag()
+        .on_key(move |s: &mut State, e: &rune::KeyEvent, tx: &mut Tx| {
+            if e.mods != rune::Mods::NONE { return false; }
+            let key = &e.key;
+            if !matches!(key, rune::Key::Left | rune::Key::Right | rune::Key::Home | rune::Key::End) { return false; }
+            let st = ensure_state(&mut s.experience, &id_keyboard);
+            let next = match key {
+                rune::Key::Home => 0.,
+                rune::Key::End => duration,
+                rune::Key::Left => st.position_s-1.,
+                rune::Key::Right => st.position_s+1.,
+                _ => unreachable!(),
+            };
+            st.position_s = next.clamp(0.,duration);
+            st.hover_s = None;
+            st.last_tick = Some(Instant::now());
+            if st.position_s >= duration { st.playing = false; }
+            tx.instant();
+            true
+        })
         .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
             if d.cancelled() || !d.x.is_finite() || d.w <= 0. { return; }
             let st = ensure_state(&mut s.experience, &id_scrub);
@@ -660,7 +680,7 @@ pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> 
             if st.position_s >= duration { st.playing = false; }
             tx.instant();
         })
-        .child(meter(10., 6.))
+        .child(meter(11., 6.))
         .child(el().grow(u.clamp(0.0001, 0.9999)))
         .child(el().size(14., 14.).radius(7.).fill(c(p.primary)).border(1.5, ca(0xffffff, 0.85)))
         .child(el().grow((1. - u).clamp(0.0001, 0.9999)));
@@ -700,20 +720,31 @@ pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> 
             }
         })
         .child(col().w_full().gap(3.)
-            .child(row().w_full().center_y()
-                .child(label("Temperature & target", 11.5, 600., TEXT))
+            .child(row().w_full().min_w(0.).center_y().flex_wrap().gap(5.)
+                .child(label("Temperature (°F)", 13., 600., TEXT))
                 .child(el().grow(1.))
                 .child(mono(format!("{:.0}-{:.0}s · {:.0}% window", win_start * duration, win_end * duration, 100. / zoom.max(1.)), 10., DIM)))
-            .child(el().key("replay-temperature-chart").w_full().h(220.).shape(temp_chart_shape(p, record, &analysis, accent, state))))
+            .child(row().w_full().min_w(0.).gap(10.).flex_wrap().center_y()
+                .child(row().gap(4.).center_y().child(el().size(18.,2.).fill(c(accent)))
+                    .child(label("Actual",12.,500.,TEXT)))
+                .child(row().gap(4.).center_y().child(row().gap(3.).child(el().size(7.,2.).fill(c(p.primary))).child(el().size(7.,2.).fill(c(p.primary))))
+                    .child(label("Target",12.,500.,TEXT)))
+                .child(label("Vertical scale: 70–644 °F",11.,400.,MUTED).wrap()))
+            .child(el().key("replay-temperature-chart").w_full().h(220.).shape(temp_chart_shape(p, record, &analysis, accent, state))
+                .role("img").label("Temperature line chart, actual solid, target dashed, vertical scale 70 to 644 degrees Fahrenheit. Gaps are missing data."))
+            .child(row().w_full().min_w(0.).justify_between()
+                .child(mono(format!("{:.1} s",win_start*duration),11.,MUTED))
+                .child(mono(format!("{:.1} s",win_end*duration),11.,MUTED))))
         .child(col().w_full().gap(3.)
-            .child(row().w_full().center_y()
-                .child(label("Heater power (recorded)", 11., 500., MUTED))
+            .child(row().w_full().min_w(0.).center_y().flex_wrap().gap(5.)
+                .child(label("Heater power (recorded)", 13., 500., TEXT))
                 .child(el().grow(1.))
                 .child(mono(power_extent(record).map_or("not recorded".into(), |v| format!("peak {v:.1}")), 10., DIM)))
             .child(match power_chart_shape(p, record, &analysis, state) {
-                Some(shape) => el().key("replay-power-chart").w_full().h(64.).shape(shape),
-                None => el().key("replay-power-chart").w_full().h(34.).radius(8.).center().fill(ca(0xffffff, 0.04))
-                    .child(label("Heater power was not recorded for this session.", 11., 400., DIM)),
+                Some(shape) => el().key("replay-power-chart").w_full().h(64.).shape(shape)
+                    .role("img").label("Recorded heater power over the same time range; gaps are missing data."),
+                None => el().key("replay-power-chart").w_full().min_h(34.).padding(5.).radius(8.).center().fill(ca(0xffffff, 0.04))
+                    .child(label("Heater power was not recorded for this session.", 12., 400., MUTED).w_full().wrap()),
             }));
 
     let draw_note = if analysis.markers.is_empty() {
@@ -728,18 +759,18 @@ pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> 
             analysis.markers.len(), if analysis.markers.len() == 1 { "" } else { "s" }, mean)
     };
 
-    col().w_full().gap(8.)
-        .child(label("Recorded heat curve", 13., 600., TEXT))
+    col().key("replay-section").w_full().min_w(0.).gap(10.)
+        .child(label("Recorded heat curve", 16., 600., TEXT))
         .child(controls)
         .child(scrubber)
-        .child(row().w_full().gap(8.).center_y()
+        .child(row().w_full().min_w(0.).gap(8.).center_y().flex_wrap()
             .child(mono(if playing { "PLAYING" } else if position <= 0.001 { "READY" } else if position >= duration - 0.01 { "END" } else { "PAUSED" }, 10., if playing { p.primary } else { DIM }))
             .child(label(format!("{position:.1} / {duration:.1}s · {speed}x speed"), 11., 500., MUTED))
             .child(el().grow(1.))
             .child(mono(format!("{} recorded samples · {:.0}s", record.trace.len(), duration), 10., DIM)))
         .child(plot)
-        .child(col().w_full().gap(4.).padding(10.).radius(12.).fill(ca(p.base, 0.46)).border(1., ca(p.tint, 0.12))
-            .child(label("Recorded value", 10.5, 600., DIM))
+        .child(col().w_full().gap(4.).padding(10.).radius(8.).fill(ca(0xffffff,0.04))
+            .child(label("Recorded value", 12., 600., MUTED))
             .child(label(readout(record, &analysis, state), 12., 550., TEXT).key("replay-readout").w_full().min_w(0.).wrap())
             .child(phase_legend(p, &analysis)))
         .child(label(draw_note, 10.5, 400., DIM).w_full().wrap())
@@ -992,6 +1023,26 @@ mod tests {
             let record = record.borrow();
             view(crate::THEMES[0], &s.experience, record.as_ref().expect("record"), 0x79ebdd)
         })
+    }
+
+    #[test]
+    fn replay_keyboard_seek_has_explicit_axis_legend_without_device_actions() {
+        let record = fixture();
+        let duration = analyze(&record).unwrap().duration;
+        TEST_RECORD.with(|slot| *slot.borrow_mut() = Some(record));
+        let mut rt = Runtime::new(State::default(), test_view, (440., 1000.), Env::new(true, 1.));
+        rt.frame(0.);
+        let elements = rt.elements();
+        for legend in ["Actual", "Target", "Vertical scale: 70–644 °F"] {
+            assert!(elements.iter().any(|e| e.text.as_deref()==Some(legend)), "missing legend {legend}");
+        }
+        rt.focus_by_role("slider", &format!("Replay timeline, 0.0 of {duration:.1} seconds"));
+        for (key, expected) in [(rune::Key::Right,1.),(rune::Key::End,duration),(rune::Key::Home,0.)] {
+            rt.key(rune::KeyEvent {key, mods:rune::Mods::NONE});
+            rt.frame(0.1);
+            assert_eq!(rt.state.experience.replay.as_ref().unwrap().position_s, expected);
+        }
+        assert_eq!(rt.state.bridge.pending_count(),0);
     }
 
     #[test]

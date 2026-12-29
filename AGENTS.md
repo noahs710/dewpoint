@@ -21,6 +21,8 @@ Use Windows, Python 3.12 or newer and Rust 1.98.1 with the MSVC toolchain. Run t
 
 The runner isolates application data and disables voice. Logs are under `work/ci-diagnostics`. Use a checkout-specific Cargo target for concurrent builds. Keep lockfiles in sync with intentional manifest changes. Never edit vendored `rune-preview/sdk` to suppress a warning or make a test pass. For documentation-only work, check referenced paths and commands and review the diff.
 
+For UI design, follow [Dewpoint's Windows human-interface design system](docs/design/human-interface-windows.md), grounded in the official Apple Human Interface Guidelines and adapted to Windows. Keep material use, visual hierarchy, feedback, accessibility, and layout coherent across every surface. This supersedes earlier visual-only design documents when they conflict.
+
 For UI work exercise the changed path in an isolated preview with synthetic inputs, including keyboard access and a small window. For performance work compare identical workloads before and after and report regressions. For workflow work test both release and no-release decisions against temporary Git histories. Check YAML, shell syntax, permissions and artifact names. A green local test cannot establish a hosted run, microphone quality or a physical device result. Report what ran, failures and remaining gaps.
 
 ## Keep tests separate from real devices and user data

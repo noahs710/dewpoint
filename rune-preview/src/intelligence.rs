@@ -293,15 +293,14 @@ fn text(value: impl Into<String>) -> El {
         .min_w(0.)
         .wrap_anywhere()
 }
-fn title(p: Palette, value: impl Into<String>) -> El {
+fn title(_p: Palette, value: impl Into<String>) -> El {
     label(value, 16., 650., TEXT)
         .w_full()
         .min_w(0.)
         .wrap()
-        .color(c(p.secondary))
 }
 fn card(p: Palette) -> El {
-    panel(p).w_full().min_w(0.).padding(16.).gap(10.)
+    panel(p).w_full().min_w(0.).radius(12.).padding(18.).gap(12.)
 }
 fn line() -> El {
     row().w_full().min_w(0.).center_y().flex_wrap().gap(7.)
@@ -309,11 +308,8 @@ fn line() -> El {
 fn option(p: Palette, name: impl Into<String>, active: bool) -> El {
     chip(p, name)
         .checked(active)
-        .fill(ca(
-            if active { p.primary } else { p.tint },
-            if active { 0.18 } else { 0.08 },
-        ))
-        .border(1., ca(p.primary, if active { 0.55 } else { 0. }))
+        .fill(ca(0xffffff, if active { 0.14 } else { 0.035 }))
+        .border(1., ca(0xffffff, if active { 0.10 } else { 0.04 }))
 }
 fn source(s: &State) -> (u32, String) {
     let snap = s.bridge.snapshot();
@@ -383,9 +379,8 @@ pub fn navigation(p: Palette, s: &State) -> El {
         .flex_wrap()
         .gap(2.)
         .padding(4.)
-        .radius(14.)
-        .fill(ca(p.base, 0.38))
-        .border(1., ca(p.tint, 0.12))
+        .radius(11.)
+        .fill(ca(0xffffff,0.055))
         .key("history-navigation");
     for (tab, key, name) in [
         (Tab::Recent, "recent", "Recent"),
@@ -411,13 +406,13 @@ pub fn navigation(p: Palette, s: &State) -> El {
                     .h(32.)
                     .center()
                     .px(13.)
-                    .radius(10.)
-                    .fill(ca(p.primary, if active { 0.16 } else { 0. }))
+                    .radius(8.)
+                    .fill(ca(0xffffff, if active { 0.15 } else { 0. }))
                     .child(crate::label(
                         label,
                         12.5,
                         600.,
-                        if active { p.primary } else { MUTED },
+                        if active { TEXT } else { MUTED },
                     ));
                 crate::interactive_feedback(b, p.primary, true)
             }
@@ -491,24 +486,13 @@ fn session_link(p: Palette, x: &Experience, e: &Entry) -> El {
         .w_full()
         .min_w(0.)
         .gap(10.)
-        .center_y()
-        .padding(9.)
-        .radius(12.)
-        .fill(if active.is_some() {
-            ca(p.secondary, 0.10)
-        } else {
-            ca(p.base, 0.28)
-        })
-        .border(
-            1.,
-            ca(p.secondary, if active.is_some() { 0.32 } else { 0. }),
-        )
+        .center_y().flex_wrap()
+        .padding(10.)
+        .radius(8.)
+        .fill(ca(0xffffff,if active.is_some() {0.10}else{0.025}))
         .child(
             el().w(3.)
-                .animated_height(
-                    if active.is_some() { 28. } else { 10. },
-                    rune::Spring::new(0.22, 0.),
-                )
+                .h(28.)
                 .radius(1.5)
                 .fill(ca(
                     if active.is_some() {
@@ -516,7 +500,7 @@ fn session_link(p: Palette, x: &Experience, e: &Entry) -> El {
                     } else {
                         p.tint
                     },
-                    if active.is_some() { 1. } else { 0.32 },
+                    if active.is_some() { 1. } else { 0. },
                 )),
         )
         .child(
@@ -529,14 +513,14 @@ fn session_link(p: Palette, x: &Experience, e: &Entry) -> El {
                     .focusable(true)
                     .key(format!("open-{id}"))
                     .label(format!("Open {} {when}", r.title))
-                    .child(label(&r.title, 13., 600., TEXT).truncate())
-                    .child(label(info, 11., 450., MUTED).truncate()),
+                    .child(label(&r.title, 14., 600., TEXT).w_full().min_w(0.).wrap_anywhere())
+                    .child(label(info, 12., 400., MUTED).w_full().min_w(0.).wrap_anywhere())
+                    .child(mono(score.as_str(),12.,TEXT).w_full().wrap()),
                 p.primary,
                 true,
             )
             .on_press(move |s: &mut State, tx: &mut Tx| open_record(s, &id, tx)),
         )
-        .child(mono(score, 12., p.secondary))
         .child(
             option(
                 p,
@@ -720,9 +704,9 @@ fn library(p: Palette, s: &State) -> El {
     };
     let mut toolbar = row()
         .w_full()
-        .center_y()
+        .center_y().min_w(0.).flex_wrap()
         .gap(8.)
-        .child(input(p, q, false))
+        .child(input(p, q, false).min_w(132.))
         .child(
             option(p, filter_label, lab.filters_open || num > 0)
                 .key("lab-filters")
@@ -738,7 +722,9 @@ fn library(p: Palette, s: &State) -> El {
                 .on_press(|s: &mut State| s.experience.lab.clear_filters()),
         );
     }
-    let mut page = card(p).key("library-results").child(toolbar);
+    let mut page = card(p).key("library-results")
+        .child(title(p,"Session library"))
+        .child(toolbar);
     if lab.filters_open {
         page = page.child(filters().key("lib-filters"));
     }
@@ -757,7 +743,7 @@ fn library(p: Palette, s: &State) -> El {
             },
             13.,
             600.,
-            p.secondary,
+            TEXT,
         ))
         .child(el().grow(1.));
     if pages > 1 {

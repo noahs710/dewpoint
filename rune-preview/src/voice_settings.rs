@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(x.workspace_scale_percent(), 100);
         assert!(apply(&mut x, SettingRequest::Adjust { id: WorkspaceScale, delta: 5 }, false, "device:other").contains("105%"));
         assert!(apply(&mut x, set(Spacing, SettingValue::Choice(1)), false, "device:other").contains("Close"));
-        assert_eq!(x.gutter(), 12.);
+        assert_eq!(x.gutter(), 8.);
         assert!(apply(&mut x, set(ToastStyle, SettingValue::Choice(1)), false, "device:other").contains("Clear glass"));
         assert_eq!(x.toast_style(), 1);
         assert_eq!(x.prefs["default"]["scale"], 125);

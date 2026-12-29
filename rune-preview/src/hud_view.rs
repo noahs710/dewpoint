@@ -340,21 +340,8 @@ impl<'a> HudModel<'a> {
             .map(|v| format!("{v:.0}"))
             .unwrap_or_else(|| "\u{2014}".into())
     }
-    fn temp_color(&self, p: Palette) -> u32 {
-        match (self.display_temp_f, self.hot) {
-            (Some(v), true) => {
-                let t = ((v.clamp(400., 644.) - 400.) / 244.) as f32;
-                if t < 0.33 {
-                    mix(p.secondary, p.primary, t / 0.33)
-                } else if t < 0.68 {
-                    mix(p.primary, GOLD, (t - 0.33) / 0.35)
-                } else {
-                    mix(GOLD, PINK, (t - 0.68) / 0.32)
-                }
-            }
-            (Some(_), false) => TEXT,
-            (None, _) => MUTED,
-        }
+    fn temp_color(&self, _p: Palette) -> u32 {
+        if self.display_temp_f.is_some() { TEXT } else { MUTED }
     }
     fn battery_label(&self) -> Option<String> {
         self.battery_pct
@@ -385,9 +372,9 @@ fn capsule(txt: impl Into<String>, accent: u32, height: f32) -> El {
         .radius(height / 2.)
         .px(8.)
         .center()
-        .fill(ca(accent, 0.13))
-        .border(1., ca(accent, 0.30))
-        .child(label(txt, 10., 500., accent))
+        .fill(ca(0x080d18, 0.46))
+        .border(1., ca(0xffffff, 0.09))
+        .child(label(txt, 10.5, 550., accent))
 }
 fn dot(d: &HudModel<'_>, radius: f32) -> El {
     let color = d.led.unwrap_or(d.state_color);
@@ -605,6 +592,7 @@ fn disabled_action(text: &str, glyph: &str, accent: u32, circular: bool, d: f32)
         .role("button")
         .label(text)
         .disabled(true)
+        .aria_disabled(true)
         .no_window_drag()
         .help("Read-only HUD; device commands unavailable here");
     if circular {
@@ -720,18 +708,23 @@ fn live_action(
         _ => return disabled_action(text, glyph, accent, circular, d),
     };
     let expected = bound.expected.clone();
+    let primary = matches!(intent, ControlAction::Start | ControlAction::Stop);
+    let ink = if primary { crate::bound_pages::dashboard::button_ink(accent) } else { TEXT };
     let mut b = el()
         .key(key)
         .radius(d / 2.)
         .h(d)
         .center()
-        .fill(ca(accent, 0.14))
-        .border(1., ca(accent, 0.55))
+        .fill(if primary { c(accent) } else { ca(0xffffff, 0.08) })
+        .border(1., ca(accent, if primary { 0.30 } else { 0.22 }))
         .role("button")
         .label(text)
         .focusable(true)
         .no_window_drag()
-        .hover(ca(accent, 0.23))
+        .cursor(rune::Cursor::Pointer)
+        .focus_ring(2., 1., c(accent))
+        .hover_brightness(1.10)
+        .press_scale(0.96)
         .help(match intent {
             ControlAction::Stop => match &bound.start_reason {
                 Some(reason) if !bound.boost => format!("Stop heating. {reason}"),
@@ -744,14 +737,14 @@ fn live_action(
             s.request_physical_control(expected.clone(), intent.clone())
         });
     if circular {
-        b = b.w(d).child(icon(glyph, 15., accent, true));
+        b = b.w(d).child(icon(glyph, 15., ink, true));
     } else {
         b = b.px(12.).child(
             row()
                 .gap(4.)
                 .center_y()
-                .child(icon(glyph, 12., accent, true))
-                .child(label(text, 11.5, 600., accent)),
+                .child(icon(glyph, 12., ink, true))
+                .child(label(text, 11.5, 650., ink)),
         );
     }
     b
@@ -838,7 +831,7 @@ fn full(
         .gap(8.)
         .center_y()
         .child(dot(d, 4.))
-        .child(capsule(d.state.to_uppercase(), d.state_color, 20.));
+        .child(label(d.state, 12., 650., TEXT).role("status"));
     if let Some(tag) = device_tag(d, p) {
         header = header.child(tag);
     }
@@ -1138,9 +1131,11 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
     let layout = HudLayout::from_size(w, base_h);
     let pearl = p.pearl();
     let base = mix(p.bottom, p.tint, 0.035);
-    let led_tone = d.led.unwrap_or(p.secondary);
-    let rim_tint = mix(p.tint, d.led.unwrap_or(p.tint), 0.50);
-    let rim_strength = 0.24 + 0.14 * glass.light();
+    // One glass plane gives the floating HUD a functional hierarchy. Retain
+    // exact preset opacity and the optional native leaf rather than stacking
+    // numerous decorative overlays on top of the telemetry.
+    let rim_tint = mix(p.tint, d.led.unwrap_or(p.tint), 0.25);
+    let rim_strength = 0.14 + 0.14 * glass.light();
     let content = if d.source == Source::Offline {
         col()
             .w_full()
@@ -1176,36 +1171,19 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
         .radius(CARD_RADIUS)
         .fill(if native_leaf.is_some() {rune::Color::TRANSPARENT} else {ca(base,glass.alpha()*d.opacity)})
         .border_linear_gradient(
-            1.,
-            2.25,
+            1., 2.25,
             [
-                (0., ca(pearl, (0.20 + 0.38 * glass.light()) * d.opacity)),
-                (0.16, ca(pearl, (0.10 + 0.16 * glass.light()) * d.opacity)),
-                (0.40, ca(p.tint, 0.09 * d.opacity)),
-                (0.66, ca(led_tone, (0.12 + 0.08 * glass.light()) * d.opacity)),
-                (0.86, ca(rim_tint, rim_strength * d.opacity)),
-                (1., ca(pearl, (0.12 + 0.22 * glass.light()) * d.opacity)),
+                (0., ca(pearl, (0.20 + 0.30 * glass.light()) * d.opacity)),
+                (0.30, ca(pearl, 0.13 * d.opacity)),
+                (0.66, ca(rim_tint, 0.08 * d.opacity)),
+                (1., ca(rim_tint, rim_strength * d.opacity)),
             ],
         )
         .box_shadow(rune::Shadow {
             inset: true,
-            y: 1.2,
-            blur: 1.4,
-            color: ca(pearl, (0.11 + 0.24 * glass.light()) * d.opacity),
-            ..Default::default()
-        })
-        .box_shadow(rune::Shadow {
-            inset: true,
-            y: 2.,
-            blur: 7.,
-            color: ca(0x02040c, 0.16 * d.opacity),
-            ..Default::default()
-        })
-        .box_shadow(rune::Shadow {
-            inset: true,
-            y: -1.4,
-            blur: 2.6,
-            color: ca(led_tone, (0.05 + 0.07 * glass.light()) * d.opacity),
+            y: 1.0,
+            blur: 2.0,
+            color: ca(pearl, (0.09 + 0.18 * glass.light()) * d.opacity),
             ..Default::default()
         })
         .shadow(2., 8., ca(0x010208, 0.26 * d.opacity))
@@ -1222,34 +1200,10 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
     }
     card = card.child(
         el().absolute(1., 1.)
-            .size((cw - 2.).max(1.), (ch * 0.46).clamp(14., 74.))
+            .size((cw - 2.).max(1.), (ch * 0.35).clamp(10., 64.))
             .radius((CARD_RADIUS - 3.).max(1.))
-            .gradient(ca(pearl, (0.07 + 0.12 * glass.light()) * d.opacity), rune::Color::TRANSPARENT),
+            .gradient(ca(pearl, (0.035 + 0.075 * glass.light()) * d.opacity), rune::Color::TRANSPARENT),
     );
-    card = card.child(
-        el().absolute(1., 1.)
-            .size((cw - 2.).max(1.), (ch - 2.).max(1.))
-            .radius((CARD_RADIUS - 1.).max(1.))
-            .border(1., ca(pearl, (0.05 + 0.07 * glass.light()) * d.opacity)),
-    );
-    card = card.child(
-        el().absolute(1., (ch * 0.60).min((ch - 1.).max(0.)))
-            .size((cw - 2.).max(1.), (ch * 0.40 - 1.).max(1.))
-            .radius((CARD_RADIUS - 2.).max(1.))
-            .gradient(
-                rune::Color::TRANSPARENT,
-                ca(led_tone, (0.03 + 0.04 * glass.light()) * d.opacity),
-            ),
-    );
-    let inset = (cw * 0.09).clamp(12., 26.);
-    if cw > inset * 2. + 8. {
-        card = card.child(
-            el().absolute(inset, 1.)
-                .size(cw - 2. * inset, 1.)
-                .radius(1.)
-                .fill(ca(d.led.unwrap_or(pearl), (0.10 + 0.05 * glass.light()) * d.opacity)),
-        );
-    }
     let mut hint = Shape::new();
     for i in 0..3 {
         let off = 9. + i as f32 * 3.5;
@@ -1323,16 +1277,15 @@ fn subtitle_layer(
     };
     let raw=if subtitle.partial { format!("{}...",subtitle.text) } else { subtitle.text.clone() };
     let ink=TEXT;
-    let pearl=p.pearl();
-    let wash=if reply {0.16} else if notice {0.10} else {0.08};
+    let wash=if reply {0.10} else if notice {0.06} else {0.04};
     let base=mix(mix(0x080d18,accent,wash),accent,if reply {0.05} else if notice {0.03} else {0.0});
-    let fill_alpha=if reply {0.88} else if notice {0.84} else if subtitle.partial {0.78} else {0.80};
+    let fill_alpha=if reply {0.95} else if notice {0.92} else if subtitle.partial {0.85} else {0.88};
     let title_color=mix(accent,0xffffff,if reply {0.26} else {0.12});
     let body_color=if subtitle.partial {mix(ink,accent,0.10)} else if reply {mix(ink,accent,0.04)} else {ink};
     let card_h=(reserved-3.).max(1.);
     let rail_h=(card_h-14.).max(4.);
     let rail_w=if reply {3.} else if notice {2.25} else {2.5};
-    let border_alpha=if reply {0.72} else if notice {0.56} else {0.46};
+    let border_alpha=if reply {0.40} else if notice {0.32} else {0.24};
     // The reserve is measured from the telemetry bottom. Keep the title at the
     // top edge (no redundant top padding) while using layered dark glass,
     // accent rail and a clear title/body hierarchy for captions and responses.
@@ -1340,48 +1293,8 @@ fn subtitle_layer(
         .absolute(inset,top).size(cw-2.*inset,card_h)
         .radius(12.).px(10.).pt(0.).pb(5.).gap(2.).no_window_drag()
         .fill(ca(base,fill_alpha))
-        .linear_gradient(
-            2.35,
-            [
-                (0., ca(pearl, if reply {0.16} else {0.10})),
-                (0.16, ca(pearl, 0.03)),
-                (0.55, ca(accent, if reply {0.055} else {0.025})),
-                (1., ca(accent, if reply {0.10} else if notice {0.07} else {0.05})),
-            ],
-        )
-        .border_linear_gradient(
-            1.,
-            2.15,
-            [
-                (0., ca(pearl, if reply {0.42} else {0.28})),
-                (0.22, ca(accent, border_alpha)),
-                (0.58, ca(accent, if reply {0.36} else {0.20})),
-                (0.86, ca(pearl, 0.16)),
-                (1., ca(accent, if reply {0.55} else {0.30})),
-            ],
-        )
-        .box_shadow(rune::Shadow {
-            inset: true,
-            y: 1.,
-            blur: 1.4,
-            color: ca(pearl, if reply {0.24} else {0.14}),
-            ..Default::default()
-        })
-        .box_shadow(rune::Shadow {
-            inset: true,
-            y: 2.,
-            blur: 6.,
-            color: ca(0x02040c, 0.22),
-            ..Default::default()
-        })
-        .box_shadow(rune::Shadow {
-            inset: true,
-            y: -1.2,
-            blur: 2.4,
-            color: ca(accent, if reply {0.26} else {0.16}),
-            ..Default::default()
-        })
-        .shadow(3., 10., ca(0x01030a, 0.24))
+        .border(1., ca(accent,border_alpha))
+        .shadow(2., 7., ca(0x01030a, 0.20))
         .role("status").label(raw.clone())
         .child(el().key("hud-subtitle-rail").absolute(0.,7.).size(rail_w,rail_h)
             .radius(rail_w/2.).fill(ca(accent,if reply {0.95} else if notice {0.72} else {0.80})))
@@ -1743,6 +1656,10 @@ mod tests {
                 assert!(status.rect[2]>15. && status.rect[0]+status.rect[2]<=action.rect[0]+1.,"{size:?}: {:?} {:?}",status.rect,action.rect);
                 assert!(action.rect[0]+action.rect[2]<=size.0-CARD_MARGIN+1.,"{size:?}: {:?}",action.rect);
                 assert!(get("hud-live-start").is_none());
+                // Stop stays the populated, explicitly labelled prominent action
+                // even when session timing is unavailable.
+                assert_eq!(action.label.as_deref(),Some("Stop"));
+                assert!(action.fill.a > 0.95);
                 assert_eq!(get("hud-compact-progress").is_some(),timed);
                 if let Some(progress)=get("hud-compact-progress") {
                     assert!(progress.rect[2]>15. && progress.rect[3]>=2.,"{size:?}: {:?}",progress.rect);

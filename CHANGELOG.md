@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Overhaul the whole Rune UI using Apple Human Interface Guidelines design principles adapted to Windows: distinct glass navigation and modal controls, calm content surfaces, semantic contrast and stable focus/hover, clearer dashboard and HUD, responsive studios, history and settings, and integrated readable overlays. Preserve existing themes, voice/device behavior and saved data.
+
 - Simplify Settings and Appearance: keep essential microphone, device, and speech model controls visible, reveal advanced recognition, optional vision, practice, file management, device identifiers and HUD positioning on demand, and improve narrow-window layout. Settings search opens the matching disclosure; existing behavior and saved values are preserved.
 
 - Retire diary-style session annotation controls and keep Session History focused on recorded device telemetry, replay, comparisons and sharing. Preserve previously saved private data, local backups, and safety recovery records; do not delete existing session history.

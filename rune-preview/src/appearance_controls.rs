@@ -12,7 +12,7 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
     let h = 24.0;
     let kd = 16.0;
     let bar = 5.0;
-    let color = if window { p.primary } else { p.secondary };
+    let color = p.primary;
     let v = model.value(window);
     let confirmed = model.confirmed(window);
     let dragging = model.is_dragging(window);
@@ -105,12 +105,8 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
                 el().absolute(u * travel, (h - kd) / 2.)
                     .size(kd, kd)
                     .radius(kd / 2.)
-                    .gradient(c(crate::mix(color, 0xffffff, 0.18)), c(color))
-                    .border_gradient(
-                        if dragging { 2.0 } else { 1.0 },
-                        ca(0xffffff, if dragging { 0.95 } else { 0.55 }),
-                        ca(color, 0.30),
-                    ),
+                    .fill(ca(0xffffff,0.98)).shadow(1.,2.,ca(0x000000,0.28))
+                    .border(1.,ca(color,if dragging{0.95}else{0.35})),
             ),
         )
 }
@@ -123,7 +119,7 @@ pub fn view(p: Palette, model: &OpacityModel, width: f32, native_alpha: bool) ->
         .w_full()
         .child(label("Transparency", 16., 600., TEXT))
         .child(slider(p, model, true, track))
-        .child(el().w_full().h(1.).fill(ca(0xffffff, 0.10)))
+        .child(crate::settings_nav::separator())
         .child(slider(p, model, false, track))
         .child(label(
             if native_alpha {
@@ -233,16 +229,16 @@ impl Experience {
 
 pub(crate) fn toast_style(s: &State, p: Palette) -> El {
     let selected = s.experience.toast_style();
-    let mut styles = row().w_full().flex_wrap().gap(6.);
+    let mut styles = row().w_full().min_w(0.).flex_wrap().gap(3.).padding(3.).radius(9.).fill(ca(0x000000,0.18));
     for (style, title) in [(0, "Compact"), (1, "Clear glass"), (2, "Solid")] {
         let active = selected == style;
         styles = styles.child(crate::interactive_feedback(
             el().key(format!("toast-style-{style}"))
                 .role("button").label(format!("Toast style: {title}"))
-                .checked(active).focusable(true).h(32.).px(12.).radius(12.).center()
-                .fill(ca(if active { p.primary } else { p.tint }, if active { 0.23 } else { 0.075 }))
-                .border(1., ca(if active { p.primary } else { p.tint }, if active { 0.65 } else { 0.18 }))
-                .child(label(title, 12., if active { 650. } else { 500. }, if active { p.primary } else { TEXT })),
+                .checked(active).focusable(true).h(30.).px(12.).radius(7.).center()
+                .fill(ca(0xffffff, if active { 0.16 } else { 0.035 }))
+                .border(1., ca(0xffffff,if active { 0.24 } else { 0.06 }))
+                .child(label(title, 12., if active { 650. } else { 500. }, TEXT)),
             p.primary, true,
         ).on_press(move |s: &mut State| s.experience.set_toast_style(style, s.live_launch)));
     }
@@ -272,15 +268,14 @@ fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {
 pub fn material(s: &State, p: Palette) -> El {
     let mut card = panel(p)
         .key("liquid-glass")
-        .justify_between()
-        .w_full()
+        .w_full().min_w(0.)
         .padding(16.)
-        .gap(6.)
+        .gap(9.)
         .child(
             row()
                 .center_y()
                 .w_full()
-                .child(label("Liquid Glass", 16., 600., TEXT))
+                .child(label("Navigation glass", 16., 650., TEXT))
                 .child(el().grow(1.))
                 .child(
                     crate::interactive_feedback(
@@ -301,7 +296,8 @@ pub fn material(s: &State, p: Palette) -> El {
                     })
                     .child(label("Reset glass", 11., 600., p.secondary)),
                 ),
-        );
+        )
+        .child(label("Adjust the floating navigation and control material. Content remains readable on quiet surfaces.",11.5,400.,MUTED).wrap());
     for (axis, (key, title, names)) in [
         ("blur", "Backdrop blur", ["Off", "12 px", "26 px"]),
         ("tint", "Glass tint", ["Clear", "Smoked", "Dark"]),
@@ -314,8 +310,9 @@ pub fn material(s: &State, p: Palette) -> El {
             .gap(3.)
             .grow(1.)
             .padding(3.)
-            .radius(17.)
-            .fill(ca(0x040713, 0.32));
+            .radius(8.)
+            .min_w(120.)
+            .fill(ca(0x000000, 0.24));
         for (level, name) in names.into_iter().enumerate() {
             let active = s.glass.0[axis] == level as u8;
             let tab = el()
@@ -328,17 +325,13 @@ pub fn material(s: &State, p: Palette) -> El {
                 .grow(1.)
                 .h(28.)
                 .center()
-                .radius(14.)
+                .radius(6.)
                 .fill(if active {
-                    ca(p.secondary, 0.22)
+                    ca(0xffffff, 0.15)
                 } else {
                     rune::Color::TRANSPARENT
                 })
-                .border_gradient(
-                    1.,
-                    ca(0xffffff, if active { 0.52 } else { 0. }),
-                    ca(p.secondary, if active { 0.27 } else { 0. }),
-                );
+                .border(1.,ca(0xffffff,if active {0.23}else{0.}));
             tabs = tabs.child(
                 crate::interactive_feedback(tab, p.secondary, true)
                     .on_press(move |s: &mut State| {
@@ -358,7 +351,7 @@ pub fn material(s: &State, p: Palette) -> El {
             row()
                 .w_full()
                 .center_y()
-                .gap(8.)
+                .gap(8.).flex_wrap()
                 .child(label(title, 13., 550., TEXT).w(116.))
                 .child(tabs),
         );
@@ -382,17 +375,17 @@ fn set_hud_glass(s: &mut State, glass: crate::glass_surface_candidate::HudGlass)
 
 pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
     use crate::glass_surface_candidate::HudGlass;
-    let mut tabs = row().w_full().gap(6.);
+    let mut tabs = row().w_full().min_w(0.).gap(3.).padding(3.).radius(9.).fill(ca(0x000000,0.18));
     for (i, (name, glass)) in HudGlass::PRESETS.into_iter().enumerate() {
         let active = s.hud_glass.same_style(glass);
         tabs = tabs.child(crate::interactive_feedback(
             el().key(format!("hud-glass-preset-{i}")).role("button").label(name)
-                .checked(active).focusable(true).w(0.).grow(1.).h(32.).radius(12.).center()
-                .fill(ca(p.secondary, if active { 0.25 } else { 0.07 }))
-                .border(1., ca(p.secondary, if active { 0.75 } else { 0.12 })),
+                .checked(active).focusable(true).w(0.).grow(1.).min_w(0.).h(35.).radius(7.).center()
+                .fill(ca(0xffffff, if active { 0.17 } else { 0.035 }))
+                .border(1., ca(0xffffff, if active { 0.24 } else { 0.06 })),
             p.secondary, true,
         ).on_press(move |s: &mut State| { let next=s.hud_glass.with_style(glass); set_hud_glass(s,next); })
-            .child(label(name, 12., 600., if active { p.secondary } else { TEXT })));
+            .child(label(name, 12., if active {650.}else{550.}, TEXT).wrap()));
     }
     let mut card = panel(p).key("hud-glass-material").w_full().padding(16.).gap(8.)
         .child(label("Floating HUD glass", 16., 600., TEXT))
@@ -501,9 +494,9 @@ fn position_button(p:Palette,key:impl Into<String>,title:impl Into<String>,activ
     let key:String=key.into();
     crate::interactive_feedback(el().key(key).role("button").label(title.clone())
         .checked(active).disabled(!enabled).focusable(enabled).w(0.).grow(1.).h(34.)
-        .radius(10.).center().fill(ca(p.secondary,if active{0.24}else{0.07}))
-        .border(1.,ca(p.secondary,if active{0.7}else{0.13})),p.secondary,enabled)
-        .child(label(title,12.,600.,if !enabled{DIM}else if active{p.secondary}else{TEXT}))
+        .radius(7.).center().fill(ca(if active{p.primary}else{0xffffff},if active{0.18}else{0.06}))
+        .border(1.,ca(if active{p.primary}else{0xffffff},if active{0.48}else{0.13})),p.primary,enabled)
+        .child(label(title,12.,600.,if !enabled{DIM}else{TEXT}).wrap())
 }
 fn position_input(s:&State,p:Palette,x:bool)->El {
     let field=if x {&s.hud_position_panel.x} else {&s.hud_position_panel.y};
@@ -513,7 +506,8 @@ fn position_input(s:&State,p:Palette,x:bool)->El {
         .child(crate::text_fields::single_line(field,rune::TextStyle::new(13.,600.))
             .key(if x {"hud-coordinate-x"}else{"hud-coordinate-y"}).label(title).max_len(12)
             .w_full().h(34.).px(8.).radius(8.).align(rune::Align::Center).align_y(rune::Align::Center)
-            .fill(ca(p.base,0.42)).border(1.,ca(p.tint,0.16))
+            .fill(ca(0xffffff,0.06)).border(1.,ca(0xffffff,0.14))
+            .focus_ring(2.,1.,ca(p.primary,0.85))
             .color(c(TEXT)).on_edit_opt(move|s:&mut State|Some(if x{&mut s.hud_position_panel.x}else{&mut s.hud_position_panel.y})))
 }
 pub(crate) fn hud_position(s:&State,p:Palette)->El {

@@ -1272,9 +1272,11 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     };
     ch(16) | ch(8) | ch(0)
 }
-const TEXT: u32 = 0xf7f7fc;
-const MUTED: u32 = 0xc4ccde;
-const DIM: u32 = 0xaab4c8;
+// Semantic text tiers against the dark functional/content materials. Do not
+// encode urgency, availability or selected state through color alone.
+const TEXT: u32 = 0xf4f5f7;
+const MUTED: u32 = 0xc5c8d0;
+const DIM: u32 = 0xadb3c0;
 fn label(txt: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     text(txt.into())
         .font(TextStyle::new(size, weight))
@@ -1290,11 +1292,11 @@ fn panel(p: Palette) -> El {
 }
 fn pill(txt: impl Into<String>, color: u32) -> El {
     el().h(24.0)
-        .radius(12.0)
+        .radius(7.0)
         .px(9.0)
         .center()
-        .fill(ca(color, 0.12))
-        .child(label(txt, 11.0, 600.0, color))
+        .fill(ca(color, 0.10))
+        .child(label(txt, 11.0, 550.0, color))
 }
 /// Paint-only interaction affordances for real enabled controls. Keep the caller's
 /// rest/selected fill, border width, radius, layout and handlers intact. A disabled
@@ -1305,13 +1307,12 @@ pub(crate) fn interactive_feedback(node: El, accent: u32, enabled: bool) -> El {
     }
     let highlight = mix(accent, 0xffffff, 0.20);
     node.cursor(rune::Cursor::Pointer)
-        .press_scale(0.982)
-        .hover(ca(highlight, 0.16))
-        .press(ca(highlight, 0.34))
-        .hover_border(ca(highlight, 0.48))
-        .press_border(ca(highlight, 0.72))
-        .focus_fill(ca(highlight, 0.13))
-        .focus_ring(2.0, 1.0, ca(highlight, 0.93))
+        .hover(ca(highlight, 0.14))
+        .press(ca(highlight, 0.29))
+        .hover_border(ca(highlight, 0.35))
+        .press_border(ca(highlight, 0.57))
+        .focus_fill(ca(highlight, 0.12))
+        .focus_ring(2.0, 1.0, ca(highlight, 0.95))
 }
 fn icon(glyph: &str, size: f32, color: u32, filled: bool) -> El {
     text(glyph)
@@ -1371,8 +1372,11 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     } else {
         (snap.level.xp_into_level as f32 / snap.level.xp_needed as f32).clamp(0.0, 1.0)
     };
-    let mut nav = col().gap(if short { 2. } else { 4. }).w_full();
+    let mut nav = col().gap(if short { 2. } else { 3. }).w_full();
     for (i, (id, name, _, glyph)) in NAV.iter().enumerate() {
+        if i == 6 && !compact {
+            nav = nav.child(el().w_full().h(1.).fill(ca(p.tint, 0.10)));
+        }
         let active = s.page == i;
         let mut entry = row()
             .key(format!("nav-{id}"))
@@ -1383,7 +1387,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
             .focusable(true)
             .w_full()
             .h(if short { 34. } else if compact { 38. } else { 42. })
-            .radius(if narrow { 12. } else { 15. })
+            .radius(if narrow { 10. } else { 9. })
             .px(if narrow { 0. } else { 13. })
             .gap(if narrow { 0. } else { 10. })
             .center_y();
@@ -1395,9 +1399,9 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         };
         let mut item = interactive_feedback(entry, p.primary, true)
             .on_press(move |state: &mut State| state.page(i))
-            .child(icon(glyph, 20., if active { p.primary } else { DIM }, active));
+            .child(icon(glyph, 19., if active { p.primary } else { MUTED }, active));
         if !narrow {
-            item = item.child(label(*name, 13.5, if active { 650. } else { 500. }, if active { TEXT } else { MUTED }));
+            item = item.child(label(*name, 13., if active { 650. } else { 500. }, if active { TEXT } else { MUTED }));
         }
         nav = nav.child(item);
     }
@@ -1416,13 +1420,12 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         brand = brand.w_full().justify_center();
     } else {
         brand = brand.child(
-            text("Dewpoint").font(TextStyle::new(23.0, 700.0).family(Family::Named("Space Grotesk"))).color(c(TEXT))
+            label("Dewpoint", 20., 650., TEXT)
         );
     }
-    let mut sidebar = panel(p)
+    let mut sidebar = glass_surface_candidate::chrome(p)
         .key("sidebar")
-        .radius(if narrow { 20.0 } else { 28.0 })
-        .fill(ca(0x080d19, p.glass.tint() + 0.16))
+        .radius(if narrow { 16.0 } else { 20.0 })
         .w(if narrow { 72.0 } else { 220.0 })
         .h_full()
         .padding(if narrow { 8.0 } else { 12.0 })
@@ -1435,7 +1438,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
             .on_press(|s: &mut State| s.experience.begin_layout()));
     } else {
         sidebar = sidebar.child(row().w_full().center_y().justify_between()
-            .child(label("WORKSPACE", 10., 650., DIM).pl(10.))
+            .child(label("Workspace", 11., 600., DIM).pl(8.))
             .child(layout_editor::enter(p, "edit-layout")));
     }
     let show_bottom = !narrow && height >= 680.;
@@ -1445,8 +1448,8 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         .center_y().w_full().gap(8.)
         .px(if narrow { 0. } else { 10. })
         .h(if show_bottom { 62. } else { 36. })
-        .radius(14.).fill(ca(if open {p.primary} else {p.tint}, if open {0.16} else {0.065}))
-        .border(1.,ca(p.tint,0.12))
+        .radius(11.).fill(ca(if open {p.primary} else {p.tint}, if open {0.17} else {0.055}))
+        .border(1.,ca(p.tint,0.11))
         .child(icon("\u{E0DA}", 20., if connected {p.primary} else {MUTED}, false))
         .key("open-device-picker").role("button").label(device_action)
         .help(format!("{device_title} · {device_detail}")).checked(open).focusable(true), p.primary, true)
@@ -1520,7 +1523,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         sidebar = sidebar
             .child(col().gap(8.0).px(1.0).py(5.0)
                 .child(row().justify_between()
-                    .child(label(format!("LV {} - {}", snap.level.level, snap.level.title), 11.0, 600.0, 0xffd36e))
+                    .child(label(format!("Level {} - {}", snap.level.level, snap.level.title), 11.0, 600.0, TEXT))
                     .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM)))
                 .child(el().w_full().h(6.0).radius(3.0).fill(ca(p.tint, 0.10)).border(1.0, ca(p.tint, 0.14))
                     .child(el().w(192.0 * xp_fraction).h(6.0).radius(3.0).fill(c(p.primary))))
@@ -1604,8 +1607,8 @@ fn voice_header(s: &State, _compact: bool) -> VoiceHeader {
         _ => setup("Hands-Free is unavailable or unconfirmed. Open Settings to review its status."),
     }
 }
-// Legacy Phosphor icon, 30pt height and rounded active/hover treatment, with a short
-// explicit action label and a subtle inactive border so the two controls read as buttons.
+// Toolbar controls use consistent desktop hit sizes, neutral inactive surfaces,
+// explicit accessibility labels and a distinct selected state.
 pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'static str,
                  help: &'static str, color: u32, active: bool, enabled: bool) -> El {
     interactive_feedback(row().key(key)
@@ -1616,16 +1619,16 @@ pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'sta
         .aria_disabled(!enabled)
         .disabled(!enabled)
         .no_window_drag()
-        .h(32.0)
-        .min_w(32.0)
-        .px(8.0)
-        .gap(5.0)
+        .h(34.0)
+        .min_w(34.0)
+        .px(10.0)
+        .gap(6.0)
         .center_y()
         .radius(9.0)
-        .fill(ca(if active {color} else {0xffffff}, if active {0.16} else {0.06}))
-        .border(1.0, ca(if active {color} else {0xffffff}, if active {0.35} else {0.13}))
-        .child(icon(glyph, 14.0, color, false))
-        .child(label(title, 11.0, 600.0, color)), color, enabled)
+        .fill(ca(if active {color} else {0xffffff}, if active {0.15} else {0.05}))
+        .border(1.0, ca(if active {color} else {0xffffff}, if active {0.27} else {0.09}))
+        .child(icon(glyph, 15.0, color, false))
+        .child(label(title, 11.5, 550.0, color)), color, enabled)
 }
 fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     let snap = s.bridge.snapshot();
@@ -1661,9 +1664,9 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         let active = s.navigation.overlay == overlay;
         let tint = if active { p.primary } else { MUTED };
         let mut b = row().key(key.to_owned()).role("button").label(help).help(help).checked(active)
-            .focusable(true).no_window_drag().h(32.).min_w(32.).radius(10.).px(8.).gap(6.).center()
-            .fill(ca(if active {p.primary} else {0xffffff}, if active {0.18} else {0.06}))
-            .border(1.,ca(p.tint,0.14));
+            .focusable(true).no_window_drag().h(34.).min_w(34.).radius(9.).px(9.).gap(6.).center()
+            .fill(ca(if active {p.primary} else {0xffffff}, if active {0.18} else {0.05}))
+            .border(1.,ca(p.tint,0.10));
         if !glyph.is_empty() {b=b.child(icon(glyph,16.,tint,false));}
         if !title.is_empty() {b=b.child(label(title,12.,600.,tint));}
         interactive_feedback(b,p.primary,true).on_press(move |s: &mut State| s.overlay(overlay))
@@ -1708,9 +1711,10 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             cx.is_full_screen(),
         ));
     main_window_spec::caption_band(
-        row()
-            .key("topbar")
-            .h(72.0)
+        glass_surface_candidate::chrome(p).key("topbar")
+            .radius(17.).h(72.0).w_full().padding(if tight { 8. } else { 11. })
+            .justify_center()
+            .child(row()
             .w_full()
             .center_y()
             .justify_between()
@@ -1721,13 +1725,13 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                     .min_w(0.0)
                     .center_y()
                     .gap(if tight {0.}else{12.})
-                    .child(if tight { el().w(0.) } else {tile(glyph, p.secondary, 44.0).border(1.0, ca(p.secondary, 0.30))})
+                    .child(if tight { el().w(0.) } else {icon(glyph, 23., MUTED, false)})
                     .child(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(3.0)
-                            .child(text(title).key("workspace-title").font(TextStyle::new(if tight {18.} else {26.}, 700.).family(Family::Named("Space Grotesk"))).color(c(TEXT)).truncate())
+                            .child(label(title, if tight {18.} else {23.}, 650., TEXT).key("workspace-title").truncate())
                             .child(if storage_warning {
                                 label("Storage warning - see Settings", 12.0, 550.0, 0xffbd71)
                                     .key("storage-warning-header")
@@ -1741,7 +1745,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                             }),
                     ),
             )
-            .child(controls),
+            .child(controls)),
     )
 }
 fn arc_shape(t: Palette) -> Shape {
@@ -1823,12 +1827,9 @@ fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
         .padding(10.0)
         .gap(4.0)
         .fill(if selected {
-            ca(
-                mix(mix(p.tint, 0xffffff, 0.23), t.primary, 0.40),
-                36.0 / 255.0,
-            )
+            ca(mix(p.content_surface(), t.primary, 0.11), 1.)
         } else {
-            ca(mix(p.tint, 0xffffff, 0.12), 23.0 / 255.0)
+            ca(p.content_surface(), 1.)
         })
         .border(
             if selected { 1.8 } else { 1.0 },
@@ -1985,7 +1986,7 @@ fn is_narrow_window(window_width: f32) -> bool { window_width < 900.0 }
 fn sidebar_width(window_width: f32) -> f32 { if is_narrow_window(window_width) { 72.0 } else { 220.0 } }
 fn content_width(window_width: f32) -> f32 {
     let narrow = is_narrow_window(window_width);
-    (window_width - 12.0 - if narrow { 12.0 } else { 26.0 } - if narrow { 10.0 } else { 38.0 } - sidebar_width(window_width)).max(1.0)
+    (window_width - 24.0 - if narrow { 10.0 } else { 18.0 } - sidebar_width(window_width)).max(1.0)
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let viewport = cx.window_size();
@@ -2001,7 +2002,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let scroll_workspace = canvas != viewport;
     let window_width = canvas.0;
     let narrow = is_narrow_window(window_width);
-    let default_gap = if narrow { 10.0 } else { 38.0 };
+    let default_gap = if narrow { 10.0 } else { 18.0 };
+    // Translate the existing density preference to the shell's smaller spacing
+    // scale; do not change the stored preference or page-level card spacing.
     let gutter = if narrow && s.experience.setting("spacing") == 0 {
         default_gap
     } else {
@@ -2014,14 +2017,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ..THEMES[s.theme]
         },
         &s.bridge.snapshot(),
-    );
+    ).with_readable_accents();
     cx.zoom(zoom);
     cx.reduced_motion(cx.system_reduced_motion() || s.experience.setting("a11y_motion") == 1);
     let editor_extra = if narrow && s.experience.layout.is_some() { 220. - sidebar_width(window_width) } else { 0. };
     let width = (content_width(window_width) + default_gap - gutter - editor_extra).max(1.0);
-    // Shell: 12pt top/bottom inset, 72pt header and 8pt inter-row gap.
+    // Shell: 12pt top/bottom inset, 72pt header and 12pt inter-row gap.
     // Supply the actual logical viewport, not the physical monitor size.
-    let page_size = (width, (canvas.1 - 104.0).max(1.0));
+    let page_size = (width, (canvas.1 - 108.0).max(1.0));
     let snapshot = s.bridge.snapshot();
     let base_root = col().w_full().h_full();
     let base_root = if s.native_alpha_preview {
@@ -2036,7 +2039,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let workspace = workspace
                 .padding(12.0)
-                .pr(if narrow { 12.0 } else { 26.0 })
+                .pr(12.0)
                 .gap(gutter)
                 .child(side(s, p, canvas.1, window_width))
                 .child(
@@ -2045,7 +2048,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .w(width)
                         .min_w(0.0)
                         .h_full()
-                        .gap(8.0)
+                        .gap(12.0)
                         .child(header(s, p, cx))
                         .child(if s.page == 7 {
                             appearance(s, p, width)
@@ -2211,22 +2214,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .center()
                 .fill(ca(0, 0.60))
                 .child(
-                    col()
-                        .gap(8.0)
+                    // One regular material for the entire dialog. The content
+                    // body can scroll independently, while the footer remains
+                    // within the same sheet and reachable at minimum height.
+                    overlays::sheet_panel(p).key("shell-modal-sheet")
+                        .max_w((cx.window_size().0 - 32.).max(1.))
+                        .max_h((cx.window_size().1 - 32.).max(1.))
+                        .gap(0.)
                         .modal(true, |s: &mut State| s.overlay(Overlay::None))
-                        .child(content)
-                        .child(
-                            interactive_feedback(el().key("close-shell-modal")
-                                .label(close_label)
-                                .role("button")
-                                .focusable(true)
-                                .h(34.0)
-                                .center()
-                                .radius(12.0)
-                                .fill(ca(p.tint, 0.15)), p.secondary, true)
-                                .on_press(|s: &mut State| s.overlay(Overlay::None))
-                                .child(label(close_label, 12.0, 600.0, TEXT)),
-                        ),
+                        .child(content.max_w((cx.window_size().0 - 32.).max(1.)).max_h((cx.window_size().1 - 100.).max(1.)).scroll(rune::ScrollSpec::default()))
+                        .child(overlays::sheet_separator())
+                        .child(row().key("shell-modal-footer").w_full().px(20.).py(10.).justify_end().child(
+                            overlays::sheet_action(p, "close-shell-modal", close_label, overlays::SheetAction::Secondary, true)
+                                .on_press(|s: &mut State| s.overlay(Overlay::None)),
+                        )),
                 ),
         );
     }
@@ -2279,54 +2280,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             s.remember_device_choice(&dismiss_scope, false);
                         })
                         .child(
-                            panel(p)
-                                .w(420.0)
-                                .padding(18.0)
-                                .gap(10.0)
-                                .radius(20.0)
-                                .fill(ca(p.base, 0.9))
-                                .border(1.0, ca(0xffffff, 0.14))
-                                .child(label("Remember this device?", 16.0, 600.0, TEXT))
-                                .child(label(
-                                    "Auto-connect to it when Dewpoint opens.",
-                                    12.0,
-                                    400.0,
-                                    MUTED,
-                                ))
-                                .child(
-                                    row().gap(8.0).child(
-                                        interactive_feedback(
-                                            el().key("remember-yes")
-                                                .label("Remember")
-                                                .role("button")
-                                                .focusable(true)
-                                                .h(32.0)
-                                                .center()
-                                                .radius(10.0)
-                                                .fill(ca(p.primary, 0.2))
-                                                .on_press(move |s: &mut State| s.remember_device_choice(&yes_scope, true))
-                                                .child(label("Remember", 12.0, 600.0, TEXT)),
-                                            p.primary,
-                                            true,
-                                        ),
-                                    )
-                                    .child(
-                                        interactive_feedback(
-                                            el().key("remember-no")
-                                                .label("Not now")
-                                                .role("button")
-                                                .focusable(true)
-                                                .h(32.0)
-                                                .center()
-                                                .radius(10.0)
-                                                .fill(ca(p.tint, 0.12))
-                                                .on_press(move |s: &mut State| s.remember_device_choice(&no_scope, false))
-                                                .child(label("Not now", 12.0, 600.0, TEXT)),
-                                            p.secondary,
-                                            true,
-                                        ),
-                                    ),
-                                ),
+                            overlays::sheet_panel(p)
+                                .w(420.0).max_w((cx.window_size().0 - 32.).max(1.))
+                                .padding(20.0).gap(12.0)
+                                .child(overlays::sheet_title("Remember this device?", "Auto-connect to it when Dewpoint opens."))
+                                .child(row().w_full().gap(8.).flex_wrap().justify_end()
+                                    .child(overlays::sheet_action(p, "remember-no", "Not now", overlays::SheetAction::Secondary, true)
+                                        .on_press(move |s: &mut State| s.remember_device_choice(&no_scope, false)))
+                                    .child(overlays::sheet_action(p, "remember-yes", "Remember", overlays::SheetAction::Primary, true)
+                                        .on_press(move |s: &mut State| s.remember_device_choice(&yes_scope, true)))),
                         ),
                 ),
         );
@@ -2344,14 +2306,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     col()
                         .modal(true, |s: &mut State| s.dismiss_error_popup())
                         .child(
-                            panel(p)
+                            overlays::sheet_panel(p)
                                 .key("error-popup")
-                                .w(440.0)
+                                .w(440.0).max_w((cx.window_size().0 - 32.).max(1.))
+                                .max_h((cx.window_size().1 - 32.).max(1.)).scroll(rune::ScrollSpec::default())
                                 .padding(20.0)
                                 .gap(12.0)
-                                .radius(18.0)
-                                .fill(ca(p.base, 0.96))
-                                .border(1.0, ca(accent, 0.55))
+                                .radius(16.0)
+                                .fill(ca(p.content_surface(), 1.))
+                                .border(1.0, ca(p.tint, 0.18))
                                 .shadow(18.0, 32.0, ca(0, 0.45))
                                 .child(
                                     row()
@@ -2390,22 +2353,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                         .center_y()
                                         .child(el().grow(1.0))
                                         .child(
-                                            interactive_feedback(
-                                                el().key("error-popup-dismiss")
-                                                    .label("Dismiss error popup")
-                                                    .role("button")
-                                                    .focusable(true)
-                                                    .h(34.0)
-                                                    .px(16.0)
-                                                    .radius(10.0)
-                                                    .center()
-                                                    .fill(ca(p.primary, 0.22))
-                                                    .border(1.0, ca(p.primary, 0.42))
-                                                    .on_press(|s: &mut State| s.dismiss_error_popup())
-                                                    .child(label("Dismiss", 12.0, 600.0, TEXT)),
-                                                p.primary,
-                                                true,
-                                            ),
+                                            overlays::sheet_action(p, "error-popup-dismiss", "Dismiss", overlays::SheetAction::Primary, true)
+                                                .label("Dismiss error popup")
+                                                .on_press(|s: &mut State| s.dismiss_error_popup()),
                                         ),
                                 ),
                         ),
@@ -2508,7 +2458,7 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
     let subtitle = s.hud_subtitle.current(now);
     hud_view::configured(
         Some(&s.experience),
-        s.experience.palette(Palette { glass: s.glass, ..THEMES[s.theme] },&snapshot),
+        s.experience.palette(Palette { glass: s.glass, ..THEMES[s.theme] },&snapshot).with_readable_accents(),
         &snapshot,
         &s.bridge.temperature_display(),
         cx.window_size(),
@@ -2773,6 +2723,34 @@ fn main() {
             }),
             ("fixture-recent", |s| intelligence::fixture(s,intelligence::Tab::Recent)),
             ("fixture-voice", |s| {s.page(6);s.experience.section=Some(settings_nav::VOICE);}),
+            ("fixture-appearance", |s| { *s = State::default(); s.page(7); }),
+            #[cfg(feature = "devtools")]
+            ("fixture-local-ai", |s| {
+                *s = State::default(); s.page(6); s.experience.section=Some(settings_nav::VOICE); s.experience.voice_panel=2;
+                // Snapshot-only synthetic status. Never read a model directory, load an
+                // inference runtime, schedule an AI job or change stored preferences.
+                if std::env::args().any(|arg| arg == "--snap") {
+                    use dewpoint_ai::{Status, InstallState, catalog::{SpeechModel, VisionModel, VisionBackend}, store::{ComponentStatus, SpeechAcceleration}};
+                    let model = SpeechModel::SmallAccuracy;
+                    let components: Vec<_> = dewpoint_ai::catalog::COMPONENTS.iter().map(|c| ComponentStatus {
+                        id: c.id, label: c.label, ok: model.required_ids().contains(&c.id), detail: "Synthetic UI sample".into(), download_bytes: c.size,
+                    }).collect();
+                    let installed_bytes = components.iter().filter(|c|c.ok).map(|c| c.download_bytes).sum();
+                    let missing_bytes = components.iter().filter(|c|!c.ok).map(|c| c.download_bytes).sum();
+                    let ok_count = components.iter().filter(|c|c.ok).count();
+                    s.ai = Some(ai_controls::AiService::new(Status {
+                        dir: std::path::PathBuf::from("synthetic-ai-snapshot-only"), state: InstallState::Partial,
+                        enabled: false, speech_enabled: true, vision_enabled: false,
+                        speech_model: model, speech_acceleration: SpeechAcceleration::Auto,
+                        vision_model: VisionModel::CompactExperimental, vision_backend: VisionBackend::Cpu,
+                        components, installed_bytes, missing_bytes, download_bytes_total: installed_bytes + missing_bytes, ok_count,
+                    }, None));
+                }
+            }),
+            ("fixture-spoken-replies", |s| { *s = State::default(); s.page(6); s.experience.section=Some(settings_nav::VOICE); s.experience.voice_panel=1; }),
+            ("fixture-progress", |s| { *s = State::from_preview_snapshot(synthetic_fixture()); s.page(5); s.achievement_progress=true; }),
+            ("fixture-progress-settings", |s| { *s = State::from_preview_snapshot(synthetic_fixture()); s.page(6); s.experience.section=Some(3); }),
+            ("fixture-device-picker", |s| { *s = State::default(); s.page(0); s.navigation.open(navigation_model::Overlay::DevicePicker); }),
             ("fixture-settings", |s| {
                 *s = State::from_preview_snapshot(synthetic_fixture());
                 s.page(6);
@@ -3999,30 +3977,40 @@ mod tests {
     #[test]
     fn owned_picker_has_one_device_surface_and_visible_close_at_minimum() {
         use engine_session::EngineSession;
-        for live in [false, true] {
-            let session = if live {
-                EngineSession::from_caller_store(dewpoint_core::store::Store::load_in_memory()).unwrap()
-            } else {
-                EngineSession::temporary_in_memory().unwrap()
-            };
-            let (mut state, owner) = State::from_owned_session(session);
-            state.live_launch = live;
-            // Rendering fixture only: bypass the production live-open hook, which can scan Bluetooth.
-            state.navigation.open(navigation_model::Overlay::DevicePicker);
-            let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
-            rt.frame(0.);
-            assert_eq!(rt.elements().iter().filter(|e| e.text.as_deref() == Some("Bluetooth LE scan")).count(), usize::from(live));
-            assert_eq!(rt.find("live-device-scan").is_some(), live);
-            assert_eq!(rt.find("simulator-ConnectPeak").is_some(), !live);
-            let (x, y) = rt.find("close-shell-modal").unwrap();
-            assert!((17.0..=743.).contains(&y));
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.);
-            assert!(rt.find("shell-modal").is_none());
-            assert!(!rt.state.bridge.snapshot().scan.scanning);
-            drop(rt);
-            owner.shutdown(std::time::Duration::from_secs(2)).unwrap();
+        for size in [main_window_spec::MIN_SIZE, (1180., 760.)] {
+            for live in [false, true] {
+                let session = if live {
+                    EngineSession::from_caller_store(dewpoint_core::store::Store::load_in_memory()).unwrap()
+                } else {
+                    EngineSession::temporary_in_memory().unwrap()
+                };
+                let (mut state, owner) = State::from_owned_session(session);
+                state.live_launch = live;
+                // Rendering fixture only: bypass the production live-open hook, which can scan Bluetooth.
+                state.navigation.open(navigation_model::Overlay::DevicePicker);
+                let mut rt = Runtime::new(state, view, size, rune::Env::new(true, 1.));
+                rt.frame(0.);
+                let elements = rt.elements();
+                assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some("live-device-heading")).count(), usize::from(live));
+                assert_eq!(rt.find("live-device-scan").is_some(), live);
+                assert_eq!(rt.find("simulator-ConnectPeak").is_some(), !live);
+                let sheet = elements.iter().find(|e| e.key.as_deref() == Some("shell-modal-sheet")).unwrap();
+                let close = elements.iter().find(|e| e.key.as_deref() == Some("close-shell-modal")).unwrap();
+                assert!(close.visible[2] + 1. >= close.rect[2] && close.visible[3] + 1. >= close.rect[3], "Close must remain fully reachable at {size:?}");
+                assert!(close.rect[0] >= sheet.rect[0] && close.rect[1] >= sheet.rect[1]
+                    && close.rect[0] + close.rect[2] <= sheet.rect[0] + sheet.rect[2] + 1.
+                    && close.rect[1] + close.rect[3] <= sheet.rect[1] + sheet.rect[3] + 1.,
+                    "Close must be inside the dialog material at {size:?}");
+                let (x, y) = rt.find("close-shell-modal").unwrap();
+                assert!((17.0..=size.0-17.).contains(&x) && (17.0..=size.1-17.).contains(&y));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                assert!(rt.find("shell-modal").is_none());
+                assert!(!rt.state.bridge.snapshot().scan.scanning);
+                drop(rt);
+                owner.shutdown(std::time::Duration::from_secs(2)).unwrap();
+            }
         }
     }
     #[test]
@@ -4302,21 +4290,25 @@ mod glass_checks {
     use rune::Runtime;
 
     #[test]
-    fn navigation_paints_card_optics_on_first_frame() {
+    fn navigation_paints_functional_glass_without_passive_optics() {
         let mut rt = Runtime::new(State::default(), view, (1180., 780.), rune::Env::new(true, 1.));
-        let cards = |rt: &Runtime<State>| rt.instances().iter()
-            .filter(|q| (q.kind() == Some(rune::render::Kind::BackdropBlur) || glass_optics::is_panel_mark(q.effect_mark())) && q.rect[0] > 210. && q.rect[1] > 80.)
-            .map(|q| (q.rect, q.params)).collect::<Vec<_>>();
         rt.frame(0.);
         for key in ["nav-dashboard", "nav-profiles", "nav-settings", "nav-appearance"] {
-            let (x, y) = rt.find(key).expect(key);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
+            rt.click(key);
             rt.frame(0.016);
-            let first = cards(&rt);
-            for _ in 0..40 { rt.frame(0.016); }
-            assert!(!first.is_empty(), "{key}");
-            assert_eq!(first, cards(&rt), "{key}");
+            let surface = |key| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+            // Named functional layers only: the settings page has a legitimate
+            // secondary navigation pane, not a refractive content card.
+            let mut chrome = vec![("sidebar", surface("sidebar")), ("topbar", surface("topbar"))];
+            if key == "nav-settings" {
+                chrome.push(("settings-navigation-chrome", surface("settings-navigation-chrome")));
+            }
+            let matches = |a:[f32;4], b:[f32;4]| a.iter().zip(b).all(|(x,y)| (*x-y).abs()<2.);
+            let optics:Vec<_>=rt.instances().iter().filter(|q| glass_optics::is_panel_mark(q.effect_mark())).map(|q|q.rect).collect();
+            for (name, bounds) in &chrome {
+                assert!(optics.iter().any(|rect| matches(*rect,*bounds)), "{key}: missing {name} glass");
+            }
+            assert!(optics.iter().all(|rect| chrome.iter().any(|(_,bounds)| matches(*rect,*bounds))), "{key}: unexpected content optics: {optics:?}");
         }
     }
 

@@ -110,6 +110,16 @@ impl DashboardControls {
             .is_ok()
     }
 }
+/// Choose black/white foreground with the greater sRGB luminance contrast.
+pub(crate) fn button_ink(rgb: u32) -> u32 {
+    let linear = |v: u32| {
+        let c = v as f64 / 255.;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let l = 0.2126 * linear((rgb >> 16) & 255)
+        + 0.7152 * linear((rgb >> 8) & 255) + 0.0722 * linear(rgb & 255);
+    if (l + 0.05) / 0.05 >= 1.05 / (l + 0.05) { 0x000000 } else { 0xffffff }
+}
 fn control_button(
     p: Palette,
     s: &Snapshot,
@@ -136,27 +146,26 @@ fn control_button(
         return disabled_button(p, title, accent).key(key);
     };
     let expected = g.expected.clone();
+    let stop = action == ControlAction::Stop;
+    let role_color = if stop { 0xff6b7d } else { p.primary };
+    let prominent = accent || stop;
     el().key(key)
         .role("button")
         .label(title)
         .focusable(true)
         .grow(1.0)
         .h(40.0)
-        .radius(20.0)
+        .radius(11.0)
         .center()
-        .fill(if accent {
-            c(p.primary)
-        } else {
-            ca(p.tint, 0.10)
-        })
-        .border(1.0, ca(if accent { p.primary } else { p.tint }, 0.30))
-        .with_feedback(if accent { 0xffffff } else { p.primary }, true)
+        .fill(if prominent { c(role_color) } else { ca(0xffffff, 0.07) })
+        .border(1.0, ca(if prominent { role_color } else { p.tint }, 0.22))
+        .with_feedback(if prominent { role_color } else { p.primary }, true)
         .on_press(move |s: &mut State| s.request_physical_control(expected.clone(), action.clone()))
         .child(label(
             title,
             13.0,
             600.0,
-            if accent { 0x0c1105 } else { TEXT },
+            if prominent { button_ink(role_color) } else { TEXT },
         ))
 }
 fn draft_chip(
@@ -208,8 +217,9 @@ fn target_slider_surface<S: 'static>(
     if f > 0.0 {
         track = track.child(el().h(5.0).radius(3.0).grow(f).fill(c(color)));
     }
-    track = track.child(el().size(14.0, 14.0).radius(7.0).fill(c(color))
-        .border(1.0, ca(0xffffff, 0.40)));
+    track = track.child(el().size(18.0, 18.0).radius(9.0)
+        .fill(c(if enabled { TEXT } else { DIM }))
+        .border(1.0, ca(color, 0.65)));
     if f < 1.0 {
         track = track.child(el().h(5.0).radius(3.0).grow(1.0 - f).fill(ca(p.tint, 0.20)));
     }
@@ -267,9 +277,9 @@ fn apply_target(p: Palette, s: &Snapshot, controls: Option<&DashboardControls>) 
 
 fn inset(p: Palette) -> El {
     col()
-        .radius(14.0)
-        .fill(ca(p.base, 0.68))
-        .border(1.0, ca(p.tint, 0.08))
+        .radius(12.0)
+        .fill(ca(p.base, 0.46))
+        .border(1.0, ca(0xffffff, 0.06))
 }
 fn disabled_button(p: Palette, text: &str, accent: bool) -> El {
     el().role("button")
@@ -278,7 +288,7 @@ fn disabled_button(p: Palette, text: &str, accent: bool) -> El {
         .disabled(true)
         .grow(1.0)
         .h(40.0)
-        .radius(20.0)
+        .radius(11.0)
         .center()
         .fill(if accent {
             ca(p.primary, 0.045)
@@ -292,24 +302,32 @@ fn pending_button(p: Palette, text: &str) -> El {
     el().role("button")
         .label(format!("{text} requested; awaiting response"))
         .aria_disabled(true).disabled(true)
-        .grow(1.0).h(40.0).radius(20.0).center()
-        .fill(ca(p.secondary, 0.16))
-        .border(1.0, ca(p.secondary, 0.8))
+        .grow(1.0).h(40.0).radius(11.0).center()
+        .fill(ca(p.secondary, 0.10))
+        .border(1.0, ca(p.secondary, 0.40))
         .child(label(format!("{text}…"), 13.0, 650.0, p.secondary))
 }
 fn heading(_p: Palette, title: &str, trailing: &str) -> El {
     row().w_full().min_w(0.0).gap(8.0)
         .center_y()
         .justify_between()
-        .child(label(title, 11.0, 700.0, MUTED))
-        .child(label(trailing, 11.0, 500.0, DIM).min_w(0.0).shrink().wrap_anywhere())
+        .child(label(title, 15.0, 650.0, TEXT).min_w(0.0).wrap())
+        .child(label(trailing, 11.5, 500.0, MUTED).min_w(0.0).shrink().wrap_anywhere())
 }
 /// Dial marks are 400–640 F for Puffco, so below/above-range values
 /// saturate at the corresponding end without inventing a different scale.
 fn dial_fraction(value:Option<f64>)->Option<f32> {
     value.filter(|v|v.is_finite()).map(|v|((v.clamp(400.,640.)-400.)/240.)as f32)
 }
-fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str, target:Option<f64>, carta: bool, heating: bool) -> El {
+/// Enlarge the focal reading on spacious cards without scaling controls into
+/// billboard-sized targets. A narrow view can still fit the complete dial.
+fn gauge_diameter(card_width: f32) -> f32 {
+    let usable=(card_width-32.).max(80.);
+    (usable*0.57).clamp(210.,330.).min(usable)
+}
+fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str, target:Option<f64>, carta: bool, heating: bool, card_width: f32) -> El {
+    let diameter = gauge_diameter(card_width);
+    let scale = diameter/248.;
     let arc = |start: f32, end: f32, radius: f32| -> Vec<[f32; 2]> {
         (0..=48)
             .map(|i| {
@@ -318,67 +336,47 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
             })
             .collect()
     };
-    let mut shape = Shape::new().stroke(arc(0.77,2.23,108.),13.,ca(p.base,0.54))
-        .stroke(arc(0.77,2.23,108.),9.,ca(p.tint,0.24))
-        .stroke(arc(0.77,2.23,113.),1.,ca(p.pearl(),0.44));
-    if let Some(f)=dial_fraction(target) {
-        let a=std::f32::consts::PI*(0.77+1.46*f);
-        shape=shape.stroke(vec![[124.+102.*a.cos(),124.+102.*a.sin()],[124.+119.*a.cos(),124.+119.*a.sin()]],3.,c(p.secondary));
-    }
+    // The measured value is content, the dial is only a secondary cue.
+    // No stacked glass, shadow, or decorative pulse competes for attention.
+    let mut shape = Shape::new().stroke(arc(0.77, 2.23, 103.), 8., ca(0xffffff, 0.10));
     if !carta {
         if let Some(fraction)=dial_fraction(temperature).filter(|f|*f>0.) {
-            shape=shape.stroke(arc(0.77,0.77+1.46*fraction,108.),8.,ca(p.primary,0.85));
+            shape=shape.stroke(arc(0.77,0.77+1.46*fraction,103.),8.,c(p.primary));
+        }
+        if let Some(f)=dial_fraction(target) {
+            let a=std::f32::consts::PI*(0.77+1.46*f);
+            shape=shape.stroke(vec![[124.+96.*a.cos(),124.+96.*a.sin()],[124.+110.*a.cos(),124.+110.*a.sin()]],2.,c(p.secondary));
         }
     }
-    let hot_ring = temperature.filter(|v|v.is_finite()&&*v>90.).map(|v|((v-90.)/550.).clamp(0.,1.) as f32);
-    if let Some(f)=hot_ring {
-        shape=shape.stroke(arc(0.77,0.77+1.46*f,117.),3.,ca(crate::mix(p.secondary,0xff783d,f),0.85));
-    }
-    let cooling = hot_ring.filter(|_| !heating);
-    for i in 0..=24 {
-        let a = std::f32::consts::PI * (0.77 + 1.46 * (i as f32 / 24.0));
-        let a1 = if i % 4 == 0 { 90.0 } else { 94.0 };
-        let a2 = 100.0;
-        shape = shape.stroke(
-            vec![
-                [124.0 + a1 * a.cos(), 124.0 + a1 * a.sin()],
-                [124.0 + a2 * a.cos(), 124.0 + a2 * a.sin()],
-            ],
-            if i % 4 == 0 { 1.5 } else { 0.75 },
-            ca(p.tint, if i % 4 == 0 { 0.65 } else { 0.28 }),
-        );
-    }
-    el().w_full().h(260.0).center()
+    let cooling = temperature.filter(|v|v.is_finite()&&*v>90.&& !heating && !carta)
+        .map(|v|((v-90.)/550.).clamp(0.,1.) as f32);
+    el().key("dashboard-gauge").w_full().h(diameter+12.).center()
         .help(raw.map_or_else(||"No fresh accepted temperature".into(),
             |v|if carta {format!("Latest accepted CARTA reading: {v} F.")}
                 else {format!("Latest accepted sensor reading: {v} F. Display easing only; no predicted temperature.")}))
         .child(
-        el().size(248.0, 240.0)
+        el().key("dashboard-gauge-dial").size(diameter, 240.*scale)
             .center()
             .child(
                 el().absolute(0.0, 0.0)
-                    .size(248.0, 248.0)
+                    .size(diameter, diameter)
                     .shape(shape.view_box(248.0, 248.0)),
             )
             .child(
-                (if cooling.is_some() {el().looping(rune::LoopSpec::opacity(2.6, 0., 0.18, 0.62).fps(24.))} else {el()})
-                    .absolute(0.,0.).size(248.,248.)
+                el()
+                    .absolute(0.,0.).size(diameter,diameter)
                     .key("dashboard-cooling-ring")
                     .opacity(if cooling.is_some() { 1.0 } else { 0.0 })
                     .shape(Shape::new().stroke(arc(0.77, 0.77 + 1.46 * cooling.unwrap_or(0.), 122.), 2.0, ca(crate::mix(0x6ad7ff, p.primary, 0.35), 0.9)).view_box(248.0, 248.0)),
             )
             .child(
-                el().size(178.0, 178.0)
-                    .radius(89.0).center()
-                    .fill(ca(p.base, 0.23))
-                    .linear_gradient(2.4, [(0., ca(0xffffff, 0.20)), (0.35, ca(p.tint, 0.035)), (1., ca(p.secondary, 0.12))])
-                    .border_linear_gradient(1., 2.3, [(0., ca(0xffffff, 0.56)), (0.45, ca(p.tint, 0.035)), (1., ca(p.secondary, 0.44))])
-                    .shadow(6., 16., ca(0x040710, 0.18))
+                el().size(178.*scale, 178.*scale)
+                    .radius(89.*scale).center()
                     .child(
                         col()
                             .gap(5.0)
                             .center()
-                            .child(label(if carta { "ATOMIZER" } else { "CHAMBER" }, 11.0, 700.0, MUTED))
+                            .child(label(if carta { "ATOMIZER" } else { "CHAMBER" }, 12.0, 550.0, MUTED))
                             .child(
                                 row().key("chamber-temperature-display")
                                     .gap(7.0)
@@ -387,16 +385,16 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
                                         temperature
                                             .map(|v| format!("{v:.0}"))
                                             .unwrap_or_else(|| "--".into()),
-                                        48.0,
+                                        (50.*scale).clamp(36.,66.),
                                         TEXT,
                                     ))
-                                    .child(label("°F", 18.0, 600.0, MUTED)),
+                                    .child(label("\u{00b0}F", (18.*scale).clamp(14.,23.), 600.0, MUTED)),
                             )
                             .child(label(target.map_or_else(||subtitle.to_owned(),|t|format!("{} {t:.0}°F",if heating{"Target"}else{"Profile"})), 12.0, 600.0, p.secondary)),
                     ),
             )
             .child(
-                el().absolute(0.0, 228.0).w(248.0).child(
+                el().absolute(0.0, 228.*scale).w(diameter).child(
                     row()
                         .w_full()
                         .child(mono(if carta { "" } else { "400°F" }, 11.0, MUTED))
@@ -413,20 +411,20 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
     // Routine short ASCII names fit without a tooltip masking the following
     // temperature row. Retain help for potentially truncated or wide names.
     let name=if !title.is_ascii() || title.chars().count() as f32*8.5 > (width-24.).max(0.){name.help(title)}else{name};
-    panel(p)
-        // Glass is static. Enabled slot buttons receive their own interaction
-        // feedback after admission; a disabled slot stays a passive card.
+    col()
+        // Profile tiles are content; selection is expressed in text and border,
+        // and callbacks/feedback remain controlled by the admission decision.
         .key(format!("dashboard-slot-{slot}"))
         // Explicit equal tile budgets; text must not enlarge the parent.
         .w(width).min_w(0.0).max_w(width)
         .min_h(87.0)
         .padding(12.0)
         .gap(6.0)
-        .radius(13.0)
+        .radius(10.0)
         .fill(if highlight {
-            ca(p.primary, 0.10)
+            ca(p.primary, 0.09)
         } else {
-            ca(p.tint, 0.04)
+            ca(p.base, 0.35)
         })
         .border(
             1.0,
@@ -439,8 +437,10 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
             row().w_full().min_w(0.0)
                 .center_y()
                 .justify_between()
-                .child(label(format!("SLOT {slot}"), 10.0, 700.0, DIM))
-                .child(el().size(10.0, 10.0).radius(5.0).fill(c(accent))),
+                .child(label(if highlight { format!("Slot {slot} \u{00b7} Active") } else { format!("Slot {slot}") },
+                    10.5, 600.0, if highlight { p.primary } else { MUTED })
+                    .key(format!("dashboard-slot-selection-{slot}")).min_w(0.0).wrap())
+                .child(el().size(9.0, 9.0).radius(4.5).fill(c(accent)).border(1., ca(TEXT,0.20))),
         )
         .child(name)
         // Keep every value, including the XL suffix, visible. Let the detail
@@ -449,16 +449,16 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
             .key(format!("dashboard-slot-detail-{slot}")).w_full().min_w(0.0).wrap_anywhere())
 }
 fn stat(p: Palette, icon: &str, key: &str, val: &str) -> El {
-    col().grow(1.0).radius(15.).fill(ca(p.base, 0.24)).padding(11.).child(
-        row()
-            .gap(9.0)
+    col().grow(1.0).min_w(0.).radius(8.).fill(ca(p.base, 0.24)).padding(10.).child(
+        row().w_full().min_w(0.)
+            .gap(8.0)
             .center_y()
-            .child(tile(icon, p.secondary, 27.0))
+            .child(tile(icon, MUTED, 23.0))
             .child(
-                col()
-                    .gap(4.0)
-                    .child(label(key, 10.0, 500.0, MUTED))
-                    .child(label(val, 13.0, 600.0, TEXT)),
+                col().grow(1.).min_w(0.)
+                    .gap(3.0)
+                    .child(label(key, 11.0, 500.0, MUTED).min_w(0.).wrap())
+                    .child(label(val, 13.5, 600.0, TEXT).min_w(0.).wrap()),
             ),
     )
 }
@@ -589,6 +589,25 @@ fn progress(p: Palette, fraction: f64, color: u32) -> El {
     }
     r
 }
+fn verified_trace(s: &Snapshot, m: &DeckView) -> bool {
+    fresh_puffco(s, m)
+        && s.trace.len() >= 2
+        && s.trace.iter().all(|v| {
+            v.t.is_finite() && v.t >= 0.0 && v.target_f.is_finite() && v.actual_f.is_finite()
+        })
+        && s.trace.windows(2).all(|v| v[0].t <= v[1].t)
+        && s.trace.last().is_some_and(|v| v.t > 0.0)
+}
+fn chart_height(viewport: (f32, f32), plot_width: f32, active: bool, plot: u64, verified: bool) -> f32 {
+    if !verified {
+        // An absent/stale trace is a status, not a giant empty graph. Preserve
+        // the user's height preference but keep this placeholder compact.
+        return match plot { 1 => 100., 2 => 180., 3 => 220., _ => 140. };
+    }
+    let height=(viewport.1 - if active {660.} else {610.})
+        .max(plot_width/3.5).max(170.);
+    match plot {1 => 140.,2 => height*1.35,3 => height*1.75,_ => height}
+}
 fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
     // Draw in the plot's logical point dimensions. A fixed view box stretched
     // into a wide full-screen card compresses the meaningful vertical variation.
@@ -606,13 +625,7 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
         let x = left + (right - left) * i as f32 / 5.0;
         grid = grid.stroke(vec![[x, top], [x, bottom]], 0.6, ca(p.tint, 0.14));
     }
-    let valid = fresh_puffco(s, m)
-        && s.trace.len() >= 2
-        && s.trace.iter().all(|v| {
-            v.t.is_finite() && v.t >= 0.0 && v.target_f.is_finite() && v.actual_f.is_finite()
-        })
-        && s.trace.windows(2).all(|v| v[0].t <= v[1].t)
-        && s.trace.last().is_some_and(|v| v.t > 0.0);
+    let valid = verified_trace(s,m);
     if valid {
         let end = s.trace.last().map(|v| v.t).unwrap_or(1.0);
         let lo = s
@@ -649,11 +662,14 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
     // Keep the plot in normal layout flow. An absolute child of the centered
     // chart can resolve relative to a scrolled ancestor and shift left of the
     // panel. Its shape and no-data overlay share one measured plot rectangle.
-    let mut plot = el().key("dashboard-trace-plot")
-        .size(w, h).center().shape(grid.view_box(w, h));
-    if !valid {
-        plot = plot.child(pill("No verified trace available", DIM));
-    }
+    let plot = if valid {
+        el().key("dashboard-trace-plot").size(w,h).center().shape(grid.view_box(w,h))
+    } else {
+        el().key("dashboard-trace-plot").size(w,h).center()
+            .child(col().gap(6.).center()
+                .child(label("No verified trace available",13.,600.,TEXT))
+                .child(label("A measured trace appears when available.",11.5,450.,MUTED).wrap()))
+    };
     inset(p).key("dashboard-trace-chart").w_full().h(h).min_h(h).center().child(plot)
 }
 fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
@@ -804,6 +820,16 @@ fn session_action_visibility(s: &Snapshot, m: &DeckView, controls: Option<&Dashb
         && matches!(m.operating_state(s), OpState::Idle | OpState::TempSelect);
     (confirmed_idle, !confirmed_idle)
 }
+fn session_status_color(s: &Snapshot, m: &DeckView, heating: bool, starting: bool) -> u32 {
+    use dewpoint_core::fields::OpState;
+    if s.live.stale || m.state_pending(s) || !fresh_puffco(s,m) || heating || starting {
+        return 0xffd36e;
+    }
+    match m.operating_state(s) {
+        OpState::Idle | OpState::TempSelect => 0x76d7a3,
+        _ => MUTED,
+    }
+}
 fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32), plot: u64) -> El {
     let (status, name, temperature, _) = device_status(s, m);
     let heating = m.operating_state(s).is_heating() || s.live.heating
@@ -824,10 +850,8 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
     // window cannot turn it into a thin strip. In compact windows the existing
     // outer scroll keeps controls accessible.
     let plot_w = (viewport.0 - 32.0).max(50.0);
-    let chart_h = (viewport.1 - if s.session.active { 660.0 } else { 610.0 })
-        .max(plot_w / 3.5)
-        .max(170.0);
-    let chart_h = match plot { 1 => 140., 2 => chart_h * 1.35, 3 => chart_h * 1.75, _ => chart_h };
+    let chart_h = chart_height(viewport,plot_w,s.session.active,plot,verified_trace(s,m));
+    let control_width = (viewport.0-34.).clamp(1.,560.);
     let mut left = col().key("dashboard-left")
         .gap(12.0)
         .child(
@@ -835,28 +859,34 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                 .padding(16.0)
                 .gap(10.0)
                 .child(
-                    row()
+                    row().w_full().min_w(0.).gap(12.).flex_wrap()
                         .center_y()
-                        .justify_between()
-                        .child(pill(status, p.secondary))
-                        .child(label(name, 10.0, 600.0, DIM).min_w(0.0).shrink().wrap_anywhere()),
+                        .child(col().grow(1.).min_w(0.).gap(3.)
+                            .child(label("Temperature", 16., 650., TEXT))
+                            .child(label(name, 12., 500., MUTED).min_w(0.0).wrap_anywhere()))
+                        .child(row().key("dashboard-session-state").role("status")
+                            .gap(6.).center_y()
+                            .child(el().size(7.,7.).radius(3.5).fill(c(session_status_color(s,m,heating,starting))))
+                            .child(label(status,11.5,650.,session_status_color(s,m,heating,starting)))),
                 )
-                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,temperature.and_then(|_|if state_pending {None} else if s.live.heating {Some(s.live.target_f)} else if heating {None} else {active_profile(s,m).map(|a|a.temp_f)}).filter(|v|*v>0.),false,heating))
-                .child(
-                    {
-                        let mut actions = row().gap(6.);
+                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,temperature.and_then(|_|if state_pending {None} else if s.live.heating {Some(s.live.target_f)} else if heating {None} else {active_profile(s,m).map(|a|a.temp_f)}).filter(|v|*v>0.),false,heating,viewport.0))
+                .child(row().w_full().center()
+                    .child(col().key("dashboard-control-cluster").w(control_width).min_w(0.).gap(10.)
+                    .child({
+                        let mut actions = row().w_full().min_w(0.).gap(8.);
                         if show_start {
                             actions = actions.child(control_button(p, s, controls, "physical-start", "Start Session", true, ControlAction::Start));
+                        }
+                        // Start and immediate Stop occupy a predictable leading
+                        // position; secondary Boost follows the primary action.
+                        if show_stop {
+                            actions = actions.child(control_button(p, s, controls, "physical-stop", "Stop", false, ControlAction::Stop));
                         }
                         if heating && !state_pending {
                             actions = actions.child(control_button(p, s, controls, "physical-boost", "Boost", false, ControlAction::Boost));
                         }
-                        if show_stop {
-                            actions = actions.child(control_button(p, s, controls, "physical-stop", "Stop", false, ControlAction::Stop));
-                        }
                         actions
-                    },
-                )
+                    })
                 .child(if let Some(reason) = blocked {
                     let message = reason.reason();
                     label(&message, 12.0, 600.0, p.secondary)
@@ -906,7 +936,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                 .child(if let Some(a)=active_profile(s,m) {
                     let color=(u32::from(a.color.r)<<16)|(u32::from(a.color.g)<<8)|u32::from(a.color.b);
                     let mut info=row().key("current-profile").w_full().center_y().gap(8.).flex_wrap()
-                        .padding(10.).radius(14.).fill(ca(p.base,0.32)).border(1.,ca(p.tint,0.18))
+                        .padding(10.).radius(9.).fill(ca(p.base,0.28)).border(1.,ca(0xffffff,0.055))
                         .child(el().size(12.,12.).radius(6.).fill(c(color)).border(1.,ca(TEXT,0.6)))
                         .child(col().grow(1.).min_w(96.).gap(3.)
                             .child(label(format!("CURRENT PROFILE  ·  SLOT {}",a.slot+1),10.,650.,MUTED))
@@ -915,7 +945,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         .child(mono(format!("{:.0}s",a.duration_s),15.,TEXT));
                     if !profile_xl_suffix(s,a).is_empty(){info=info.child(pill("XL",p.secondary));}
                     info
-                } else {label("Waiting for your device to report its current profile.",12.,500.,MUTED).wrap()}),
+                } else {label("Waiting for your device to report its current profile.",12.,500.,MUTED).wrap()}))),
         );
     if !m.daily.dismissed {
         left = left.child(daily_card(p, m, viewport.0));
@@ -926,13 +956,16 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                 .gap(10.0)
                 .child(heading(
                     p,
-                    "SESSION HEAT CURVE",
+                    "Session heat curve",
                     if s.session.active && fresh_puffco(s, m) {
                         "Live trace"
                     } else {
                         "Session trace"
                     },
                 ))
+                .child(row().w_full().gap(14.).flex_wrap().center_y()
+                    .child(row().center_y().gap(5.).child(el().size(12.,2.).fill(c(p.primary))).child(label("Target",11.5,500.,MUTED)))
+                    .child(row().center_y().gap(5.).child(el().size(12.,2.).fill(c(p.secondary))).child(label("Measured",11.5,500.,MUTED))))
                 .child(trace_chart(p, s, m, (plot_w, chart_h))),
         )
 }
@@ -1017,7 +1050,7 @@ fn flash_profiles_grid(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<
     let tile_w = if two_columns { (inner - GAP) / 2.0 } else { inner };
     let mut grid = panel(p).key("dashboard-flash-profiles")
         .w_full().min_w(0.0).padding(PAD).gap(9.0)
-        .child(heading(p,"FLASH PROFILES",if fresh_puffco(s,m) { "Reported slots" } else { "Unavailable" }));
+        .child(heading(p,"Flash profiles",if fresh_puffco(s,m) { "Reported slots" } else { "Unavailable" }));
     if two_columns {
         for first in [0,2] {
             grid = grid.child(row().w_full().min_w(0.0).gap(GAP)
@@ -1233,7 +1266,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     let setting = controls
         .and_then(|g| g.draft.as_ref().map(SetpointDraft::value_f))
         .or_else(|| active.map(|v| v.temp_f));
-    let title = "TARGET SETPOINT";
+    let title = "Target setpoint";
     let active_name = active
         .map(|v| v.name.as_str())
         .unwrap_or("No active flash profile");
@@ -1264,6 +1297,8 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                 .padding(15.0)
                 .gap(12.0)
                 .child(heading(p, title, active_name))
+                .child(row().w_full().center().child(
+                    col().key("dashboard-setpoint-cluster").w((right_w-32.).clamp(1.,560.)).min_w(0.).gap(12.)
                 .child(
                     row()
                         .center_y()
@@ -1277,6 +1312,9 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                         ),
                 )
                 .child(target_slider(p, s, controls, setting))
+                .child(row().w_full().justify_between()
+                    .child(label(format!("{TARGET_MIN_F:.0}\u{00b0}F"),11.,500.,MUTED))
+                    .child(label(format!("{TARGET_MAX_F:.0}\u{00b0}F"),11.,500.,MUTED)))
                 .child(
                     row()
                         .gap(5.0)
@@ -1297,13 +1335,13 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                     11.0,
                     400.0,
                     MUTED,
-                )),
+                ).min_w(0.).wrap()))),
             2 => panel(p)
                 .padding(15.0)
                 .gap(10.0)
                 .child(heading(
                     p,
-                    "HARDWARE & BATTERY",
+                    "Hardware and battery",
                     if ready {
                         "Device telemetry"
                     } else {
@@ -1332,7 +1370,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
             _ => panel(p)
                 .padding(15.0)
                 .gap(10.0)
-                .child(heading(p, "MOOD LIGHTS", "Device actions disabled"))
+                .child(heading(p, "Mood lights", "Device actions disabled"))
                 .child(label(&light, 14.0, 600.0, MUTED)),
         };
         let sized = match mode {
@@ -1425,9 +1463,14 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport_width:
             .h(38.).px(12.).center().radius(14.).focusable(true).with_feedback(p.secondary,true)
             .on_press(|s:&mut State|s.experience.pairing_help=!s.experience.pairing_help)
             .child(label(if expanded{"Hide steps"}else{"Pairing help"},13.,550.,p.secondary))));
-    let mut hero=panel(p).key("dashboard-pairing-card").w_full().radius(26.).padding(if small{20.}else{34.}).gap(18.)
-        .child(row().w_full().center_y().gap(if small{10.}else{32.}).child(details)
-            .child(crate::optics::signal(p,if small{166.}else{252.},busy,x.setting("ambient")==1)));
+    let hero_content = if width < 510. {
+        col().w_full().gap(14.).child(details)
+    } else {
+        row().w_full().center_y().gap(if small{12.}else{28.}).child(details)
+            .child(crate::optics::signal(p,if small{148.}else{210.},busy,x.setting("ambient")==1))
+    };
+    let mut hero=panel(p).key("dashboard-pairing-card").w_full().padding(if small{18.}else{26.}).gap(16.)
+        .child(hero_content);
     if expanded {
         let mut steps=col().key("pairing-steps").w_full().gap(10.).padding(16.).radius(16.).fill(ca(p.base,0.35));
         for (i,step) in ["Wake your CARTA or put your Puffco in pairing mode.","Close other device apps. Choose Find my device, then Scan.","Select Connect for Puffco or Monitor for CARTA."].into_iter().enumerate(){
@@ -1436,7 +1479,7 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport_width:
         }
         hero=hero.child(steps);
     }
-    let content_links=row().w_full().gap(12.)
+    let content_links=(if width < 510. { col() } else { row() }).w_full().gap(12.)
         .child(landing_feature(1,"Design a heat curve",p.iris))
         .child(landing_feature(4,"Review sessions",p.secondary));
     let mut content=col().key("dashboard-disconnected").w_full().grow(1.)
@@ -1495,9 +1538,11 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
     };
     let dial = panel(p).grow(1.).gap(12.).padding(16.)
         .child(row().center_y().child(pill(status, p.secondary)))
-        .child(gauge(p,temperature,temperature,subtitle,None,true,false));
+        .child(gauge(p,temperature,temperature,subtitle,None,true,false,if width<730. {width}else{(width-12.)*0.5}));
+    let layout = (if width < 730. { col() } else { row() }).gap(12.).w_full()
+        .child(dial).child(col().key("carta-monitor-info").grow(1.).min_w(0.).child(info));
     let mut monitor = col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.).px(gutter)
-        .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)));
+        .child(layout);
     if !model.daily.dismissed {
         monitor = monitor.child(daily_card(p, model, width));
     }
@@ -1580,6 +1625,29 @@ mod interaction_tests {
     use super::*;
     use crate::{State, core_bridge::ActionOutcome, view};
     use rune::Runtime;
+
+    #[test]
+    fn accent_foreground_selects_black_or_white_for_accessible_contrast() {
+        assert_eq!(button_ink(0x000000), 0xffffff);
+        assert_eq!(button_ink(0xffffff), 0x000000);
+        assert_eq!(button_ink(0xff6b7d), 0x000000);
+        assert_eq!(button_ink(0x4a1c56), 0xffffff);
+    }
+
+    #[test]
+    fn flash_profile_selection_is_explicit_not_only_color() {
+        fn render(_: &(), _: &mut rune::Cx<()>) -> El {
+            let p=crate::palette::THEMES[0];
+            col().gap(8.).child(profile(p,1,"Alpha","525F / 80s",0xdddddd,true,160.))
+                .child(profile(p,2,"Beta","510F / 60s",0xdddddd,false,160.))
+        }
+        let mut rt=Runtime::new((),render,(220.,300.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        let text=rt.elements().into_iter().filter_map(|e|e.text).collect::<Vec<_>>();
+        assert!(text.iter().any(|t|t=="Slot 1 \u{00b7} Active"));
+        assert!(text.iter().any(|t|t=="Slot 2"));
+        assert!(!text.iter().any(|t|t=="Slot 2 \u{00b7} Active"));
+    }
 
     #[test]
     fn confirmed_idle_only_renders_start_and_uncertain_or_heating_keeps_stop() {
@@ -2163,6 +2231,30 @@ mod interaction_tests {
         assert_eq!(drag.update(8.,&[1,2,3,0],&rects,1.),vec![0,1,2,3]);
     }
     #[test]
+    fn ultrawide_controls_and_empty_trace_stay_compact_without_losing_keys() {
+        let mut snap=Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.device=Some(Default::default());
+        snap.live.updated_ms=now_ms();
+        let mut state=State::from_preview_snapshot(snap);
+        state.page(0);
+        let mut rt=Runtime::new(state,view,(3440.,1440.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        let els=rt.elements();
+        let rect=|key:&str| els.iter().find(|e|!e.exiting&&e.key.as_deref()==Some(key)).expect(key).rect;
+        for key in ["dashboard-control-cluster","dashboard-setpoint-cluster","physical-target-slider"] {
+            assert!(rect(key)[2]<=561.,"unexpected width for {key}");
+        }
+        assert!(rect("dashboard-gauge-dial")[2]>=300.&&rect("dashboard-gauge-dial")[2]<=331.);
+        assert!(rect("dashboard-trace-plot")[3]<=141.);
+        assert!(els.iter().any(|e|e.text.as_deref()==Some("No verified trace available")));
+        assert_eq!(rt.state.bridge.pending_count(),0);
+        assert!(gauge_diameter(280.)<gauge_diameter(900.));
+        assert_eq!(chart_height((1700.,1440.),1650.,false,3,false),220.);
+        assert!(chart_height((1700.,1440.),1650.,false,0,true)>500.);
+    }
+
+    #[test]
     fn connected_fullscreen_trace_expands_without_horizontal_crop() {
         let mut snap = Snapshot::default();
         snap.connection.status = ConnStatus::Connected;
@@ -2170,6 +2262,11 @@ mod interaction_tests {
             name: "Synthetic unit".into(),
             ..Default::default()
         });
+        snap.live.updated_ms=now_ms();
+        snap.trace=vec![
+            dewpoint_core::scoring::TracePoint{t:0.,actual_f:410.,target_f:485.},
+            dewpoint_core::scoring::TracePoint{t:10.,actual_f:480.,target_f:485.},
+        ];
         let mut plots = Vec::new();
         for (size, scale) in [((1180., 760.), 1.0), ((1440., 900.), 1.25), ((3440., 1440.), 1.0), ((1180., 1440.), 1.0)] {
             let mut state = State::from_preview_snapshot(snap.clone());

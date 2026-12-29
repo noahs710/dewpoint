@@ -1,7 +1,7 @@
 //! Progress V2: useful device observations and creative/care navigation rather
 //! than rewards for heating, frequency, duration, or estimated consumption.
 //! Shared between Settings and the Achievements subtab; never writes a device.
-use crate::{DIM, MUTED, TEXT, Palette, State, c, ca, label, mono, panel};
+use crate::{DIM, MUTED, TEXT, Palette, State, ca, label, mono, panel};
 use crate::bound_pages::PageFeedback;
 use crate::experience::Experience;
 use dewpoint_core::{scoring::{MeasuredSessionQuality, ThermalGrade}, snapshot::{ConnStatus, SessionSummary, Snapshot}};
@@ -81,22 +81,20 @@ fn profile_slots(snap: &Snapshot) -> Option<usize> {
         .collect::<std::collections::BTreeSet<_>>().len();
     (n > 0).then_some(n)
 }
-fn metric(name: &str, value: impl Into<String>, p: Palette) -> El {
-    col().grow(1.).min_w(0.).gap(4.).padding(11.).radius(14.)
-        .fill(ca(p.tint, 0.065)).border(1., ca(0xffffff,0.09))
-        .child(label(name,11.,600.,MUTED).w_full().wrap_anywhere())
-        .child(mono(value,17.,TEXT).w_full().min_w(0.).wrap_anywhere())
+fn metric(name: &str, value: impl Into<String>, _p: Palette) -> El {
+    col().grow(1.).min_w(0.).gap(5.).padding(10.).radius(8.)
+        .fill(ca(0xffffff,0.035))
+        .child(label(name,12.,500.,MUTED).w_full().wrap_anywhere())
+        .child(mono(value,19.,TEXT).w_full().min_w(0.).wrap_anywhere())
 }
 fn text(value: impl Into<String>) -> El {
     label(value, 12.5, 400., MUTED).w_full().min_w(0.).wrap_anywhere()
 }
-fn heading(name: &str, p: Palette) -> El {
-    row().w_full().min_w(0.).gap(7.).center_y()
-        .child(el().size(7.,7.).radius(3.5).fill(c(p.primary)))
-        .child(label(name, 13., 650., TEXT).w_full().min_w(0.).wrap_anywhere())
+fn heading(name: &str, _p: Palette) -> El {
+    label(name, 16., 600., TEXT).w_full().min_w(0.).wrap_anywhere()
 }
 fn card(p: Palette, name: &str, key: &'static str) -> El {
-    panel(p).key(key).grow(1.).min_w(0.).radius(20.).padding(16.).gap(10.)
+    panel(p).key(key).grow(1.).min_w(0.).radius(12.).padding(18.).gap(12.)
         .child(heading(name,p))
 }
 fn action(p: Palette, name: &'static str, key: &'static str) -> El {
@@ -123,8 +121,8 @@ fn quality_card(p: Palette, snap: &Snapshot, width: f32) -> El {
     });
     let mut summary = row().w_full().min_w(0.).gap(12.).center_y();
     if let Some(g) = grade {
-        summary = summary.child(el().size(70.,70.).radius(18.).center().fill(ca(p.primary,0.10)).border(1.,ca(p.primary,0.37))
-            .child(mono(g.grade.to_string(),30.,p.primary)));
+        summary = summary.child(el().size(56.,56.).radius(11.).center().fill(ca(p.primary,0.10))
+            .child(mono(g.grade.to_string(),24.,p.primary)));
     }
     summary = summary.child(col().grow(1.).min_w(0.).gap(5.)
         .child(label(headline,16.,650.,TEXT).w_full().min_w(0.).wrap_anywhere())
@@ -138,9 +136,9 @@ fn quality_card(p: Palette, snap: &Snapshot, width: f32) -> El {
         else { values.into_iter().fold(row().w_full().gap(8.).min_w(0.),|r,v|r.child(v)) };
     let evidence = match measurement { Some(m) => format!("{} valid temperature observations. Missing samples and gaps remain unknown.",m.valid_samples),
         None => "Missing or historical measurements are not converted into a new grade.".into() };
-    panel(p).key("progress-telemetry-card").w_full().min_w(0.).radius(20.).padding(16.)
+    panel(p).key("progress-telemetry-card").w_full().min_w(0.).radius(12.).padding(18.)
         .child(col().w_full().min_w(0.).gap(12.)
-            .child(heading("DEVICE TRACKING",p)).child(summary).child(metrics)
+            .child(heading("Device tracking",p)).child(summary).child(metrics)
             .child(text(evidence))
             .child(text("Temperature tracking only. This is not a personal skill, inhalation or extraction rating. No XP, no duration rewards."))
             .child(row().w_full().flex_wrap().child(action(p,"Open history","progress-open-history").on_press(|s:&mut State|{
@@ -156,14 +154,14 @@ fn care_card(p: Palette, s: &State, snap: &Snapshot) -> El {
         CareStatus::NotRecorded => ("No inspection recorded".into(),"Use Device care when the device is fully cool. Confirm only work you have actually completed."),
         CareStatus::Confirmed(when) => (format!("Last confirmed \u{00B7} {when}"),"Owner-confirmed local inspection, not automatic condition detection. Check the device when fully cool."),
     };
-    card(p,"DEVICE CARE","progress-care-card").child(col().w_full().min_w(0.).gap(10.)
+    card(p,"Device care","progress-care-card").child(col().w_full().min_w(0.).gap(10.)
         .child(label(title,15.,650.,TEXT).w_full().min_w(0.).wrap_anywhere()).child(text(detail))
         .child(row().w_full().flex_wrap().child(action(p,"Open device care","progress-open-care")
             .on_press(|s:&mut State,tx:&mut Tx|settings(s,4,tx)))))
 }
 fn library_card(p: Palette, snap: &Snapshot) -> El {
     let slots = profile_slots(snap).map_or_else(|| "Unavailable".into(),|n|format!("{n}/4"));
-    card(p,"CREATIVE TOOLS","progress-library-card").child(col().w_full().min_w(0.).gap(10.)
+    card(p,"Creative tools","progress-library-card").child(col().w_full().min_w(0.).gap(10.)
         .child(text("Build and personalize your setup without starting a session."))
         .child(col().w_full().gap(6.)
             .child(metric("Local custom curves",custom_curves(snap).to_string(),p))
@@ -177,7 +175,7 @@ fn cosmetic_card(p: Palette, snap: &Snapshot) -> El {
     let creative = snap.achievements.iter().filter(|a|creative_badge(&a.id));
     let (creative_total,creative_earned) = creative.fold((0,0),|(n,e),a|(n+1,e+usize::from(a.unlocked)));
     let collected = crate::studio::rank(earned)+1;
-    card(p,"COSMETIC COLLECTION","progress-cosmetics-card").child(col().w_full().min_w(0.).gap(10.)
+    card(p,"Cosmetic collection","progress-cosmetics-card").child(col().w_full().min_w(0.).gap(10.)
         .child(text("Earlier earned badges and HUD looks stay yours. Creative milestones don't require heating."))
         .child(col().w_full().gap(6.)
             .child(metric("Creative badges",if creative_total == 0 {"Unavailable".into()}else{format!("{creative_earned}/{creative_total}")},p))
@@ -203,12 +201,10 @@ pub(crate) fn view(p: Palette, s: &State, snap: &Snapshot, width: f32, in_settin
             .on_press(|s:&mut State,tx:&mut Tx|settings(s,3,tx))
     };
     col().key("progress-v2").w_full().min_w(0.).gap(12.)
-        .child(panel(p).w_full().min_w(0.).radius(20.).padding(16.).child(
-            col().w_full().min_w(0.).gap(8.)
-                .child(label("PROGRESS V2",11.5,700.,p.primary).key("progress-v2-title"))
-                .child(label("Your device, your pace",22.,700.,TEXT).w_full().min_w(0.).wrap_anywhere())
+        .child(col().w_full().min_w(0.).gap(8.).padding(4.)
+                .child(label("Your device, your pace",22.,650.,TEXT).key("progress-v2-title").w_full().min_w(0.).wrap_anywhere())
                 .child(text("Understand device tracking, maintain your setup, and personalize it. There are no timed or consumption milestones here."))
-                .child(row().w_full().flex_wrap().child(cross_link))))
+                .child(row().w_full().flex_wrap().child(cross_link)))
         .child(quality_card(p,snap,width)).child(body)
         .child(label("Based on the locally observed snapshot. No device action or additional recording is required.",11.,400.,DIM).w_full().min_w(0.).wrap_anywhere())
 }

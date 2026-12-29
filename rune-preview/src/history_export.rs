@@ -139,8 +139,9 @@ impl State {
     }
 }
 pub fn confirmation_view(p: crate::palette::Palette, s: &State) -> rune::El {
-    use crate::{MUTED, TEXT, ca, label};
-    use rune::{col, el, row};
+    use crate::{MUTED, label};
+    use crate::overlays::{sheet_action, sheet_separator, sheet_title, SheetAction};
+    use rune::{col, row};
     let Some(confirmation) = s.history_actions.confirmation() else {
         return col().child(label("No pending confirmation", 14., 600., MUTED));
     };
@@ -158,42 +159,14 @@ pub fn confirmation_view(p: crate::palette::Palette, s: &State) -> rune::El {
             count, not_in_snapshot
         ),
     };
-    col()
-        .w(520.)
-        .padding(24.)
-        .gap(12.)
-        .radius(28.)
-        .fill(ca(0x151627, 240. / 255.))
-        .border(1., ca(0xffffff, 0.14))
-        .child(label("Confirm history deletion", 21., 600., TEXT))
-        .child(label(message, 13., 400., MUTED))
-        .child(label("History recovery files, other backups and exports may retain copies. This is not secure erasure.", 13., 400., MUTED))
-        .child(
-            row()
-                .gap(8.)
-                .child(
-                    el().key("history-confirm-delete")
-                        .role("button")
-                        .focusable(true)
-                        .h(40.)
-                        .px(16.)
-                        .center()
-                        .radius(10.)
-                        .fill(ca(0xff6b7d, 0.22))
-                        .on_press(move |s: &mut State| s.confirm_history_action(token))
-                        .child(label("Remove from history", 13., 600., TEXT)),
-                )
-                .child(
-                    el().key("history-cancel-delete")
-                        .role("button")
-                        .focusable(true)
-                        .h(40.)
-                        .px(14.)
-                        .center()
-                        .radius(10.)
-                        .fill(ca(p.tint, 0.15))
-                        .on_press(|s: &mut State| s.overlay(crate::navigation_model::Overlay::None))
-                        .child(label("Cancel", 13., 600., TEXT)),
-                ),
-        )
+    col().w(500.).padding(20.).gap(12.)
+        .child(sheet_title("Remove session history?", &message))
+        .child(label("History recovery files, other backups and exports may retain copies. This is not secure erasure.",
+            12.5, 400., MUTED).wrap())
+        .child(sheet_separator())
+        .child(row().w_full().gap(8.).justify_end().flex_wrap()
+            .child(sheet_action(p, "history-cancel-delete", "Cancel", SheetAction::Secondary, true)
+                .on_press(|s: &mut State| s.overlay(crate::navigation_model::Overlay::None)))
+            .child(sheet_action(p, "history-confirm-delete", "Remove from History", SheetAction::Destructive, true)
+                .on_press(move |s: &mut State| s.confirm_history_action(token))))
 }

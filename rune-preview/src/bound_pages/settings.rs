@@ -3,7 +3,7 @@ use crate::engine_session::SessionMode;
 use crate::navigation_model::Overlay;
 use crate::palette::Palette;
 use crate::settings_view_model::{SettingsView, Toggle, ToggleReceipt};
-use crate::{DIM, MUTED, TEXT, ca, interactive_feedback, label, mono, panel, pill, tile};
+use crate::{DIM, MUTED, TEXT, ca, label, mono, panel, pill, tile};
 use dewpoint_core::snapshot::{ConnStatus, Snapshot};
 use rune::{El, Tx, col, el, row};
 fn prose(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
@@ -11,28 +11,22 @@ fn prose(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
 }
 fn card(p: Palette, heading: &'static str) -> El {
     panel(p)
-        .padding(18.0)
-        .gap(10.0)
+        .padding(16.0)
+        .gap(9.0)
         .w_full()
-        .child(label(heading, 11.5, 700.0, p.secondary))
+        .min_w(0.)
+        .child(label(heading, 11.5, 650.0, MUTED).wrap())
+        .child(rule())
 }
 fn rule() -> El {
-    el().h(1.0).w_full().fill(ca(0xffffff, 0.10))
+    crate::settings_nav::separator()
 }
 fn action(name: &'static str, p: Palette, enabled: bool) -> El {
-    interactive_feedback(
-        el().h(32.0)
-            .px(12.0)
-            .center()
-            .radius(8.0)
-            .fill(ca(p.tint, 0.14))
-            .border(1.0, ca(0xffffff, 0.12))
-            .child(label(name, 12.0, 600.0, if enabled { TEXT } else { DIM })),
-        p.primary,
-        enabled,
-    )
-    .disabled(!enabled)
-    .aria_disabled(!enabled)
+    crate::settings_nav::control_surface(
+        el().h(32.).px(12.).center()
+            .child(label(name, 12., 550., if enabled { TEXT } else { DIM })),
+        p, false, enabled,
+    ).disabled(!enabled).aria_disabled(!enabled)
 }
 /// Local navigation only. Opening the picker never scans or pairs a device.
 fn picker_button(p: Palette, key: &'static str) -> El {
@@ -180,20 +174,18 @@ fn setting(
         } else if active {
             ca(crate::mix(p.primary, p.base, 0.26), 0.96)
         } else {
-            ca(0x080b14, 0.48)
+            ca(0xffffff, 0.13)
         };
         let thumb = el().key(format!("settings-thumb-{t:?}"))
-            .size(22., 22.).radius(11.)
-            .gradient(ca(0xffffff, 1.), ca(0xeef1f6, 0.99))
-            .shadow(1.5, 3., ca(0x000000, 0.32));
-        let rail = row().size(48., 28.).radius(14.).center_y()
+            .size(16., 16.).radius(8.)
+            .fill(ca(0xffffff, 0.99))
+            .shadow(1., 2., ca(0x000000, 0.28));
+        let rail = row().size(38., 22.).radius(11.).center_y()
             .fill(track)
-            .linear_gradient(std::f32::consts::PI, [
-                (0., ca(0xffffff, 0.13)), (0.38, ca(0xffffff, 0.015)), (1., ca(0x000000, 0.06))
-            ])
-            .child(el().animated_width(if active { 23. } else { 3. }, rune::Spring::new(0.20, 0.0)))
+            .border(1., ca(0xffffff, 0.16))
+            .child(el().animated_width(if active { 19. } else { 3. }, rune::Spring::new(0.20, 0.0)))
             .child(thumb);
-        let mut switch = el().size(52., 36.).center().radius(18.)
+        let mut switch = el().size(44., 34.).center().radius(10.)
             .key(format!("settings-toggle-{t:?}"))
             .role("switch").label(name).checked(active)
             .aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
@@ -205,7 +197,9 @@ fn setting(
                 .focus_ring(2., 1., ca(p.primary, 0.93))
                 .on_press(move |s: &mut crate::State| s.request_settings_toggle(t, active));
         }
-        switch
+        row().center_y().gap(5.)
+            .child(label(if active { "On" } else { "Off" }, 11., 500., MUTED).key(format!("settings-switch-value-{t:?}")))
+            .child(switch)
     } else {
         label(if active { "Enabled" } else { "Disabled" }, 12., 550., if active { p.primary } else { MUTED })
             .role("status").label(format!("{name} {}", if active { "enabled" } else { "disabled" }))
@@ -247,10 +241,12 @@ fn setting(
         );
     }
     row()
-        .gap(9.0)
+        .gap(10.0)
         .center_y()
         .w_full()
-        .child(tile(glyph, p.primary, 32.0))
+        .min_w(0.)
+        .py(3.)
+        .child(tile(glyph, MUTED, 26.0))
         .child(copy)
         .child(control)
 }
@@ -447,6 +443,7 @@ pub fn view(
         settings_nav::{self, API, DIAGNOSTICS, HUD, VOICE},
     };
     let x = &state.experience;
+    let form_width = settings_nav::content_width(width, x.section, p.arrangement == 1);
     let mut page = col().w_full().min_w(0.).gap(12.);
     if let Some(warning) = snap.activity.iter().find(|e| e.kind == "storage") {
         page = page.child(
@@ -465,7 +462,7 @@ pub fn view(
             .child(card(p, "PERSONAL PREFERENCES").key("settings-tool-3")
                 .child(crate::intelligence::preferences(p, x)))
             .child(col().w_full().min_w(0.).key("flow-progress-v2")
-                .child(crate::bound_pages::progress::view(p, state, snap, width, true)))),
+                .child(crate::bound_pages::progress::view(p, state, snap, form_width, true)))),
         Some(0..=2) | Some(4) => {
             let mut tools = card(
                 p,
@@ -676,20 +673,22 @@ pub fn view(
             };
             let retry = matches!(state.windows_startup, Some(Err(_)));
             card(p, "APPLICATION")
-            .child(prose("Open with Windows", 13.0, 600.0, TEXT))
-            .child(prose(detail, 12.0, 400.0, MUTED))
-            .child(action(button, p, enabled)
+            .child(row().w_full().min_w(0.).center_y().gap(12.)
+                .child(col().grow(1.).min_w(0.).gap(3.)
+                    .child(prose("Open with Windows", 13., 600., TEXT))
+                    .child(prose(detail, 12., 400., MUTED)))
+                .child(action(button, p, enabled)
                 .key("windows-startup-toggle")
                 .role("button")
                 .focusable(enabled)
                 .on_press(move |s: &mut crate::State| {
                     if retry { s.refresh_windows_startup(); }
                     else if enabled { s.set_windows_startup(target); }
-                }))
+                })))
             .child(prose("Registers this copy of Dewpoint. Windows Startup Apps may separately disable it.", 11.0, 400.0, DIM))
         };
         let body = if width >= 1160. && p.arrangement != 1 {
-            let w = (width - 240.) / 2.;
+            let w = (form_width - 12.) / 2.;
             row()
                 .gap(12.)
                 .w_full()
@@ -716,6 +715,7 @@ pub fn view(
         .child(
             row()
                 .gap(6.0)
+                .flex_wrap()
                 .child(
                     action("Export data", p, owned_storage)
                         .key("export-owned-data")
@@ -800,12 +800,12 @@ pub fn view(
         return shell(api.key("section-api"));
     }
     debug_assert_eq!(x.section, Some(VOICE));
-    let mut tabs=row().gap(6.).flex_wrap().w_full();
+    let mut tabs=row().gap(2.).flex_wrap().w_full().min_w(0.).padding(3.).radius(10.).fill(ca(0x000000,0.22));
     for (i,key,title) in [(0,"input","Hands-Free"),(3,"guide","Guide"),(1,"replies","Spoken replies"),(2,"ai","Local AI")]{
         let active=x.voice_panel==i;
         tabs=tabs.child(chip(p,title).key(format!("voice-tab-{key}")).checked(active)
-            .fill(ca(if active{p.primary}else{p.tint},if active{0.17}else{0.07}))
-            .border(1.,ca(p.primary,if active{0.52}else{0.}))
+            .fill(ca(if active{0xffffff}else{p.tint},if active{0.15}else{0.}))
+            .border(1.,ca(0xffffff,if active{0.20}else{0.}))
             .on_press(move |s:&mut crate::State,tx:&mut rune::Tx|crate::settings_nav::voice_tab(s,i,tx)));
     }
     let content=match x.voice_panel{
@@ -814,7 +814,7 @@ pub fn view(
         3=>crate::service_controls::hands_free::guide(p,state),
         _=>crate::service_controls::voice_controls(p,state)
     };
-    let voice=panel(p).w_full().padding(18.).gap(14.).child(tabs).child(content);
+    let voice=panel(p).w_full().min_w(0.).padding(16.).gap(12.).child(tabs).child(rule()).child(content);
     shell(voice.key("section-voice"))
 }
 
@@ -1080,6 +1080,21 @@ mod interaction_tests {
         let _ = owner
             .shutdown(Duration::from_secs(3))
             .expect("isolated owner shutdown");
+    }
+    #[test]
+    fn general_switches_show_explicit_values_beside_compact_targets() {
+        for size in [(720.,650.),(1440.,900.)] {
+            let mut state=State::default();state.page(6);
+            let active=state.bridge.snapshot().settings.notify_unlocks;
+            let mut rt=Runtime::new(state,view,size,rune::Env::new(true,1.));rt.frame(0.);
+            let e=rt.elements();
+            let value=e.iter().find(|e|e.key.as_deref()==Some("settings-switch-value-NotifyUnlocks")).unwrap();
+            let toggle=e.iter().find(|e|e.key.as_deref()==Some("settings-toggle-NotifyUnlocks")).unwrap();
+            assert_eq!(value.text.as_deref(),Some(if active {"On"}else{"Off"}));
+            assert!(value.rect[0]+value.rect[2]<=toggle.rect[0]+1.);
+            assert!(toggle.rect[2]>=44. && toggle.rect[3]>=32.);
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
     }
     #[test]
     fn actual_rune_switch_records_preview_without_optimistic_state_mutation() {

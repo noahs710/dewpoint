@@ -28,20 +28,20 @@ fn grade_color(p: Palette, g: &str) -> u32 {
 fn stat(name: &str, value: impl Into<String>, glyph: &str, accent: u32) -> El {
     row()
         .grow(1.0)
-        .h(76.0)
-        .radius(18.0)
-        .px(10.0)
+        .min_h(68.0)
+        .min_w(140.0)
+        .radius(10.0)
+        .padding(10.0)
         .gap(8.0)
         .center_y()
-        .fill(ca(0xffffff, 13.0 / 255.0))
-        .border(1.0, ca(0xffffff, 20.0 / 255.0))
-        .child(tile(glyph, accent, 32.0))
+        .fill(ca(0xffffff, 0.025))
+        .child(tile(glyph, accent, 26.0))
         .child(
             col()
                 .grow(1.0)
                 .gap(3.0)
-                .child(label(name, 11.0, 400.0, MUTED))
-                .child(label(value, 15.5, 600.0, TEXT)),
+                .child(label(name, 12.0, 400.0, MUTED).wrap())
+                .child(label(value, 17.0, 600.0, TEXT).wrap()),
         )
 }
 fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: SessionFilter) -> El {
@@ -77,173 +77,96 @@ fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: SessionFilt
             }
         })
         .h(30.0)
-        .radius(15.0)
-        .px(14.0)
+        .radius(8.0)
+        .px(12.0)
         .center()
-        .fill(ca(
-            if selected { p.primary } else { 0xffffff },
-            if selected { 0.13 } else { 0.05 },
-        ))
-        .border(
-            1.0,
-            ca(
-                if selected { p.primary } else { 0xffffff },
-                if selected { 0.52 } else { 0.10 },
-            ),
-        )
+        .fill(ca(0xffffff, if selected { 0.14 } else { 0.0 }))
         .child(label(
             name,
             12.5,
             500.0,
-            if selected { p.primary } else { MUTED },
+            if selected { TEXT } else { MUTED },
         ))
 }
 fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
     let s = r.summary;
     let grade = crate::intelligence::session_grade(s);
-    let thermal = crate::intelligence::thermal_grade(s.scoring_version,s.measurement);
+    let thermal = crate::intelligence::thermal_grade(s.scoring_version, s.measurement);
     let g = grade_color(p, &grade);
-    let kind = if s.kind == SessionKind::Curve {
-        p.iris
+    let kind = read_views::kind_label(s);
+    let score = if let Some(t) = thermal {
+        format!("{:.1}/100 · Device thermal", t.total)
+    } else if s.scoring_version >= 3 {
+        format!("{} · No grade", crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)))
     } else {
-        p.secondary
+        format!("{} · Legacy · {}°F · +{} XP", scalar(s.total, 1), scalar(s.target_temp_f, 0), s.xp)
     };
-    let mut tag_row = row().gap(4.0).min_w(0.0).flex_wrap();
+    // A single readable list row, not three independently styled cards.
+    // Put status and score on wrapping lines so they never steal title width.
+    let mut tags = row().w_full().min_w(0.).gap(4.).flex_wrap();
     for tag in s.tags.iter().take(2) {
-        tag_row = tag_row.child(pill(crate::intelligence::display_score_tag(tag), kind));
+        tags = tags.child(label(crate::intelligence::display_score_tag(tag), 11., 500., MUTED).wrap());
     }
     if s.tags.len() > 2 {
-        tag_row = tag_row.child(mono(format!("+{}", s.tags.len() - 2), 9.5, MUTED));
+        tags = tags.child(mono(format!("+{}", s.tags.len() - 2), 11., MUTED));
     }
+    let mut summary = col().grow(1.).min_w(0.).gap(3.)
+        .child(label(&s.title, 14., 600., TEXT).w_full().min_w(0.).wrap_anywhere())
+        .child(label(format!("{} · {} · {}", r.date_label, r.duration_label, kind), 12., 400., MUTED).w_full().min_w(0.).wrap_anywhere())
+        .child(label(score.as_str(), 12., 500., TEXT).w_full().min_w(0.).wrap_anywhere());
+    if !s.tags.is_empty() { summary = summary.child(tags); }
     row()
         .key(format!("history-row-{}", s.id))
         .role("button")
-        .label(s.title.clone())
+        .label(format!("{}; {}; {}", s.title, grade, score))
         .checked(r.selected)
         .focusable(true)
         .with_feedback(p.primary, true)
         .on_press({
             let id = s.id.clone();
-            move |state: &mut crate::State| {
-                state.select_history_record(&id);
-            }
+            move |state: &mut crate::State| state.select_history_record(&id)
         })
-        .w_full()
-        .min_w(0.0)
-        .h(80.0)
-        .radius(18.0)
-        .px(12.0)
-        .gap(12.0)
-        .center_y()
-        .fill(ca(
-            if r.selected { p.primary } else { 0xffffff },
-            if r.selected { 0.10 } else { 13.0 / 255.0 },
-        ))
-        .border(
-            if r.selected { 1.4 } else { 1.0 },
-            ca(
-                if r.selected { p.primary } else { 0xffffff },
-                if r.selected { 0.62 } else { 20.0 / 255.0 },
-            ),
-        )
-        .child(
-            el().size(46.0, 46.0)
-                .radius(14.0)
-                .center()
-                .fill(ca(g, 0.15))
-                .border(1.0, ca(g, 0.36))
-                .child(mono(&grade, 17.5, g)),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(label(&s.title, 14.0, 600.0, TEXT).w_full().min_w(0.0).wrap_anywhere())
-                .child(mono(
-                    format!("{} • {}", r.date_label, r.duration_label),
-                    10.5,
-                    DIM,
-                ))
-                .child(tag_row),
-        )
-        .child(
-            col()
-                .gap(5.0)
-                .child(mono(if let Some(t)=thermal { format!("{:.1}",t.total) } else if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { scalar(s.total, 1) }, 18.0, g))
-                .child(mono(
-                    if thermal.is_some() { "Device thermal / 100".into() } else if s.scoring_version >= 3 { "Target tracking · No grade".into() } else { format!("Legacy · {}°F • +{} XP", scalar(s.target_temp_f, 0), s.xp) },
-                    10.0,
-                    MUTED,
-                )),
-        )
+        .w_full().min_w(0.).min_h(70.).radius(8.).padding(10.).gap(10.).center_y()
+        .fill(ca(0xffffff, if r.selected { 0.11 } else { 0.025 }))
+        .child(el().w(3.).h(34.).radius(1.5).fill(ca(p.primary, if r.selected { 1. } else { 0. })))
+        .child(el().size(38.,38.).radius(9.).center().fill(ca(g,0.12)).child(mono(&grade,16.,g)))
+        .child(summary)
+        .child(label("›", 20., 500., if r.selected { TEXT } else { MUTED }))
 }
+
 fn metric(name: &str, v: impl Into<String>) -> El {
-    col()
-        .grow(1.0)
-        .h(56.0)
-        .radius(16.0)
-        .padding(10.0)
-        .gap(4.0)
-        .fill(ca(0xffffff, 0.05))
-        .border(1.0, ca(0xffffff, 0.08))
-        .child(label(name, 9.0, 500.0, MUTED))
-        .child(mono(v, 14.0, TEXT))
+    col().grow(1.).min_w(106.).min_h(55.).radius(8.).padding(10.).gap(4.)
+        .fill(ca(0xffffff,0.025))
+        .child(label(name,11.,500.,MUTED).w_full().wrap())
+        .child(mono(v,16.,TEXT).w_full().wrap())
 }
 fn detail_header(p: Palette, s: &SessionSummary) -> El {
     let grade = crate::intelligence::session_grade(s);
     let thermal = crate::intelligence::thermal_grade(s.scoring_version,s.measurement);
-    let g = grade_color(p, &grade);
-    let mut tags = row().gap(4.0).min_w(0.0).flex_wrap();
+    let g = grade_color(p,&grade);
+    let mut tags = row().w_full().min_w(0.).gap(5.).flex_wrap();
     for tag in &s.tags {
-        tags = tags.child(pill(crate::intelligence::display_score_tag(tag), p.primary));
+        tags = tags.child(label(crate::intelligence::display_score_tag(tag), 11.,500.,MUTED).wrap());
     }
-    row()
-        .gap(12.0)
-        .center_y()
-        .w_full()
-        .min_w(0.0)
-        .child(
-            el().size(84.0, 84.0).center().child(
-                el().size(76.0, 76.0)
-                    .radius(38.0)
-                    .center()
-                    .fill(ca(g, 0.12))
-                    .border(2.6, c(g))
-                    .child(mono(&grade, 28.0, g)),
-            ),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(label(&s.title, 21.0, 600.0, TEXT).w_full().min_w(0.0).wrap_anywhere())
-                .child(
-                    label(
-                        format!(
-                            "{} • {} • {}",
-                            read_views::date_label(&s.started_at),
-                            s.device_name,
-                            read_views::kind_label(s)
-                        ),
-                        12.0,
-                        400.0,
-                        MUTED,
-                    )
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap_anywhere(),
-                )
-                .child(tags),
-        )
-        .child(
-            col()
-                .gap(4.0)
-                .child(mono(if let Some(t)=thermal { format!("{:.1} / 100",t.total) } else if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { format!("{} / 100", scalar(s.total, 1)) }, 24.0, TEXT))
-                .child(mono(if thermal.is_some() { "Device thermal control".into() } else if s.scoring_version >= 3 { "Target tracking · No grade".into() } else { format!("Legacy +{} XP", s.xp) }, 11.0, MUTED)),
-        )
+    let (score, note) = if let Some(t)=thermal {
+        (format!("{:.1} / 100",t.total), "Device thermal control".into())
+    } else if s.scoring_version >= 3 {
+        (crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)), "Target tracking · No grade".into())
+    } else {
+        (format!("{} / 100", scalar(s.total,1)), format!("Legacy +{} XP",s.xp))
+    };
+    let mut body = col().w_full().min_w(0.).gap(8.)
+        .child(label(&s.title,22.,650.,TEXT).w_full().min_w(0.).wrap_anywhere())
+        .child(label(format!("{} · {} · {}",read_views::date_label(&s.started_at),s.device_name,read_views::kind_label(s)),
+            12.,400.,MUTED).w_full().min_w(0.).wrap_anywhere());
+    if !s.tags.is_empty() { body=body.child(tags); }
+    body.child(row().w_full().min_w(0.).gap(12.).center_y()
+        .child(el().size(48.,48.).radius(10.).center().fill(ca(g,0.12)).child(mono(&grade,22.,g)))
+        .child(col().grow(1.).min_w(0.).gap(3.)
+            .child(mono(score,19.,TEXT).w_full().wrap())
+            .child(label(note,12.,400.,MUTED).w_full().wrap())))
 }
+
 fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
     let valid = raw.is_finite() && max > 0.;
     let t = if valid {
@@ -251,7 +174,7 @@ fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
     } else {
         0.
     };
-    let mut track = row().w_full().h(5.0).radius(2.5).fill(ca(0xffffff, 0.10));
+    let mut track = row().w_full().h(4.0).radius(2.).fill(ca(0xffffff, 0.10));
     if t > 0. {
         track = track.child(el().grow(t).h_full().radius(2.5).fill(c(accent)));
     }
@@ -260,12 +183,12 @@ fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
     }
     col()
         .w_full()
-        .gap(2.0)
+        .gap(4.0)
         .child(
             row()
                 .w_full()
                 .center_y()
-                .child(label(name, 11.0, 500.0, MUTED))
+                .child(label(name, 12.0, 500.0, MUTED).grow(1.).min_w(0.).wrap())
                 .child(el().grow(1.0))
                 .child(mono(
                     if valid {
@@ -280,15 +203,18 @@ fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
         .child(track)
 }
 pub(crate) fn measured_details(_p: Palette, quality: Option<&dewpoint_core::scoring::MeasuredSessionQuality>) -> El {
-    let mut body=col().w_full().min_w(0.).gap(6.)
-        .child(label("Measured temperature and timing, not material or airflow.",12.0,500.0,MUTED).w_full().wrap());
+    let mut body=col().w_full().min_w(0.).gap(8.)
+        .child(label("Measured telemetry",16.,600.,TEXT))
+        .child(label("Temperature and timing only; material or airflow was not measured.",12.0,400.0,MUTED).w_full().wrap());
     let Some(quality)=quality else {
         return body.child(label("Measured telemetry unavailable.",12.,400.,DIM).w_full().wrap());
     };
     for (name,value) in crate::intelligence::measurement_lines(quality) {
-        body=body.child(row().w_full().min_w(0.).gap(8.).flex_wrap().center_y()
-            .child(label(name,12.,500.,MUTED).grow(1.).min_w(0.).wrap())
-            .child(mono(value,12.,TEXT)));
+        body=body.child(col().w_full().gap(6.)
+            .child(row().w_full().min_w(0.).gap(8.).flex_wrap().center_y()
+                .child(label(name,12.,500.,MUTED).grow(1.).min_w(0.).wrap())
+                .child(mono(value,13.,TEXT)))
+            .child(el().w_full().h(1.).fill(ca(0xffffff,0.07))));
     }
     body.child(label("Tracking = valid samples within ±10°F of target. Coverage excludes gaps. Device thermal grade uses observed post-warm-up tracking; elapsed time is not a completion rating.",11.,400.,DIM).w_full().wrap())
 }
@@ -403,17 +329,17 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         )
 }
 fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::SessionSummary],x:&crate::experience::Experience,owned_storage:bool,stacked:bool) -> El {
-    let mut d = panel(p).padding(18.0).radius(24.0).gap(8.0).min_w(0.0);
+    let mut d = panel(p).key("history-inspector").padding(20.).radius(12.).gap(14.).min_w(0.);
     d = if stacked { d.w_full() } else { d.grow(1.25) };
     match &model.detail {
         SelectedDetail::NoSelection => {
-            d.child(label("Session detail", 14.0, 500.0, TEXT))
+            d.child(label("Session detail", 18.0, 600.0, TEXT))
                 .child(label(
                     "Select a session to inspect its trace and scoring breakdown.",
-                    12.5,
+                    13.0,
                     400.0,
                     MUTED,
-                ))
+                ).w_full().wrap())
         }
         SelectedDetail::SummaryOnly(s) => d
             .child(detail_header(p, s))
@@ -483,7 +409,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                         13.0,
                         400.0,
                         MUTED,
-                    ))
+                    ).w_full().wrap())
                     .child(
                         el().key("history-open-deck")
                             .role("button")
@@ -523,7 +449,10 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
         .cloned()
         .collect::<Vec<_>>();
     let mut page = col()
-        .key("history-page").child(label(crate::experience::recap(&visible_sessions,chrono::Utc::now()),12.,550.,p.primary).w_full().wrap())
+        .key("history-page")
+        .child(col().w_full().min_w(0.).gap(4.)
+            .child(label("Session history",20.,650.,TEXT))
+            .child(label(crate::experience::recap(&visible_sessions,chrono::Utc::now()),12.,400.,MUTED).w_full().wrap()))
         .grow(1.0)
         .w_full()
         .gap(12.0)
@@ -628,9 +557,11 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
     }
     page=page.child(
             row()
-                .w_full()
+                .key("history-filter-bar")
+                .w_full().min_w(0.).flex_wrap()
                 .gap(8.0)
                 .center_y()
+                .child(row().min_w(0.).gap(2.).padding(3.).radius(11.).fill(ca(0xffffff,0.045)).flex_wrap()
                 .child(chip(
                     format!("All  {}", model.counts.all),
                     f == SessionFilter::All,
@@ -648,9 +579,9 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     f == SessionFilter::Curve,
                     p,
                     SessionFilter::Curve,
-                ))
-                .child(el().grow(1.0))
-                .child(el().key("history-device-filter").role("button").label("Filter history by device").focusable(true).h(30.).px(12.).center().radius(15.).fill(ca(p.secondary,0.10)).border(1.,ca(p.secondary,0.28)).with_feedback(p.primary,true).on_press(move |s:&mut crate::State|{
+                )))
+                .child(el().grow(1.0).min_w(0.0))
+                .child(el().key("history-device-filter").role("button").label("Filter history by device").focusable(true).min_h(30.).max_w(width.max(1.)).min_w(0.).padding(8.).center().radius(8.).fill(ca(0xffffff,0.045)).border(1.,ca(0xffffff,0.08)).with_feedback(p.primary,true).on_press(move |s:&mut crate::State|{
                     let current=s.experience.profile()["history_device"].as_str().unwrap_or("").to_string();
                     let snap=s.bridge.snapshot();
                     let mut names=std::collections::BTreeSet::new();
@@ -660,7 +591,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     let next=if pos>=names.len(){String::new()}else{names[pos].clone()};
                     s.experience.set("history_device",serde_json::json!(next),s.live_launch);
                     s.selected_session=None; s.selected_session_detail=None;
-                }).child(label(if device.is_empty(){format!("Device · All ({})",device_count)}else{format!("Device · {device} · {} shown",visible.len())},11.5,500.,p.secondary))),
+                }).child(label(if device.is_empty(){format!("Device · All ({})",device_count)}else{format!("Device · {device} · {} shown",visible.len())},12.,500.,TEXT).min_w(0.).wrap_anywhere())),
         );
     if model.empty {
         return page.child(panel(p).padding(20.).gap(12.)
@@ -668,7 +599,8 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
             .child(crate::experience::chip(p,"Show all sessions").key("history-reset-kind")
                 .on_press(|s:&mut crate::State|s.history_filter=SessionFilter::All)));
     }
-    let mut list = col().grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(8.0).min_w(0.0);
+    let mut list = col().key("history-record-list").grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(4.0).min_w(0.0)
+        .child(label("Recorded sessions",14.,600.,TEXT).w_full().min_w(0.).wrap());
     for r in &visible {
         list = list.child(session_row(p, r));
     }
@@ -771,6 +703,17 @@ mod tests {
         let export = find_rect(&els, "history-export");
         let delete = find_rect(&els, "history-delete-selected");
         let totals = find_rect(&els, "history-totals");
+        // HIG-style filter group and list/detail remain inside a narrow column.
+        for key in ["history-filter-all", "history-filter-profile", "history-filter-curve",
+            "history-device-filter", "history-record-list", "history-inspector"] {
+            let rect = find_rect(&els,key);
+            assert!(rect[0]>=-1. && rect[0]+rect[2]<=361., "{key} overflows: {rect:?}");
+        }
+        for row in els.iter().filter(|e| e.key.as_deref().is_some_and(|k|k.starts_with("history-row-"))) {
+            assert!(row.rect[0]>=-1. && row.rect[0]+row.rect[2]<=361. && row.rect[3]>=70.,
+                "narrow list row must remain legible: {:?}",row.rect);
+        }
+        assert_eq!(rt.state.bridge.pending_count(),0);
         let pill = els
             .iter()
             .find(|e| !e.exiting && e.text.as_deref() == Some("Read-only session history"))

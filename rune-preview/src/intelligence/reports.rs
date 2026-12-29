@@ -333,16 +333,16 @@ fn timeline(p: Palette, rows: &[&Entry], first: NaiveDate, last: NaiveDate) -> E
     chart
 }
 
-fn metric(p: Palette, caption: &str, value: String, accent: u32) -> El {
+fn metric(_p: Palette, caption: &str, value: String, _accent: u32) -> El {
     col()
         .grow(1.)
         .min_w(0.)
         .gap(6.)
-        .radius(14.)
+        .radius(8.)
         .padding(12.)
-        .fill(ca(p.base, 0.27))
-        .child(label(caption, 12., 550., MUTED))
-        .child(label(value, 16., 650., accent).wrap())
+        .fill(ca(0xffffff,0.04))
+        .child(label(caption, 12., 500., MUTED).w_full().wrap())
+        .child(label(value, 18., 600., TEXT).w_full().wrap())
 }
 
 pub(super) fn reports(p: Palette, s: &State) -> El {
@@ -419,9 +419,9 @@ pub(super) fn reports(p: Palette, s: &State) -> El {
     } else {
         format!("{} to {}", a.format("%b %d"), b.format("%b %d, %Y"))
     };
-    let mut body = card(p).key("lab-summary").child(actions).child(
+    let mut body = card(p).key("lab-summary").child(title(p,"History report")).child(actions).child(
         line()
-            .child(label(range_label, 19., 650., TEXT))
+            .child(label(range_label, 19., 600., TEXT).wrap())
             .child(el().grow(1.))
             .child(label(caption, 12., 500., MUTED).wrap()),
     );
@@ -445,7 +445,7 @@ pub(super) fn reports(p: Palette, s: &State) -> El {
         .child(
             row()
                 .w_full()
-                .gap(10.)
+                .gap(10.).min_w(0.).flex_wrap()
                 .child(metric(p, "Average score", avg, p.primary))
                 .child(metric(p, "Previous 90 days", previous, p.secondary)),
         )
@@ -550,7 +550,7 @@ pub(super) fn ask(p: Palette, s: &State) -> El {
             s.experience.lab.question = Some(TextEdit::new(prompt))
         }));
     }
-    let mut body=card(p).key("ask-history").child(title(p,"Ask your history")).child(text("Offline questions about scores, counts, recent sessions, stability and overshoot. Try a week, month or device family."))
+    let mut body=card(p).key("ask-history").child(title(p,"Ask your history")).child(text("Search recorded session facts locally. Ask about scores, counts, recent sessions, stability and overshoot."))
         .child(row().w_full().gap(8.).center_y().child(input(p,q,true)).child(chip(p,"Clear").on_press(|s:&mut State|s.experience.lab.question=None))).child(prompts);
     let words = q.text.to_lowercase();
     if words.trim().is_empty() {

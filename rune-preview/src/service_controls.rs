@@ -832,22 +832,13 @@ fn phase<C>(p: Option<&Phase<C>>) -> &'static str {
     }
 }
 fn button(p: Palette, key: &'static str, title: &str, enabled: bool) -> El {
-    interactive_feedback(
-        el().key(key)
-            .role("button")
-            .label(title.to_owned())
-            .disabled(!enabled)
-            .focusable(enabled)
-            .aria_disabled(!enabled)
-            .h(34.)
-            .px(11.)
-            .center()
-            .radius(8.)
-            .fill(ca(p.tint, 0.16))
-            .border(1.0, ca(0xffffff, if enabled { 0.19 } else { 0.08 }))
+    let prominent = key == "service-voice-toggle" && title != "Stop microphone"
+        && !title.starts_with("Stop") || key == "service-api-toggle" && title.contains("Start");
+    crate::settings_nav::control_surface(
+        el().key(key).role("button").label(title.to_owned()).disabled(!enabled)
+            .focusable(enabled).aria_disabled(!enabled).h(34.).px(12.).center()
             .child(label(title, 12., 600., if enabled { TEXT } else { DIM })),
-        p.primary,
-        enabled,
+        p, prominent, enabled,
     )
 }
 pub fn api_controls(p: Palette, s: &State) -> El {
@@ -1748,9 +1739,12 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         GuidanceTone::Attention => 0xfbbf24,
         GuidanceTone::Error => 0xf87171,
     };
-    let mut body = col()
-        .gap(6.)
-        .child(pill(format!("Microphone: {input_label}"), input_color))
+    let mut body = col().w_full().min_w(0.)
+        .gap(9.)
+        .child(row().w_full().min_w(0.).center_y().gap(8.).flex_wrap()
+            .child(label("Hands-Free listening", 15., 650., TEXT))
+            .child(el().grow(1.))
+            .child(pill(format!("Microphone: {input_label}"), input_color)))
         .child(label(if s.service_ui.navigator.paused {
             "Paused. Listening for resume and stop. Say resume hands free."
         } else {
@@ -1763,7 +1757,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             label("Restart Hands-Free to use the local model.",11.5,400.,MUTED).wrap()
         } else {el().h(0.)})
         .child(
-            row()
+            row().w_full().min_w(0.).flex_wrap()
                 .gap(6.)
                 .child(
                     button(
@@ -1916,7 +1910,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     }
 
     body = body.child(el().w_full().h(1.).mt(6.).mb(6.).fill(ca(p.tint,0.14)))
-        .child(label("Microphone input", 13., 650., TEXT));
+        .child(label("Microphone input", 14., 650., TEXT));
     let snapshot = s.bridge.snapshot();
     body = body.child(label(snapshot.settings.voice_input.as_ref().map(|v| v.name.as_str())
         .unwrap_or("Auto microphone (active input)"), 12., 500., p.secondary).wrap())
