@@ -98,6 +98,51 @@ pub fn voice_id(index: u64) -> Option<u8> {
     (index == 0).then_some(0)
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn v3_supported(features: [bool; 15]) -> bool {
+    features.into_iter().all(|supported| supported)
+}
+
+/// This pinned archive targets x86-64-v3, not every x64 CPU. Rust's AVX
+/// detector accounts for operating-system extended-register support.
+pub fn supported() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use std::arch::x86_64::__cpuid;
+        // The extended leaf is queried only when the processor reports it.
+        let lahf_sahf =
+            __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & 1 != 0;
+        v3_supported([
+            std::is_x86_feature_detected!("avx"),
+            std::is_x86_feature_detected!("avx2"),
+            std::is_x86_feature_detected!("fma"),
+            std::is_x86_feature_detected!("bmi1"),
+            std::is_x86_feature_detected!("bmi2"),
+            std::is_x86_feature_detected!("f16c"),
+            std::is_x86_feature_detected!("lzcnt"),
+            std::is_x86_feature_detected!("movbe"),
+            std::is_x86_feature_detected!("sse3"),
+            std::is_x86_feature_detected!("ssse3"),
+            std::is_x86_feature_detected!("sse4.1"),
+            std::is_x86_feature_detected!("sse4.2"),
+            std::is_x86_feature_detected!("popcnt"),
+            std::is_x86_feature_detected!("cmpxchg16b"),
+            lahf_sahf,
+        ])
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+fn require_supported() -> Result<(), String> {
+    if supported() {
+        Ok(())
+    } else {
+        Err("Pinned Pocket TTS requires Windows x64 with x86-64-v3 CPU support.".into())
+    }
+}
+
 fn plain(path: &Path) -> Result<fs::Metadata, String> {
     let m = fs::symlink_metadata(path).map_err(|_| "Missing Pocket TTS component.")?;
     #[cfg(windows)]
@@ -212,6 +257,10 @@ fn verify_at(base: &Path, cancel: &dyn Fn() -> bool) -> Result<VerifiedBundle, S
     })
 }
 pub fn verify_in(dir: &Path, cancel: &dyn Fn() -> bool) -> Result<VerifiedBundle, String> {
+    if cancel() {
+        return Err("Pocket TTS check cancelled.".into());
+    }
+    require_supported()?;
     let provider = root(dir);
     if !plain(&provider)?.is_dir() {
         return Err("Invalid Pocket TTS provider directory.".into());
@@ -337,9 +386,7 @@ pub fn install_in(
     if cancel() {
         return Err("Pocket TTS installation cancelled.".into());
     }
-    if !cfg!(all(windows, target_arch = "x86_64")) {
-        return Err("Pinned Pocket TTS runtime is available for Windows x64 only.".into());
-    }
+    require_supported()?;
     if verify_in(dir, cancel).is_ok() {
         progress(DOWNLOAD_BYTES);
         return Ok(());
@@ -438,6 +485,7 @@ pub fn synthesize_wav(
     if cancel() {
         return Err("Pocket TTS output cancelled.".into());
     }
+    require_supported()?;
     if voice_id(index).is_none() || !valid_text(text) {
         return Err("Invalid Pocket TTS speaker selection or text.".into());
     }
@@ -585,6 +633,17 @@ fn wave_duration(data: &[u8]) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_v3_cpu_features_are_required() {
+        assert!(v3_supported([true; 15]));
+        for i in 0..15 {
+            let mut features = [true; 15];
+            features[i] = false;
+            assert!(!v3_supported(features));
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        assert!(!supported());
+    }
     #[test]
     fn pins_and_voice_are_exact() {
         assert_eq!(

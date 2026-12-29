@@ -9,6 +9,7 @@ impl Provider{
     pub fn name(self)->&'static str{match self{Self::Kokoro=>"Kokoro",Self::Pocket=>"Pocket TTS"}}
     pub fn voice_names(self)->&'static[&'static str]{match self{Self::Kokoro=>tts::VOICE_NAMES,Self::Pocket=>pocket_tts::VOICE_NAMES}}
     pub fn download_bytes(self)->u64{match self{Self::Kokoro=>tts::DOWNLOAD_BYTES,Self::Pocket=>pocket_tts::DOWNLOAD_BYTES}}
+    pub fn supported(self)->bool{match self{Self::Kokoro=>cfg!(all(windows,target_arch="x86_64")),Self::Pocket=>pocket_tts::supported()}}
     pub fn present(self)->bool{self.present_in(&dewpoint_ai::store::ai_dir())}
     fn present_in(self,dir:&Path)->bool{match self{Self::Kokoro=>tts::present_in(dir),Self::Pocket=>pocket_tts::present_in(dir)}}
     fn valid_voice(self,index:u64)->bool{match self{Self::Kokoro=>tts::voice_id(index).is_some(),Self::Pocket=>pocket_tts::voice_id(index).is_some()}}
@@ -66,7 +67,7 @@ fn ensure_verified(provider:Provider,dir:&Path,cancel:&dyn Fn()->bool)->Result<V
 pub fn maintain_for(provider:Provider,active:bool){
     let epoch={let mut state=LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner());let Some(epoch)=state.change(provider,active)else{return};epoch};
     interrupt();{let mut all=VERIFIED.lock().unwrap_or_else(|e|e.into_inner());*all=[None,None];}changed();
-    if !active||!cfg!(all(windows,target_arch="x86_64"))||!provider.present()||INSTALLING.load(SEQ){return;}
+    if !active||!provider.supported()||!provider.present()||INSTALLING.load(SEQ){return;}
     PREPARING[provider.slot()].store(epoch,SEQ);changed();
     let spawn=std::thread::Builder::new().name("dewpoint-local-voice-prepare".into()).spawn(move||{
         let cancelled=||!owns(provider,epoch)||INSTALLING.load(SEQ);let dir=dewpoint_ai::store::ai_dir();
@@ -87,7 +88,7 @@ pub fn status_for(provider:Provider)->Status{
     let installing=INSTALLING.load(SEQ);let dir=dewpoint_ai::store::ai_dir();let present=provider.present_in(&dir);
     let verified=present&&VERIFIED.lock().unwrap_or_else(|e|e.into_inner())[provider.slot()].as_ref().is_some_and(|v|v.base()==provider.bundle_path(&dir));
     let error=ERROR.lock().unwrap_or_else(|e|e.into_inner())[provider.slot()].clone();
-    let text=if !cfg!(all(windows,target_arch="x86_64")){"Local voice unavailable on this platform. Captions only.".into()}
+    let text=if !provider.supported(){format!("{} is unavailable on this CPU/platform. Captions only.",provider.name())}
     else if installing{let active=if INSTALL_PROVIDER.load(SEQ)==0{Provider::Kokoro}else{Provider::Pocket};format!("Installing {}: {}% (verification and placement may continue).",active.name(),PROGRESS.load(SEQ).saturating_mul(100)/active.download_bytes())}
     else if current_epoch(provider).is_some_and(|epoch|PREPARING[provider.slot()].load(SEQ)==epoch){format!("Verifying installed {} files for the first reply. Model loads on demand.",provider.name())}
     else if let Some(error)=error{format!("{error} Captions stay available; no alternate voice is used.")}
@@ -99,7 +100,7 @@ pub fn status_for(provider:Provider)->Status{
 pub fn cancel_install(){INSTALL_CANCEL.store(true,SEQ);}
 /// Global install guard, provider-specific verification and explicit installation.
 pub fn request_install_for(provider:Provider)->Result<(),String>{
-    if !cfg!(all(windows,target_arch="x86_64")){return Err("Local voice is available on Windows x64 only.".into());}
+    if !provider.supported(){return Err(format!("{} is unavailable on this CPU/platform.",provider.name()));}
     if INSTALLING.compare_exchange(false,true,SEQ,SEQ).is_err(){return Err("Local voice setup is already running.".into());}
     if speaking(){INSTALLING.store(false,SEQ);return Err("Wait for the current spoken reply to finish before repairing the voice.".into());}
     INSTALL_PROVIDER.store(provider.slot()as u64,SEQ);INSTALL_CANCEL.store(false,SEQ);PROGRESS.store(0,SEQ);
@@ -159,7 +160,7 @@ mod output{
     /// It never activates/prewarms the voice lifecycle and keeps no model resident.
     pub fn speak_once_for(provider:Provider,text:String,voice:u64){let scope={let state=LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner());if state.provider.is_some(){return;}ReplyScope::Isolated(state.epoch)};submit(provider,text,voice,scope);}
     fn submit(provider:Provider,text:String,voice:u64,scope:ReplyScope){
-        if !provider.valid_voice(voice)||!provider.present(){return;}
+        if !provider.supported()||!provider.valid_voice(voice)||!provider.present(){return;}
         let mut queue=QUEUE.lock().unwrap_or_else(|e|e.into_inner());if INSTALLING.load(SEQ)||!scope.valid(provider){return;}
         let generation=GENERATION.fetch_add(1,SEQ).wrapping_add(1);queue.pending=Some(Request{generation,scope,provider,text,voice});if queue.running{return;}queue.running=true;drop(queue);
         // One worker and one latest-wins pending request across providers. An

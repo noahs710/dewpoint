@@ -11,7 +11,7 @@ Upstream: [Kyutai Pocket TTS v4.0.2](https://github.com/kyutai-labs/pocket-tts/r
 | michael.safetensors | 4,753,816 | 627bab18bea38ae88ef20759a70326aaa43f13d6d6c38750bfd22f5e7db4246f |
 | tokenizer.model | 59,339 | d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6 |
 
-Total downloads: 124,457,632 bytes. Runtime ZIP members checked after extraction:
+Total downloads: 124,457,632 bytes. The selected runtime is Windows x64 with x86-64-v3 CPU support; installation, verification and execution fail closed on unsupported processors or missing OS AVX support. No compatibility fallback binary is silently downloaded. Runtime ZIP members checked after extraction:
 - pocket-tts.exe: 22,132,224 bytes, SHA256 a18c7a1e366629db14e679d8751af79fd9373168d35b37093324699897e2d36a.
 - LICENSE: 1,046 bytes, SHA256 36516aefdc84c5d5a1e7485425913a22dbda69eb1930c5e84d6ae4972b5194b9.
 - Added MODEL-NOTICE.txt: 1,078 bytes SHA256 c2ca1245b7b50b5eaf86bdc2bbe74784683e62a7865c7b0110a2643ddde78108.
