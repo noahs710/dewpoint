@@ -1,0 +1,71 @@
+"""Held-out Voice V2 text/audio corpus, separate from the immutable v1 cases."""
+
+def set_value(setting, value):
+    return f'HandsFree(Setting(Set {{ id: {setting}, value: {value} }}))'
+
+def read(setting):
+    return f'HandsFree(Setting(Read({setting})))'
+
+def adjust(setting, delta):
+    return f'HandsFree(Setting(Adjust {{ id: {setting}, delta: {delta} }}))'
+
+V2_CASES = (
+    ('v2-coach-off', 'Puffco, could you turn off the voice coach?', set_value('Coach','Bool(false)'), 'setting-toggle'),
+    ('v2-coach-style', 'Puffco, please switch coach tone to calm.', set_value('CoachStyle','Choice(0)'), 'setting-choice'),
+    ('v2-coach-pace', 'Puffco, set the coach status frequency to seventy percent.', set_value('CoachPace','Percent(70)'), 'setting-slider'),
+    ('v2-captions', 'Puffco, enable voice subtitles.', set_value('Captions','Bool(true)'), 'setting-toggle'),
+    ('v2-high-contrast', 'Puffco, turn the high contrast mode on please.', set_value('HighContrast','Bool(true)'), 'setting-toggle'),
+    ('v2-motion', 'Puffco, disable reduced motion mode.', set_value('ReducedMotion','Bool(false)'), 'setting-toggle'),
+    ('v2-large-hud', 'Puffco, set large HUD mode to enabled.', set_value('LargeHud','Bool(true)'), 'setting-toggle'),
+    ('v2-ambient', 'Puffco, hide ambient effects.', set_value('Ambient','Bool(false)'), 'setting-toggle'),
+    ('v2-font', 'Puffco, make the font size large.', set_value('TextSize','Choice(2)'), 'setting-choice'),
+    ('v2-gradient', 'Puffco, change the live glass gradient to citrus.', set_value('Gradient','Choice(3)'), 'setting-choice'),
+    ('v2-depth', 'Puffco, could you set the glass softness to deep?', set_value('GlassDepth','Choice(3)'), 'setting-choice'),
+    ('v2-reply-style', 'Puffco, switch the voice reply style to friendly.', set_value('ReplyStyle','Choice(2)'), 'setting-choice'),
+    ('v2-reply-length', 'Puffco, make the answer length detailed.', set_value('ReplyLength','Choice(2)'), 'setting-choice'),
+    ('v2-adaptive-hud', 'Puffco, set HUD style to standard.', set_value('AdaptiveHud','Bool(false)'), 'setting-toggle'),
+    ('v2-temp-widget', 'Puffco, make the temperature widget size small.', set_value('HudTempSize','Choice(1)'), 'setting-choice'),
+    ('v2-score-widget', 'Puffco, set HUD score size to large.', set_value('HudScoreSize','Choice(2)'), 'setting-choice'),
+    ('v2-order', 'Puffco, switch my HUD widget order to score first.', set_value('HudOrder','Choice(1)'), 'setting-choice'),
+    ('v2-score-visible', 'Puffco, show the HUD score widget.', set_value('HudScoreVisible','Bool(true)'), 'setting-toggle'),
+    ('v2-breakdown-visible', 'Puffco, hide the HUD breakdown.', set_value('HudBreakdownVisible','Bool(false)'), 'setting-toggle'),
+    ('v2-summary', 'Puffco, enable usage summaries please.', set_value('UsageSummary','Bool(true)'), 'setting-toggle'),
+    ('v2-break-reminder', 'Puffco, set the break reminders to sixty minutes.', set_value('BreakReminder','Choice(3)'), 'setting-choice'),
+    ('v2-atmosphere', 'Puffco, change the wallpaper intensity to one hundred and twenty percent.', set_value('Atmosphere','Percent(120)'), 'setting-slider'),
+    ('v2-read-pace', 'Puffco, what is the coach pace set to?', read('CoachPace'), 'setting-read'),
+    ('v2-read-hud', 'Puffco, are my HUD score widgets enabled?', read('HudScoreVisible'), 'setting-read'),
+    ('v2-read-atmosphere', 'Puffco, tell me the atmosphere intensity.', read('Atmosphere'), 'setting-read'),
+    ('v2-read-captions', 'Jarvis, are voice captions enabled?', read('Captions'), 'setting-read', 'jarvis'),
+    ('v2-adjust-atmosphere', 'Puffco, lower wallpaper intensity by twenty percent.', adjust('Atmosphere',-20), 'setting-relative'),
+    ('v2-adjust-frequency', 'Puffco, raise the coach alert frequency by fifteen percentage points.', adjust('CoachPace',15), 'setting-relative'),
+    ('v2-more-alerts', 'Puffco, more status updates please.', adjust('CoachPace',10), 'setting-relative'),
+    ('v2-adjust-default', 'Carta, increase atmosphere.', adjust('Atmosphere',10), 'setting-relative', 'carta'),
+    ('v2-workspace-scale', 'Puffco, could you set the app scale to two hundred and twenty five percent?', set_value('WorkspaceScale','Percent(225)'), 'setting-slider'),
+    ('v2-workspace-adjust', 'Puffco, lower workspace zoom by twenty percentage points.', adjust('WorkspaceScale',-20), 'setting-relative'),
+    ('v2-workspace-read', 'Puffco, what is my interface scale set to?', read('WorkspaceScale'), 'setting-read'),
+    ('v2-spacing', 'Puffco, change my workspace spacing to balanced.', set_value('Spacing','Choice(2)'), 'setting-choice'),
+    ('v2-toast', 'Puffco, make the action notification style clear glass.', set_value('ToastStyle','Choice(1)'), 'setting-choice'),
+    ('v2-workspace-invalid', 'Puffco, set workspace scale to 24 percent.', 'NoAction', 'negative-setting'),
+    ('v2-start-up', 'Puffco, start up a dab.', 'StartSession', 'physical-intent'),
+    ('v2-heat-chamber', 'Puffco, heat that chamber up.', 'StartSession', 'physical-intent'),
+    ('v2-dab-time', 'Puffco, dab time.', 'StartSession', 'physical-intent'),
+    ('v2-custom-physical', 'Jarvis, heat that chamber up.', 'StartSession', 'physical-intent', 'jarvis'),
+    ('v2-stop-correction', 'Puffco, heat that chamber up, no wait stop.', 'StopSession', 'stop-priority'),
+    ('v2-plain-physical', 'Heat that chamber up.', 'NoWake', 'wake'),
+    ('v2-plain-setting', 'More coach alerts.', 'NoWake', 'wake'),
+    ('v2-custom-lookalike', 'Drivers, increase atmosphere.', 'NoWake', 'wake', 'jarvis'),
+    ('v2-setting-quoted', 'Puffco, I told him to enable captions.', 'NoAction', 'negative-setting'),
+    ('v2-setting-negated', "Puffco, don't turn on voice subtitles.", 'NoAction', 'negative-setting'),
+    ('v2-setting-conflict', 'Puffco, turn captions on or off.', 'NoAction', 'negative-setting'),
+    ('v2-slider-high', 'Puffco, set atmosphere to 201 percent.', 'NoAction', 'negative-setting'),
+    ('v2-slider-negative', 'Puffco, set coach pace to negative ten percent.', 'NoAction', 'negative-setting'),
+    ('v2-slider-fraction', 'Puffco, set coach pace to thirty point five percent.', 'NoAction', 'negative-setting'),
+    ('v2-choice-invalid', 'Puffco, set glass depth to enormous.', 'NoAction', 'negative-setting'),
+    ('v2-relative-invalid', 'Puffco, increase the font size by ten percent.', 'NoAction', 'negative-setting'),
+    ('v2-setting-authority', 'Puffco, enable automatic API writes.', 'NoAction', 'negative-setting'),
+    ('v2-privacy', 'Puffco, disable microphone privacy.', 'NoAction', 'negative-setting'),
+    ('v2-wake-policy', 'Puffco, turn off wake word detection.', 'NoAction', 'negative-setting'),
+    ('v2-multiple', 'Puffco, enable captions then start a dab.', 'NoAction', 'negative-physical'),
+    ('v2-start-past', 'Puffco, he always says dab time.', 'NoAction', 'negative-physical'),
+    ('v2-start-deny', 'Puffco, never heat that chamber up.', 'NoAction', 'negative-physical'),
+)

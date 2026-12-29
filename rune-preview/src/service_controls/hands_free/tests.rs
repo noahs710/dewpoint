@@ -164,3 +164,31 @@ fn workspace_voice_result_is_accessible_without_opening_hud() {
     assert!(rt.find("workspace-voice-result").is_none());
     assert_eq!(rt.state.bridge.pending_count(), 0);
 }
+
+
+#[test]
+fn voice_local_settings_and_progress_use_real_ui_routes_without_device_dispatch() {
+    // Emulate the disconnected preference owner initialized by load/observe in
+    // the real app. The routing fixture does not run the normal Experience poll.
+    let mut state=State::default();
+    state.experience.key="default".into();
+    state.experience.prefs=serde_json::json!({"default":{}});
+    let mut rt=Runtime::new(state,crate::view,(1280.,800.),Env::new(true,1.));
+    rt.frame(0.);
+    let page=rt.state.page;
+    say(&mut rt,"set workspace scale to 125 percent");
+    assert_eq!(rt.state.experience.workspace_scale_percent(),125);
+    assert_eq!(rt.state.page,page);
+    say(&mut rt,"set workspace scale to 100 percent");
+    say(&mut rt,"read workspace scale");
+    assert!(rt.state.service_ui.voice_route_note.as_deref().unwrap().contains("100%"));
+    say(&mut rt,"open progress");
+    assert_eq!(rt.state.page,5);
+    assert!(rt.state.achievement_progress);
+    assert!(rt.find("progress-v2").is_some());
+    say(&mut rt,"scroll down");
+    say(&mut rt,"go back");
+    assert_eq!(rt.state.page,page);
+    assert_eq!(rt.state.bridge.pending_count(),0);
+    assert!(rt.state.service_ui.pending_control.is_none());
+}

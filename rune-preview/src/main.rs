@@ -62,6 +62,7 @@ mod scored_result_fixture;
 mod service_controls;
 mod service_lifecycle;
 mod voice_lighting;
+mod voice_settings;
 mod settings_view_model;
 mod simulator_picker;
 mod simulator_picker_view;

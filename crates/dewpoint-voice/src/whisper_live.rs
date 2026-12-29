@@ -213,11 +213,12 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
     // One courtesy token plus one harmless hesitation after the exact wake.
     // Do not tolerate trailing or embedded hesitation, which may indicate a
     // correction or incomplete request. Never relax unaddressed Direct grammar.
-    let (mut courtesy, mut hesitation) = (false, false);
+    let (mut courtesy, mut hesitation, mut greeting) = (false, false, false);
     while i < tokens.len() {
         let seen = match tokens[i].word.as_str() {
             "please" | "kindly" => &mut courtesy,
             "um" | "uh" if wake_required => &mut hesitation,
+            "hey" | "hi" | "yo" if wake_required => &mut greeting,
             _ => break,
         };
         if *seen || !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
@@ -267,6 +268,10 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
         }
     }
     if core_end.is_some_and(|end| direct_tail_ok(&tokens, body_start, end, verb_comma)) { return true; }
+    // New device-object and idiomatic forms are address-only. An explicit
+    // start + object + up remains a literal if wake was intentionally disabled.
+    if addressed_compound_start(&tokens, body_start, hesitation, wake_required)
+        .is_some_and(|end| direct_tail_ok(&tokens, body_start, end, false)) { return true; }
     // Explicitly bounded heating synonyms, not open-ended natural language.
     const SHORT_START: &[&[&str]] = &[
         &["start"], &["start", "heating"], &["heat", "up"], &["heat", "it", "up"], &["start", "it", "up"],
@@ -296,6 +301,44 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
     })
 }
 
+/// A finite object/particle grammar: not token extraction from arbitrary
+/// sentences. All tokens (including punctuation) must match the surrounding
+/// raw, explicitly addressed Direct grammar.
+fn addressed_compound_start(tokens: &[DirectToken], start: usize, hesitation: bool, addressed: bool) -> Option<usize> {
+    let word = |index: usize| tokens.get(index).map(|token| token.word.as_str());
+    let first = word(start)?;
+    let mut i = start + 1;
+    if addressed && matches!(first, "dab" | "sesh") && !hesitation && word(i) == Some("time") {
+        return Some(i + 1);
+    }
+    if first == "start" {
+        let particle_before = word(i) == Some("up");
+        if particle_before { i += 1; }
+        if matches!(word(i), Some("a" | "the" | "my")) { i += 1; }
+        if matches!(word(i), Some("new" | "fresh")) { i += 1; }
+        match word(i)? {
+            "dab" => {
+                i += 1;
+                if word(i) == Some("session") { i += 1; }
+            }
+            "session" | "sesh" => i += 1,
+            _ => return None,
+        }
+        if particle_before {
+            return Some(i);
+        }
+        return (word(i) == Some("up")).then_some(i + 1);
+    }
+    if first != "heat" || !addressed { return None; }
+    let particle_before = word(i) == Some("up");
+    if particle_before { i += 1; }
+    if matches!(word(i), Some("a" | "the" | "my" | "this" | "that")) { i += 1; }
+    if !matches!(word(i), Some("chamber" | "rig" | "dab")) { return None; }
+    i += 1;
+    if !particle_before && word(i) == Some("up") { i += 1; }
+    Some(i)
+}
+
 /// Deliberately separate from the flexible command parser. Only the exact
 /// active wake and a complete bounded ordinary start request can qualify for
 /// direct start. Repaired words, extra/embedded/trailing hesitations, repeated starts and
@@ -314,11 +357,52 @@ pub(crate) fn start_evidence(text: &str, prefs: &VoicePrefs, command: &VoiceComm
 /// A short, exact stop imperative only. This never parses other commands,
 /// negation, a different wake, or background references such as music.
 pub(crate) fn is_stop_followup(text: &str) -> bool {
-    let mut words = text.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
-    let Some(last) = words.last_mut() else { return false; };
-    if let Some(clean) = last.strip_suffix('.').or_else(|| last.strip_suffix('!')) { *last = clean.to_owned(); }
-    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
-    matches!(words.as_slice(), ["stop"] | ["wait" | "wait,", "stop"] | ["stop", "session"] | ["cancel"])
+    direct_tokens(text).is_some_and(|tokens| exact_stop_body(&tokens))
+}
+
+fn exact_stop_body(tokens: &[DirectToken]) -> bool {
+    let mut start = 0;
+    // Accept the exact correction prefix "no, wait" only before a complete
+    // Stop imperative. Bare "no stop" and negated/quoted stop remain rejected.
+    if tokens.first().is_some_and(|t| t.word == "no" && matches!(t.punctuation, DirectPunctuation::None | DirectPunctuation::Comma))
+        && tokens.get(1).is_some_and(|t| t.word == "wait") {
+        start = 1;
+    }
+    if tokens.get(start).is_some_and(|t| t.word == "wait" && matches!(t.punctuation, DirectPunctuation::None | DirectPunctuation::Comma)) {
+        start += 1;
+    }
+    let Some(body) = tokens.get(start..) else { return false; };
+    let Some(last) = body.last() else { return false; };
+    if !matches!(last.punctuation, DirectPunctuation::None | DirectPunctuation::Period | DirectPunctuation::Exclamation)
+        || body[..body.len()-1].iter().any(|t| t.punctuation != DirectPunctuation::None) { return false; }
+    let word = |i: usize| body.get(i).map(|t|t.word.as_str());
+    let Some(verb) = word(0) else { return false; };
+    if body.len() == 1 { return matches!(verb, "stop" | "cancel"); }
+    if verb == "stop" && body.len() == 2 && word(1) == Some("heating") { return true; }
+    if !matches!(verb, "stop" | "end" | "cancel") { return false; }
+    let mut i = 1;
+    if matches!(word(i), Some("the" | "my" | "this")) { i += 1; }
+    i + 1 == body.len() && matches!(word(i), Some("dab" | "session" | "sesh"))
+}
+
+/// Addressed fallback for new exact Stop aliases absent from the general
+/// parser. Do not strip punctuation/quotes or change family/wake policy.
+fn exact_addressed_stop_phrase(text: &str, wake_word: &str) -> bool {
+    let Some(tokens) = direct_tokens(text) else { return false; };
+    let wake = wake_word.split_whitespace().collect::<Vec<_>>();
+    if wake.is_empty() { return false; }
+    let mut pos = 0;
+    let mut leading = Vec::new();
+    while pos < 2 && tokens.get(pos).is_some_and(|t| matches!(t.word.as_str(), "hey" | "hi" | "ok" | "okay" | "yo" | "please")) {
+        let t=&tokens[pos];
+        if leading.contains(&t.word.as_str()) || !matches!(t.punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+        leading.push(t.word.as_str());
+        pos += 1;
+    }
+    let Some(address) = tokens.get(pos..pos + wake.len()) else { return false; };
+    if !address.iter().zip(&wake).enumerate().all(|(i,(t,w))| t.word.eq_ignore_ascii_case(w) &&
+        (t.punctuation == DirectPunctuation::None || (i + 1 == wake.len() && matches!(t.punctuation, DirectPunctuation::Comma | DirectPunctuation::Period)))) { return false; }
+    exact_stop_body(&tokens[pos + wake.len()..])
 }
 
 /// If one utterance contains an exact addressed normal Start immediately
@@ -326,7 +410,7 @@ pub(crate) fn is_stop_followup(text: &str) -> bool {
 /// written pause/ellipsis is allowed only at that boundary.
 fn addressed_start_then_stop(text: &str, prefs: &VoicePrefs) -> bool {
     let words = text.split_whitespace().collect::<Vec<_>>();
-    for suffix_len in [2, 1] {
+    for suffix_len in (1..=5).rev() {
         if words.len() <= suffix_len || !is_stop_followup(&words[words.len()-suffix_len..].join(" ")) { continue; }
         let mut start = words[..words.len()-suffix_len].to_vec();
         if let Some(last) = start.last_mut() { *last = last.trim_end_matches(|c| c == '.' || c == ','); }
@@ -385,6 +469,14 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
     if let Some(action) = hands_free {
         return LocalIntent::Ui(VoiceCommand::HandsFree(action));
     }
+    // File-only recognizers occasionally render HUD as "hood". Confine this
+    // correction to the complete local open/close command, never a device route.
+    if matches!(phrase.as_str(), "open hood" | "show hood" | "open the hood" | "show the hood") {
+        return LocalIntent::Ui(VoiceCommand::OpenHud);
+    }
+    if matches!(phrase.as_str(), "close hood" | "hide hood" | "close the hood" | "hide the hood") {
+        return LocalIntent::Ui(VoiceCommand::CloseHud);
+    }
     let mut command_words = body.iter().map(|s| if s == "sesh" { "session" } else { s.as_str() }).collect::<Vec<_>>();
     // Natural spoken profile selection, without broadening unrelated "switch"
     // commands or interpreting a mention of cannabis as a device operation.
@@ -415,6 +507,25 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
     }
 }
 
+fn setting_raw_ambiguous(text: &str, request: crate::local_settings::SettingRequest, polite_request: bool) -> bool {
+    // Double quotes always mark quoted text. A single apostrophe inside a word
+    // (what's) is ordinary speech; an outer/standalone apostrophe is a quote.
+    let mut chars = text.chars().peekable();
+    let mut prev = None::<char>;
+    while let Some(c) = chars.next() {
+        if matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{00ab}' | '\u{00bb}')
+            || (matches!(c, '\'' | '\u{2018}' | '\u{2019}')
+                && !(prev.is_some_and(char::is_alphanumeric) && chars.peek().is_some_and(|next| next.is_alphanumeric()))) {
+            return true;
+        }
+        prev=Some(c);
+    }
+    if !text.contains('?') || matches!(request, crate::local_settings::SettingRequest::Read(_)) { return false; }
+    // A complete explicit polite request may end with a question mark.
+    // A bare punctuation-stripped imperative is not enough to infer this.
+    !(polite_request && text.trim_end().ends_with('?') && text.chars().filter(|&c| c == '?').count() == 1)
+}
+
 pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     if addressed_start_then_stop(text, prefs) { return LocalIntent::PhysicalReview(VoiceCommand::StopSession); }
     let wake = prefs.wake_word.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
@@ -442,13 +553,24 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     };
     if body.is_empty() { return if prefs.wake_enabled { LocalIntent::WakeOnly } else { LocalIntent::Unsupported }; }
     let intent = local_body_intent(body, prefs, pos == 0);
+    // The normalized setting parser otherwise loses quotation/question marks.
+    // Do not apply a setting change when the user quoted it or asked about it.
+    if let LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(request))) = &intent {
+        let spoken = body.iter().skip_while(|s| ADDRESS.contains(&s.as_str())).map(String::as_str).take(2).collect::<Vec<_>>();
+        let polite = matches!(spoken.as_slice(), ["could" | "can" | "would", "you"]);
+        if setting_raw_ambiguous(text, *request, polite) { return LocalIntent::Unsupported; }
+    }
     // Explicit addressed aliases can be missing from the legacy broad parser.
-    // Only promote an otherwise unsupported phrase after the strict raw-text
-    // evidence check; preserve safe aliases, other parsed intents and wake gates.
-    if matches!(intent, LocalIntent::Unsupported) && !wake.is_empty()
-        && exact_direct_start_phrase(text, &prefs.wake_word)
+    // Promote explicit raw literal starts, including the deliberately requested
+    // addressed idiom "dab time" which the old parser treated as a time query.
+    // Questions and all other parsed intents retain their prior meaning.
+    if matches!(intent, LocalIntent::Unsupported | LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Session)))
+        && ((!wake.is_empty() && exact_direct_start_phrase(text, &prefs.wake_word))
+            || (!prefs.wake_enabled && exact_direct_start_phrase(text, "")))
     {
         LocalIntent::PhysicalReview(VoiceCommand::StartSession)
+    } else if matches!(intent, LocalIntent::Unsupported) && exact_addressed_stop_phrase(text, &prefs.wake_word) {
+        LocalIntent::PhysicalReview(VoiceCommand::StopSession)
     } else { intent }
 }
 
@@ -899,7 +1021,7 @@ mod tests {
         assert_eq!(local_intent("Puffco, what's my charge left?", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Battery)));
         assert_eq!(local_intent("Puffco, don't fire it up.", &prefs), LocalIntent::Unsupported);
         assert_eq!(local_intent("Puffco, switch to nord theme.", &prefs), LocalIntent::Ui(VoiceCommand::SetTheme("nord".into())));
-        assert_eq!(local_intent("Puffco, turn on high contrast.", &prefs), LocalIntent::Ui(VoiceCommand::SetPreference { option: crate::AppPreference::HighContrast, on: Some(true) }));
+        assert_eq!(local_intent("Puffco, turn on high contrast.", &prefs), LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(crate::local_settings::SettingRequest::Set { id: crate::local_settings::SettingId::HighContrast, value:crate::local_settings::SettingValue::Bool(true) }))));
         assert_eq!(local_intent("Puffco, replay last session.", &prefs), LocalIntent::Ui(VoiceCommand::OpenLastSession));
         assert_eq!(local_intent("Puffco, open the device picker.", &prefs), LocalIntent::Ui(VoiceCommand::OpenDevicePicker));
         assert_eq!(local_intent("Puffco, what theme is this?", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Theme)));
@@ -994,6 +1116,89 @@ mod tests {
         prefs.wake_word = "jarvis".into();
         assert_eq!(start_evidence("Jarvis heat up the chamber", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
         assert_eq!(start_evidence("drivers heat up the chamber", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+    }
+
+    #[test]
+    fn bounded_hud_homophone_is_ui_only() {
+        let prefs=VoicePrefs::default();
+        assert_eq!(local_intent("Puffco open hood",&prefs),LocalIntent::Ui(VoiceCommand::OpenHud));
+        assert_eq!(local_intent("Puffco close the hood",&prefs),LocalIntent::Ui(VoiceCommand::CloseHud));
+        assert_eq!(local_intent("Puffco heat the hood",&prefs),LocalIntent::Unsupported);
+        assert_eq!(local_intent("Puffco don't open hood",&prefs),LocalIntent::Unsupported);
+        assert_eq!(local_intent("open hood",&prefs),LocalIntent::NoWake);
+    }
+
+    #[test]
+    fn explicit_no_wait_correction_prioritizes_stop_not_start() {
+        let prefs=VoicePrefs::default();
+        assert_eq!(local_intent("Puffco, heat that chamber up, no wait stop.",&prefs),LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+        assert!(is_stop_followup("no, wait stop"));
+        assert!(!is_stop_followup("no stop"));
+        assert!(!is_stop_followup("no wait don't stop"));
+    }
+
+    #[test]
+    fn addressed_compound_start_and_stop_accept_complete_natural_phrases() {
+        let mut prefs=VoicePrefs::default(); prefs.wake_word="puffco".into();
+        for phrase in ["Puffco, hey start up a dab", "Puffco heat that chamber up",
+            "Puffco dab time", "Hey, Puffco start a fresh dab up", "Puffco heat up this chamber",
+            "Puffco heat the rig up", "Puffco sesh time!", "Puffco, please start up my session now"] {
+            assert_eq!(local_intent(phrase,&prefs),LocalIntent::PhysicalReview(VoiceCommand::StartSession),"{phrase}");
+            assert_eq!(start_evidence(phrase,&prefs,&VoiceCommand::StartSession),VoiceStartEvidence::ExactLiteral,"{phrase}");
+        }
+        for phrase in ["hey start up a dab","Carta heat that chamber up","Puffcoo dab time",
+            "Puffco is it dab time","Puffco dab time?","Puffco don't start up a dab",
+            "Puffco start up the music","Puffco heat that stove up","Puffco start up a dab up",
+            "Puffco heat up that chamber up","Puffco heat that chamber up for 60 seconds",
+            "Puffco heat, that chamber up","Puffco start this session","Puffco dab time then start",
+            "Puffco hey hey start up a dab","Puffco start up a dab or stop",
+            "\"Puffco dab time\"","Puffco uh dab time","Puffco, start. up a dab"] {
+            assert_eq!(start_evidence(phrase,&prefs,&VoiceCommand::StartSession),VoiceStartEvidence::ReviewOnly,"{phrase}");
+        }
+        for phrase in ["stop heating","end the session","cancel the dab","wait, end my sesh!","stop this session"] {
+            assert!(is_stop_followup(phrase),"{phrase}");
+        }
+        for phrase in ["stop the music","don't end the session","end the session?","wait. stop heating",
+            "end the session tomorrow","wait wait stop","Puffco stop heating","start up a dab","[stop heating]"] {
+            assert!(!is_stop_followup(phrase),"{phrase}");
+        }
+        for phrase in ["Puffco, hey start up a dab wait stop", "Puffco heat that chamber up stop heating",
+            "Puffco dab time end the session","Puffco dab time wait, end my sesh!",
+            "Puffco cancel the dab","Puffco stop this session"] {
+            assert_eq!(local_intent(phrase,&prefs),LocalIntent::PhysicalReview(VoiceCommand::StopSession),"{phrase}");
+        }
+        prefs.wake_word="opal assistant".into();
+        assert_eq!(start_evidence("Opal assistant, heat that chamber up",&prefs,&VoiceCommand::StartSession),VoiceStartEvidence::ExactLiteral);
+        assert_eq!(local_intent("Opal assistant dab time",&prefs),LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(local_intent("drivers dab time",&prefs),LocalIntent::NoWake);
+        prefs.wake_enabled=false;
+        assert_eq!(start_evidence("dab time",&prefs,&VoiceCommand::StartSession),VoiceStartEvidence::ReviewOnly);
+        assert_eq!(start_evidence("heat that chamber up",&prefs,&VoiceCommand::StartSession),VoiceStartEvidence::ReviewOnly);
+        assert_eq!(start_evidence("hey start up a dab",&prefs,&VoiceCommand::StartSession),VoiceStartEvidence::ExactLiteral);
+        assert_eq!(local_intent("hey start up a dab",&prefs),LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+    }
+
+    #[test]
+    fn setting_raw_guard_preserves_questions_for_reads_only() {
+        use crate::local_settings::{SettingId, SettingRequest, SettingValue};
+        let read=SettingRequest::Read(SettingId::Captions);
+        let set=SettingRequest::Set{id:SettingId::Captions,value:SettingValue::Bool(true)};
+        let adjust=SettingRequest::Adjust{id:SettingId::TextSize,delta:5};
+        assert!(!setting_raw_ambiguous("Puffco, are captions on?",read,false));
+        assert!(!setting_raw_ambiguous("Puffco, what's the text size?",read,false));
+        assert!(!setting_raw_ambiguous("Puffco, turn captions on.",set,false));
+        assert!(setting_raw_ambiguous("Puffco, turn captions on?",set,false));
+        assert!(setting_raw_ambiguous("Puffco, increase text size?",adjust,false));
+        assert!(setting_raw_ambiguous("Puffco, \"turn captions on\"",set,false));
+        assert!(setting_raw_ambiguous("Puffco, 'turn captions on'",set,false));
+        assert!(setting_raw_ambiguous("Puffco, \u{201c}are captions on?\u{201d}",read,false));
+        assert!(!setting_raw_ambiguous("Puffco, could you turn captions on?",set,true));
+        assert!(setting_raw_ambiguous("Puffco, could? you turn captions on?",set,true));
+        assert!(setting_raw_ambiguous("Puffco, \"could you turn captions on?\"",set,true));
+        let mut prefs=VoicePrefs::default(); prefs.wake_word="puffco".into();
+        assert_eq!(local_intent("Puffco, can you turn captions on?",&prefs),LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(set))));
+        assert_eq!(local_intent("Puffco turn captions on?",&prefs),LocalIntent::Unsupported);
+        assert_eq!(local_intent("Puffco are captions on?",&prefs),LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(read))));
     }
 
     #[test]

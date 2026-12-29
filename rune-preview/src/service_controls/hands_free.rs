@@ -8,13 +8,14 @@ struct Location {
     page: usize,
     section: Option<usize>,
     voice_panel: usize,
+    achievement_progress: bool,
 }
 impl Location {
     fn capture(s: &State) -> Self {
         let (section, voice_panel) = if s.page == 6 {
             (s.experience.section, s.experience.voice_panel)
         } else { (None, 0) };
-        Self { page: s.page, section, voice_panel }
+        Self { page: s.page, section, voice_panel, achievement_progress:s.page==5 && s.achievement_progress }
     }
 }
 #[derive(Debug)]
@@ -69,6 +70,7 @@ fn location(s: &State) -> String {
     if s.page == 6 {
         return format!("Settings. {}.", crate::settings_nav::current_title(s));
     }
+    if s.page==5 && s.achievement_progress { return "Achievements. Progress.".into(); }
     format!("Page {}. {}.", s.page + 1, title(s.page))
 }
 
@@ -109,6 +111,7 @@ pub(crate) fn guide(p: Palette, s: &State) -> El {
         ("Get your bearings", "Where am I · Read this page · Repeat that · What can I say · Show numbers"),
         ("Find a control", "Open Hands-Free · Open local AI · Open spoken replies · Find setting GPU · Open connection diagnostics"),
         ("Check in", "Battery level · Current temperature · Session status · Active profile · Open last session"),
+        ("Control local settings", "Make text larger, turn captions on or off, set atmosphere to 150 percent, read coach pace, increase coach frequency, change reply style."),
         ("Make it easier to see", "Open HUD · Turn on captions · Turn on high contrast · Reduce motion · Next theme"),
         ("Stay in control", "Cancel · Close dialog · Pause hands free · Resume hands free"),
     ] {
@@ -172,6 +175,7 @@ impl State {
                     1 => format!("{} curves in the current library.", snapshot.curves.len()),
                     2 => format!("{} profiles loaded.", snapshot.profiles.len()),
                     4 => format!("{} recorded sessions.", snapshot.stats.total_sessions),
+                    5 if self.achievement_progress => "Device tracking, maintenance and creative tools.".into(),
                     5 => format!("Level {}. {} achievements unlocked.", snapshot.level.level,
                         snapshot.achievements.iter().filter(|a| a.unlocked).count()),
                     _ => hint(self.page).to_owned(),
@@ -193,6 +197,7 @@ impl State {
                     format!("{context} Say show numbers for all pages, or go back to return.")
                 }
             }
+            HandsFree::Setting(request) => crate::voice_settings::dispatch(self,request),
             HandsFree::FindSetting(query) => {
                 let previous = Location::capture(self);
                 self.page(6);
@@ -202,6 +207,14 @@ impl State {
                 result
             }
             HandsFree::Page(page) => self.hands_free_page(usize::from(page)),
+            HandsFree::Progress => {
+                let previous=Location::capture(self);
+                self.page(5);
+                self.achievement_progress=true;
+                if previous.page==5 && !previous.achievement_progress { self.service_ui.navigator.remember(previous); }
+                self.voice_open_primary();
+                location(self)
+            },
             HandsFree::Next => self.hands_free_page((self.page + 1) % 8),
             HandsFree::Previous => self.hands_free_page((self.page + 7) % 8),
             HandsFree::Back | HandsFree::Cancel => {
@@ -221,6 +234,7 @@ impl State {
                 // back on the history stack, otherwise Back toggles forever.
                 let history = std::mem::take(&mut self.service_ui.navigator.history);
                 self.page(previous.page);
+                if previous.page==5 { self.achievement_progress=previous.achievement_progress; }
                 if previous.page == 6 {
                     self.experience.search = None;
                     crate::settings_nav::open(self, previous.section, tx);
@@ -243,6 +257,7 @@ impl State {
                     3 => "lantern-page",
                     4 if self.experience.lab.tab == crate::intelligence::Tab::Recent => "history-page",
                     4 => "lab-body",
+                    5 if self.achievement_progress => "achievements-progress-page",
                     5 => "achievements-page",
                     6 => "settings-page",
                     _ => "appearance-page",

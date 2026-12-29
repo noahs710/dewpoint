@@ -47,6 +47,7 @@
 pub mod engine;
 mod hands_free;
 pub use hands_free::HandsFree;
+pub mod local_settings;
 pub mod capture_owner;
 #[cfg(any(windows, test))]
 mod auto_input;
