@@ -5,6 +5,12 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0-r2] - 2026-12-28
+
+- Fix scoped Start and other physical controls failing with "stale or unverified telemetry" after slow real Bluetooth verification. Freshness is now anchored to the admission start instead of rejecting the observation because the Host's own read-only checks took longer than four seconds; the 5-second read budget and all identity, profile, slot and thermal checks remain.
+- Make the wake phrase optional in Voice settings. Required and Optional choices persist; optional mode accepts direct commands in Local Whisper while physical actions stay reviewed and Direct Start still requires an exact bounded phrase.
+- Carry the minimized Daily Challenge sidebar tab under Manage Puffco from revision 1.3.0-r1.
+
 ## [1.3.0-r1] - 2026-12-28
 
 - Fix scoped Start, slot selection and curve verification timing out on working Bluetooth links under realistic latency. The bounded read-only admission budget is now 5 seconds instead of 1.5 seconds; profile, identity, thermal and readback safety checks are unchanged.
