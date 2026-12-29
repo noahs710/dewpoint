@@ -72,7 +72,14 @@ impl HandsFree {
             "open journal settings" => Self::FindSetting("journal cards".into()),
             "open profile settings" => Self::FindSetting("profiles themes".into()),
             _ => {
-                if let Some(query) = phrase.strip_prefix("find setting ").or_else(|| phrase.strip_prefix("search settings for ")) {
+                // The pinned Base file-only acoustic fixture heard "find
+                // setting GPU" as "fine setting GPU". This exact correction
+                // only enters the existing bounded read-only navigation query;
+                // the same-utterance addressed wake and command exclusions
+                // still apply in the production local intent parser.
+                if let Some(query) = phrase.strip_prefix("find setting ")
+                    .or_else(|| phrase.strip_prefix("fine setting "))
+                    .or_else(|| phrase.strip_prefix("search settings for ")) {
                     if query.len() > 60 || query.trim().is_empty() || !query.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-')) || query.split_whitespace().any(|word|
                         matches!(word, "stop" | "start" | "confirm" | "cancel" | "heat" | "then" | "or")) {
                         return None;
@@ -91,5 +98,40 @@ impl HandsFree {
             }
         };
         Some(action)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::HandsFree;
+
+    #[test]
+    fn fine_setting_is_only_an_exact_navigation_alias() {
+        let expected = Some(HandsFree::FindSetting("gpu".into()));
+        assert_eq!(HandsFree::parse("find setting gpu"), expected);
+        assert_eq!(HandsFree::parse("fine setting gpu"), expected);
+        assert_eq!(HandsFree::parse("search settings for gpu"), expected);
+        for invalid in ["fine gpu", "fine settings gpu", "fine setting",
+            "fine setting start", "fine setting gpu then stop",
+            "fine setting heat", "fine setting cancel", "fine setting gpu or confirm"] {
+            assert_eq!(HandsFree::parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn actual_misheard_fine_setting_transcript_keeps_exact_wake_and_no_physical_route() {
+        let expected = "Recognized HandsFree(FindSetting(\"gpu\")). Nothing executed.";
+        assert_eq!(crate::practice("Puffco, find setting GPU.", "puffco"), expected);
+        assert_eq!(crate::practice("Puffco, fine setting GPU.", "puffco"), expected);
+        let no_wake = "Missing wake phrase. Say puffco first.";
+        for invalid in ["Carta, fine setting GPU.", "fine setting GPU.",
+            "Hey puppy, fine setting GPU."] {
+            assert_eq!(crate::practice(invalid, "puffco"), no_wake, "{invalid}");
+        }
+        for invalid in ["Puffco, fine setting Start.", "Puffco, fine setting GPU then stop.",
+            "Puffco, fine setting Heat.", "Puffco, fine setting GPU or confirm."] {
+            assert_eq!(crate::practice(invalid, "puffco"), "Unrecognized. Try: puffco, battery.", "{invalid}");
+        }
     }
 }
