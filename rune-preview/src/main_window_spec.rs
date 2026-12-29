@@ -3,7 +3,7 @@
 //! mounts controls and resize grips, and chooses whether real tray support is ready.
 use rune::tok::Family;
 use rune::{
-    CloseResponse, Color, El, ResizeEdge, TextStyle, Tx, WindowOptions, col, el, row, text,
+    CloseResponse, Color, El, ResizeEdge, TextStyle, Tx, col, el, row, text,
 };
 
 /// Primary native handle captured from the owned app's on_ready callback.
@@ -59,39 +59,18 @@ fn voice_surface_requires_ready_unconcealed_shown_non_minimized_observation() {
     assert!(!primary.visible() && !primary.focused());
     assert!(!primary.request_open());
 }
+#[path = "main_window_options.rs"]
+mod main_window_options;
+pub use main_window_options::{main_options, WindowAlpha, MIN_SIZE};
+
 pub const TITLE: &str = "Dewpoint - Control Deck";
 pub const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
-pub const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 pub const CAPTION_SIZE: (f32, f32) = (32.0, 30.0);
 pub const CAPTION_RADIUS: f32 = 9.0;
 pub const CAPTION_ICON_SIZE: f32 = 13.0;
 pub const GRIP_EDGE: f32 = 6.0;
 pub const GRIP_CORNER: f32 = 14.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowAlpha {
-    /// Per-pixel desktop composition, matching original Dewpoint's native alpha intent.
-    /// R4's isolated Radeon DX12/DWM witness established the composition mechanism;
-    /// GPU-unavailable configurations and full interactive behavior are separate gates.
-    NativeAlpha,
-    /// Explicit preview fallback; retains theme/glass inside the app, NOT desktop transparency.
-    OpaquePreview,
-}
-pub fn main_options(alpha: WindowAlpha) -> WindowOptions {
-    WindowOptions::default()
-        .borderless(true)
-        .transparent(alpha == WindowAlpha::NativeAlpha)
-        .resizable(true)
-        .always_on_top(false)
-        .click_through(false)
-        .visible(true)
-        .min_size(MIN_SIZE)
-        .windows(|win| {
-            win.skip_taskbar(false)
-                .undecorated_shadow(false)
-                .hide_native_border(true)
-        })
-}
 
 // Shell tracks these from actual state, never from a preference alone. A user can
 // opt-out of the tray, and an invisible/unavailable icon cannot be the only way back.

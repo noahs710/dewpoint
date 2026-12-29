@@ -3,10 +3,10 @@
 // Two tiny owner windows overlap. The foreground Rune window has a clear corner,
 // semitransparent center and opaque witness. Pixels are sampled only from their
 // overlapping client rectangles while both windows are visible and above other apps.
-#[path = "../src/hud_native.rs"]
-mod hud_native;
-#[path = "../src/main_window_spec.rs"]
-mod main_window_spec;
+#[path = "../src/hud_window_options.rs"]
+mod hud_window_options;
+#[path = "../src/main_window_options.rs"]
+mod main_window_options;
 
 use rune::{App, AppSpec, Color, Cx, El, WindowOptions, WindowSpec, el};
 use std::{
@@ -283,15 +283,15 @@ fn main() {
         });
         vec![
             WindowSpec::from_app("back", back)
-                .options(limits(main_window_spec::main_options(
-                    main_window_spec::WindowAlpha::OpaquePreview,
+                .options(limits(main_window_options::main_options(
+                    main_window_options::WindowAlpha::OpaquePreview,
                 )))
                 .into(),
             WindowSpec::from_app("front", front)
                 .options(limits(if use_main {
-                    main_window_spec::main_options(main_window_spec::WindowAlpha::NativeAlpha)
+                    main_window_options::main_options(main_window_options::WindowAlpha::NativeAlpha)
                 } else {
-                    hud_native::hud_window_options_with_alpha(true)
+                    hud_window_options::hud_window_options_with_alpha(true)
                 }))
                 .into(),
         ]
