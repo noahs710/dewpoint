@@ -1396,6 +1396,57 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     else { device_button = device_button.child(label(device_action, 13.0, 500.0, MUTED)); }
     if narrow || show_bottom {
         sidebar = sidebar.child(device_button);
+        if snap.daily.completed && snap.daily.dismissed && !snap.daily.id.is_empty() {
+            let title = if snap.daily.title.trim().is_empty() { "Daily challenge".to_string() } else { snap.daily.title.clone() };
+            let date = snap.daily.date.clone();
+            let id = snap.daily.id.clone();
+            let round = snap.daily.round;
+            let streak = snap.daily.streak;
+            let mut tab = interactive_feedback(row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(if narrow { 0.0 } else { 10.0 })
+                .h(if compact { 32.0 } else { 38.0 })
+                .radius(12.0)
+                .fill(ca(p.secondary, 0.08))
+                .border(1.0, ca(p.secondary, 0.24))
+                .child(el().size(24.0, 24.0).radius(8.0).center()
+                    .fill(ca(p.secondary, 0.18))
+                    .child(label("+", 14.0, 700.0, p.secondary)))
+                .key("sidebar-daily-challenge")
+                .role("button")
+                .label(format!("Daily challenge: {title}, {streak} day streak"))
+                .help("Open the minimized daily challenge")
+                .focusable(true), p.secondary, true)
+                .on_press(move |state: &mut State| {
+                    if state.bridge.pending_count() != 0 { return; }
+                    let latest_snap = state.bridge.snapshot();
+                    let latest = dashboard_view_model::DeckView::from_snapshot(
+                        &latest_snap,
+                        &state.bridge.temperature_display(),
+                        std::time::Instant::now(),
+                    );
+                    if latest.daily.date != date
+                        || latest.daily.id != id
+                        || latest.daily.round != round
+                        || !latest.daily.dismissed
+                    {
+                        return;
+                    }
+                    if let Some(op) = latest.daily_action(dashboard_view_model::DailyAction::Show) {
+                        state.page(0);
+                        state.submit_daily_action(op);
+                    }
+                });
+            if narrow {
+                tab = tab.w_full().justify_center();
+            } else {
+                tab = tab.child(label(title, 12.0, 600.0, TEXT).grow(1.0).min_w(0.0).truncate())
+                    .child(mono(format!("{streak}d"), 10.5, p.secondary));
+            }
+            sidebar = sidebar.child(tab);
+        }
     }
     sidebar = sidebar.child(el().grow(1.0));
     if show_bottom {

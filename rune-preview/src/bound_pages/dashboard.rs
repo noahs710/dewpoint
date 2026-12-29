@@ -643,31 +643,9 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
     let d = &m.daily;
     let present = !d.id.is_empty();
     if present && d.dismissed {
-        let title = if present { d.title.as_str() } else { "Daily challenge" };
-        let mut bar = panel(p).key("dashboard-daily-challenge").w_full().min_w(0.0)
-            .padding(10.0).gap(8.0).center_y()
-            .child(col().grow(1.0).min_w(0.0).gap(2.0)
-                .child(label("DAILY CHALLENGE MINIMIZED", 10.0, 650.0, MUTED))
-                .child(label(title, 14.0, 600.0, TEXT).w_full().min_w(0.0).wrap_anywhere()))
-            .child(pill(format!("{} day streak", d.streak), p.secondary).key("dashboard-daily-streak"));
-        if m.daily_action(DailyAction::Show).is_some() {
-            let date = d.date.clone();
-            let id = d.id.clone();
-            let round = d.round;
-            bar = bar.child(pill("Show", p.primary).key("daily-Show")
-                .role("button").label("Show daily challenge").focusable(true)
-                .with_feedback(p.primary, true)
-                .on_press(move |state: &mut State| {
-                    if state.bridge.pending_count() != 0 { return; }
-                    let snap = state.bridge.snapshot();
-                    let latest = DeckView::from_snapshot(&snap, &state.bridge.temperature_display(), std::time::Instant::now());
-                    if latest.daily.date != date || latest.daily.id != id || latest.daily.round != round || !latest.daily.dismissed { return; }
-                    if let Some(op) = latest.daily_action(DailyAction::Show) {
-                        state.submit_daily_action(op);
-                    }
-                }));
-        }
-        return bar;
+        // Minimized challenges live in the sidebar under Manage Puffco instead of
+        // taking a full-width dashboard card.
+        return el();
     }
     let title = if present {
         d.title.as_str()
@@ -801,7 +779,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
         .max(plot_w / 3.5)
         .max(170.0);
     let chart_h = match plot { 1 => 140., 2 => chart_h * 1.35, 3 => chart_h * 1.75, _ => chart_h };
-    col().key("dashboard-left")
+    let mut left = col().key("dashboard-left")
         .gap(12.0)
         .child(
             panel(p)
@@ -905,9 +883,11 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                     if !profile_xl_suffix(s,a).is_empty(){info=info.child(pill("XL",p.secondary));}
                     info
                 } else {label("Waiting for your device to report its current profile.",12.,500.,MUTED).wrap()}),
-        )
-        .child(daily_card(p, m, viewport.0))
-        .child(
+        );
+    if !m.daily.dismissed {
+        left = left.child(daily_card(p, m, viewport.0));
+    }
+    left.child(
             panel(p)
                 .padding(15.0)
                 .gap(10.0)
@@ -1332,7 +1312,7 @@ fn disconnected_landing(p: Palette, snap: &Snapshot, model: &DeckView, width: f3
         .child(panel(p).key("dashboard-pairing-card").w_full().radius(24.0).padding(24.0).child(row().w_full().gap(26.0).child(details).child(steps)))
         .child(label("WHAT YOU GET", 11.0, 600.0, MUTED))
         .child(features);
-    if model.daily.completed || model.daily.dismissed {
+    if model.daily.completed && !model.daily.dismissed {
         content = content.child(daily_card(p, model, width));
     }
     content
@@ -1384,9 +1364,12 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, width: f32) -> E
     let dial = panel(p).grow(1.).gap(12.).padding(16.)
         .child(row().center_y().child(pill(status, p.secondary)))
         .child(gauge(p,temperature,temperature,subtitle,None,true,false));
-    col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.)
-        .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)))
-        .child(daily_card(p, model, width))
+    let mut monitor = col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.)
+        .child(row().gap(12.).w_full().child(dial).child(col().grow(1.).child(info)));
+    if !model.daily.dismissed {
+        monitor = monitor.child(daily_card(p, model, width));
+    }
+    monitor
 }
 
 pub fn view(
@@ -1679,34 +1662,49 @@ mod interaction_tests {
     }
 
     #[test]
-    fn dismissed_daily_card_collapses_to_a_compact_bar_with_show() {
-        let mut snap = Snapshot::default();
-        snap.connection.status = ConnStatus::Connected;
-        snap.device = Some(Default::default());
-        snap.daily.id = "daily-compact".into();
-        snap.daily.date = "2026-12-26".into();
-        snap.daily.title = "Long Haul".into();
-        snap.daily.description = "Complete a session lasting 60 seconds or longer.".into();
-        snap.daily.completed = true;
-        snap.daily.dismissed = true;
-        snap.daily.streak = 1;
-        snap.daily.goal = 1.0;
-        snap.daily.progress = 1.0;
-        let mut state = State::from_preview_snapshot(snap);
-        state.page(0);
-        let mut rt = Runtime::new(state, crate::view, (1180., 760.), rune::Env::new(true, 1.));
-        rt.frame(0.);
-        let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" | ");
-        assert!(text.contains("DAILY CHALLENGE MINIMIZED") && text.contains("Long Haul"), "{text}");
-        assert!(!text.contains("DISMISSED") && !text.contains("Completed challenge dismissed"), "{text}");
-        assert!(rt.find("daily-Show").is_some());
-        assert!(rt.find("dashboard-daily-description").is_none());
-        let (x, y) = rt.find("daily-Show").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.1);
-        assert!(rt.state.last_action.is_some());
-        assert_eq!(rt.state.quiet_action, rt.state.last_action.as_ref().map(|r| r.id));
+    fn dismissed_daily_challenge_moves_to_sidebar_tab_under_manage_puffco() {
+        for (size, narrow) in [((1180., 760.), false), ((720., 520.), true)] {
+            let mut snap = Snapshot::default();
+            snap.connection.status = ConnStatus::Connected;
+            snap.device = Some(Default::default());
+            snap.daily.id = "daily-compact".into();
+            snap.daily.date = "2026-12-26".into();
+            snap.daily.title = "Long Haul".into();
+            snap.daily.description = "Complete a session lasting 60 seconds or longer.".into();
+            snap.daily.completed = true;
+            snap.daily.dismissed = true;
+            snap.daily.streak = 1;
+            snap.daily.goal = 1.0;
+            snap.daily.progress = 1.0;
+            let mut state = State::from_preview_snapshot(snap);
+            state.page(0);
+            let mut rt = Runtime::new(state, crate::view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let elements = rt.elements();
+            let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key} at {size:?}")).rect;
+            assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some("dashboard-daily-challenge")).count(), 0, "minimized card must leave the dashboard at {size:?}");
+            assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some("daily-Show")).count(), 0);
+            let tab = rect("sidebar-daily-challenge");
+            let manage = rect("open-device-picker");
+            let sidebar = rect("sidebar");
+            assert!(tab[1] >= manage[1] + manage[3] - 1., "daily tab sits under Manage Puffco at {size:?}: {tab:?} vs {manage:?}");
+            assert!(tab[0] >= sidebar[0] - 1. && tab[0] + tab[2] <= sidebar[0] + sidebar[2] + 1., "daily tab inside sidebar at {size:?}: {tab:?} vs {sidebar:?}");
+            if !narrow {
+                let text = elements.iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>().join(" | ");
+                assert!(text.contains("Long Haul"), "{text}");
+                assert!(!text.contains("DAILY CHALLENGE MINIMIZED"));
+            }
+            rt.update(|s, _| s.page(1));
+            rt.frame(0.1);
+            let (x, y) = rt.find("sidebar-daily-challenge").expect("daily tab");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+            assert_eq!(rt.state.page, 0, "daily tab opens Control Deck");
+            assert!(rt.state.last_action.is_some());
+            assert_eq!(rt.state.quiet_action, rt.state.last_action.as_ref().map(|r| r.id));
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+        }
     }
     #[test]
     fn hidden_dashboard_cards_have_a_visible_tray_with_show_and_reorder() {
