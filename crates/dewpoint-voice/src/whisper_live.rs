@@ -597,6 +597,11 @@ pub(crate) fn local_followup_intent(text: &str, prefs: &VoicePrefs) -> LocalInte
     if !prefs.wake_enabled { return local_intent(text, prefs); }
     if crate::parser::starts_with_builtin_wake(text) { return LocalIntent::Unsupported; }
     match local_intent(&format!("{} {text}", prefs.wake_word), prefs) {
+        LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(
+            crate::local_settings::SettingRequest::Set { .. } | crate::local_settings::SettingRequest::Adjust { .. },
+        ))) => LocalIntent::Unsupported,
+        LocalIntent::Ui(VoiceCommand::SetPreference { .. } | VoiceCommand::SetTextSize(_) | VoiceCommand::SetReplyLength(_)
+            | VoiceCommand::SetTheme(_) | VoiceCommand::NextTheme | VoiceCommand::PreviousTheme) => LocalIntent::Unsupported,
         LocalIntent::Ui(command) => LocalIntent::Ui(command),
         _ => LocalIntent::Unsupported,
     }
@@ -1035,6 +1040,10 @@ mod tests {
         }
         assert_eq!(local_intent("Hey, Puffco!", &prefs), LocalIntent::WakeOnly);
         assert_eq!(local_followup_intent("open HUD", &prefs), LocalIntent::Ui(VoiceCommand::OpenHud));
+        assert!(matches!(local_intent("Puffco, turn off auto record", &prefs), LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(_)))));
+        assert_eq!(local_followup_intent("turn off auto record", &prefs), LocalIntent::Unsupported);
+        assert_eq!(local_followup_intent("turn off animations", &prefs), LocalIntent::Unsupported);
+        assert!(matches!(local_followup_intent("what is the coach pace", &prefs), LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(crate::local_settings::SettingRequest::Read(_))))));
         for rejected in ["start sesh", "boost", "stop session", "Carta open HUD", "car ta open HUD", "hi car ta open HUD", "puff co open HUD", "don't open HUD", "open HUD or close HUD", "I heard the music"] {
             assert_eq!(local_followup_intent(rejected, &prefs), LocalIntent::Unsupported, "{rejected}");
         }

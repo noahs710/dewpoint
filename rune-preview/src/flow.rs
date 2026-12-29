@@ -2545,7 +2545,8 @@ fn coach_pace_slider(p: Palette, x: &crate::experience::Experience) -> El {
                 .help("Fewer notifications at the left; more frequent status updates at the right. Not a device control.")
                 .size(w,24.).radius(12.).with_slider_feedback(p.secondary,true)
                 .on_drag(move |s:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx|{
-                    if matches!(d.phase,rune::Phase::Down){d.data=coach_pace(&s.experience) as f32;}
+                    if matches!(d.phase,rune::Phase::Down){d.data=coach_pace(&s.experience) as f32;s.experience.coach_pace_dragging=true;}
+                    if d.cancelled() || matches!(d.phase,rune::Phase::Up){s.experience.coach_pace_dragging=false;}
                     // Only commit on release; a lost/cancelled gesture restores
                     // the exact preference and does not write it to disk.
                     if d.cancelled(){set_coach_pace(s,d.data as u64,false);}

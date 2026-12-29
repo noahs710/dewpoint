@@ -70,6 +70,12 @@ def corpus(suite='v1'):
     elif suite == 'v2':
         from voice_intent_v2 import V2_CASES
         cases = V2_CASES
+    elif suite == 'v3':
+        from voice_intent_v3 import V3_CASES
+        cases = V3_CASES
+    elif suite == 'v4':
+        from voice_intent_v4 import V4_CASES
+        cases = V4_CASES
     else:
         raise ValueError('Unknown corpus suite')
     return [dict(id=c[0], reference=c[1], expected=c[2], category=c[3], wake=c[4] if len(c)>4 else 'puffco') for c in cases]
@@ -195,7 +201,7 @@ def score(adapter, candidate=None, suite='v1'):
         limitations='Pure practice routing, not live admission or execution. Reference routing can be wrong independently of ASR. Synthetic audio does not establish human accuracy or end-to-end latency.')
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--adapter',type=Path); p.add_argument('--candidate',type=Path); p.add_argument('--output',type=Path); p.add_argument('--suite',choices=('v1','v2'),default='v1'); args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--adapter',type=Path); p.add_argument('--candidate',type=Path); p.add_argument('--output',type=Path); p.add_argument('--suite',choices=('v1','v2','v3','v4'),default='v1'); args=p.parse_args()
     if args.candidate and not args.adapter: p.error('--candidate requires --adapter')
     out=(score(args.adapter,json.loads(args.candidate.read_text(encoding='utf-8')) if args.candidate else None,args.suite) if args.adapter else corpus(args.suite))
     encoded=json.dumps(out,indent=2,ensure_ascii=False)+'\n'

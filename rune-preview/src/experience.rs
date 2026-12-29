@@ -11,6 +11,8 @@ use std::{
 pub struct Experience {
     pub layout: Option<Value>,
     pub(crate) atmosphere_drag_start: Option<u64>,
+    pub(crate) coach_pace_dragging: bool,
+    pub(crate) widget_size_dragging: bool,
     pub moving_card: Option<usize>,
     pub(crate) dashboard_drag: Option<crate::bound_pages::dashboard::ModuleDrag>,
     pub(crate) dashboard_module_rects: [Option<[f32; 4]>;4],
@@ -549,6 +551,8 @@ fn widget_editor(p: Palette, x: &Experience) -> El {
                                 .fill(ca(p.primary, 0.55)),
                         )
                         .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+                            if d.phase == rune::Phase::Down { s.experience.widget_size_dragging = true; }
+                            if d.cancelled() || d.phase == rune::Phase::Up { s.experience.widget_size_dragging = false; }
                             if !d.cancelled() && d.w > 0. {
                                 let value = if d.x < d.w / 3. {
                                     1

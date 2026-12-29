@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Introduce Progress V2 in Settings and a dedicated Achievements subtab, with useful device tracking, care and creative/cosmetic goals. Preserve historical badges and XP without new heating-duration or frequency milestones.
 - Accept clear addressed natural heating phrases including "heat up the chamber" and "get the session going"; shorter actionable ambiguity feedback, existing physical and wake-word safeguards intact.
 
-- Voice V2 first tranche: typed local read/set/relative requests for 25 presentation settings, including workspace scale, HUD, captions, coach, toast style and reminders; natural addressed compound Start and Stop correction grammar, without bypassing wake, negation, review or physical admission. Separate text/ASR benchmark and verified model comparisons; retain Base Balanced.
+- Voice V2: typed local read/set/relative requests for 37 controls, including workspace scale, main/HUD glass and opacity, captions, coach, toast style, reminders and explicit General toggles using existing confirmed settings receipts; spoken absolute temperatures populate only the validated local target draft; natural addressed compound Start and Stop correction grammar, without bypassing wake, negation, review or physical admission. Separate text/ASR benchmark and verified model comparisons; retain Base Balanced.
 
 ## [1.5.0] - 2026-12-29
 

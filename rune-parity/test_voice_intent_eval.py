@@ -32,6 +32,31 @@ class IntentEvaluationTests(unittest.TestCase):
         self.assertEqual(len([r for r in held_out if r['expected']=='StopSession']),1)
         self.assertFalse(any(m.physical(x) for x in typed))
         with self.assertRaises(ValueError): m.corpus('x')
+    def test_v3_appearance_is_held_out_and_typed(self):
+        prior=m.corpus()+m.corpus('v2'); rows=m.corpus('v3')
+        self.assertEqual(len(prior),108)
+        self.assertEqual(len(rows),len({r['id'] for r in rows}))
+        self.assertFalse({r['id'] for r in prior}&{r['id'] for r in rows})
+        positive=[r['expected'] for r in rows if r['expected'].startswith('HandsFree(Setting(')]
+        self.assertGreaterEqual(len(positive),16)
+        for setting in ('BackdropBlur','GlassTint','GlassReflections','HudGlassStyle','HudTint','HudReflection','WindowOpacity','HudOpacity'):
+            self.assertTrue(any(f'id: {setting},' in x for x in positive),setting)
+            self.assertIn(f'HandsFree(Setting(Read({setting})))',positive)
+        self.assertGreaterEqual(sum(r['expected'] in {'NoAction','NoWake'} for r in rows),10)
+        self.assertFalse(any(m.physical(x) for x in positive))
+    def test_v4_general_is_a_disjoint_local_only_surface(self):
+        prior=m.corpus()+m.corpus('v2')+m.corpus('v3'); rows=m.corpus('v4')
+        self.assertEqual(len(prior),145)
+        self.assertEqual(len(rows),16)
+        self.assertEqual(len({r['id'] for r in rows}),16)
+        self.assertFalse({r['id'] for r in prior}&{r['id'] for r in rows})
+        expected={r['expected'] for r in rows}
+        for name in ('AutoRecord','NotifyUnlocks','LiveScoring','MinimizeToTray'):
+            self.assertIn(f'HandsFree(Setting(Read({name})))',expected)
+            self.assertIn(f'HandsFree(Setting(Set {{ id: {name}, value: Bool(true) }}))',expected)
+            self.assertIn(f'HandsFree(Setting(Set {{ id: {name}, value: Bool(false) }}))',expected)
+        self.assertEqual(sum(r['expected']=='NoAction' for r in rows),4)
+        self.assertFalse(any(m.physical(r['expected']) for r in rows))
     def test_v1_equivalence_is_explicit_and_never_cross_setting(self):
         expected='SetPreference { option: Captions, on: Some(true) }'
         actual='HandsFree(Setting(Set { id: Captions, value: Bool(true) }))'

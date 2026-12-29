@@ -112,6 +112,9 @@ pub(crate) fn guide(p: Palette, s: &State) -> El {
         ("Find a control", "Open Hands-Free · Open local AI · Open spoken replies · Find setting GPU · Open connection diagnostics"),
         ("Check in", "Battery level · Current temperature · Session status · Active profile · Open last session"),
         ("Control local settings", "Make text larger, turn captions on or off, set atmosphere to 150 percent, read coach pace, increase coach frequency, change reply style."),
+        ("Customize glass", "Set window opacity to 80 percent, lower HUD tint, make HUD glass acrylic, zoom to 125 percent, make toast style clear glass."),
+        ("General settings", "Read auto record, turn unlock notifications off, enable live scoring, tell me the minimize to tray setting."),
+        ("Natural session requests", "With your selected wake: start up a dab, heat that chamber up, dab time. Say stop or no wait stop to cancel an active request."),
         ("Make it easier to see", "Open HUD · Turn on captions · Turn on high contrast · Reduce motion · Next theme"),
         ("Stay in control", "Cancel · Close dialog · Pause hands free · Resume hands free"),
     ] {

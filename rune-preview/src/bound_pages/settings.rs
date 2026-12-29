@@ -113,19 +113,28 @@ fn copy_api_button(p: Palette, model: &SettingsView, reference: bool) -> El {
         })
 }
 impl crate::State {
-    fn settings_toggle_enabled(&self, toggle: Toggle) -> bool {
+    pub(crate) fn settings_toggle_enabled(&self, toggle: Toggle) -> bool {
         toggle != Toggle::ApiEnabled
+            && !(matches!(toggle, Toggle::AutoRecord | Toggle::LiveScoring)
+                && self.bridge.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta)
             && !self.bridge.is_closed()
             && (self.bridge.owned_mode().is_none()
                 || self.bridge.owned_mode() == Some(SessionMode::SimulatorOnly)
                 || self.live_launch)
             && !self.service_ui.toggle_feedback.is_pending(toggle)
     }
-    fn request_settings_toggle(&mut self, toggle: Toggle, displayed: bool) {
+    pub(crate) fn request_settings_toggle(&mut self, toggle: Toggle, displayed: bool) {
         if !self.settings_toggle_enabled(toggle) {
             return;
         }
-        let model = SettingsView::from_snapshot(&self.bridge.snapshot());
+        let snapshot = self.bridge.snapshot();
+        if matches!(toggle, Toggle::AutoRecord | Toggle::LiveScoring)
+            && snapshot.device_family() == dewpoint_core::fields::DeviceFamily::Carta
+        {
+            self.service_ui.toggle_feedback.denied(toggle, "Setting unavailable for CARTA telemetry.");
+            return;
+        }
+        let model = SettingsView::from_snapshot(&snapshot);
         if model.toggle_value(toggle) != displayed {
             self.service_ui.toggle_feedback.denied(
                 toggle,

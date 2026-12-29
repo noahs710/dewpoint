@@ -56,7 +56,7 @@ def transformed(src,dst):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--suite',choices=('v1','v2'),default='v1'); p.add_argument('--voice',choices=('Microsoft David Desktop','Microsoft Zira Desktop'),required=True); args=p.parse_args()
+    p.add_argument('--suite',choices=('v1','v2','v3','v4'),default='v1'); p.add_argument('--voice',choices=('Microsoft David Desktop','Microsoft Zira Desktop'),required=True); args=p.parse_args()
     if os.name!='nt': p.error('Windows file-only synthesis required')
     out=args.output.resolve(); base=(ROOT/'work'/'ci-diagnostics').resolve()
     if not out.is_relative_to(base) or out==base or out.exists(): p.error('Use new work/ci-diagnostics output child')

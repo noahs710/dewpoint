@@ -1064,6 +1064,34 @@ fn voice_lighting_plan_once(review:&LocalVoiceReview,ctx:crate::live_device_cont
     *last=Some((review.generation,review.emitted_at()));
     review.lighting_plan(ctx,now,wall)
 }
+/// A typed absolute setpoint request changes only the same local draft used
+/// by Control Deck. Recognition context must still match before capturing the
+/// render key. No engine command or persistence authority is produced here.
+fn voice_target_draft(
+    review: &LocalVoiceReview,
+    mode: Option<crate::engine_session::SessionMode>,
+    live_launch: bool,
+    closed: bool,
+    snapshot: &dewpoint_core::snapshot::Snapshot,
+    now: Instant,
+    wall: u64,
+    pending: bool,
+    existing: &mut Option<crate::control_intents::SetpointDraft>,
+) -> Result<f64, String> {
+    let dewpoint_voice::VoiceCommand::SetTemp(target) = review.command else {
+        return Err("This request is not an absolute target edit.".into());
+    };
+    review.context(snapshot, now, wall)?;
+    let rendered = RenderControl::capture(mode, live_launch, closed, snapshot)
+        .ok_or_else(|| "Device controls are unavailable.".to_string())?;
+    let draft = rendered.edit_target(
+        mode, live_launch, closed, snapshot, wall, pending, existing.as_ref(),
+        crate::physical_control_render::TargetEdit::Preset(target),
+    ).map_err(|e| e.reason())?;
+    let value = draft.value_f();
+    *existing = Some(draft);
+    Ok(value)
+}
 impl State {
     /// Local, reversible UI routes that need no device work and no window
     /// handle. Returns None for routes handled by the main voice loop.
@@ -1419,8 +1447,31 @@ impl State {
             let message=self.handle_followup_stop(review,&snapshot,now);
             self.action_note=Some(message.clone());return message;
         }
-        let context=review.context(&snapshot,now,now_ms());
         use dewpoint_voice::VoiceCommand as V;
+        if matches!(review.command, V::SetTemp(_)) {
+            let result = if self.experience.layout.is_some() {
+                Err("Finish layout editing first.".into())
+            } else {
+                voice_target_draft(
+                    review, self.bridge.owned_mode(), self.live_launch, self.bridge.is_closed(),
+                    &snapshot, now, now_ms(), self.bridge.pending_count() != 0
+                        || self.timed_dab.is_some() || !self.service_ui.voice_physical_actions.is_empty(),
+                    &mut self.setpoint_draft,
+                )
+            };
+            let message = match result {
+                Ok(value) => {
+                    self.cancel_pending_voice_start("A local target draft was edited.");
+                    // Never open/focus a window as a side effect of a draft edit.
+                    if self.voice_primary_focused() { self.page(0); }
+                    format!("Target draft: {value} F. Not applied. Use Apply in Control Deck to save.")
+                }
+                Err(reason) => format!("Target draft unchanged. Not applied: {reason}"),
+            };
+            self.action_note = Some(message.clone());
+            return message;
+        }
+        let context=review.context(&snapshot,now,now_ms());
         if let Some(label)=direct_lighting_label(&review.command) {
             // No window opening, page navigation, or Lantern editor mutation.
             // The captured live basis is the only authorization to plan.
@@ -1511,7 +1562,6 @@ impl State {
     fn local_review_control_denial(&self,cmd:&dewpoint_voice::VoiceCommand,s:&dewpoint_core::snapshot::Snapshot)->Option<String> {
         use dewpoint_voice::VoiceCommand as V;
         use crate::control_intents::{ControlAction as C,Step};
-        use crate::physical_control_render::TargetEdit;
         let action=match cmd {
             V::StartSession=>C::Start,
             V::StartDabTimed {duration_s}=>C::StartTimed(*duration_s),
@@ -1520,12 +1570,6 @@ impl State {
             V::SelectSlot(slot)=>C::SelectSlot(*slot),
             V::AddTemp(delta) if delta.is_finite() && *delta!=0.=>C::AdjustTemp(if *delta>0.{Step::Plus}else{Step::Minus}),
             V::AddTime(delta) if delta.is_finite() && *delta!=0.=>C::AdjustTime(if *delta>0.{Step::Plus}else{Step::Minus}),
-            V::SetTemp(target)=>{
-                let mode=self.bridge.owned_mode();
-                let Some(rendered)=RenderControl::capture(mode,self.live_launch,self.bridge.is_closed(),s) else { return Some("Device controls are unavailable.".into()); };
-                return rendered.edit_target(mode,self.live_launch,self.bridge.is_closed(),s,now_ms(),
-                    self.bridge.pending_count()!=0,None,TargetEdit::Preset(*target)).err().map(|e|e.reason());
-            }
             _=>return None,
         };
         let mode=self.bridge.owned_mode();
@@ -2790,6 +2834,111 @@ mod tests {
         assert!(matches!(render.plan(mode,true,false,&stale,now_ms(),true,ControlAction::Stop),Ok((_,Op::Stop))));
     }
 
+    fn voice_target_fixture() -> dewpoint_core::snapshot::Snapshot {
+        use dewpoint_core::{fields::{Family, ChamberType, OpState}, snapshot::{Snapshot, ConnStatus, DeviceInfo}};
+        let mut snap = Snapshot::default();
+        snap.connection.status = ConnStatus::Connected;
+        snap.connection.device_id = Some("target-fixture".into());
+        snap.device = Some(DeviceInfo {name: "Fixture Peak".into(), serial: "target-fixture".into(),
+            family: Family::Peak, chamber: ChamberType::Xl, ..Default::default()});
+        snap.active_slot = Some(0);
+        snap.live.state = OpState::Idle;
+        snap.live.temp_display_epoch = Some(13);
+        snap.live.updated_ms = now_ms();
+        snap.live.temp_f = 70.;
+        snap.live.heater_raw_f = Some(70.);
+        snap.live.heater_raw_status = dewpoint_core::snapshot::HeaterRawStatus::Measured;
+        snap.live.battery_pct = 100.;
+        snap
+    }
+
+    fn voice_target_ticket() -> Ticket {
+        use crate::service_lifecycle::{Effect, ServiceAdmission, ServiceLifecycle};
+        let mut lifecycle = ServiceLifecycle::for_explicitly_owned_host(ServiceAdmission {
+            microphone: true, ..Default::default()
+        });
+        let effects = lifecycle.request_voice(Some(VoiceConfig {
+            input_id: None, online_dictation: false,
+            provider: VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast),
+        })).unwrap();
+        let Effect::StartVoice {ticket, ..} = effects[0] else {panic!("fixture generation")};
+        ticket
+    }
+
+    #[test]
+    fn voice_target_draft_matches_control_deck_without_mutating_snapshot() {
+        use crate::{engine_session::SessionMode, physical_control_render::TargetEdit};
+        use dewpoint_voice::VoiceCommand as V;
+        let snap = voice_target_fixture();
+        let generation = voice_target_ticket();
+        let before = snap.clone();
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let mut draft = None;
+        // Visible draft is in the normal UI's exact format and admission path.
+        for value in [400., 512.5, 590.] {
+            let review = LocalVoiceReview::fixture(generation, V::SetTemp(value), &snap, Instant::now());
+            let wall = now_ms();
+            let expected = RenderControl::capture(mode, true, false, &snap).unwrap()
+                .edit_target(mode, true, false, &snap, wall, false, draft.as_ref(), TargetEdit::Preset(value)).unwrap();
+            assert_eq!(voice_target_draft(&review, mode, true, false, &snap, Instant::now(), wall, false, &mut draft), Ok(value));
+            assert_eq!(draft.as_ref(), Some(&expected));
+            assert_eq!(draft.as_ref().unwrap().value_f(), value);
+            assert_eq!(snap, before, "no saved profile, live target or session changed");
+        }
+    }
+
+    #[test]
+    fn voice_target_draft_rejects_changed_or_unverified_context_and_preserves_existing() {
+        use crate::{engine_session::SessionMode, physical_control_render::TargetEdit};
+        use dewpoint_core::{fields::ChamberType, snapshot::{ConnStatus, Snapshot}};
+        use dewpoint_voice::VoiceCommand as V;
+        let snap = voice_target_fixture();
+        let generation = voice_target_ticket();
+        let mode = Some(SessionMode::CallerOwnedStore);
+        let wall = now_ms();
+        let mut draft = Some(RenderControl::capture(mode, true, false, &snap).unwrap()
+            .edit_target(mode, true, false, &snap, wall, false, None, TargetEdit::Preset(510.)).unwrap());
+        let existing = draft.clone();
+        let review = LocalVoiceReview::fixture(generation, V::SetTemp(525.), &snap, Instant::now());
+        let mutations: [fn(&mut Snapshot); 8] = [
+            |s| s.live.stale = true,
+            |s| s.connection.status = ConnStatus::Disconnected,
+            |s| s.live.temp_display_epoch = Some(14),
+            |s| s.active_slot = Some(1),
+            |s| s.profiles[0].temp_f += 5.,
+            |s| s.device.as_mut().unwrap().chamber = ChamberType::Unknown,
+            |s| s.session.active = true,
+            |s| s.scan.scanning = true,
+        ];
+        for mutate in mutations {
+            let mut changed = snap.clone();
+            mutate(&mut changed);
+            assert!(voice_target_draft(&review, mode, true, false, &changed, Instant::now(), now_ms(), false, &mut draft).is_err());
+            assert_eq!(draft, existing);
+        }
+        for (owned, live, closed, pending) in [
+            (None, false, false, false),
+            (mode, false, false, false),
+            (mode, true, true, false),
+            (mode, true, false, true),
+        ] {
+            assert!(voice_target_draft(&review, owned, live, closed, &snap, Instant::now(), now_ms(), pending, &mut draft).is_err());
+            assert_eq!(draft, existing);
+        }
+        assert!(voice_target_draft(&review, mode, true, false, &snap, Instant::now()+Duration::from_secs(3), now_ms(), false, &mut draft).is_err());
+        for value in [399., 591., f64::NAN, f64::INFINITY] {
+            let invalid = LocalVoiceReview::fixture(generation, V::SetTemp(value), &snap, Instant::now());
+            assert!(voice_target_draft(&invalid, mode, true, false, &snap, Instant::now(), now_ms(), false, &mut draft).is_err());
+            assert_eq!(draft, existing);
+        }
+        // A new request for a changed active profile must not take over an old draft.
+        let mut changed = snap.clone();
+        changed.active_slot = Some(1);
+        let rebound = LocalVoiceReview::fixture(generation, V::SetTemp(525.), &changed, Instant::now());
+        assert!(voice_target_draft(&rebound, mode, true, false, &changed, Instant::now(), now_ms(), false, &mut draft).is_err());
+        assert_eq!(draft, existing);
+    }
+
     #[test]
     fn local_review_navigates_with_manual_denial_and_never_dispatches() {
         use crate::engine_session::{EngineSession,ServiceShutdown};
@@ -2820,6 +2969,12 @@ mod tests {
         assert_eq!(state.page,page_before,"background review does not navigate/focus");
         assert!(message.contains("Not executed")&&message.contains("No verified Puffco")&&message.contains("slot 3"));
         assert_eq!(state.action_note.as_deref(),Some(message.as_str()));
+        let target_review=LocalVoiceReview::fixture(generation,VoiceCommand::SetTemp(525.),&before,now);
+        let target_note=state.present_local_voice_review(&target_review,Instant::now());
+        assert!(target_note.contains("Target draft unchanged. Not applied")&&target_note.contains("No verified Puffco"));
+        assert!(state.setpoint_draft.is_none());
+        assert_eq!(state.page,page_before,"background target denial must not navigate/focus");
+        assert_eq!(state.bridge.pending_count(),0);
         let review=LocalVoiceReview::fixture(generation,VoiceCommand::StartSession,&before,now);
         let message=state.present_local_voice_review(&review,now);
         assert_eq!(state.page,page_before);
