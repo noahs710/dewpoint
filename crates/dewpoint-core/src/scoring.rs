@@ -97,6 +97,10 @@ pub struct LiveScore {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct MeasuredSessionQuality {
+    /// Optional playful grade of the device's measured target tracking, never
+    /// a rating of the user, material, vapor or extraction. Legacy records lack it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thermal_grade: Option<ThermalGrade>,
     pub valid_samples: u32,
     /// Span between first and last admitted temperature samples. Does not
     /// imply that every interval in the span was observed.
@@ -124,9 +128,134 @@ pub struct MeasuredSessionQuality {
     pub planned_elapsed_pct: Option<f64>,
 }
 
+/// Device-controller target tracking only. It awards no XP or other benefit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalGrade {
+    /// 0–100 points, based exclusively on post-warm-up tracking errors.
+    pub total: f64,
+    pub grade: ThermalLetterGrade,
+}
+
+impl ThermalGrade {
+    /// Imported or stale data must not render a letter inconsistent with its score.
+    pub fn valid(self) -> bool {
+        self.total.is_finite() && (0.0..=100.).contains(&self.total)
+            && self.grade == ThermalLetterGrade::from_total(self.total)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThermalLetterGrade {
+    #[serde(rename = "S+")]
+    SPlus,
+    S,
+    A,
+    B,
+    C,
+    D,
+}
+
+impl ThermalLetterGrade {
+    fn from_total(total: f64) -> Self {
+        if total == 100. { Self::SPlus }
+        else if total >= 90. { Self::S }
+        else if total >= 80. { Self::A }
+        else if total >= 65. { Self::B }
+        else if total >= 45. { Self::C }
+        else { Self::D }
+    }
+}
+
+impl std::fmt::Display for ThermalLetterGrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SPlus => "S+",
+            Self::S => "S",
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+        })
+    }
+}
+
+const THERMAL_GRADE_MIN_SAMPLES: usize = 8;
+const THERMAL_GRADE_MIN_WINDOW_S: f64 = 4.0;
+const THERMAL_GRADE_MIN_COVERAGE: f64 = 0.8;
+const THERMAL_GRADE_TRACKING_BAND_F: f64 = 10.0;
+
+/// The initial under-target warm-up is not penalized. Once an observation
+/// enters the band from below (or begins above it), all subsequent observed
+/// targets count, including changes. Never re-arm the warm-up exemption.
+#[derive(Default)]
+struct ThermalAccumulator {
+    first: Option<f64>,
+    last: Option<f64>,
+    previous: Option<TracePoint>,
+    samples: usize,
+    covered: f64,
+    // Time-weighted bounded error beyond the tolerance, plus worst observed
+    // excess, so a dense burst of samples cannot drown out a real deviation.
+    penalty_integral: f64,
+    worst_penalty: f64,
+}
+
+impl ThermalAccumulator {
+    fn gap(&mut self) {
+        self.previous = None;
+    }
+
+    fn observe(&mut self, p: TracePoint) {
+        let error = p.actual_f - p.target_f;
+        if self.first.is_none() {
+            if error < -THERMAL_GRADE_TRACKING_BAND_F {
+                return;
+            }
+            self.first = Some(p.t);
+        }
+        // A 10 F tolerance means ordinary measurement variation is not a
+        // penalty; larger deviations gradually reduce the tracking grade.
+        let penalty = |error: f64| ((error.abs() - THERMAL_GRADE_TRACKING_BAND_F).max(0.) / 60.).min(1.);
+        let loss = penalty(error);
+        self.worst_penalty = self.worst_penalty.max(loss);
+        if let Some(prev) = self.previous {
+            let dt = p.t - prev.t;
+            if dt <= COVERAGE_MAX_GAP_S {
+                self.covered += dt;
+                self.penalty_integral += dt * (loss + penalty(prev.actual_f - prev.target_f)) / 2.;
+            }
+        }
+        self.previous = Some(p);
+        self.last = Some(p.t);
+        self.samples += 1;
+    }
+
+    fn finish(&self, whole_coverage: Option<f64>) -> Option<ThermalGrade> {
+        let window = self.last? - self.first?;
+        let coverage = self.covered / window;
+        if self.samples < THERMAL_GRADE_MIN_SAMPLES
+            || self.covered < THERMAL_GRADE_MIN_WINDOW_S
+            || coverage < THERMAL_GRADE_MIN_COVERAGE
+            || whole_coverage? < THERMAL_GRADE_MIN_COVERAGE * 100.
+        {
+            return None;
+        }
+        // S+ is attainable without any deviation outside the deadband.
+        // Missing intervals cannot certify perfect tracking. No positive
+        // reward for elapsed duration, temperature, power or number of samples.
+        let perfect_coverage = coverage >= 1. - 1e-9 && whole_coverage? >= 100. - 1e-7;
+        let mean = self.penalty_integral / self.covered;
+        let total = (100. * (1. - 0.75 * mean - 0.25 * self.worst_penalty)).clamp(0., 100.);
+        let total = if perfect_coverage && self.worst_penalty == 0. { 100. } else { total.min(99.) };
+        let grade = ThermalLetterGrade::from_total(total);
+        Some(ThermalGrade { total, grade })
+    }
+}
+
 impl MeasuredSessionQuality {
     pub(crate) fn finite(&self) -> bool {
-        [self.observed_window_s, self.covered_s, self.coverage_pct, self.avg_temp_f,
+        self.thermal_grade.is_none_or(ThermalGrade::valid)
+            && [self.observed_window_s, self.covered_s, self.coverage_pct, self.avg_temp_f,
             self.min_temp_f, self.max_temp_f, self.mean_abs_error_f, self.stability_f,
             self.target_tracking_pct, self.overshoot_f, self.observed_elapsed_s,
             self.planned_s, self.planned_elapsed_pct].into_iter().flatten().all(f64::is_finite)
@@ -147,6 +276,7 @@ pub fn measure_session(trace: &[TracePoint], power: &[Option<f64>], planned_s: f
     let mut previous_t: Option<f64> = None;
     let mut last_accepted: Option<f64> = None;
     let mut covered_s = 0.0;
+    let mut thermal = ThermalAccumulator::default();
     for (i, p) in trace.iter().enumerate() {
         // Reject, do not clamp or reorder missing or impossible data. A gap,
         // invalid record or duplicate cannot bridge two observed intervals.
@@ -157,6 +287,7 @@ pub fn measure_session(trace: &[TracePoint], power: &[Option<f64>], planned_s: f
             || last_accepted.is_some_and(|t| p.t <= t)
         {
             previous_t = None;
+            thermal.gap();
             continue;
         }
         if let Some(dt) = previous_t.map(|t| p.t - t).filter(|dt| *dt <= COVERAGE_MAX_GAP_S) {
@@ -167,6 +298,7 @@ pub fn measure_session(trace: &[TracePoint], power: &[Option<f64>], planned_s: f
         if power.len() == trace.len() && power[i].is_some_and(|v| v.is_finite() && v >= 0.) {
             m.reported_power_samples = m.reported_power_samples.saturating_add(1);
         }
+        thermal.observe(*p);
         accepted.push(p);
     }
     m.valid_samples = u32::try_from(accepted.len()).unwrap_or(u32::MAX);
@@ -190,6 +322,7 @@ pub fn measure_session(trace: &[TracePoint], power: &[Option<f64>], planned_s: f
         m.stability_f = Some(stddev(&errors, mean(&errors)));
         m.target_tracking_pct = Some(100. * errors.iter().filter(|v| v.abs() <= 10.).count() as f64 / errors.len() as f64);
     }
+    m.thermal_grade = thermal.finish(m.coverage_pct);
     m
 }
 
@@ -746,6 +879,90 @@ mod measured_tests {
         assert_eq!(m.reported_power_samples, 1);
         assert_eq!(m.avg_temp_f, Some(500.));
         assert_eq!(m.coverage_pct, None);
+    }
+
+    #[test]
+    fn forged_or_out_of_range_thermal_grade_is_not_valid() {
+        assert!(ThermalGrade { total:100., grade:ThermalLetterGrade::SPlus }.valid());
+        assert!(ThermalGrade { total:90., grade:ThermalLetterGrade::S }.valid());
+        assert!(!ThermalGrade { total:99., grade:ThermalLetterGrade::SPlus }.valid());
+        assert!(!ThermalGrade { total:0., grade:ThermalLetterGrade::SPlus }.valid());
+        assert!(!ThermalGrade { total:f64::NAN, grade:ThermalLetterGrade::D }.valid());
+        assert!(!ThermalGrade { total:101., grade:ThermalLetterGrade::S }.valid());
+    }
+
+    #[test]
+    fn thermal_grade_is_forgiving_and_perfect_after_initial_warmup() {
+        let mut points = vec![sample(0., 70.), sample(1., 200.), sample(2., 400.), sample(3., 485.)];
+        points.extend((4..=13).map(|i| sample(f64::from(i), if i % 2 == 0 { 490. } else { 510. })));
+        let measured = measure_session(&points, &[], 60., None);
+        assert_eq!(measured.thermal_grade, Some(ThermalGrade { total: 100., grade: ThermalLetterGrade::SPlus }));
+        assert!(measured.mean_abs_error_f.unwrap() > 50., "raw measurements still include warmup");
+        let scored = measured_recording(&points, &[], 60., Some(60.));
+        assert_eq!(scored.measurement.unwrap().thermal_grade, measured.thermal_grade);
+        assert_eq!(scored.xp, 0);
+        assert_eq!(scored.grade, "-");
+        assert_eq!(scored.total, 0.);
+        assert_eq!(serde_json::to_value(ThermalLetterGrade::SPlus).unwrap(), "S+");
+    }
+
+    #[test]
+    fn thermal_grade_is_based_on_relative_tracking_not_time_or_temperature() {
+        let trace = |target: f64, samples: u32, dt: f64| {
+            (0..samples).map(|i| TracePoint {
+                t: f64::from(i) * dt, target_f: target,
+                actual_f: target + 15.,
+            }).collect::<Vec<_>>()
+        };
+        let low = measure_session(&trace(400., 9, 0.5), &[], 60., Some(8.)).thermal_grade.unwrap();
+        let high = measure_session(&trace(550., 40, 1.), &[], 180., Some(175.)).thermal_grade.unwrap();
+        assert_eq!(low, high);
+        assert_eq!(low.grade, ThermalLetterGrade::S);
+        assert!((90.0..100.0).contains(&low.total));
+        let changed_timers = measure_session(&trace(400., 9, 0.5), &[Some(10.); 9], 180., Some(180.));
+        assert_eq!(changed_timers.thermal_grade, Some(low));
+    }
+
+    #[test]
+    fn thermal_grade_withholds_insufficient_and_sparse_data_and_penalizes_noise() {
+        let one = [sample(0., 500.)];
+        assert_eq!(measure_session(&one, &[], 60., None).thermal_grade, None);
+        let never_ready = (0..20).map(|i| sample(f64::from(i), 350.)).collect::<Vec<_>>();
+        assert_eq!(measure_session(&never_ready, &[], 60., None).thermal_grade, None);
+        let sparse = (0..20).map(|i| sample(f64::from(i) * 3., 500.)).collect::<Vec<_>>();
+        assert_eq!(measure_session(&sparse, &[], 60., None).thermal_grade, None);
+        let burst = (0..20).map(|i| sample(f64::from(i) * 0.1, 500.)).collect::<Vec<_>>();
+        assert_eq!(measure_session(&burst, &[], 60., None).thermal_grade, None);
+        let noisy = (0..20).map(|i| sample(f64::from(i), if i % 2 == 0 { 455. } else { 550. })).collect::<Vec<_>>();
+        let grade = measure_session(&noisy, &[], 60., None).thermal_grade.unwrap();
+        assert!(grade.total < 65. && grade.total >= 0.);
+        let mut incomplete = (0..20).map(|i| sample(f64::from(i), 500.)).collect::<Vec<_>>();
+        incomplete[10].actual_f = f64::NAN;
+        let grade = measure_session(&incomplete, &[], 60., None).thermal_grade.unwrap();
+        assert_ne!(grade.grade, ThermalLetterGrade::SPlus);
+    }
+
+    #[test]
+    fn thermal_grade_does_not_rearm_on_curve_target_change_or_ignore_overshoot() {
+        let ideal = (0..12).map(|i| sample(f64::from(i), 500.)).collect::<Vec<_>>();
+        let mut shifted = ideal.clone();
+        shifted[6..].iter_mut().for_each(|p| p.target_f = 550.);
+        let grade = measure_session(&shifted, &[], 60., None).thermal_grade.unwrap();
+        assert!(grade.total < 80.);
+        let high = (0..12).map(|i| sample(f64::from(i), 575.)).collect::<Vec<_>>();
+        assert!(measure_session(&high, &[], 60., None).thermal_grade.unwrap().total < 60.);
+    }
+
+    #[test]
+    fn thermal_grade_is_optional_on_legacy_v3_and_roundtrips_when_present() {
+        let old = serde_json::json!({"valid_samples":8,"coverage_pct":100.0,"target_tracking_pct":100.0});
+        let m: MeasuredSessionQuality = serde_json::from_value(old).unwrap();
+        assert_eq!(m.thermal_grade, None);
+        assert!(serde_json::to_value(m).unwrap().get("thermal_grade").is_none());
+        let trace = (0..10).map(|i| sample(f64::from(i), 500.)).collect::<Vec<_>>();
+        let measured = measure_session(&trace, &[], 60., None);
+        let back: MeasuredSessionQuality = serde_json::from_str(&serde_json::to_string(&measured).unwrap()).unwrap();
+        assert_eq!(back, measured);
     }
 
     #[test]

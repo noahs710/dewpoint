@@ -6,12 +6,6 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub const COACH_STYLES: [&str; 2] = ["Calm", "Playful"];
-pub const CHALLENGES: [&str; 4] = [
-    "Steady temperature",
-    "Gentle pulls",
-    "Temperature tour",
-    "Profile explorer",
-];
 pub const TIMELINE_FILTERS: [&str; 6] = ["All", "Heating", "Charging", "Link", "Care", "Firmware"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,320 +231,6 @@ pub fn cap_limit(x: Option<&crate::experience::Experience>) -> usize {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct Trends {
-    pub weekly: String,
-    pub monthly: String,
-    pub favorite: String,
-    pub average_temp: String,
-    pub average_duration: String,
-    pub battery: String,
-}
-pub fn trends(
-    x: &crate::experience::Experience,
-    rows: &[SessionSummary],
-    now: chrono::DateTime<chrono::Utc>,
-) -> Trends {
-    let summarize = |days: i64, label: &str| {
-        let list = rows
-            .iter()
-            .filter(|r| r.grade != "-" && r.total.is_finite() && within(r, now, days))
-            .collect::<Vec<_>>();
-        if list.is_empty() {
-            return format!("{label} · no scored sessions");
-        }
-        let spread = list.iter().map(|r| r.stability_f).sum::<f64>() / list.len() as f64;
-        let avg = list.iter().map(|r| r.total).sum::<f64>() / list.len() as f64;
-        let samples = list.iter().map(|r| r.trace_len).sum::<usize>();
-        let temps = list
-            .iter()
-            .map(|r| r.target_temp_f)
-            .filter(|v| v.is_finite() && *v > 1.0);
-        let (lo, hi) = temps.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-            (lo.min(v), hi.max(v))
-        });
-        let range = if lo.is_finite() {
-            format!("{lo:.0}-{hi:.0} F")
-        } else {
-            "range unavailable".into()
-        };
-        format!(
-            "{label} · {} scored sessions · avg score {avg:.1} · avg spread {spread:.2} F · {samples} trace samples · {range}",
-            list.len()
-        )
-    };
-    let mut names = std::collections::BTreeMap::new();
-    for r in rows.iter().filter(|r| within(r, now, 30) && r.grade != "-") {
-        *names.entry(r.title.clone()).or_insert(0usize) += 1;
-    }
-    let favorite = names
-        .into_iter()
-        .max_by_key(|x| x.1)
-        .map_or("No favorite yet".into(), |(name, n)| {
-            format!("Favorite profile: {name} ({n} scored sessions)")
-        });
-    let recent = rows
-        .iter()
-        .filter(|r| within(r, now, 30) && r.avg_temp_f > 0.)
-        .collect::<Vec<_>>();
-    let average_temp = if recent.is_empty() {
-        "Average temperature unavailable".into()
-    } else {
-        format!(
-            "Average temperature: {:.0} F · {} sessions · range {:.0}-{:.0} F",
-            recent.iter().map(|r| r.avg_temp_f).sum::<f64>() / recent.len() as f64,
-            recent.len(),
-            recent
-                .iter()
-                .map(|r| r.avg_temp_f)
-                .fold(f64::INFINITY, f64::min),
-            recent
-                .iter()
-                .map(|r| r.avg_temp_f)
-                .fold(f64::NEG_INFINITY, f64::max)
-        )
-    };
-    let durations = rows
-        .iter()
-        .filter(|r| within(r, now, 30) && r.duration_s > 0.)
-        .collect::<Vec<_>>();
-    let average_duration = if durations.is_empty() {
-        "Average session length unavailable".into()
-    } else {
-        format!(
-            "Average session length: {:.0} s · {} sessions",
-            durations.iter().map(|r| r.duration_s).sum::<f64>() / durations.len() as f64,
-            durations.len()
-        )
-    };
-    let runs = x.profile()["battery_runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_f64)
-        .filter(|v| v.is_finite() && *v > 0.)
-        .collect::<Vec<_>>();
-    let battery = if runs.is_empty() {
-        "Battery trend: collect at least one full discharge run (estimate needs 5 minutes and a 2% drop)".into()
-    } else {
-        let half = runs.len() / 2;
-        let old = if half > 0 {
-            runs[half..].iter().sum::<f64>() / (runs.len() - half) as f64
-        } else {
-            0.
-        };
-        if half == 0 {
-            format!(
-                "Battery trend: typical {:.0} min from 1 run (estimate)",
-                runs[0]
-            )
-        } else {
-            format!(
-                "Battery trend: recent {:.0} min vs earlier {:.0} min from {} runs (estimate)",
-                runs[..half].iter().sum::<f64>() / half as f64,
-                old,
-                runs.len()
-            )
-        }
-    };
-    Trends {
-        weekly: summarize(7, "Last 7 days"),
-        monthly: summarize(30, "Last 30 days"),
-        favorite,
-        average_temp,
-        average_duration,
-        battery,
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Records {
-    pub fastest_heat_s: Option<f64>,
-    pub most_consistent: String,
-    pub best_extraction: String,
-    pub longest_steady: String,
-}
-fn heat_up_seconds(r: &SessionRecord) -> Option<f64> {
-    let target = r.target_temp_f;
-    let first = r
-        .trace
-        .iter()
-        .find(|p| target > 1.0 && p.t.is_finite() && p.actual_f >= target - 5.0)?;
-    Some(first.t.max(0.0))
-}
-pub fn records(rows: &[SessionSummary], selected: Option<&SessionRecord>) -> Records {
-    let steadiest = rows
-        .iter()
-        .filter(|r| r.stability_f > 0.)
-        .min_by(|a, b| a.stability_f.total_cmp(&b.stability_f));
-    let extraction = rows
-        .iter()
-        .filter(|r| r.trace_len >= 2 && r.grade != "-" && r.extraction_pct.is_finite() && r.extraction_pct > 0.)
-        .max_by(|a, b| a.extraction_pct.total_cmp(&b.extraction_pct));
-    let longest = rows
-        .iter()
-        .filter(|r| r.trace_len >= 2 && r.grade != "-" && r.stability_f.is_finite() && r.stability_f <= 5.0 && r.duration_s > 0.)
-        .max_by(|a, b| a.duration_s.total_cmp(&b.duration_s));
-    let heat = selected.and_then(heat_up_seconds);
-    Records {
-        fastest_heat_s: heat,
-        most_consistent: steadiest.map_or("Most consistent: no data".into(), |r| {
-            format!(
-                "Most consistent: {:.2} F spread · {}",
-                r.stability_f, r.title
-            )
-        }),
-        best_extraction: extraction.map_or("Legacy range share: no data".into(), |r| {
-            format!("Legacy 430–590°F range estimate: {:.0}% · {}", r.extraction_pct, r.title)
-        }),
-        longest_steady: longest.map_or("Longest recorded steady session: no data".into(), |r| {
-            format!("Longest recorded steady session: {:.0} s · {}", r.duration_s, r.title)
-        }),
-    }
-}
-pub fn record_personal_best(x: &mut crate::experience::Experience, r: &SessionRecord, live: bool) {
-    if x.prefs["personal_records"]["last_record_seen"].as_str() == Some(r.id.as_str()) {
-        return;
-    }
-    x.prefs["personal_records"]["last_record_seen"] = json!(r.id);
-    if let Some(sec) = heat_up_seconds(r) {
-        let best = x.prefs["personal_records"]["fastest_heat_s"].as_f64();
-        if best.is_none_or(|b| sec < b) {
-            x.prefs["personal_records"]["fastest_heat_s"] = json!(sec);
-        }
-        x.prefs["personal_records"]["fastest_heat_id"] = json!(r.id);
-    }
-    let best_score = x.prefs["personal_records"]["best_total"].as_f64();
-    if r.score.as_ref().is_some_and(|sc|sc.scoring_version<3 && sc.grade!="-") && best_score.is_none_or(|b| r.total() > b) {
-        x.prefs["personal_records"]["best_total"] = json!(r.total());
-        x.prefs["personal_records"]["best_grade"] = json!(r.grade());
-    }
-    x.save(live);
-}
-pub fn personal_record_lines(
-    x: &crate::experience::Experience,
-    rows: &[SessionSummary],
-    selected: Option<&SessionRecord>,
-) -> Vec<String> {
-    let r = records(rows, selected);
-    let saved_heat = x.prefs["personal_records"]["fastest_heat_s"].as_f64();
-    let fastest = saved_heat
-        .map(|v| format!("Fastest heat-up: {v:.1} s (saved record)"))
-        .unwrap_or_else(|| {
-            r.fastest_heat_s
-                .map_or("Fastest heat-up: select a recorded trace".into(), |s| {
-                    format!("Fastest heat-up: {s:.1} s")
-                })
-        });
-    let best = x.prefs["personal_records"]["best_total"]
-        .as_f64()
-        .map(|v| {
-            format!(
-                "Best score: {v:.1} ({})",
-                x.prefs["personal_records"]["best_grade"]
-                    .as_str()
-                    .unwrap_or("-")
-            )
-        })
-        .unwrap_or_else(|| r.best_extraction.clone());
-    vec![fastest, r.most_consistent, best, r.longest_steady]
-}
-
-#[derive(Debug, Clone)]
-pub struct Challenge {
-    pub name: &'static str,
-    pub progress: String,
-    pub earned: bool,
-    pub goal: String,
-}
-pub fn challenges(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> Vec<Challenge> {
-    let recent = rows
-        .iter()
-        .filter(|r| within(r, now, 30) && r.grade != "-")
-        .collect::<Vec<_>>();
-    let steady = recent
-        .iter()
-        .any(|r| r.stability_f > 0. && r.stability_f <= 5.0);
-    let gentle = recent
-        .iter()
-        .any(|r| r.stability_f > 0. && r.stability_f <= 4.0);
-    let mut temps = std::collections::BTreeSet::new();
-    let mut profiles = std::collections::BTreeSet::new();
-    for r in &recent {
-        if r.target_temp_f > 1.0 {
-            temps.insert((r.target_temp_f / 25.0).floor() as i64);
-        }
-        if !r.title.trim().is_empty() {
-            profiles.insert(r.title.clone());
-        }
-    }
-    vec![
-        Challenge {
-            name: CHALLENGES[0],
-            goal: "Temperature spread within 5°F".into(),
-            progress: if steady { "Earned" } else { "Open" }.into(),
-            earned: steady,
-        },
-        Challenge {
-            name: CHALLENGES[1],
-            goal: "Low variation (4°F or less)".into(),
-            progress: if gentle { "Earned" } else { "Open" }.into(),
-            earned: gentle,
-        },
-        Challenge {
-            name: CHALLENGES[2],
-            goal: "3 temperature bands".into(),
-            progress: format!("{}/3", temps.len().min(3)),
-            earned: temps.len() >= 3,
-        },
-        Challenge {
-            name: CHALLENGES[3],
-            goal: "3 saved profiles".into(),
-            progress: format!("{}/3", profiles.len().min(3)),
-            earned: profiles.len() >= 3,
-        },
-    ]
-}
-pub fn claim_challenges(
-    x: &mut crate::experience::Experience,
-    rows: &[SessionSummary],
-    now: chrono::DateTime<chrono::Utc>,
-    live: bool,
-) -> usize {
-    let list = challenges(rows, now);
-    let mut claimed = 0;
-    for c in list.iter().filter(|c| c.earned) {
-        if x.prefs["challenge_rewards"][c.name] != json!(true) {
-            x.prefs["challenge_rewards"][c.name] = json!(true);
-            claimed += 1;
-        }
-    }
-    if claimed > 0 {
-        x.save(live);
-    }
-    claimed
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JournalEntry {
-    pub note: String,
-    pub tags: Vec<String>,
-    pub mood: String,
-    pub effects: String,
-    pub label: String,
-}
-pub const JOURNAL_TAGS: [&str; 8] = [
-    "flavor",
-    "clouds",
-    "smooth",
-    "harsh",
-    "terpy",
-    "sleepy",
-    "energetic",
-    "focused",
-];
-pub const JOURNAL_MOODS: [&str; 5] = ["", "Calm", "Happy", "Focused", "Sleepy"];
-pub const JOURNAL_EFFECTS: [&str; 5] = ["", "Smooth", "Flavorful", "Potent", "Harsh"];
 fn bounded_text(v: &str, max: usize) -> String {
     v.trim()
         .chars()
@@ -558,68 +238,6 @@ fn bounded_text(v: &str, max: usize) -> String {
         .take(max)
         .collect()
 }
-pub fn journal_entry(x: &crate::experience::Experience, id: &str) -> JournalEntry {
-    let j = &x.prefs["journal"][id];
-    JournalEntry {
-        note: j["note"].as_str().unwrap_or("").to_string(),
-        tags: j["tags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect(),
-        mood: j["mood"].as_str().unwrap_or("").to_string(),
-        effects: j["effects"].as_str().unwrap_or("").to_string(),
-        label: j["label"].as_str().unwrap_or("").to_string(),
-    }
-}
-pub fn journal_note(x: &crate::experience::Experience, id: &str) -> String {
-    journal_entry(x, id).note
-}
-pub fn save_journal_entry(
-    x: &mut crate::experience::Experience,
-    id: String,
-    entry: JournalEntry,
-    live: bool,
-) {
-    x.lab.source_dirty=true;
-    x.prefs["journal"][&id] = json!({
-        "note": bounded_text(&entry.note, 600),
-        "tags": entry.tags.into_iter().map(|t|bounded_text(&t,24)).filter(|t| !t.is_empty()).take(8).collect::<Vec<_>>(),
-        "mood": if JOURNAL_MOODS.contains(&entry.mood.as_str()) { entry.mood } else { String::new() },
-        "effects": if JOURNAL_EFFECTS.contains(&entry.effects.as_str()) { entry.effects } else { String::new() },
-        "label": bounded_text(&entry.label, 40),
-    });
-    x.save(live);
-}
-#[cfg(test)]
-pub fn cycle_journal_field(
-    x: &mut crate::experience::Experience,
-    id: String,
-    field: &str,
-    live: bool,
-) {
-    let mut entry = journal_entry(x, &id);
-    match field {
-        "mood" => {
-            let i = JOURNAL_MOODS
-                .iter()
-                .position(|v| *v == entry.mood)
-                .unwrap_or(0);
-            entry.mood = JOURNAL_MOODS[(i + 1) % JOURNAL_MOODS.len()].into();
-        }
-        "effects" => {
-            let i = JOURNAL_EFFECTS
-                .iter()
-                .position(|v| *v == entry.effects)
-                .unwrap_or(0);
-            entry.effects = JOURNAL_EFFECTS[(i + 1) % JOURNAL_EFFECTS.len()].into();
-        }
-        _ => {}
-    }
-    save_journal_entry(x, id, entry, live);
-}
-
 pub fn device_events(
     x: &crate::experience::Experience,
     snap: &Snapshot,
@@ -675,16 +293,12 @@ pub fn device_events(
         }
     }
     for r in snap.sessions.iter().take(16) {
-        out.push((
-            "heating".into(),
-            format!(
-                "{}  Session {} · {} · grade {}",
-                r.started_at,
-                r.title,
-                format!("{:.0} F", r.target_temp_f),
-                r.grade
-            ),
-        ));
+        let grade = if let Some(g) = crate::intelligence::thermal_grade(r.scoring_version, r.measurement) {
+            format!("device thermal {} {:.1}/100", g.grade, g.total)
+        } else if r.scoring_version < 3 && r.grade != "-" {
+            format!("historical grade {} (v{})", r.grade, r.scoring_version)
+        } else { "device thermal grade unavailable".into() };
+        out.push(("heating".into(), format!("{}  Session {} · {:.0} F · {grade}", r.started_at, r.title, r.target_temp_f)));
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut lines = out
@@ -716,21 +330,18 @@ pub fn chamber_guidance(snap: &Snapshot, x: &crate::experience::Experience) -> V
         d.odom_cycles,
         d.chamber.label()
     ));
-    let mut hits = 0usize;
-    let mut drift = 0.0;
-    for r in snap.sessions.iter().take(8) {
-        if r.grade == "-" || r.mean_abs_error_f <= 0. {
-            continue;
-        }
-        drift += r.mean_abs_error_f;
-        hits += 1;
-        if r.max_temp_f >= 575.0 || r.mean_abs_error_f > 18.0 {
-            out.push(format!("Warm running session {}: peak {:.0} F, tracking error {:.1} F. Check contacts and chamber fit when cool.", r.title, r.max_temp_f, r.mean_abs_error_f));
-            break;
+    let mut errors = Vec::new();
+    for r in snap.sessions.iter().filter(|r| r.family == d.family && !r.device_name.is_empty() && r.device_name == d.name).take(8) {
+        if r.scoring_version != 3 { continue; }
+        let Some(q) = r.measurement else { continue; };
+        if let Some(error) = q.mean_abs_error_f.filter(|v| v.is_finite() && *v >= 0.) {
+            errors.push(error);
         }
     }
-    if hits > 0 {
-        out.push(format!("Recent average tracking error: {:.1} F across {hits} sessions. A rising trend can indicate chamber wear or poor contact.", drift / hits as f64));
+    if !errors.is_empty() {
+        out.push(format!("Recent measured target tracking error: {:.1} F across {} saved records with this device label. Temperature deviations are not a chamber diagnosis.", errors.iter().sum::<f64>() / errors.len() as f64, errors.len()));
+    } else {
+        out.push("Recent measured target tracking error unavailable for this device label.".into());
     }
     out.push(format!(
         "Owner-confirmed maintenance entries: {}.",
@@ -1306,7 +917,7 @@ pub fn diagnostic_snapshot(
         "timeline": x.monitor.history().iter().take(12).map(|l|if l.contains("stale"){"stale"}else{"sample"}).collect::<Vec<_>>(),
         "events": events,
         "preferences": prefs,
-        "excludes": ["voice recordings", "transcripts", "journal notes", "API tokens", "signing keys", "device serial"],
+        "excludes": ["voice recordings", "transcripts", "private preferences", "API tokens", "signing keys", "device serial"],
     });
     serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into())
 }
@@ -1358,8 +969,11 @@ pub fn cloud_lab_lines(record: &SessionRecord, rows: &[SessionSummary]) -> Vec<S
     let peers = rows
         .iter()
         .filter(|r| {
+            let version = record.score.as_ref().map_or(0, |s| s.scoring_version);
             r.id != record.id
-                && r.grade != "-"
+                && r.scoring_version == version
+                && (if version == 3 { r.measurement.is_some_and(|q| q.valid_samples >= 2) }
+                    else { version < 3 && r.grade != "-" })
                 && r.family == record.family
                 && r.kind == record.kind
         })
@@ -1431,17 +1045,12 @@ pub fn cloud_lab_lines(record: &SessionRecord, rows: &[SessionSummary]) -> Vec<S
         ));
     }
     if !peers.is_empty() {
-        let avg = |f: &dyn Fn(&SessionSummary) -> f64| {
-            peers.iter().map(|r| f(r)).sum::<f64>() / peers.len() as f64
-        };
-        let peer_temps = peers
-            .iter()
-            .map(|r| r.target_temp_f)
-            .filter(|v| v.is_finite() && *v > 1.);
-        let (plo, phi) = peer_temps.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-            (lo.min(v), hi.max(v))
-        });
-        out.push(format!("Peer records: average duration {:.0} s · target range {:.0}-{:.0} F", avg(&|r| r.duration_s), if plo.is_finite(){plo}else{0.}, if phi.is_finite(){phi}else{0.}));
+        let durations = peers.iter().map(|r| r.duration_s).filter(|v| v.is_finite() && *v > 0.).collect::<Vec<_>>();
+        let duration = if durations.is_empty() { "unavailable".into() } else { format!("{:.0} s", durations.iter().sum::<f64>() / durations.len() as f64) };
+        let (plo, phi) = peers.iter().map(|r| r.target_temp_f).filter(|v| v.is_finite() && *v > 1.)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        let range = if plo.is_finite() { format!("{plo:.0}-{phi:.0} F") } else { "unavailable".into() };
+        out.push(format!("Peer records: average recorded duration {duration} · target range {range}"));
     }
     out.push(
         "Uses recorded temperature and heater power; never microphone audio. No material or airflow measurement."
@@ -1462,21 +1071,13 @@ pub fn workspace_lines(rows: &[SessionSummary]) -> Vec<String> {
     let mut out = groups
         .into_iter()
         .map(|(name, list)| {
-            let scored = list
-                .iter()
-                .filter(|r| r.grade != "-" && r.total.is_finite())
-                .collect::<Vec<_>>();
-            let avg = if scored.is_empty() {
-                0.0
-            } else {
-                scored.iter().map(|r| r.total).sum::<f64>() / scored.len() as f64
-            };
-            let best = scored.iter().map(|r| r.total).fold(0.0, f64::max);
+            let grades = list.iter().filter_map(|r| crate::intelligence::thermal_grade(r.scoring_version, r.measurement)).collect::<Vec<_>>();
+            let legacy = list.iter().filter(|r| r.scoring_version < 3 && r.grade != "-").count();
             let samples = list.iter().map(|r| r.trace_len).sum::<usize>();
-            format!(
-                "{name} · {} sessions · best {best:.1} · avg {avg:.1} · {samples} trace samples",
-                list.len()
-            )
+            let quality = if grades.is_empty() { "device thermal grade unavailable".into() } else {
+                format!("{} qualified device thermal records · average {:.1}/100", grades.len(), grades.iter().map(|g| g.total).sum::<f64>() / grades.len() as f64)
+            };
+            format!("{name} · {} saved records · {quality} · {legacy} historical scored records (separate algorithms) · {samples} trace samples", list.len())
         })
         .collect::<Vec<_>>();
     if out.is_empty() {
@@ -1508,7 +1109,7 @@ pub struct Forecast {
     pub profile: String,
     pub evidence: usize,
 }
-pub fn forecast(snap: &Snapshot, x: &crate::experience::Experience) -> Forecast {
+pub fn forecast(snap: &Snapshot, _x: &crate::experience::Experience) -> Forecast {
     let profile = snap
         .profiles
         .iter()
@@ -1551,8 +1152,7 @@ pub fn forecast(snap: &Snapshot, x: &crate::experience::Experience) -> Forecast 
     };
     let heat_up_s = ((temp - current).max(0.) / 7.5 + 8.0).clamp(6., 120.);
     let battery_use_pct = (duration / 60. * (0.9 + (temp - 440.).max(0.) / 350.)).clamp(0.4, 15.);
-    let evidence = x.prefs["personal_records"]["fastest_heat_s"].is_f64() as usize
-        + snap.sessions.len().min(8);
+    let evidence = snap.sessions.len().min(8);
     Forecast {
         heat_up_s,
         duration_s: duration,
@@ -1609,19 +1209,9 @@ pub fn taste_guide(
             av.total_cmp(&bv)
         });
     let Some((band, (scores, samples))) = best else {
-        return vec!["Taste guide: rate at least two sessions in a temperature band to learn your golden range.".into()];
+        return vec!["Rating guide: rate at least two sessions in a recorded temperature band to compare your preferences.".into()];
     };
     let avg = scores.iter().sum::<f64>() / scores.len() as f64;
-    let tags = rows
-        .iter()
-        .filter(|r| r.grade != "-" && (r.target_temp_f / 25.0).floor() as i64 == band)
-        .flat_map(|r| r.tags.iter().map(|t| crate::intelligence::display_score_tag(t).to_owned()))
-        .filter(|t| !t.trim().is_empty())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(", ");
     let mut out = vec![format!(
         "Golden range: {}-{} F · average rating {avg:.1}/5 across {} sessions ({} trace samples).",
         band * 25,
@@ -1629,15 +1219,7 @@ pub fn taste_guide(
         scores.len(),
         samples
     )];
-    let notes = rows
-        .iter()
-        .filter(|r| {
-            within(r, now, 180)
-                && (r.target_temp_f / 25.).floor() as i64 == band
-                && !journal_note(x, &r.id).is_empty()
-        })
-        .count();
-    out.push(format!("Explainable suggestion: try this range for flavor; based on ratings and {notes} local journal note(s){}.", if tags.is_empty() { String::new() } else { format!("; tags: {tags}") }));
+    out.push("Explainable comparison: based on your saved ratings and recorded temperature samples, not an estimate of material, flavor or airflow.".into());
     out
 }
 
@@ -1925,26 +1507,37 @@ fn personal_like(v: &str) -> bool {
         || l.split(|c: char| !c.is_ascii_digit())
             .any(|part| part.len() >= 7)
 }
-pub fn share_preview(
-    record: &SessionRecord,
-    x: &crate::experience::Experience,
-    opts: &ShareOptions,
-) -> SharePreview {
+fn card_thermal_grade(record: &SessionRecord) -> Option<dewpoint_core::scoring::ThermalGrade> {
+    let score = record.score.as_ref()?;
+    crate::intelligence::thermal_grade(score.scoring_version, score.measurement)
+}
+
+fn card_tracking_text(record: &SessionRecord) -> String {
+    let tracking = record.score.as_ref().filter(|s| s.scoring_version == dewpoint_core::scoring::SCORING_VERSION)
+        .and_then(|s| s.measurement).and_then(|q| q.target_tracking_pct)
+        .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+    tracking.map_or_else(|| "Recorded thermal telemetry".into(), |v| format!("Target tracking {v:.0}%"))
+}
+
+pub(crate) fn share_thermal_text(record: &SessionRecord) -> String {
+    let tracking = card_tracking_text(record);
+    card_thermal_grade(record).map_or(tracking.clone(), |grade|
+        format!("Device thermal {} {:.0}/100 · {tracking}", grade.grade, grade.total))
+}
+
+pub fn share_preview(record: &SessionRecord, opts: &ShareOptions) -> SharePreview {
     let (width, height) = opts.size.dims();
     let mut lines = vec![
         format!("Size: {} ({} x {})", opts.size.label(), width, height),
-        format!("Session: {} · {}", record.display_title(), crate::intelligence::share_score_text(record)),
+        format!("Session: {} · {}", record.display_title(), share_thermal_text(record)),
         format!("Graph: {}", if opts.show_graph { format!("{} trace samples", record.trace.len()) } else { "off".into() }),
         format!("Tags: {}", if opts.show_tags { if record.tags().is_empty() { "none".into() } else { record.tags().iter().map(|t| crate::intelligence::display_score_tag(t)).collect::<Vec<_>>().join(", ") } } else { "off".into() }),
         format!("Background: {}", opts.background.as_ref().map_or("theme palette".into(), |p| format!("local image {}", p.file_name().and_then(|f| f.to_str()).unwrap_or("image")))),
-        "Contents: title, measured tracking or historical score, date and optional graph/tags. Journal notes and transcripts are never included.".into(),
+        "Contents: title, recorded thermal tracking, qualified device thermal grade if available, date and optional graph/historical score tags. Transcripts and private preferences are not included.".into(),
     ];
     let mut warnings = Vec::new();
     if personal_like(&record.display_title()) || personal_like(&record.device_name) {
         warnings.push("Personal text may be visible in the profile or device name; review the preview before saving.".into());
-    }
-    if !journal_note(x, &record.id).trim().is_empty() {
-        warnings.push(format!("This session has a private journal note (excluded, but it is not part of the card). Check the preview before sharing."));
     }
     if opts.show_tags && record.tags().iter().any(|t| personal_like(t)) {
         warnings.push(
@@ -2027,8 +1620,10 @@ pub fn share_svg(
     let (w, h) = opts.size.dims();
     let bg = share_background_data(opts)?;
     let title = xml_escape(&bounded_text(&record.display_title(), 42));
-    let grade = xml_escape(if record.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) { "—" } else {record.grade()});
-    let score_text=xml_escape(&crate::intelligence::share_score_text(record));
+    let grade = card_thermal_grade(record).map(|g| xml_escape(&g.grade.to_string()));
+    let score_label = share_thermal_text(record);
+    let score_text = xml_escape(&score_label);
+    let score_size = ((w - 236) * 3 / (score_label.chars().count().max(1) as u32 * 2)).clamp(20, 46);
     let date = xml_escape(&record.started_at.chars().take(10).collect::<String>());
     let pad = 70;
     let title_size =
@@ -2058,13 +1653,13 @@ pub fn share_svg(
     svg.push_str(&format!(r##"<text x="{tx}" y="{ty}" fill="{muted}" font-family="Segoe UI,Arial,sans-serif" font-size="28" letter-spacing="4">DEWPOINT · SESSION CARD</text>"##, muted=rgba_hex(p.secondary)));
     ty += title_size + 28;
     svg.push_str(&format!(r##"<text x="{tx}" y="{ty}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="{title_size}" font-weight="700">{title}</text>"##));
-    ty += grade_size + 10;
-    if opts.size == ShareSize::Story {
+    if let Some(grade) = grade {
+        ty += grade_size + 10;
         svg.push_str(&format!(r##"<text x="{tx}" y="{ty}" fill="{accent}" font-family="Segoe UI,Arial,sans-serif" font-size="{grade_size}" font-weight="800"><animate attributeName="opacity" values="0;1;1" dur="0.9s" fill="freeze"/>{grade}</text>"##, accent=rgba_hex(p.primary)));
     } else {
-        svg.push_str(&format!(r##"<text x="{tx}" y="{ty}" fill="{accent}" font-family="Segoe UI,Arial,sans-serif" font-size="{grade_size}" font-weight="800"><animate attributeName="opacity" values="0;1;1" dur="0.9s" fill="freeze"/>{grade}</text>"##, accent=rgba_hex(p.primary)));
+        ty += 48;
     }
-    svg.push_str(&format!(r##"<text x="{tx}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="46" font-weight="600"><animate attributeName="opacity" values="0;1" dur="0.9s" fill="freeze"/>{score_text}</text>"##, ty2=ty+54));
+    svg.push_str(&format!(r##"<text x="{tx}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="{score_size}" font-weight="600"><animate attributeName="opacity" values="0;1" dur="0.9s" fill="freeze"/>{score_text}</text>"##, ty2=ty+54));
     ty += 115;
     if opts.show_graph && record.trace.len() >= 2 {
         let gw = w - 2 * pad - 96;
@@ -2432,28 +2027,18 @@ pub fn share_png(
         white,
         ((w as i32 - 2 * tx) / 30) as usize,
     );
-    draw_text(
-        &mut buf,
-        w,
-        h,
-        tx,
-        pad + 110 + 9 * scale,
-        if record.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) { "-" } else {record.grade()},
-        18,
-        accent,
-        4,
-    );
-    draw_text(
-        &mut buf,
-        w,
-        h,
-        tx + 390.min(w as i32 / 4),
-        pad + 225,
-        &crate::intelligence::share_score_text(record),
-        6,
-        white,
-        24,
-    );
+    let grade = card_thermal_grade(record);
+    let metric_x = if let Some(g) = grade {
+        draw_text(&mut buf, w, h, tx, pad + 110 + 9 * scale, &g.grade.to_string(), 18, accent, 2);
+        tx + 240
+    } else { tx };
+    let tracking = card_tracking_text(record);
+    let metrics = grade.map_or_else(|| vec![tracking.clone()], |g| vec![format!("Device thermal {:.0}/100", g.total), tracking.clone()]);
+    for (i, line) in metrics.iter().enumerate() {
+        let n = line.chars().count().max(1);
+        let fit = ((w as i32 - pad - 32 - metric_x) / (n as i32 * 6)).clamp(2, 6);
+        draw_text(&mut buf, w, h, metric_x, pad + 210 + i as i32 * 54, line, fit, white, n);
+    }
     let mut ty = pad + 345;
     if opts.show_graph && record.trace.len() >= 2 {
         let gw = w as i32 - 2 * pad - 104;
@@ -3138,197 +2723,13 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             card = card.child(line(l));
         }
 
-        let journal_id = s
-            .selected_session
-            .clone()
-            .or_else(|| snap.sessions.first().map(|r| r.id.clone()));
-        card = card.child(head(p, "SESSION JOURNAL · local only", "flow-journal"));
-        if let Some(id) = journal_id {
-            let entry = journal_entry(x, &id);
-            let saved_note = entry.note.clone();
-            let local = TextEdit::new(saved_note.clone());
-            let edit = if x.journal_for == id {
-                x.journal.as_ref().unwrap_or(&local)
-            } else {
-                &local
-            };
-            let title = snap
-                .sessions
-                .iter()
-                .find(|r| r.id == id)
-                .map(|r| r.title.clone())
-                .unwrap_or_else(|| "Selected session".into());
-            let edit_id = id.clone();
-            let edit_note = saved_note;
-            card = card.child(line(format!("Journal for {title}"))).child(
-                crate::text_fields::single_line(edit, TextStyle::new(12., 500.))
-                    .key("journal-note")
-                    .label("Session journal note")
-                    .max_len(600)
-                    .w_full()
-                    .h(32.)
-                    .px(8.)
-                    .radius(8.)
-                    .fill(ca(p.base, 0.5))
-                    .color(c(TEXT))
-                    .placeholder("Flavor, feel, technique...", c(MUTED))
-                    .on_edit_opt(move |s: &mut State| {
-                        if s.experience.journal_for != edit_id {
-                            s.experience.journal_for = edit_id.clone();
-                            s.experience.journal = Some(TextEdit::new(edit_note.clone()));
-                        }
-                        Some(
-                            s.experience
-                                .journal
-                                .get_or_insert_with(|| TextEdit::new(edit_note.clone())),
-                        )
-                    }),
-            );
-            let saved_label = entry.label.clone();
-            let local_label = TextEdit::new(saved_label.clone());
-            let label_edit = if x.journal_label_for == id {
-                x.journal_label.as_ref().unwrap_or(&local_label)
-            } else {
-                &local_label
-            };
-            let label_id = id.clone();
-            let label_saved = saved_label;
-            card = card.child(
-                crate::text_fields::single_line(label_edit, TextStyle::new(12., 500.))
-                    .key("journal-label")
-                    .label("Strain or concentrate label")
-                    .max_len(40)
-                    .w_full()
-                    .h(32.)
-                    .px(8.)
-                    .radius(8.)
-                    .fill(ca(p.base, 0.5))
-                    .color(c(TEXT))
-                    .placeholder("Optional local strain or concentrate label", c(MUTED))
-                    .on_edit_opt(move |s: &mut State| {
-                        if s.experience.journal_label_for != label_id {
-                            s.experience.journal_label_for = label_id.clone();
-                            s.experience.journal_label = Some(TextEdit::new(label_saved.clone()));
-                        }
-                        Some(
-                            s.experience
-                                .journal_label
-                                .get_or_insert_with(|| TextEdit::new(label_saved.clone())),
-                        )
-                    }),
-            );
-            let tags = entry.tags.clone();
-            let mut tag_row = row().gap(4.).flex_wrap();
-            for tag in JOURNAL_TAGS {
-                let active = tags.iter().any(|t| t == tag);
-                let idc = id.clone();
-                tag_row = tag_row.child(
-                    crate::experience::chip(p, format!("{}{tag}", if active { "• " } else { "+" }))
-                        .key(format!("journal-tag-{tag}"))
-                        .on_press(move |s: &mut State| {
-                            let mut e = journal_entry(&s.experience, &idc);
-                            if let Some(i) = e.tags.iter().position(|t| t == tag) {
-                                e.tags.remove(i);
-                            } else if e.tags.len() < 8 {
-                                e.tags.push(tag.to_owned());
-                            }
-                            if let Some(edit) = &s.experience.journal {
-                                if s.experience.journal_for == idc {
-                                    e.note = edit.text.clone();
-                                }
-                            }
-                            if let Some(edit) = &s.experience.journal_label {
-                                if s.experience.journal_label_for == idc {
-                                    e.label = edit.text.clone();
-                                }
-                            }
-                            save_journal_entry(&mut s.experience, idc.clone(), e, s.live_launch);
-                        }),
-                );
-            }
-            for tag in tags.iter().filter(|t|!JOURNAL_TAGS.contains(&t.as_str())) {
-                let tag=tag.clone();
-                let id=id.clone();
-                tag_row=tag_row.child(crate::experience::chip(p,format!("{tag} ×")).on_press(move|s:&mut State|{
-                    let mut e=journal_entry(&s.experience,&id);
-                    e.tags.retain(|t|t!=&tag);
-                    save_journal_entry(&mut s.experience,id.clone(),e,s.live_launch);
-                }));
-            }
-            let empty=TextEdit::new("");
-            let tag=if x.tag_for==id{x.custom_tag.as_ref().unwrap_or(&empty)}else{&empty};
-            let tag_id=id.clone();
-            let add_id=id.clone();
-            let new_tag=bounded_text(&tag.text,24);
-            let add=crate::experience::chip(p,"Add tag").key("journal-tag-add").disabled(new_tag.is_empty()||tags.len()>=8)
-                .on_press(move |s:&mut State|{
-                    let mut e=journal_entry(&s.experience,&add_id);
-                    if !new_tag.is_empty() && e.tags.len()<8 && !e.tags.iter().any(|t|t.eq_ignore_ascii_case(&new_tag)){
-                        e.tags.push(new_tag.clone());
-                        save_journal_entry(&mut s.experience,add_id.clone(),e,s.live_launch);
-                        s.experience.custom_tag=None;
-                    }
-                });
-            tag_row=tag_row.child(crate::text_fields::single_line(tag,TextStyle::new(12.,500.)).key("journal-custom-tag").label("Custom tag")
-                .max_len(24).w(156.).h(30.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(c(TEXT))
-                .placeholder("Custom tag",c(MUTED)).on_edit_opt(move|s:&mut State|{
-                    if s.experience.tag_for!=tag_id{s.experience.custom_tag=None;s.experience.tag_for=tag_id.clone();}
-                    Some(s.experience.custom_tag.get_or_insert_with(||TextEdit::new("")))
-                })).child(add);
-            let id_mood = id.clone();
-            let id_eff = id.clone();
-            let draft_from_state = |s: &mut State, id: &str| {
-                let mut e = journal_entry(&s.experience, id);
-                if s.experience.journal_for == id {
-                    if let Some(edit) = &s.experience.journal {
-                        e.note = edit.text.clone();
-                    }
-                }
-                if s.experience.journal_label_for == id {
-                    if let Some(edit) = &s.experience.journal_label {
-                        e.label = edit.text.clone();
-                    }
-                }
-                e
-            };
-            let id_save = id.clone();
-            card = card.child(tag_row)
-            .child(row().gap(6.).flex_wrap()
-                .child(crate::experience::chip(p, format!("Mood: {}", if entry.mood.is_empty(){"—"}else{&entry.mood})).key("journal-mood").on_press(move |s:&mut State|{
-                    let mut e=draft_from_state(s,&id_mood);
-                    let i=JOURNAL_MOODS.iter().position(|v|*v==e.mood).unwrap_or(0);
-                    e.mood=JOURNAL_MOODS[(i+1)%JOURNAL_MOODS.len()].into();
-                    save_journal_entry(&mut s.experience,id_mood.clone(),e,s.live_launch);
-                }))
-                .child(crate::experience::chip(p, format!("Effects: {}", if entry.effects.is_empty(){"—"}else{&entry.effects})).key("journal-effects").on_press(move |s:&mut State|{
-                    let mut e=draft_from_state(s,&id_eff);
-                    let i=JOURNAL_EFFECTS.iter().position(|v|*v==e.effects).unwrap_or(0);
-                    e.effects=JOURNAL_EFFECTS[(i+1)%JOURNAL_EFFECTS.len()].into();
-                    save_journal_entry(&mut s.experience,id_eff.clone(),e,s.live_launch);
-                }))
-                .child(crate::experience::chip(p, "Save journal").key("journal-save").on_press(move |s:&mut State|{
-                    let e=draft_from_state(s,&id_save);
-                    save_journal_entry(&mut s.experience,id_save.clone(),e,false);
-                    s.experience.note=if s.live_launch {
-                        match s.experience.persist(){
-                            Ok(())=>"Journal saved locally.".into(),
-                            Err(message)=>message,
-                        }
-                    }else{"Journal updated in memory.".into()};
-                })));
-        } else {
-            card = card.child(line(
-                "Select a session in History to write a local journal note.",
-            ));
-        }
-
         card = card.child(head(p, "CLOUD LAB", "flow-cloud-lab"));
         if let Some(record) = s.selected_session_detail.as_ref() {
             for l in cloud_lab_lines(record, &snap.sessions) {
                 card = card.child(line(l));
             }
         } else {
-            card = card.child(line("Select a scored session in History to compare draw rhythm, temperature traces and peers."));
+            card = card.child(line("Select a session in History to compare recorded temperature traces and comparable sessions."));
         }
 
         card = card.child(head(
@@ -3369,7 +2770,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                         p,
                         x,
                         "share_tags",
-                        "Session tags",
+                        "Historical score tags",
                         &["On", "Off"],
                     ))
                     .child(
@@ -3417,7 +2818,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                             return;
                         };
                         let opts = current_share_options(&s.experience);
-                        let preview = share_preview(record, &s.experience, &opts);
+                        let preview = share_preview(record, &opts);
                         s.experience.share_ready = Some(share_signature(record, &opts));
                         s.experience.note = format!(
                             "Share preview: {} x {} · {} graph samples · {} warning(s).",
@@ -3429,7 +2830,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                         drop(snap);
                     }),
             );
-            let preview = share_preview(record, x, &opts);
+            let preview = share_preview(record, &opts);
             for l in &preview.lines {
                 card = card.child(line(format!("Will save: {l}")));
             }
@@ -3710,73 +3111,6 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             }
         })));
     }
-    if section == 3 {
-        let tr = trends(x, &snap.sessions, now);
-        card = card
-            .child(head(p, "TRENDS & PERSONAL RECORDS", "flow-trends"))
-            .child(line(tr.weekly))
-            .child(line(tr.monthly))
-            .child(line(tr.favorite))
-            .child(line(tr.average_temp))
-            .child(line(tr.average_duration))
-            .child(line(tr.battery));
-        for l in personal_record_lines(x, &snap.sessions, s.selected_session_detail.as_ref()) {
-            card = card.child(line(l));
-        }
-
-        let list = challenges(&snap.sessions, now);
-        card = card.child(head(
-            p,
-            "SEASONAL CHALLENGE PATHS · non-consumption",
-            "flow-challenges",
-        ));
-        for c in &list {
-            let claimed = s.experience.prefs["challenge_rewards"][c.name] == json!(true);
-            card = card.child(
-                row()
-                    .gap(6.)
-                    .center_y()
-                    .child(
-                        label(
-                            format!(
-                                "{} · {} · {}{}",
-                                c.name,
-                                c.goal,
-                                c.progress,
-                                if claimed {
-                                    " · cosmetic earned"
-                                } else if c.earned {
-                                    " · ready to claim"
-                                } else {
-                                    ""
-                                }
-                            ),
-                            11.5,
-                            500.,
-                            MUTED,
-                        )
-                        .grow(1.)
-                        .wrap(),
-                    )
-                    .child(if claimed {
-                        label("★", 12., 600., p.primary)
-                    } else {
-                        crate::experience::chip(p, "Claim")
-                            .key(format!("challenge-{}", c.name.replace(' ', "-")))
-                            .on_press(move |s: &mut State| {
-                                let n = claim_challenges(
-                                    &mut s.experience,
-                                    &s.bridge.snapshot().sessions,
-                                    chrono::Utc::now(),
-                                    s.live_launch,
-                                );
-                                s.experience.note =
-                                    format!("Claimed {n} cosmetic challenge reward(s).");
-                            })
-                    }),
-            );
-        }
-    }
     if section == 2 {
         card = card.child(head(
             p,
@@ -4009,7 +3343,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                 ),
         );
         if let Some(v) = &x.diagnostic_preview {
-            card = card.child(line(format!("Preview ({} characters; excludes recordings, transcripts, journal notes, API tokens, signing keys and device serial):", v.len())));
+            card = card.child(line(format!("Preview ({} characters; excludes recordings, transcripts, private preferences, API tokens, signing keys and device serial):", v.len())));
             card = card.child(line(v.as_str()));
         }
 
@@ -4068,9 +3402,6 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
             x.save(live);
             changed = true;
         }
-    }
-    if let Some(record) = snap.last_result.as_ref() {
-        record_personal_best(&mut s.experience, record, live);
     }
     remember_conversation(&mut s.experience, s.selected_session.as_deref(), &snap, now);
     if live && !s.experience.routine_launch_done {
@@ -4408,7 +3739,7 @@ mod tests {
     fn forecast_uses_estimate_labels_and_saved_evidence() {
         let mut s = device_snapshot();
         s.active_slot = Some(1);
-        let mut x = crate::experience::Experience::default();
+        let x = crate::experience::Experience::default();
         let lines = forecast_lines(&s, &x);
         assert!(lines[0].contains("Forecast (estimate)") && lines[0].contains("Balanced"));
         assert!(
@@ -4416,39 +3747,14 @@ mod tests {
                 && lines[1].contains("battery use")
                 && lines[1].contains("estimate")
         );
-        x.prefs["personal_records"]["fastest_heat_s"] = json!(12.0);
         let f = forecast(&s, &x);
         assert!(f.heat_up_s > 0. && f.battery_use_pct > 0. && f.evidence >= 1);
     }
 
     #[test]
-    fn journal_fields_are_local_bounded_and_cycle_cleanly() {
-        let mut x = crate::experience::Experience::default();
-        x.key = "device:A".into();
-        let e = JournalEntry {
-            note: "  calm\nflavor ".into(),
-            tags: vec!["flavor".into(), " my tag ".into(), "\n".into()],
-            mood: "Calm".into(),
-            effects: "Smooth".into(),
-            label: "  Gelato #41 ".into(),
-        };
-        save_journal_entry(&mut x, "s1".into(), e, false);
-        assert!(x.prefs["journal"]["s1"].get("note").is_some());
-        let got = journal_entry(&x, "s1");
-        assert_eq!(got.note, "calmflavor");
-        assert_eq!(got.tags, vec!["flavor","my tag"]);
-        assert_eq!(got.label, "Gelato #41");
-        assert_eq!(got.mood, "Calm");
-        cycle_journal_field(&mut x, "s1".into(), "mood", false);
-        assert_eq!(journal_entry(&x, "s1").mood, "Happy");
-        cycle_journal_field(&mut x, "s1".into(), "effects", false);
-        assert_eq!(journal_entry(&x, "s1").effects, "Flavorful");
-    }
-
-    #[test]
     fn taste_guide_reports_golden_range_and_evidence() {
         let mut x = crate::experience::Experience::default();
-        x.prefs["journal"]["r0"]["note"] = json!("tasty");
+        x.prefs["journal"]["r0"]["note"] = json!("obsolete private data");
         for id in ["r0", "r1"] {
             x.prefs["ratings"][id]["Overall"] = json!(5);
         }
@@ -4469,7 +3775,8 @@ mod tests {
                 && lines[0].contains("across 2 sessions")
                 && lines[0].contains("trace samples")
         );
-        assert!(lines[1].contains("journal note") && lines[1].contains("Explainable"));
+        assert!(lines[1].contains("saved ratings") && lines[1].contains("Explainable"));
+        assert!(!lines.join(" ").contains("obsolete private data"));
         assert!(taste_guide(&[], &x, now)[0].contains("rate at least two"));
     }
 
@@ -4488,41 +3795,6 @@ mod tests {
         );
         assert!(all.contains("thermal event estimate") && all.contains("Recorded temperature graph"));
         assert!(all.contains("Heater power average") && all.contains("never microphone audio"));
-    }
-
-    #[test]
-    fn trends_and_personal_records_include_evidence_and_persist() {
-        let r = record("a", "Gelato", 93.0);
-        let rows = vec![SessionSummary::from(&r)];
-        let now = chrono::Utc::now();
-        let mut x = crate::experience::Experience::default();
-        let tr = trends(&x, &rows, now);
-        assert!(
-            tr.weekly.contains("scored sessions")
-                && tr.weekly.contains("trace samples")
-                && tr.weekly.contains("F")
-        );
-        assert!(tr.monthly.contains("scored sessions"));
-        assert!(tr.favorite.contains("Gelato"));
-        record_personal_best(&mut x, &r, false);
-        assert!(
-            personal_record_lines(&x, &rows, Some(&r))
-                .iter()
-                .any(|l| l.contains("Fastest heat-up") && l.contains("saved record"))
-        );
-        let count = x.prefs["personal_records"]
-            .as_object()
-            .map(|m| m.len())
-            .unwrap_or(0);
-        record_personal_best(&mut x, &r, false);
-        assert_eq!(
-            x.prefs["personal_records"]
-                .as_object()
-                .map(|m| m.len())
-                .unwrap_or(0),
-            count,
-            "same record is not reprocessed"
-        );
     }
 
     #[test]
@@ -4569,10 +3841,7 @@ mod tests {
 
     #[test]
     fn share_cards_export_sizes_svg_png_preview_privacy_and_never_overwrite() {
-        let mut x = crate::experience::Experience::default();
-        x.key = "device:A".into();
-        let r = record("card-a", "Gelato @home", 92.5);
-        x.prefs["journal"]["card-a"]["note"] = json!("private note");
+        let r = record("card-a", "Profile @home", 92.5);
         for size in [ShareSize::Square, ShareSize::Widescreen, ShareSize::Story] {
             let opts = ShareOptions {
                 size,
@@ -4580,21 +3849,18 @@ mod tests {
                 show_tags: true,
                 background: None,
             };
-            let preview = share_preview(&r, &x, &opts);
+            let preview = share_preview(&r, &opts);
             assert_eq!((preview.width, preview.height), size.dims());
             assert_eq!(preview.graph_samples, r.trace.len());
-            assert!(
-                preview
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("private journal note"))
-            );
+            assert!(!preview.lines.join(" ").contains("92.5"));
+            assert!(!preview.lines.join(" ").contains("XP"));
             assert!(preview.warnings.iter().any(|w| w.contains("Personal text")));
             let svg = share_svg(&r, &opts, crate::THEMES[0]).unwrap();
             assert!(
                 svg.contains("width=\"") && svg.contains("<animate") && svg.contains("<polyline")
             );
-            assert!(svg.contains("Gelato"));
+            assert!(svg.contains("Profile"));
+            assert!(!svg.contains("92.5 points"));
         }
         let opts = ShareOptions {
             size: ShareSize::Square,
@@ -4643,45 +3909,48 @@ mod tests {
             show_tags: false,
             ..opts.clone()
         };
-        let preview = share_preview(&r, &x, &mute);
+        let preview = share_preview(&r, &mute);
         assert_eq!(preview.graph_samples, 0);
         assert!(preview.lines.iter().any(|l| l.contains("Graph: off")));
     }
 
     #[test]
-    fn challenges_reward_technique_and_cosmetic_claims_only() {
-        let mut rows = Vec::new();
-        for i in 0..3 {
-            let mut r = record(&format!("c{i}"), ["A", "B", "C"][i], 88.0);
-            r.target_temp_f = [480.0, 510.0, 545.0][i];
-            let mut sum = SessionSummary::from(&r);
-            sum.stability_f = 3.0;
-            sum.extraction_pct = 70.0;
-            sum.grade = "A".into();
-            rows.push(sum);
-        }
-        rows.push({
-            let mut r = record("c9", "A", 80.0);
-            r.target_temp_f = 510.0;
-            let mut sum = SessionSummary::from(&r);
-            sum.stability_f = 3.0;
-            sum.extraction_pct = 70.0;
-            sum.grade = "A".into();
-            sum
+    fn qualified_device_thermal_grade_only_appears_on_measured_share_cards() {
+        use dewpoint_core::scoring::{MeasuredSessionQuality, ThermalGrade, ThermalLetterGrade};
+        let mut r = record("qualified-thermal", "Profile", 99.0);
+        let opts = ShareOptions { size: ShareSize::Square, show_graph: true, show_tags: false, background: None };
+        assert!(card_thermal_grade(&r).is_none(), "legacy records carry no thermal grade");
+        let old = share_svg(&r, &opts, crate::THEMES[0]).unwrap();
+        assert!(!old.contains("font-size=\"170\""));
+        assert!(!old.contains("XP"));
+        let score = r.score.as_mut().unwrap();
+        score.scoring_version = dewpoint_core::scoring::SCORING_VERSION;
+        score.measurement = Some(MeasuredSessionQuality {
+            target_tracking_pct: Some(96.0), valid_samples: 45,
+            thermal_grade: Some(ThermalGrade { grade: ThermalLetterGrade::S, total: 92.0 }),
+            ..Default::default()
         });
-        let now = chrono::Utc::now();
-        let list = challenges(&rows, now);
-        assert_eq!(list.len(), 4);
-        assert!(list.iter().all(|c| c.earned));
-        assert!(
-            list.iter()
-                .all(|c| !c.goal.contains("hits") && !c.goal.contains("dabs"))
-        );
+        let preview = share_preview(&r, &opts);
+        assert!(preview.lines.iter().any(|line| line.contains("Device thermal S 92/100") && line.contains("Target tracking 96%")));
+        let svg = share_svg(&r, &opts, crate::THEMES[0]).unwrap();
+        assert!(svg.contains("font-size=\"170\""));
+        assert!(svg.contains("Device thermal S 92/100"));
+        assert!(!svg.contains("99.0 points") && !svg.contains("XP"));
+        let quality = r.score.as_mut().unwrap().measurement.as_mut().unwrap();
+        quality.thermal_grade = None;
+        assert_eq!(share_thermal_text(&r), "Target tracking 96%");
+        assert!(!share_svg(&r, &opts, crate::THEMES[0]).unwrap().contains("font-size=\"170\""));
+    }
+
+    #[test]
+    fn unknown_legacy_preferences_survive_unrelated_settings_and_do_not_influence_rating_guide() {
         let mut x = crate::experience::Experience::default();
-        x.key = "device:A".into();
-        assert_eq!(claim_challenges(&mut x, &rows, now, false), 4);
-        assert_eq!(claim_challenges(&mut x, &rows, now, false), 0);
-        assert_eq!(x.prefs["challenge_rewards"][CHALLENGES[0]], json!(true));
+        x.key = "default".into();
+        let old = json!({"old-session":{"note":"opaque private text","tags":["old"]}});
+        x.prefs["journal"] = old.clone();
+        x.set("share_size", json!(2), false);
+        assert_eq!(x.prefs["journal"], old);
+        assert!(!taste_guide(&[], &x, chrono::Utc::now()).join(" ").contains("opaque private text"));
     }
 
     #[test]
@@ -4957,6 +4226,28 @@ mod tests {
     }
 
     #[test]
+    fn thermal_surfaces_keep_measured_zero_and_do_not_mix_legacy_points() {
+        use dewpoint_core::scoring::{MeasuredSessionQuality,ThermalGrade,ThermalLetterGrade};
+        let mut s = device_snapshot();
+        let mut current = record("current", "Current", 0.);
+        let score = current.score.as_mut().unwrap();
+        score.scoring_version = 3;
+        score.measurement = Some(MeasuredSessionQuality { valid_samples: 45, mean_abs_error_f: Some(0.), thermal_grade: Some(ThermalGrade { total: 96., grade: ThermalLetterGrade::S }), ..Default::default() });
+        let mut peer = current.clone();
+        peer.id = "peer".into();
+        let rows = [SessionSummary::from(&current), SessionSummary::from(&peer), SessionSummary::from(&record("old", "Old", 92.))];
+        s.sessions = rows.to_vec();
+        let x = crate::experience::Experience::default();
+        assert!(device_events(&x, &s, "Heating").join(" ").contains("device thermal S 96.0/100"));
+        assert!(chamber_guidance(&s, &x).join(" ").contains("0.0 F across 2 saved records"));
+        assert!(cloud_lab_lines(&current, &rows).join(" ").contains("1 comparable peers"));
+        let workspace = workspace_lines(&rows).join(" ");
+        assert!(workspace.contains("average 96.0/100") && workspace.contains("1 historical scored records (separate algorithms)"));
+        assert!(!workspace_lines(&rows[2..]).join(" ").contains("avg 0.0"));
+        assert!(workspace_lines(&rows[2..]).join(" ").contains("device thermal grade unavailable"));
+    }
+
+    #[test]
     fn workspace_compares_saved_history_per_device_without_mixing_live() {
         let mut a = record("a", "A", 90.0);
         a.device_name = "Peak A".into();
@@ -5043,7 +4334,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_snapshot_previews_without_secrets_serial_or_journal() {
+    fn diagnostic_snapshot_previews_without_secrets_serial_or_legacy_private_fields() {
         let mut x = crate::experience::Experience::default();
         x.key = "device:A".into();
         x.prefs["api_token"] = json!("sk-secret-value");

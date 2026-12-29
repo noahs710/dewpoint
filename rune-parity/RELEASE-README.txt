@@ -10,13 +10,19 @@ Open Settings and search for a section. At narrow widths use the menu beside
 the search box. Recording and startup are in General. Backup, recovery and
 storage are under Data & updates. Optional reminders are under Progress.
 
-Session History > Library searches the whole local library. Pick a date or
-search by tag, note, title or device. Open a session for replay and reviewed
-local SVG export. Use + Compare on two to four records for synced charts.
-Use Show details in Reports for ratings, care and supporting records.
-Ask history supports offline questions
-about counts, scores, stability and overshoot. All new analytics use saved
-data. No historical scores are recalculated.
+Session History > Library searches recorded telemetry by profile, date or
+device. Open a session for replay and reviewed local SVG export. Use + Compare
+on two to four records for synced charts. Use Show details in Reports for
+device stability, care and supporting records. Ask history supports offline
+questions about counts, stored scores, stability and overshoot. No historical
+scores are recalculated.
+
+Unreleased development goal: a forgiving device-temperature tracking grade
+with a reachable S+ for sufficiently observed stable tracking. It is not a
+measure of personal skill, inhalation, or material extraction. Longer heating
+is not a reward; short or incomplete traces with insufficient trustworthy
+data remain ungraded. This is not a verified feature of the published 1.5.0
+build. Earlier scores, records and safety recovery data are preserved.
 
 INSTALL
 Option A - Setup (recommended):

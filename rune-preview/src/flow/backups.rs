@@ -467,7 +467,7 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
         for (name, label) in [
             ("store.json", "History, curves & settings"),
             ("voice.json", "Voice"),
-            ("experience.json", "Journal & preferences"),
+            ("experience.json", "App preferences"),
         ] {
             if !v.files.iter().any(|file| file == name) {
                 continue;

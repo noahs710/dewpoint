@@ -100,7 +100,9 @@ fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: SessionFilt
 }
 fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
     let s = r.summary;
-    let g = grade_color(p, &s.grade);
+    let grade = crate::intelligence::session_grade(s);
+    let thermal = crate::intelligence::thermal_grade(s.scoring_version,s.measurement);
+    let g = grade_color(p, &grade);
     let kind = if s.kind == SessionKind::Curve {
         p.iris
     } else {
@@ -150,7 +152,7 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
                 .center()
                 .fill(ca(g, 0.15))
                 .border(1.0, ca(g, 0.36))
-                .child(mono(&s.grade, 17.5, g)),
+                .child(mono(&grade, 17.5, g)),
         )
         .child(
             col()
@@ -168,9 +170,9 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
         .child(
             col()
                 .gap(5.0)
-                .child(mono(if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { scalar(s.total, 1) }, 18.0, g))
+                .child(mono(if let Some(t)=thermal { format!("{:.1}",t.total) } else if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { scalar(s.total, 1) }, 18.0, g))
                 .child(mono(
-                    if s.scoring_version >= 3 { "Target tracking".into() } else { format!("{}°F • +{} XP", scalar(s.target_temp_f, 0), s.xp) },
+                    if thermal.is_some() { "Device thermal / 100".into() } else if s.scoring_version >= 3 { "Target tracking · No grade".into() } else { format!("Legacy · {}°F • +{} XP", scalar(s.target_temp_f, 0), s.xp) },
                     10.0,
                     MUTED,
                 )),
@@ -189,7 +191,9 @@ fn metric(name: &str, v: impl Into<String>) -> El {
         .child(mono(v, 14.0, TEXT))
 }
 fn detail_header(p: Palette, s: &SessionSummary) -> El {
-    let g = grade_color(p, &s.grade);
+    let grade = crate::intelligence::session_grade(s);
+    let thermal = crate::intelligence::thermal_grade(s.scoring_version,s.measurement);
+    let g = grade_color(p, &grade);
     let mut tags = row().gap(4.0).min_w(0.0).flex_wrap();
     for tag in &s.tags {
         tags = tags.child(pill(crate::intelligence::display_score_tag(tag), p.primary));
@@ -206,7 +210,7 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
                     .center()
                     .fill(ca(g, 0.12))
                     .border(2.6, c(g))
-                    .child(mono(&s.grade, 28.0, g)),
+                    .child(mono(&grade, 28.0, g)),
             ),
         )
         .child(
@@ -236,8 +240,8 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
         .child(
             col()
                 .gap(4.0)
-                .child(mono(if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { format!("{} / 100", scalar(s.total, 1)) }, 24.0, TEXT))
-                .child(mono(if s.scoring_version >= 3 { "Target tracking".into() } else { format!("Legacy +{} XP", s.xp) }, 11.0, MUTED)),
+                .child(mono(if let Some(t)=thermal { format!("{:.1} / 100",t.total) } else if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { format!("{} / 100", scalar(s.total, 1)) }, 24.0, TEXT))
+                .child(mono(if thermal.is_some() { "Device thermal control".into() } else if s.scoring_version >= 3 { "Target tracking · No grade".into() } else { format!("Legacy +{} XP", s.xp) }, 11.0, MUTED)),
         )
 }
 fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
@@ -286,7 +290,7 @@ pub(crate) fn measured_details(_p: Palette, quality: Option<&dewpoint_core::scor
             .child(label(name,12.,500.,MUTED).grow(1.).min_w(0.).wrap())
             .child(mono(value,12.,TEXT)));
     }
-    body.child(label("Tracking = valid samples within ±10°F of target. Coverage excludes gaps. Elapsed time is not a completion rating.",11.,400.,DIM).w_full().wrap())
+    body.child(label("Tracking = valid samples within ±10°F of target. Coverage excludes gaps. Device thermal grade uses observed post-warm-up tracking; elapsed time is not a completion rating.",11.,400.,DIM).w_full().wrap())
 }
 pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
     if sc.scoring_version >= 3 { return measured_details(p,sc.measurement.as_ref().filter(|_|sc.scoring_version == 3)); }
@@ -432,13 +436,11 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
         } => {
             d = d
                 .child(detail_header(p, summary))
-                .child(crate::session_replay::view(p, x, record, grade_color(p, &summary.grade)));
+                .child(crate::session_replay::view(p, x, record, grade_color(p, &crate::intelligence::session_grade(summary))));
             d=d.child(crate::insights::ratings(p,x,record,rows,owned_storage));
             if record.score.is_some(){
                 let id=record.id.clone();
-                let bg_id = record.id.clone();
                 d=d.child(label(crate::experience::comparison(rows,record),12.,500.,MUTED).w_full().wrap())
-                    .child(crate::experience::chip(p,"Journal & share cards").key("score-image").disabled(!owned_storage).on_press(move|s:&mut crate::State|{if s.selected_session.as_ref()==Some(&bg_id){s.page(6);s.experience.section=Some(1);s.experience.settings_menu=false;s.experience.search=None;}}))
                     .child(crate::experience::chip(p,"Save report card").key("save-report").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
                         if !s.can_curve_persist(){return}
                         if let Some(r)=s.selected_session_detail.as_ref().filter(|r|r.id==id){
@@ -594,7 +596,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     p.secondary,
                 ))
                 .child(stat(
-                    "Best Score",
+                    "Best legacy score",
                     if s.best_grade.is_empty() {
                         "—".into()
                     } else {
@@ -604,7 +606,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     0xffd36e,
                 ))
                 .child(stat(
-                    "Average Score",
+                    "Avg. legacy score",
                     scalar(s.avg_score, 1),
                     "\u{E47C}",
                     p.secondary,

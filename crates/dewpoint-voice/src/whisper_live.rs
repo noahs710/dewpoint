@@ -224,6 +224,11 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
         *seen = true;
         i += 1;
     }
+    // A conventional imperative lead-in after the exact wake, not arbitrary
+    // conversational context. Keep punctuation and the rest of the grammar strict.
+    if wake_required && tokens.get(i..i+3).is_some_and(|prefix| {
+        prefix.iter().zip(["go", "ahead", "and"]).all(|(t, w)| t.word == w && t.punctuation == DirectPunctuation::None)
+    }) { i += 3; }
     let body_start = i;
     if body_start >= tokens.len() { return false; }
     // Existing ordinary session request: start/begin [a|the|my] [new|fresh] dab[ session]|sesh|session.
@@ -266,13 +271,25 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
     const SHORT_START: &[&[&str]] = &[
         &["start"], &["start", "heating"], &["heat", "up"], &["heat", "it", "up"], &["start", "it", "up"],
     ];
-    // Already parsed by the ordinary command grammar, but permit these
-    // explicit heating aliases only when the selected address is present.
-    const ADDRESSED_HEATING: &[&[&str]] = &[&["begin", "heating"], &["begin", "heat"], &["heat", "up", "a", "dab"]];
+    // Explicit heating variants require the selected address; some are
+    // deliberately recognized only here, not by the broad legacy parser.
+    const ADDRESSED_HEATING: &[&[&str]] = &[
+        &["begin", "heating"], &["begin", "heat"], &["heat", "up", "a", "dab"],
+        &["heat", "up", "the", "chamber"], &["heat", "the", "chamber"],
+        &["heat", "up", "my", "chamber"], &["heat", "my", "chamber"],
+        &["heat", "up", "chamber"], &["start", "the", "chamber", "heating"],
+        &["get", "the", "session", "going"], &["get", "this", "session", "going"],
+        &["warm", "up", "the", "chamber"], &["warm", "the", "chamber"],
+        &["preheat", "the", "chamber"], &["start", "warming", "up"],
+        &["fire", "it", "up"], &["fire", "up", "the", "rig"],
+        &["heat", "up", "the", "rig"], &["heat", "the", "rig"],
+        &["boot", "up", "the", "device"],
+    ];
     SHORT_START.iter().chain(ADDRESSED_HEATING.iter().filter(|_| wake_required)).any(|pattern| {
         let end = body_start + pattern.len();
         let allow_comma = verb_comma && matches!(*pattern, ["start" | "begin", "heating" | "heat"]);
-        (!hesitation || matches!(*pattern, ["start" | "begin", "heating" | "heat"] | ["heat", "up", "a", "dab"]))
+        (!hesitation || matches!(*pattern, ["start" | "begin", "heating" | "heat"] | ["heat", "up", "a", "dab"]
+            | ["heat", "up", "the" | "my", "chamber"] | ["heat", "the" | "my", "chamber"]))
             && end <= tokens.len()
             && pattern.iter().enumerate().all(|(offset, word)| tokens[body_start + offset].word == *word)
             && direct_tail_ok(&tokens, body_start, end, allow_comma)
@@ -424,7 +441,15 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
         rest
     };
     if body.is_empty() { return if prefs.wake_enabled { LocalIntent::WakeOnly } else { LocalIntent::Unsupported }; }
-    local_body_intent(body, prefs, pos == 0)
+    let intent = local_body_intent(body, prefs, pos == 0);
+    // Explicit addressed aliases can be missing from the legacy broad parser.
+    // Only promote an otherwise unsupported phrase after the strict raw-text
+    // evidence check; preserve safe aliases, other parsed intents and wake gates.
+    if matches!(intent, LocalIntent::Unsupported) && !wake.is_empty()
+        && exact_direct_start_phrase(text, &prefs.wake_word)
+    {
+        LocalIntent::PhysicalReview(VoiceCommand::StartSession)
+    } else { intent }
 }
 
 /// A wake-only result permits exactly one subsequent UI command. No explicit
@@ -864,10 +889,12 @@ mod tests {
         assert_eq!(local_intent("Puffco, stop session.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
         assert_eq!(local_intent("Puffco, start session.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
         assert_eq!(local_intent("Puffco, start session or boost.", &prefs), LocalIntent::Unsupported);
-        for phrase in ["Puffco, fire it up.", "Puffco, let's get started.", "Puffco, get the session going."] {
-            assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
-            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{phrase}");
-        }
+        assert_eq!(local_intent("Puffco, fire it up.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(start_evidence("Puffco, fire it up.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(local_intent("Puffco, get the session going.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(start_evidence("Puffco, get the session going.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(local_intent("Puffco, let's get started.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
+        assert_eq!(start_evidence("Puffco, let's get started.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
         assert_eq!(local_intent("Puffco, open prefs.", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("settings".into())));
         assert_eq!(local_intent("Puffco, what's my charge left?", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Battery)));
         assert_eq!(local_intent("Puffco, don't fire it up.", &prefs), LocalIntent::Unsupported);
@@ -936,6 +963,37 @@ mod tests {
         assert_eq!(local_intent("Puffco heat up a dab wait stop", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
         prefs.wake_enabled = false;
         assert_eq!(start_evidence("heat up a dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+    }
+
+    #[test]
+    fn addressed_natural_heating_aliases_are_literal_and_bounded() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word = "puffco".into();
+        for phrase in ["Puffco heat up the chamber", "Puffco, heat the chamber!", "Puffco heat my chamber please.",
+            "Puffco, um heat up the chamber.", "Puffco warm up the chamber", "Puffco preheat the chamber",
+            "Puffco start warming up", "Puffco fire it up", "Puffco fire up the rig", "Puffco heat up the rig",
+            "Puffco boot up the device", "Puffco, go ahead and heat the chamber", "Puffco go ahead and start a dab",
+            "Puffco, get the session going.", "Puffco get this session going", "Puffco start the chamber heating", "Puffco heat up chamber"] {
+            assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
+            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral, "{phrase}");
+        }
+        for phrase in ["heat up the chamber", "Carta heat up the chamber", "Puffcoo heat the chamber", "Puffco, don't heat the chamber",
+            "Puffco heat up the chamber?", "Puffco should I heat up the chamber", "Puffco, go ahead and heat the chamber or stop",
+            "Puffco heat the chamber for 30 seconds", "Puffco heat the chamber at 500", "Puffco heat the chamber then boost",
+            "Puffco heat, the chamber", "Puffco said heat the chamber", "Puffco, heat the chamber start the dab",
+            "Puffco I get the session going", "Puffco get the session going?", "Puffco do not get this session going",
+            "Puffco, get the session going or stop", "Puffco get my computer session going", "Puffco I start the chamber heating",
+            "Puffco let's get started", "\"Puffco get the session going\"", "Puffco start the chamber heating at 500",
+            "\"Puffco heat the chamber\"", "Puffco go ahead and go ahead and heat the chamber", "Puffco go ahead, and heat the chamber"] {
+            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{phrase}");
+        }
+        assert_eq!(local_intent("Puffco heat the chamber wait stop", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+        assert_eq!(local_followup_intent("heat the chamber", &prefs), LocalIntent::Unsupported);
+        prefs.wake_enabled = false;
+        assert_eq!(start_evidence("heat the chamber", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+        prefs.wake_word = "jarvis".into();
+        assert_eq!(start_evidence("Jarvis heat up the chamber", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("drivers heat up the chamber", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
     }
 
     #[test]

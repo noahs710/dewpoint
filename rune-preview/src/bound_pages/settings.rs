@@ -445,12 +445,17 @@ pub fn view(
     let shell = |body| settings_nav::shell(p, state, width, page.child(body));
     match x.section {
         Some(HUD) => return shell(crate::experience::personalize(p, state, snap)),
-        Some(0..=4) => {
+        Some(3) => return shell(col().w_full().min_w(0.).gap(12.)
+            .child(card(p, "PERSONAL PREFERENCES").key("settings-tool-3")
+                .child(crate::intelligence::preferences(p, x)))
+            .child(col().w_full().min_w(0.).key("flow-progress-v2")
+                .child(crate::bound_pages::progress::view(p, state, snap, width, true)))),
+        Some(0..=2) | Some(4) => {
             let mut tools = card(
                 p,
                 [
                     "SESSION COACH & DISPLAY",
-                    "JOURNAL & CARDS",
+                    "SESSION CARDS & RATINGS",
                     "PROFILES & THEMES",
                     "PROGRESS",
                     "DEVICE CARE",
@@ -460,7 +465,6 @@ pub fn view(
                 Some(0) => {
                     tools = tools.child(choice(p, x, "coach", "Voice coach (automatic prompts)", &["Off", "On"]))
                 }
-                Some(3) => tools = tools.child(crate::intelligence::preferences(p, x)),
                 Some(4) => tools = tools.child(crate::experience::health_panel(p, x, snap)),
                 _ => {}
             }

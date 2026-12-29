@@ -51,18 +51,18 @@ const TOPICS: &[Topic] = &[
         terms: "recipes collections colors edit presets correction",
     },
     Topic {
-        title: "Journal & cards",
+        title: "Session cards & ratings",
         key: "tools-1",
         section: Some(1),
         group: "SESSIONS",
-        terms: "session notes mood flavor share exports png svg cloud lab taste tag rating",
+        terms: "session cards share export png svg cloud lab temperature thermal tracking historical score tags rating",
     },
     Topic {
         title: "Progress",
         key: "tools-3",
         section: Some(3),
         group: "",
-        terms: "trends records challenges baseline awareness breaks reminders reports history calendar",
+        terms: "device quality thermal grade telemetry progress achievements maintenance profiles curves collections cosmetics personal records awareness usage summary breaks reminders reports history",
     },
     Topic {
         title: "Device care",
@@ -426,6 +426,10 @@ mod tests {
         assert_eq!(sections("auto-record"), vec![None]);
         assert_eq!(sections("host latency"), vec![Some(DIAGNOSTICS)]);
         assert!(sections("unrecognized-settings-token").is_empty());
+        assert_eq!(sections("session cards"), vec![Some(1)]);
+        assert_eq!(sections("share cards"), vec![Some(1)]);
+        assert!(sections("journal").is_empty());
+        assert!(sections("session notes").is_empty());
         assert_eq!(voice_panel_for_query("practice shortcut"), 1);
         assert_eq!(voice_panel_for_query("windows voice"), 1);
         assert_eq!(voice_panel_for_query("spoken replies"), 1);

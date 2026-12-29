@@ -275,32 +275,20 @@ pub struct AchievementGroup<'a> {
     // The original page suppresses grouped headings when a category is selected.
     pub heading: Option<&'static str>,
     pub category: Category,
-    pub unlocked: usize,
     pub cards: Vec<AchievementCard<'a>>,
 }
 #[derive(Debug)]
 pub struct AchievementsView<'a> {
     pub carta: bool,
     pub level: &'a LevelInfo,
-    pub level_fraction: Option<f64>,
-    pub xp_until_next: u32,
-    pub stats: &'a StatsView,
     pub filter: AchievementFilter,
     pub total: usize,
     pub unlocked: usize,
-    pub percentages: Option<u32>,
-    pub category_counts: [usize; 5],
     pub groups: Vec<AchievementGroup<'a>>,
 }
 pub fn achievements(snap: &Snapshot, filter: AchievementFilter) -> AchievementsView<'_> {
     let total = snap.achievements.len();
     let unlocked = snap.achievements.iter().filter(|a| a.unlocked).count();
-    let category_counts = ACH_CATEGORIES.map(|cat| {
-        snap.achievements
-            .iter()
-            .filter(|a| a.category == cat)
-            .count()
-    });
     let groups = ACH_CATEGORIES
         .into_iter()
         .filter(|cat| {
@@ -323,7 +311,6 @@ pub fn achievements(snap: &Snapshot, filter: AchievementFilter) -> AchievementsV
                     None
                 },
                 category: cat,
-                unlocked: cards.iter().filter(|v| v.achievement.unlocked).count(),
                 cards,
             })
         })
@@ -331,21 +318,9 @@ pub fn achievements(snap: &Snapshot, filter: AchievementFilter) -> AchievementsV
     AchievementsView {
         carta: snap.carta.as_ref().is_some_and(|c| c.connected),
         level: &snap.level,
-        level_fraction: fraction(snap.level.xp_into_level as f64, snap.level.xp_needed as f64),
-        xp_until_next: snap
-            .level
-            .xp_needed
-            .saturating_sub(snap.level.xp_into_level),
-        stats: &snap.stats,
         filter,
         total,
         unlocked,
-        percentages: if total == 0 {
-            None
-        } else {
-            Some(((unlocked as u128) * 100 / (total as u128)) as u32)
-        },
-        category_counts,
         groups,
     }
 }
@@ -524,10 +499,9 @@ mod tests {
             ach("broken", Category::Skill, 0., f64::NAN, false),
         ];
         let a = achievements(&s, AchievementFilter::All);
-        assert_eq!(a.category_counts, [2, 1, 1, 0, 0]);
+        assert_eq!(a.groups.iter().map(|g|g.cards.len()).collect::<Vec<_>>(),vec![2,1,1]);
         assert_eq!(a.total, 4);
         assert_eq!(a.unlocked, 1);
-        assert_eq!(a.percentages, Some(25));
         assert_eq!(a.groups[0].cards[0].fraction, Some(1.));
         assert_eq!(
             a.groups[0].cards[0].progress_label,
@@ -541,7 +515,9 @@ mod tests {
         assert_eq!(filtered.groups[0].category, Category::Curves);
         assert_eq!(filtered.groups[0].cards[0].fraction, Some(0.4));
         s.achievements.clear();
-        assert_eq!(achievements(&s, AchievementFilter::All).percentages, None);
+        let empty=achievements(&s, AchievementFilter::All);
+        assert_eq!(empty.total,0);
+        assert!(empty.groups.is_empty());
     }
     #[test]
     fn numeric_and_date_defensiveness() {

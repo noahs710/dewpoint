@@ -69,7 +69,7 @@ impl HandsFree {
             "open hud settings" => Self::FindSetting("dashboard hud".into()),
             "open local api" => Self::FindSetting("local api".into()),
             "open accessibility" | "open accessibility settings" => Self::FindSetting("accessibility".into()),
-            "open journal settings" => Self::FindSetting("journal cards".into()),
+            "open session cards" | "open share cards" | "open session ratings" => Self::FindSetting("session cards".into()),
             "open profile settings" => Self::FindSetting("profiles themes".into()),
             _ => {
                 // The pinned Base file-only acoustic fixture heard "find
@@ -105,6 +105,13 @@ impl HandsFree {
 #[cfg(test)]
 mod tests {
     use super::HandsFree;
+
+    #[test]
+    fn session_cards_navigation_replaces_removed_annotation_route() {
+        assert_eq!(HandsFree::parse("open session cards"), Some(HandsFree::FindSetting("session cards".into())));
+        assert_eq!(HandsFree::parse("open share cards"), Some(HandsFree::FindSetting("session cards".into())));
+        assert_eq!(HandsFree::parse("open journal settings"), None);
+    }
 
     #[test]
     fn fine_setting_is_only_an_exact_navigation_alias() {

@@ -73,13 +73,12 @@ fn full_library_filters_pins_replays_and_preserves_scores() {
     store.data.sessions.extend(originals.clone());
     for i in 2..10000 {
         let mut row = SessionRecord::new(format!("sample-{i}"), "2026-12-05T12:00:00Z", "");
-        row.profile_name = "Old entry".into();
+        row.profile_name = if i == 9999 { "Unique rare match" } else { "Old entry" }.into();
         store.data.sessions.push(row);
     }
     let (mut state, owner) =
         State::from_owned_session(EngineSession::temporary_fixture_store(store).unwrap());
     state.page(4);
-    state.experience.prefs["journal"]["sample-9999"]["note"] = json!("rare match");
     let mut rt = Runtime::new(state, view, (1440., 1050.), Env::new(true, 1.));
     rt.frame(0.);
     rt.click("lab-library");
@@ -299,7 +298,7 @@ fn interactive_reports_calendar_and_settings_fit_and_preserve_the_selected_recor
 }
 
 #[test]
-fn reviewed_export_and_custom_tags_survive_library_navigation() {
+fn reviewed_export_resets_on_library_navigation() {
     let mut store = Store::load_in_memory();
     let r = record(0);
     store.data.sessions.push(r.clone());
@@ -319,28 +318,10 @@ fn reviewed_export_and_custom_tags_survive_library_navigation() {
     rt.click("lab-library");
     rt.frame(0.);
     assert!(rt.state.experience.lab.review.is_none());
-    rt.update(|s, _| {
-        s.page(6);
-        s.experience.section = Some(1);
-        s.experience.tag_for = "sample-0".into();
-        s.experience.custom_tag = Some(TextEdit::new("Blue label"));
-    });
+    rt.update(|s, _| s.experience.lab.query = Some(TextEdit::new("TRACE 0")));
     rt.frame(0.);
-    rt.click("journal-tag-add");
-    rt.frame(0.);
-    assert_eq!(
-        crate::flow::journal_entry(&rt.state.experience, "sample-0").tags,
-        ["Blue label"]
-    );
-    rt.update(|s, _| s.page(4));
-    rt.frame(0.);
-    rt.click("lab-library");
-    rt.frame(0.);
-    assert!(
-        rt.state.experience.lab.library[0]
-            .search
-            .contains("blue label")
-    );
+    assert!(rt.find("open-sample-0").is_some());
+    assert!(rt.state.experience.lab.review.is_none());
     assert_eq!(rt.state.bridge.owned_session_detail("sample-0"), Some(r));
     drop(rt);
     owner.shutdown(Duration::from_secs(3)).unwrap();
@@ -483,14 +464,13 @@ fn known_library_links_ratings_maintenance_filters_and_evidence() {
 
 
 fn memo_library(rows: usize) -> Library {
-    let x = Experience::default();
     let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
     (0..rows).map(|i| {
         let mut r = SessionRecord::new(format!("cache-{i}"), "2026-12-29T12:00:00Z", "fixture");
         r.profile_name = if i % 3 == 0 { "Fresh Glacier" } else { "Opaque Sunset" }.into();
         r.device_name = if i % 2 == 0 { "Fixture A" } else { "Fixture B" }.into();
         if i % 5 == 0 { r.kind = dewpoint_core::scoring::SessionKind::Curve; }
-        let mut entry = Entry::new((&r).into(), &x);
+        let mut entry = Entry::new((&r).into());
         entry.day = today.checked_sub_days(Days::new((i % 40) as u64));
         entry
     }).collect()
@@ -539,7 +519,7 @@ fn library_memoization_matches_filters_and_never_reuses_changed_projection() {
         assert_eq!(current.as_ref(), &[0]);
         let changed = lib.filtered(filtered, |id| (id=="cache-1").then_some(5));
         assert_eq!(changed.as_ref(), &[1]);
-        // Identical entry count and first ID, revised indexed journal/search text.
+        // Identical entry count and first ID, revised indexed profile/search text.
         let query = FilterQuery{text:"uniquely revised",..base};
         let old = lib.filtered(query,|_|None);
         assert!(old.is_empty());

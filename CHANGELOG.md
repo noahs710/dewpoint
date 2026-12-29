@@ -5,6 +5,14 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Retire diary-style session annotation controls and keep Session History focused on recorded device telemetry, replay, comparisons and sharing. Preserve previously saved private data, local backups, and safety recovery records; do not delete existing session history.
+- Add a playful, forgiving device-temperature tracking grade with a reachable S+ on sufficiently observed, stable traces. No reward for longer heating or consumption; incomplete or unreliable observations remain ungraded. The grade does not infer draw strength, material extraction or personal skill. Existing scores, earned rewards and device safety constraints are unchanged. Device-free tests include ideal and imperfect tracking, missing observations and legacy compatibility; live acceptance remains separate.
+
+- Introduce Progress V2 in Settings and a dedicated Achievements subtab, with useful device tracking, care and creative/cosmetic goals. Preserve historical badges and XP without new heating-duration or frequency milestones.
+- Accept clear addressed natural heating phrases including "heat up the chamber" and "get the session going"; shorter actionable ambiguity feedback, existing physical and wake-word safeguards intact.
+
 ## [1.5.0] - 2026-12-29
 
 - Adversarial remediation: exact device/session/temperature admission across producers, bounded normal command mailbox and reserved Stop, default-read-only loopback API with explicit per-listener write mode.

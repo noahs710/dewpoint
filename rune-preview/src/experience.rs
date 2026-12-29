@@ -19,10 +19,6 @@ pub struct Experience {
     pub(crate) break_reminder: Option<(String,Instant,bool)>,
     pub(crate) coach: crate::flow::Coach,
     pub(crate) last_coach: Option<(String, Instant)>,
-    pub(crate) journal: Option<TextEdit>,
-    pub(crate) journal_for: String,
-    pub(crate) journal_label: Option<TextEdit>,
-    pub(crate) journal_label_for: String,
     pub(crate) collection_search: Option<TextEdit>,
     pub(crate) share_ready: Option<String>,
     pub(crate) correction_preview: Option<crate::flow::CorrectionPreview>,
@@ -51,8 +47,6 @@ pub struct Experience {
     pub(crate) voice_panel: usize,
     pub(crate) pairing_help: bool,
     pub(crate) history_totals: bool,
-    pub(crate) custom_tag: Option<TextEdit>,
-    pub(crate) tag_for: String,
     writable: bool,
     connected: Option<Instant>,
     start_charge: Option<f64>,
@@ -686,29 +680,18 @@ fn spoken_number(value: u16) -> String {
 }
 use dewpoint_core::{session::SessionRecord, snapshot::SessionSummary};
 pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> String {
-    let mut names = std::collections::BTreeMap::new();
-    let mut n = 0;
-    let mut spread = 0.;
-    let mut best = 0_f64;
-    for r in rows {
-        if r.grade == "-"
-            || !chrono::DateTime::parse_from_rfc3339(&r.started_at)
-                .is_ok_and(|d| d <= now && d > now - chrono::Duration::days(7))
-        {
-            continue;
-        }
-        *names.entry(&r.title).or_insert(0usize) += 1;
-        best = best.max(r.total);
-        spread += r.stability_f;
-        n += 1;
+    let recent = rows.iter().filter(|r| chrono::DateTime::parse_from_rfc3339(&r.started_at)
+        .is_ok_and(|d| d <= now && d > now - chrono::Duration::days(7))).collect::<Vec<_>>();
+    let grades = recent.iter().filter_map(|r| crate::intelligence::thermal_grade(r.scoring_version, r.measurement)).collect::<Vec<_>>();
+    let legacy = recent.iter().filter(|r| r.scoring_version < 3 && r.grade != "-").count();
+    let mut out = format!("Last 7 days · {} saved records", recent.len());
+    if grades.is_empty() {
+        out.push_str(" · Device thermal grade unavailable");
+    } else {
+        out.push_str(&format!(" · {} qualified device thermal records · Average {:.1}/100", grades.len(), grades.iter().map(|g| g.total).sum::<f64>() / grades.len() as f64));
     }
-    match names.into_iter().max_by_key(|x| x.1) {
-        Some((name, _)) => format!(
-            "Last 7 days · {n} scored · Best {best:.1} · Average spread {:.1}°F · Favorite: {name}",
-            spread / n as f64
-        ),
-        None => "Last 7 days · No scored sessions yet".into(),
-    }
+    if legacy > 0 { out.push_str(&format!(" · {legacy} historical scored records (separate algorithms)")); }
+    out
 }
 pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
     if r.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) {
@@ -758,10 +741,10 @@ fn report(r: &SessionRecord) -> String {
 <style>body{{background:#09111d;color:#eef6ff;font:16px system-ui;margin:6vw auto;max-width:860px}}main{{padding:5%;border:1px solid #36516a;border-radius:26px;background:linear-gradient(145deg,#19354a,#111526)}}b{{color:#79ebdd;font-size:3em}}span{{display:inline-block;background:#31465d;padding:7px 14px;margin:4px;border-radius:20px}}svg{{background:#0a1525;border-radius:16px;margin:22px 0;width:100%}}</style>
 <main>DEWPOINT &nbsp; / &nbsp; {}<h1>{}</h1><b>{}</b>
 <svg viewBox="0 0 800 250" role="img" aria-label="Temperature over time" fill="none" stroke-width="3"><polyline points="{}" stroke="#ffcf83" stroke-dasharray="7 6"/><polyline points="{}" stroke="#79ebdd"/></svg>
-0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p><p>Score reflects recorded thermal signals, not material extraction or airflow.</p></main>"##,
+0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p><p>A qualified device thermal grade reflects recorded target tracking, not a user rating, material extraction or airflow.</p></main>"##,
         escape(&r.started_at),
         escape(&r.display_title()),
-        escape(&crate::intelligence::share_score_text(r)),
+        escape(&crate::flow::share_thermal_text(r)),
         points(true),
         points(false)
     )
@@ -795,13 +778,22 @@ mod tests {
         r.score.as_mut().unwrap().tags.push("<script>&".into());
         let html = report(r);
         assert!(html.contains("&lt;script&gt;&amp;") && !html.contains("<script>"));
-        assert!(html.contains("800.0,65.4") && html.contains("98.4"));
+        assert!(html.contains("800.0,65.4") && html.contains("Recorded thermal telemetry") && !html.contains("98.4"));
         let mut other = SessionSummary::from(&*r);
         other.id = "other".into();
         other.total = 78.4;
         other.started_at = (now - chrono::Duration::days(8)).to_rfc3339();
         let rows = [SessionSummary::from(&*r), other];
-        assert!(recap(&rows, now).contains("1 scored · Best 98.4"));
+        assert!(recap(&rows, now).contains("1 historical scored records (separate algorithms)"));
+        let mut current = rows[0].clone();
+        current.scoring_version = 3;
+        current.grade = "-".into();
+        current.measurement = Some(dewpoint_core::scoring::MeasuredSessionQuality { thermal_grade: Some(dewpoint_core::scoring::ThermalGrade { total: 96., grade: dewpoint_core::scoring::ThermalLetterGrade::S }), ..Default::default() });
+        let mixed = recap(&[rows[0].clone(),current.clone()], now);
+        assert!(mixed.contains("1 qualified device thermal records · Average 96.0/100"));
+        assert!(mixed.contains("1 historical scored records (separate algorithms)"));
+        current.measurement = None;
+        assert!(recap(&[current], now).contains("Device thermal grade unavailable"));
         assert!(comparison(&rows, r).contains("+20.0"));
         let t = Instant::now();
         let mut x = Experience::default();
@@ -962,16 +954,22 @@ mod tests {
         for size in [(1080.,700.),(1440.,900.)] {
             let mut state=State::default();
             state.page(6);
+            let saved = json!({"Steady temperature":true});
+            state.experience.prefs["challenge_rewards"] = saved.clone();
             let mut rt=rune::Runtime::new(state,crate::view,size,rune::Env::new(true,1.));
             rt.frame(0.);
             assert!(rt.find("flow-panel").is_none());
-            for (i,key) in ["flow-accessibility","flow-journal","flow-collections","flow-trends","flow-device-care","flow-backup"].iter().enumerate(){
+            for (i,key) in ["flow-accessibility","flow-cloud-lab","flow-collections","flow-progress-v2","flow-device-care","flow-backup"].iter().enumerate(){
                 let (x,y)=rt.find(&format!("tools-{i}")).unwrap();
                 rt.pointer_down(x,y);
                 rt.pointer_up(x,y);
                 rt.frame((i+1) as f64);
                 assert_eq!(rt.state.experience.section,Some(i));
                 assert!(rt.elements().iter().any(|e|!e.exiting && e.key.as_deref()==Some(*key)),"{key}");
+                if i == 3 {
+                    assert!(rt.find("flow-challenges").is_none());
+                    assert_eq!(rt.state.experience.prefs["challenge_rewards"], saved);
+                }
                 assert_eq!(rt.state.bridge.pending_count(),0);
             }
         }

@@ -143,6 +143,22 @@ mod gap_reading_tests {
     }
 
     #[test]
+    fn thermal_difference_requires_two_comparable_v3_grades() {
+        use dewpoint_core::scoring::{MeasuredSessionQuality,ScoreBreakdown,ThermalGrade,ThermalLetterGrade};
+        let mut a=isolated_record(&[1.,2.,3.]);
+        let mut b=a.clone();
+        a.score=Some(ScoreBreakdown{scoring_version:3,measurement:Some(MeasuredSessionQuality {
+            thermal_grade:Some(ThermalGrade{total:85.,grade:ThermalLetterGrade::A}),..Default::default()}),..Default::default()});
+        b.score=Some(ScoreBreakdown{scoring_version:3,measurement:Some(MeasuredSessionQuality {
+            thermal_grade:Some(ThermalGrade{total:95.,grade:ThermalLetterGrade::S}),..Default::default()}),..Default::default()});
+        assert!(difference(&a,&b).contains("Device thermal control +10.0"));
+        b.score.as_mut().unwrap().measurement.as_mut().unwrap().thermal_grade=None;
+        assert!(difference(&a,&b).contains("grade unavailable"));
+        b.score.as_mut().unwrap().scoring_version=2;
+        assert!(difference(&a,&b).contains("not comparable"));
+    }
+
+    #[test]
     fn duplicate_timestamps_have_same_rejection_in_all_replay_surfaces() {
         let r = isolated_record(&[1., 2., 2., 5.]);
         assert!(!valid(&r));
@@ -158,6 +174,12 @@ fn difference(a: &SessionRecord, b: &SessionRecord) -> String {
         return "Both records need saved scores for a breakdown.".into();
     };
     if a.scoring_version >= 3 || b.scoring_version >= 3 {
+        if let (Some(a),Some(b)) = (thermal_grade(a.scoring_version,a.measurement), thermal_grade(b.scoring_version,b.measurement)) {
+            return format!("Device thermal control {:+.1} points (target tracking, not material or user quality).",b.total-a.total);
+        }
+        if a.scoring_version >= 3 && b.scoring_version >= 3 {
+            return "Device thermal grade unavailable for one or both records; compare recorded telemetry instead.".into();
+        }
         return "Measured telemetry and historical point scores are not comparable ratings.".into();
     }
     if a.scoring_version != b.scoring_version || a.scoring_version != 2 {
@@ -526,7 +548,7 @@ pub(super) fn export_button(p: Palette, x: &Experience, r: &SessionRecord, enabl
     let ready = x.lab.review.as_ref() == Some(&id);
     let mut box_ = col().w_full().gap(6.);
     if ready {
-        box_=box_.child(text("The animated SVG contains elapsed time and measured temperature only. It omits names, dates, identifiers, tags, scores and journal text. Saved locally in reports."));
+        box_=box_.child(text("The animated SVG contains elapsed time and measured temperature only. It omits names, dates, identifiers and scores. Saved locally in reports."));
     }
     box_.child(
         chip(

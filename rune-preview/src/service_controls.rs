@@ -1459,9 +1459,9 @@ impl State {
                     }
                     if mode==VoiceStartMode::Direct {
                         let message=if host.voice_prefs.wake_enabled {
-                            format!("Could not verify an exact Start phrase. Repeat \"{wake}, start dab\" or \"{wake}, start session\". Nothing was started.")
+                            format!("Start unclear. Try \"{wake}, heat the chamber\". No heating started.")
                         } else {
-                            "Could not verify an exact Start phrase. Repeat \"start a dab\" or \"start session\". Nothing was started.".into()
+                            "Start unclear. Try \"start a dab\". No heating started.".into()
                         };
                         self.action_note=Some(message.clone());return message;
                     }

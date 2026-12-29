@@ -4,6 +4,7 @@ pub mod dashboard;
 pub mod history;
 pub mod lantern;
 pub mod profiles;
+pub(crate) mod progress;
 pub mod settings;
 
 /// Keep page-level hit targets on the same interaction palette as the native shell.

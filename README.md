@@ -2,7 +2,7 @@
 
 **Local-first desktop companion for Puffco Peak Pro, Puffco Proxy, CARTA 2 and CARTA Sport — rebuilt in native Rust on the [Rune](https://github.com/anomalyco/rune) UI framework.**
 
-No account, no cloud, no telemetry. Sessions, profiles, curves, preferences and journals stay in local files on your PC.
+No account, no cloud, no analytics upload. Recorded device telemetry, profiles, curves and preferences stay in local files on your PC.
 
 ```
 Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.5.0 (Connect)
@@ -14,17 +14,17 @@ Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   
 
 ## Dewpoint 1.5 — Connect
 
-The next release focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. All development happens on **main**. The signed stable download is published through the release workflow; check GitHub Releases for the currently available version. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
+Connect 1.5.0 focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. All development happens on **main**. The signed stable download is published through the release workflow; check GitHub Releases for the currently available version. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
 
 Optional spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or the existing [Kokoro](docs/local-kokoro-tts.md) provider. Pocket is recommended for fresh users; existing verified Kokoro installations remain selectable. The public package uses CPU speech output on demand; resident Pocket streaming and the separately qualified Whisper Vulkan runtime remain optional development qualifications, not bundled public runtimes. The spoken model is independent of microphone recognition and must be explicitly installed. The local development [qualified Whisper Vulkan path](docs/local-whisper-vulkan.md) supports prewarmed Tiny/Base speech recognition with Auto/CPU/GPU preference, checked device placement and current memory reserve.
 
-## Dewpoint 1.4.1 · Session Intelligence & visual polish
+## Session history, settings & reports
 
-**Settings** has eleven searchable sections in the current candidate. The section menu stays beside the controls on wide windows and moves above them in a compact window. Use **General** for recording, startup and Bluetooth, **Hands-Free & AI** for speech, **Data & updates** for backups and recovery, or **Progress** for usage summaries and optional break reminders.
+**Settings** has searchable sections. The section menu stays beside the controls on wide windows and moves above them in a compact window. Use **General** for recording, startup and Bluetooth, **Hands-Free & AI** for speech, **Data & updates** for backups and recovery, or **Progress** for usage summaries and optional break reminders.
 
-In **Session History**, open **Library** to search the entire local history by journal text, tag, profile, date or device. The calendar uses local dates. Select a session for replay, journal editing or a privacy review before saving an animated SVG under `reports`. Choose **+ Compare** on up to four sessions and open **Compare** to scrub their temperatures together. Saved groups refer to original session IDs.
+In **Session History**, open **Library** to find recorded telemetry by profile, date or device. The calendar uses local dates. Select a session for replay or a privacy review before saving an animated SVG under `reports`. Choose **+ Compare** on up to four sessions and open **Compare** to scrub their temperatures together. Saved groups refer to original session IDs.
 
-**Reports** opens with a summary by default. Select **Show details** to inspect stability, battery, ratings, maintenance and supporting records. It compares local calendar weeks or months with the preceding 90 days. Select a daily bar to open its sessions. **Ask history** handles a limited set of offline questions such as “Most stable this month” or “Best score last week” and links to the supporting records. Missing chamber or battery history stays unavailable. Earlier scores keep their original algorithm and values.
+**Reports** opens with a summary by default. Select **Show details** to inspect stability, battery, maintenance and supporting records. It compares local calendar weeks or months with the preceding 90 days. Select a daily bar to open its sessions. **Ask history** handles a limited set of offline questions such as “Most stable this month” or “Best score last week” and links to the supporting records. Missing chamber or battery history stays unavailable. Earlier scores keep their original algorithm and values.
 
 On the disconnected Control Deck, the model name changes every 2.5 seconds. The names describe supported models. Only the device picker selects a device. Pairing help or reduced motion shows all four names together. CARTA support is experimental, with telemetry-only app controls and a UTC clock-sync handshake after BLE subscription. In-app status messages appear at the upper left. Hover over one to keep it visible or dismiss it without changing the underlying action.
 
@@ -41,7 +41,7 @@ On the disconnected Control Deck, the model name changes every 2.5 seconds. The 
 
 ## What is Dewpoint?
 
-Dewpoint is an independent, local desktop control deck for Puffco devices. It talks to a Lorax-protocol **Peak Pro** or **Proxy** over Bluetooth LE, shows live chamber telemetry, and drives sessions, heat curves, flash profiles and the device's Mood Lights LED — plus a session history with automatic scoring, achievements and a local REST/WebSocket API.
+Dewpoint is an independent, local desktop control deck for Puffco devices. It talks to a Lorax-protocol **Peak Pro** or **Proxy** over Bluetooth LE, shows live chamber telemetry, and drives sessions, heat curves, flash profiles and the device's Mood Lights LED — plus recorded session telemetry, achievements and a local REST/WebSocket API.
 
 Dewpoint uses the Rune-native desktop UI introduced in 1.0.0, with shared Rust core, API and voice crates. The superseded egui frontend and one-time migration source snapshots have been retired from the active checkout; they remain recoverable from Git history.
 
@@ -52,6 +52,7 @@ Dewpoint uses the Rune-native desktop UI introduced in 1.0.0, with shared Rust c
 - **Flash Profiles** — edit and save the four on-device profile slots (name, temperature, duration, vapor intensity, boost, LED colour and native mood where the device format supports it). Existing Peak XL values remain intact; new XL requires recognition of a compatible 3DXL chamber.
 - **Mood Lights** — 15 effects, 12 palettes, 24 scenes, 8 built-in shows, a custom show editor, local schedules, session glow, stealth mode and on-device lighting program upload where compatible firmware accepts it.
 - **Session History & Achievements** - new v3 records show observed thermal telemetry: valid temperature samples, coverage, target-band sample tracking, temperature spread, error, overshoot, recorded timer and power availability. These are device observations, not a user skill, draw-strength or material-extraction score. Earlier scores and earned rewards are preserved as legacy history; old heat/time-based challenges are retired. Missing or stale data is not a zero measurement.
+- **Upcoming thermal grade (unreleased)** - a forgiving, playful device-temperature tracking grade with a reachable S+ for sufficiently observed stable tracking, not a measure of personal skill, inhalation or material extraction. It will not reward staying heated longer or consuming more. Short or incomplete traces with too little trustworthy data remain ungraded; no missing reading is treated as zero. Earlier scores and records stay intact. This is a development goal, not a feature of the published 1.5.0 build or a verified physical-device result.
 - **Appearance** — 16 locally persisted themes, independent main-window and HUD opacity, adjustable glass tint and reflections.
 - **Device-aware settings** — Settings and profile rows adapt to the connected family: Peak Pro vs Proxy fields, and CARTA read-only telemetry rows with no write controls. The connected family and last-used preferences are remembered in the local store.
 - **Command palette & shortcuts** — `Ctrl+K` palette, `Ctrl+1`…`Ctrl+8` page jumps, `Ctrl+Alt+H` HUD toggle, `?` shortcut sheet, `Esc` to close.

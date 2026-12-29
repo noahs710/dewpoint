@@ -304,8 +304,10 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
     let metric_w = ((max_width - 48.0 - 12.0) / 2.0).max(220.0);
     let result = s.last_result.as_ref()?;
     let measured = result.score.as_ref().is_some_and(|sc| sc.scoring_version >= 3);
-    let grade = result.grade();
-    let grade_color = match grade {
+    let thermal_grade = result.score.as_ref().and_then(|sc|
+        crate::intelligence::thermal_grade(sc.scoring_version, sc.measurement));
+    let grade = thermal_grade.map(|g| g.grade.to_string()).unwrap_or_else(|| result.grade().to_owned());
+    let grade_color = match grade.as_str() {
         "S+" => p.primary,
         "S" => p.secondary,
         "A" => 0x7ddf9f,
@@ -324,12 +326,14 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         .min_w(0.0)
         .gap(5.0)
         .child(label(
-            if measured {
+            if thermal_grade.is_some() {
+                "THERMAL SCORE"
+            } else if measured {
                 "THERMAL TELEMETRY"
             } else if grade == "-" {
                 "SESSION SAVED"
             } else {
-                "THERMAL SCORE"
+                "LEGACY SCORE"
             },
             10.5,
             600.0,
@@ -338,7 +342,9 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         .child(label(result.display_title(), 23.0, 700.0, TEXT).min_w(0.0).wrap_anywhere())
         .child(
             label(
-                if measured {
+                if let Some(g) = thermal_grade {
+                    format!("{} · {} · {:.1} / 100", crate::read_views::date_label(&result.started_at), kind, g.total)
+                } else if measured {
                     format!("{} · {} · Recorded device data", crate::read_views::date_label(&result.started_at), kind)
                 } else {
                     format!("{} · {} · Legacy {:.1} pts · +{} XP", crate::read_views::date_label(&result.started_at), kind, result.total()*reveal, result.xp())
@@ -355,20 +361,20 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         tags = tags.child(pill(crate::intelligence::display_score_tag(tag), p.primary));
     }
     heading = heading.child(tags);
-    let badge = el()
+    if thermal_grade.is_some() {
+        heading = heading.child(label("Fun grade of device temperature tracking, not extraction or user skill.", 11.5, 400.0, MUTED).wrap());
+    }
+    let badge = el().key("result-grade-badge")
         .size(104.0, 104.0)
         .radius(52.0)
         .fill(ca(grade_color, 0.10))
         .border(3.0, ca(grade_color, 0.95))
         .center()
-        .child(mono(if measured { "–" } else { grade }, 38.0, grade_color).dim((0.3+0.7*reveal) as f32));
+        .child(mono(grade.clone(), 38.0, grade_color).dim((0.3+0.7*reveal) as f32));
+    let mut top = row().gap(11.0).center_y().flex_wrap();
+    if !measured || thermal_grade.is_some() { top = top.child(badge); }
     let mut modal = sheet_panel().w(max_width).max_h(max_height).scroll(ScrollSpec::default()).padding(24.0).gap(14.0).child(
-        row()
-            .gap(11.0)
-            .center_y()
-            .flex_wrap()
-            .child(badge)
-            .child(heading)
+        top.child(heading)
             .child(result_button(
                 "×",
                 DIM,
@@ -621,6 +627,22 @@ mod result_modal_tests {
         assert!(texts.contains(&"THERMAL TELEMETRY") && texts.contains(&"Target tracking") && texts.contains(&"82%"));
         assert!(texts.contains(&"Unavailable"));
         assert!(!texts.iter().any(|t|t.contains(" pts")||t.contains("+0 XP")||*t=="Range points"||*t=="Elapsed points"));
+        assert!(!elements.iter().any(|e|e.key.as_deref()==Some("result-grade-badge")));
+    }
+    #[test]
+    fn qualified_thermal_result_shows_perfect_grade_without_xp() {
+        use dewpoint_core::scoring::{MeasuredSessionQuality, ThermalGrade, ThermalLetterGrade};
+        let mut fixture=crate::scored_result_fixture::scored_result_fixture(Snapshot::default());
+        let score=fixture.last_result.as_mut().unwrap().score.as_mut().unwrap();
+        score.scoring_version=3;score.grade="-".into();score.total=0.;score.xp=0;score.tags.clear();
+        score.measurement=Some(MeasuredSessionQuality { target_tracking_pct:Some(100.), valid_samples:20, thermal_grade:Some(ThermalGrade {total:100., grade:ThermalLetterGrade::SPlus}), ..Default::default() });
+        let mut rt=Runtime::new(crate::State::from_preview_snapshot(fixture),render_result,(720.,520.),Env::new(true,1.));
+        rt.frame(0.);
+        let elements=rt.elements();
+        let texts=elements.iter().filter_map(|e|e.text.as_deref()).collect::<Vec<_>>();
+        assert!(texts.contains(&"THERMAL SCORE") && texts.contains(&"S+") && texts.iter().any(|t|t.contains("100.0 / 100")));
+        assert!(texts.iter().any(|t|t.contains("not extraction or user skill")));
+        assert!(!texts.iter().any(|t|t.contains(" XP")||*t=="Range points"||*t=="Elapsed points"));
     }
     #[test]
     fn session_result_fits_and_keeps_metrics_and_buttons_reachable() {

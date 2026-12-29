@@ -173,6 +173,7 @@ struct State {
     service_ui: service_controls::ServiceUi,
     history_filter: read_views::SessionFilter,
     achievement_filter: read_views::AchievementFilter,
+    achievement_progress: bool,
     selected_session: Option<String>,
     selected_session_detail: Option<dewpoint_core::session::SessionRecord>,
     history_actions: history_scoped_actions::ScopedHistoryActions,
@@ -324,6 +325,7 @@ impl State {
             service_ui: Default::default(),
             history_filter: Default::default(),
             achievement_filter: Default::default(),
+            achievement_progress: false,
             selected_session: None,
             selected_session_detail: None,
             history_actions: Default::default(),
@@ -2096,7 +2098,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             col().w_full().min_h(0.).grow(1.).gap(8.).child(tabs).child(body)
                         } else if s.page == 5 {
                             let achievements = read_views::achievements(&snapshot, s.achievement_filter);
-                            bound_pages::achievements::view(p, &achievements, width)
+                            bound_pages::achievements::view(p, &achievements, width, s, &snapshot)
                         } else if s.page == 6 {
                             let settings = settings_view_model::SettingsView::from_snapshot(&snapshot);
                             bound_pages::settings::view(

@@ -59,7 +59,6 @@ pub struct Lab {
     review: Option<String>,
     notice: String,
     source: Option<(u32, String)>,
-    pub(crate) source_dirty: bool,
 }
 
 impl Lab {
@@ -96,23 +95,16 @@ impl Entry {
     fn chamber(&self) -> &str {
         self.index.chamber.map_or("Unrecorded", |v| v.label())
     }
-    fn new(index: SessionIndex, x: &Experience) -> Self {
+    fn new(index: SessionIndex) -> Self {
         let r = &index.summary;
-        let j = crate::flow::journal_entry(x, &r.id);
         let day = local_day(&r.started_at);
         let device = format!("{:?} · {}", r.family, r.device_name);
         let search = format!(
-            "{} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {}",
             r.title,
             device,
-            r.tags.join(" "),
-            j.tags.join(" "),
-            j.note,
-            j.mood,
-            j.effects,
-            j.label,
-            day.map_or(String::new(), |v| v.to_string()),
-            r.grade
+            index.chamber.map_or("Unrecorded", |v| v.label()),
+            day.map_or(String::new(), |v| v.to_string())
         )
         .to_lowercase();
         Self {
@@ -270,7 +262,7 @@ pub fn fixture(s: &mut State, tab: Tab) {
     s.page(4);
     let library = records
         .iter()
-        .map(|r| Entry::new(r.into(), &s.experience))
+        .map(|r| Entry::new(r.into()))
         .collect();
     let stamp = source(s);
     s.experience.lab = Lab {
@@ -288,7 +280,7 @@ fn local_day(value: &str) -> Option<NaiveDate> {
         .map(|t| t.with_timezone(&Local).date_naive())
 }
 fn score(r: &SessionSummary) -> Option<f64> {
-    (r.total.is_finite() && r.grade != "-" && !r.grade.trim().is_empty()).then_some(r.total)
+    (r.scoring_version < 3 && r.total.is_finite() && r.grade != "-" && !r.grade.trim().is_empty()).then_some(r.total)
 }
 fn overall(x: &Experience, id: &str) -> Option<u64> {
     x.prefs["ratings"][id]["Overall"]
@@ -352,9 +344,8 @@ fn refresh(s: &mut State) {
             })
             .collect()
     };
-    let x = &mut s.experience;
-    let library: Library = index.into_iter().map(|i| Entry::new(i, x)).collect();
-    let lab = &mut x.lab;
+    let library: Library = index.into_iter().map(Entry::new).collect();
+    let lab = &mut s.experience.lab;
     lab.pins.retain(|r| {
         library
             .iter()
@@ -362,7 +353,6 @@ fn refresh(s: &mut State) {
     });
     lab.library = library;
     lab.source = Some(stamp);
-    lab.source_dirty = false;
     lab.review = None;
 }
 fn route(s: &mut State, tab: Tab, tx: &mut Tx) {
@@ -375,7 +365,7 @@ fn route(s: &mut State, tab: Tab, tx: &mut Tx) {
         s.selected_session_detail = None;
     }
     if tab != Tab::Recent
-        && (s.experience.lab.source_dirty || s.experience.lab.source.as_ref() != Some(&source(s)))
+        && s.experience.lab.source.as_ref() != Some(&source(s))
     {
         refresh(s);
     }
@@ -486,7 +476,7 @@ fn session_link(p: Palette, x: &Experience, e: &Entry) -> El {
     let id = r.id.clone();
     let pin_id = id.clone();
     let active = x.lab.pins.iter().position(|r| r.id == id);
-    let score = score(r).map_or("Unscored".into(), |v| format!("{v:.1} · {}", r.grade));
+    let score = session_score_label(r);
     let when = chrono::DateTime::parse_from_rfc3339(&r.started_at)
         .ok()
         .map(|t| {
@@ -571,7 +561,7 @@ fn input(p: Palette, edit: &TextEdit, ask: bool) -> El {
     let hint = if ask {
         "Ask about scores, sessions or stability…"
     } else {
-        "Search notes, tags, profiles or dates"
+        "Search profiles, devices, chambers or dates"
     };
     crate::text_fields::single_line(edit, TextStyle::new(13., 500.))
         .key(if ask { "lab-question" } else { "lab-query" })
@@ -819,12 +809,6 @@ fn detail(p: Palette, s: &State) -> El {
                         .on_press(|s: &mut State, tx: &mut Tx| route(s, Tab::Library, tx)),
                 )
                 .child(
-                    chip(p, "Journal & cards").on_press(|s: &mut State, tx: &mut Tx| {
-                        s.page(6);
-                        crate::settings_nav::open(s, Some(1), tx);
-                    }),
-                )
-                .child(
                     chip(
                         p,
                         if x.lab.pins.iter().any(|a| a.id == id) {
@@ -856,7 +840,7 @@ fn detail(p: Palette, s: &State) -> El {
 
 pub fn version(v: u32) -> String {
     match v {
-        3=>"Measured thermal telemetry • No consumption, airflow, material or quality rating.".into(),
+        3=>"Measured thermal telemetry • Device thermal-control grade when supported by recorded samples; no consumption, airflow or material rating.".into(),
         2=>"Legacy score v2 · Original thermal/event-based weights retained. Temperature deficits and inferred events do not measure inhalation or material extraction.".into(),
         0|1=>"Legacy score · Original thermal weights retained; no verified material or airflow measurements.".into(),
         _=>format!("Score v{v} · Stored result. Component weights are unavailable.")
@@ -886,9 +870,35 @@ pub(crate) fn short_tracking(quality: Option<dewpoint_core::scoring::MeasuredSes
     if text=="Unavailable" { "—".into() } else { text }
 }
 
+/// Only v3 measurements with finite, bounded thermal points may be displayed
+/// as a device-control grade. Earlier v3 records and future unknown schemas
+/// must not be retrospectively assigned a grade from tracking percentages.
+pub(crate) fn thermal_grade(version: u32, measurement: Option<dewpoint_core::scoring::MeasuredSessionQuality>) -> Option<dewpoint_core::scoring::ThermalGrade> {
+    if version != 3 { return None; }
+    measurement.and_then(|q| q.thermal_grade).filter(|g| g.valid())
+}
+
+pub(crate) fn session_grade(s: &SessionSummary) -> String {
+    if s.scoring_version < 3 { s.grade.clone() }
+    else { thermal_grade(s.scoring_version,s.measurement).map_or("-".into(), |g| g.grade.to_string()) }
+}
+
+fn session_score_label(s: &SessionSummary) -> String {
+    if let Some(g)=thermal_grade(s.scoring_version,s.measurement) {
+        format!("Device thermal {:.1}/100 · {}",g.total,g.grade)
+    } else if s.scoring_version >= 3 {
+        format!("Tracking {} · No grade",short_tracking(s.measurement.filter(|_|s.scoring_version==3)))
+    } else {
+        score(s).map_or("Unscored".into(), |v| format!("Legacy {v:.1} · {}", s.grade))
+    }
+}
+
 pub(crate) fn share_score_text(record: &dewpoint_core::session::SessionRecord) -> String {
     match record.score.as_ref() {
-        Some(s) if s.scoring_version >= 3 => format!("Target tracking: {}", short_tracking(s.measurement.filter(|_|s.scoring_version==3))),
+        Some(s) if s.scoring_version >= 3 => {
+            thermal_grade(s.scoring_version,s.measurement).map_or_else(|| format!("Target tracking: {}", short_tracking(s.measurement.filter(|_|s.scoring_version==3))),
+                |g| format!("Device thermal control: {:.1}/100 · {}",g.total,g.grade))
+        },
         Some(s) => format!("Legacy {:.1} points · +{} XP",s.total,s.xp),
         None => "Recorded telemetry".into(),
     }
@@ -901,7 +911,7 @@ pub(crate) fn measurement_lines(quality: &dewpoint_core::scoring::MeasuredSessio
         (Some(observed), Some(planned)) if observed.is_finite() && observed >= 0. && planned.is_finite() && planned > 0. => format!("{:.1} / {:.1}s", observed, planned),
         _ => "Unavailable".into(),
     };
-    vec![
+    let mut rows = vec![
         ("Target tracking", pct(quality.target_tracking_pct)),
         ("Telemetry coverage", pct(quality.coverage_pct)),
         ("Temperature spread", temp(quality.stability_f)),
@@ -910,7 +920,12 @@ pub(crate) fn measurement_lines(quality: &dewpoint_core::scoring::MeasuredSessio
         ("Peak overshoot", temp(quality.overshoot_f)),
         ("Observed average", temp(quality.avg_temp_f)),
         ("Valid samples", quality.valid_samples.to_string()),
-    ]
+    ];
+    if let Some(g)=thermal_grade(3,Some(*quality)) {
+        rows.push(("Device thermal grade", g.grade.to_string()));
+        rows.push(("Device thermal score", format!("{:.1} / 100",g.total)));
+    }
+    rows
 }
 
 pub(crate) fn display_score_summary(score: &dewpoint_core::scoring::ScoreBreakdown) -> String {
@@ -922,6 +937,34 @@ pub(crate) fn display_score_summary(score: &dewpoint_core::scoring::ScoreBreakdo
 
 #[cfg(test)]
 mod score_display_tests {
+    #[test]
+    fn thermal_grade_is_displayed_only_for_valid_v3_measurements() {
+        use dewpoint_core::{scoring::{MeasuredSessionQuality,ScoreBreakdown,ThermalGrade,ThermalLetterGrade},session::SessionRecord,snapshot::SessionSummary};
+        let mut record=SessionRecord::new("graded-fixture","old","new");
+        record.score=Some(ScoreBreakdown{scoring_version:3,
+            measurement:Some(MeasuredSessionQuality{target_tracking_pct:Some(92.),
+                thermal_grade:Some(ThermalGrade{total:95.,grade:ThermalLetterGrade::S}),..Default::default()}),
+            ..Default::default()});
+        let row=SessionSummary::from(&record);
+        assert_eq!(super::session_grade(&row),"S");
+        assert!(super::session_score_label(&row).contains("Device thermal 95.0/100"));
+        assert!(super::share_score_text(&record).contains("Device thermal control: 95.0/100"));
+        assert!(super::score(&row).is_none(),"thermal scores are not legacy report points");
+        let rows=super::measurement_lines(row.measurement.as_ref().unwrap());
+        assert!(rows.contains(&("Device thermal grade","S".into())));
+        assert!(rows.contains(&("Device thermal score","95.0 / 100".into())));
+        let m=record.score.as_mut().unwrap().measurement.as_mut().unwrap();
+        m.thermal_grade=None;
+        let older=SessionSummary::from(&record);
+        assert_eq!(super::session_grade(&older),"-");
+        assert!(super::session_score_label(&older).contains("No grade"));
+        assert!(!super::measurement_lines(older.measurement.as_ref().unwrap()).iter().any(|(name,_)|name.contains("grade")));
+        let invalid=MeasuredSessionQuality{thermal_grade:Some(ThermalGrade{total:f64::NAN,grade:ThermalLetterGrade::SPlus}),..Default::default()};
+        assert!(super::thermal_grade(3,Some(invalid)).is_none());
+        assert!(super::thermal_grade(4,row.measurement).is_none());
+        assert!(super::thermal_grade(2,row.measurement).is_none());
+    }
+
     #[test]
     fn legacy_score_display_preserves_values_without_material_claims() {
         let mut score = dewpoint_core::scoring::ScoreBreakdown::default();
@@ -955,7 +998,7 @@ pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let now = Instant::now();
     if s.page == 4
         && s.experience.lab.tab != Tab::Recent
-        && (s.experience.lab.source_dirty || s.experience.lab.source.as_ref() != Some(&source(s)))
+        && s.experience.lab.source.as_ref() != Some(&source(s))
     {
         refresh(s);
         changed = true;
