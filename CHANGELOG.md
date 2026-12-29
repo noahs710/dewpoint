@@ -5,6 +5,11 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0-r1] - 2026-12-28
+
+- Fix scoped Start, slot selection and curve verification timing out on working Bluetooth links under realistic latency. The bounded read-only admission budget is now 5 seconds instead of 1.5 seconds; profile, identity, thermal and readback safety checks are unchanged.
+- Start Session Replay 2.0 in History: timeline scrubbing, 0.25x to 8x playback, zoom and pan, hover value inspection, warmup/active/interrupted/cooling phase bands, synchronized heater-power charting, and estimated draw markers with confidence. Draw markers are explicitly estimates from telemetry, not measured airflow.
+
 ## [1.3.0] - 2026-12-28
 
 - Add the Dewpoint 1.3 "Rock Solid" update: resumable signed package and delta downloads with verified HTTP ranges, bounds and cleanup; resumed transfer size shown in update status.

@@ -5,7 +5,7 @@
 No account, no cloud, no telemetry. Your sessions, curves, profiles and settings stay in one JSON file on your PC.
 
 ```
-Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.3.0
+Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.3.0-r1
 ```
 
 ![Dewpoint Control Deck](docs/screenshots/rune/01_dashboard.png)
