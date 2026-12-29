@@ -1,101 +1,34 @@
-# Dewpoint release process
+# Releasing Dewpoint for Windows
 
-Releases are automatic. Bump the version in source, commit, push to `main`.
+Develop and test on **main**. The app and installer Cargo versions identify the candidate. The single line in [VERSION](../VERSION) records the last requested release. It can lag the candidate. Always check the actual [published releases](https://github.com/noahs710/dewpoint/releases) before promising that a version is available.
 
-## Bump (one version, two files)
+## Daily work
 
-Change both lines to the same value (plain SemVer, e.g. `1.0.1`):
-
-- `rune-preview/Cargo.toml` line 3: `version = "1.0.0"` (source of truth for the app, `DEWPOINT_BUILD_VERSION` and the tag)
-- `installer/Cargo.toml` line 3: `version = "1.0.0"` (Dewpoint Setup version)
-
-`python rune-parity/release_updater.py --print-version` prints the version and fails if the two files disagree.
-Then `git commit` and `git push origin main`. Wait for the Release workflow to finish successfully before pushing the next version bump: GitHub concurrency serializes active runs but can replace a pending run with a newer one. This is how to guarantee each approved version bump is published.
-
-## Version scheme
-
-- **Unchanged version = no release.** Pushes that do not change the version skip the build job entirely (the tag `v<version>` already exists), so ordinary commits never publish anything.
-- **Only bump when a build has been tested and is ready for others.**
-- Allowed forms: `X.Y.Z` (normal release / patch / minor) or `X.Y.Z-rN` with `N >= 1` (hotfix revision of that version: `0.3.0-r1`, `0.3.0-r2`, ...). `release_updater.py` rejects any other suffix.
-- Hotfix revisions sort after their base release and before the next patch: `0.3.0 < 0.3.0-r1 < 0.3.0-r2 < 0.3.1`. This ordering is provided by the local Rune patch `rune-preview/sdk-version-revision.patch` (applied in the vendored SDK, pinned by `revision_version_tests.rs`), so existing installs are offered `0.3.0-r1` over `0.3.0`.
-- Next normal release drops the suffix: bump to `0.3.1` (both Cargo.toml files).
-
-## Shipped runtime notes
-
-- Optional local AI (ears + sight) is not part of the release package. It installs on
-  demand into %LOCALAPPDATA%\Dewpoint\ai (override DEWPOINT_AI_DIR) and is verified
-  by SHA-256; status/install/uninstall/enable/disable via dewpoint-ai-cli.
-- Voice control and the HUD overlay are optional at runtime: voice is off until started
-  (selectable wake word, 1.5-10 s phrase window, default 4 s); the HUD is a frameless,
-  always-on-top overlay with Full/Compact/Tiny/Micro layouts.
-- Settings and profiles are device-family aware (Peak Pro vs Proxy fields; CARTA
-  read-only rows); the connected family and last-used preferences are remembered in the
-  local store.
-- CARTA monitor is read-only and uses a UTC clock-sync handshake after subscribe, up to
-  3 read retries, a 6 s scan settle window, and CARTA-report.txt log events.
-
-## What the workflow does (`.github/workflows/release.yml`)
-
-On every push to `main` (or manual `workflow_dispatch`, where an optional `version` input must equal the source version):
-
-1. **version job**: reads `rune-preview/Cargo.toml` (checked against `installer/Cargo.toml`), builds tag `v<version>`.
-   - Skips when a complete stable GitHub Release for `v<version>` already exists with all four assets.
-   - Fails loudly for incomplete, draft or prerelease assets, orphan tags, and failed remote tag queries. Inspect and recover explicitly; no automatic release/tag deletion.
-   - Verifies that the previous manifest matches the stable release identity, the source version advances the stable feed, and the sequence is a positive integer; derives the next `sequence` (1 for the first release).
-2. **release job** (only when needed): Rust 1.98.1, cached build, runs device-free core/API/voice/AI/Rune/installer regressions and release version tests before building and signing; builds `dewpoint-rune-preview.exe` with `DEWPOINT_BUILD_VERSION`, builds `dewpoint-setup.exe`, collects dependency notices, runs `release_updater.py` to package the release ZIP, copy `Dewpoint-Setup.exe`, sign `latest.json` with secret `DEWPOINT_UPDATE_SIGNING_KEY` and write `SHA256SUMS` + `release-receipt.json`.
-3. Verifies both built executable versions, publishes the GitHub Release for `v<version>` with `--latest` (the tag is created with the release, so no tag-push loop is possible), verifies the tagged commit is the exact workflow source, then downloads every asset from both `/releases/download/v<version>/` and `/releases/latest/download/` and checks HTTP status and SHA-256 against `SHA256SUMS`. The checksum file itself is compared with the local file hash. Any post-publication verification error fails the workflow but does not automatically delete a public release; inspect the published assets before proceeding.
-
-The first release needs no prior tag or release: `should_release=true`, sequence `1`.
-
-### Repository secret
-
-`DEWPOINT_UPDATE_SIGNING_KEY` = base64 32-byte Ed25519 seed (same key embedded in `rune-preview/src/updater.rs` and `installer/src/main.rs`). Set once:
+Keep the package versions in [the app](../rune-preview/Cargo.toml) and [Setup](../installer/Cargo.toml) equal. Include their lockfile updates when preparing the next candidate. Leave VERSION untouched. Run the same device-free tests as CI from the repository root.
 
 ```powershell
-gh secret set DEWPOINT_UPDATE_SIGNING_KEY --repo noahs710/dewpoint < work/release/dewpoint-update-seed.txt
+python -B rune-parity/release_updater.py --print-version
+python -B rune-parity/check.py
 ```
 
-Never commit the seed file. `release_updater.py` refuses to sign if the seed does not match the public keys compiled into the installer and the app.
+The [checks workflow](../.github/workflows/checks.yml) tests code pushes to main. It skips documentation and marker-only pushes and can be run manually without signing. The release workflow calls the same checks for an actual bump. Neither a manual check, an ordinary code change, a tag nor a change to a Cargo file requests a release.
 
-## Published assets (tag `v<version>`)
+## When the owner requests publication
 
-| Asset | Purpose |
-| --- | --- |
-| `Dewpoint-<version>-windows-x64.zip` | Human download (root `Dewpoint/`: `dewpoint.exe`, launchers, README, SHA256.txt, Licenses/) and the signed update/installer payload |
-| `Dewpoint-Setup.exe` | Tiny per-user installer (limit 5 MiB) that downloads and verifies this release |
-| `latest.json` | Ed25519-signed schema 1 manifest, `app=Dewpoint`, `artifact=dewpoint`, `channel=stable`, target `windows-x86_64`, relative URL = ZIP asset name |
-| `SHA256SUMS` | SHA-256 of the ZIP, installer and `latest.json` |
+1. Confirm the tested candidate, changelog, device acceptance and stable feed. Review the exact changes queued for main. Resolve any outstanding release blockers.
+2. Ensure main on GitHub already has the baseline VERSION and the new workflow. Introducing the marker for the first time only establishes a baseline. Push that migration separately from the first release request.
+3. In a separate commit change only the root VERSION to the matching candidate. Use ASCII digits, a single line and no prefix or spaces. The ordering is `1.5.0 < 1.5.0-r1 < 1.5.0-r2 < 1.5.1`. Both the previous marker and latest stable release must be older.
+4. From the committed candidate run `python -B rune-parity/release_gate.py <previous-main-SHA>` using the full SHA of the remote tip before the intended push. Expect exactly the candidate. Empty output means no release. A nonzero exit blocks publication.
+5. Push the reviewed commit to main only with publication approval. Wait for [Release](../.github/workflows/release.yml) to finish and verify the resulting tag, assets and update feed before another bump. Keep that push small and separate so path filtering can see VERSION and the checks run once.
 
-Feed URL used by the app and installer: `https://github.com/noahs710/dewpoint/releases/latest/download/latest.json`.
-Relative asset URLs resolve to `https://github.com/noahs710/dewpoint/releases/latest/download/<asset>`.
+## What CI enforces
 
-## Local dry run (same steps as CI)
+Only a push to main touching VERSION enters release detection. Branch creation, deletion and force pushes cannot authorize publication. Detection compares the committed files at the beginning and end of the entire push. Adding the file, rewriting the same version or reverting a bump within a push has no release effect. Invalid data, missing history, a decrease and a mismatched candidate fail closed.
 
-```powershell
-$env:CARGO_TARGET_DIR = 'C:\xb'   # any target dir; this machine uses C:\xb
-$v = python rune-parity/release_updater.py --print-version
+A complete existing stable release is skipped. An orphan tag or incomplete release requires inspection. The workflow checks the previous manifest identity, sequence and package hash, builds the app and tools, and runs both test suites. Only the publishing job has repository write permission. The signing step receives the Actions secret `DEWPOINT_UPDATE_SIGNING_KEY`. Never put it in a checkout, a test command, an artifact or a diagnostic log.
 
-cargo build --release --locked --manifest-path rune-preview/Cargo.toml -p dewpoint-rune-preview
-cargo build --release --locked --manifest-path installer/Cargo.toml
-cargo metadata --format-version 1 --locked --manifest-path rune-preview/Cargo.toml --filter-platform x86_64-pc-windows-msvc > work\metadata.json
-python rune-parity/collect_dependency_notices.py work\metadata.json . work\notices
-python rune-parity/release_updater.py --exe "$env:CARGO_TARGET_DIR\release\dewpoint-rune-preview.exe" --notices work\notices --readme rune-parity\RELEASE-README.txt --installer "$env:CARGO_TARGET_DIR\release\dewpoint-setup.exe" --out work\release --key-file work\release\dewpoint-update-seed.txt
-```
+The release tag is `v<version>` at the tested commit. Required assets are `Dewpoint-<version>-windows-x64.zip`, `Dewpoint-Setup.exe`, `latest.json` and `SHA256SUMS`. There may also be a delta patch. The final steps check the tag target, published manifest and asset downloads. Optional AI models and experimental helper builds stay separate.
 
-Set `DEWPOINT_BUILD_VERSION=$v` before the app build if you want `--version` to match; `rune-update-sign.exe` is found in the target dir or built automatically (release, locked). Outputs land in `work\release\`: ZIP, `Dewpoint-Setup.exe`, `latest.json`, `SHA256SUMS`, `release-receipt.json`. Existing outputs are never overwritten without `--force`.
+## Recovery
 
-## Testing the installer unattended (no publish, no admin)
-
-```powershell
-# Local manifest: relative asset names load from the manifest's folder; signature and SHA-256 are still checked.
-C:\xb\release\dewpoint-setup.exe --silent --dir "$env:TEMP\DewpointTest" --url "work\release\latest.json" --no-shortcuts
-# Real release (after publishing):
-C:\xb\release\dewpoint-setup.exe --silent --dir "$env:TEMP\DewpointTest" --no-shortcuts
-# Shortcuts: --silent creates them unless --no-shortcuts is passed. To test without touching your real
-# Start Menu / Desktop, point APPDATA and USERPROFILE at a temp profile first:
-$env:APPDATA = "$env:TEMP\dp-profile\appdata"; $env:USERPROFILE = "$env:TEMP\dp-profile"
-C:\xb\release\dewpoint-setup.exe --silent --dir "$env:TEMP\DewpointTest" --url "work\release\latest.json"
-(New-Object -ComObject WScript.Shell).CreateShortcut("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Dewpoint.lnk").Arguments   # --live
-```
-
-Exit code 0 = installed, 1 = failure. `--silent` never shows dialogs and never launches Dewpoint. Interactive runs show console progress, error boxes, and launch `dewpoint.exe --live`.
+For a transient failure before publication, inspect logs, the remote tag and the release first. Re-run the failed jobs of the original authorized push only when it is safe to retry. A later ordinary push cannot retry a release. If source fixes are needed, make them on main and request a fresh, higher version. If a tag exists or assets were already exposed, stop and reconcile the published state with the owner. Do not overwrite a public version, reuse a manifest sequence or weaken signature checks.

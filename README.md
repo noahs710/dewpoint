@@ -14,13 +14,13 @@ Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   
 
 ## Dewpoint 1.5 — Connect (in development)
 
-The next release focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. The 1.4.1 public release remains separate while 1.5 is developed and tested. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
+The next release focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. All development happens on **main**. The stable download remains at 1.4.1 while the 1.5 candidate is tested. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
 
 Optional spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or the existing [Kokoro](docs/local-kokoro-tts.md) provider. Pocket is recommended for fresh users; existing verified Kokoro installations remain selectable. Both use local CPU inference in this candidate. The spoken model is independent of microphone recognition and must be explicitly installed. The local development [qualified Whisper Vulkan path](docs/local-whisper-vulkan.md) supports prewarmed Tiny/Base speech recognition with Auto/CPU/GPU preference, checked device placement and current memory reserve.
 
 ## Dewpoint 1.4.1 · Session Intelligence & visual polish
 
-**Settings** has ten searchable sections. The section menu stays beside the controls on wide windows and moves above them in a compact window. Use **General** for recording, startup and Bluetooth, **Voice & AI** for speech, **Data & updates** for backups and recovery, or **Progress** for usage summaries and optional break reminders.
+**Settings** has eleven searchable sections in the current candidate. The section menu stays beside the controls on wide windows and moves above them in a compact window. Use **General** for recording, startup and Bluetooth, **Voice & AI** for speech, **Data & updates** for backups and recovery, or **Progress** for usage summaries and optional break reminders.
 
 In **Session History**, open **Library** to search the entire local history by journal text, tag, profile, date or device. The calendar uses local dates. Select a session for replay, journal editing or a privacy review before saving an animated SVG under `reports`. Choose **+ Compare** on up to four sessions and open **Compare** to scrub their temperatures together. Saved groups refer to original session IDs.
 
@@ -98,17 +98,16 @@ Dewpoint controls a heating device. Read this before using it with real hardware
 
 ## Build from source
 
-Prerequisites: Windows x64, Rust 1.98 or newer (edition 2024), Git. The vendored Rune SDK pins Rust 1.99.1 in its own `rust-toolchain.toml`; local patches in `rune-preview/` make it build with Rust 1.98 as well.
+Work on **main** from the repository root. Use Windows x64, Git, Python 3.12+ and Rust 1.98.1 (MSVC). The app and installer use separate Cargo manifests. The self-test runner covers both and the shared engine, API, voice and AI crates.
 
 ```powershell
-# Production Rune-native Dewpoint (from repository root)
-cargo dewpoint-build --release  # binary: dewpoint-rune-preview.exe
-cargo dewpoint-test             # Rune UI, model and updater tests
-cargo dewpoint-run              # local production frontend (explicit live ownership)
-
-# Shared engine, voice and API regression workspace
-cargo test --workspace --locked
+python -B rune-parity/check.py quick
+python -B rune-parity/check.py
+cargo dewpoint-run -- --preview
+cargo dewpoint-build --release
 ```
+
+Use `python -B rune-parity/check.py rune` or `core` for a focused run. See [AGENTS.md](AGENTS.md) for isolation, logs and contributor guidance. A release executable launched without arguments opens the live app.
 
 The release package renames `dewpoint-rune-preview.exe` to `dewpoint.exe` and wraps it in the launchers described above. See [rune-parity/package_rune_release.py](rune-parity/package_rune_release.py) and [installer/](installer/) for the packaging and installer sources.
 
@@ -142,28 +141,25 @@ crates/dewpoint-voice/ Windows speech recognition and command parser
 crates/dewpoint-api/   axum REST + WebSocket server
 installer/             Small Dewpoint-Setup.exe bootstrapper
 rune-parity/           Packaging, parity tests, protocol and migration notes
-.github/workflows/     Automated release: build, sign, publish on version bump
+.github/workflows/     Device-free CI and VERSION-gated release
 docs/                  Audits, protocol notes, design notes and screenshots
 ```
 
 ### Vendored Rune SDK
 
-The UI runs on [Anomaly Rune](https://github.com/anomalyco/rune), pinned at commit `fe9b5cfd5409a32d66958d3ecad4645197ae2c75` and vendored under `rune-preview/sdk/` so the repository builds offline. Two documented local changes are applied on top of that revision:
+The UI runs on [Anomaly Rune](https://github.com/anomalyco/rune), pinned at commit `fe9b5cfd5409a32d66958d3ecad4645197ae2c75` and vendored under `rune-preview/sdk/` so the repository builds offline. Three documented local changes are applied on top of that revision:
 
 - `rune-preview/sdk-cargo-1.98-compat.patch` — default-feature overrides in the SDK workspace manifest and an explicit workspace path for `rune` so Rust 1.98 accepts the nested layout.
 - `rune-preview/sdk-windows-border.patch` — `WindowsWindowOptions::hide_native_border`, used to suppress the DWM accent border on the custom HUD window.
+- `rune-preview/sdk-version-revision.patch` supports ordering hotfix revisions after the base release.
 
-No other SDK source differs from upstream. Rune is MIT licensed; its licence and third-party notices ship with the release ZIP.
+Rune is MIT licensed, and its licence and third-party notices ship with the release ZIP.
 
 ## Releases and version bumps
 
-Releases are automatic. **To ship a new version:**
+**Only an increase to the existing [VERSION](VERSION) file pushed to main can publish a release.** Keep the app and installer Cargo versions equal while developing. They can advance ahead of VERSION without publishing anything.
 
-1. Bump `version` in the same commit in [`rune-preview/Cargo.toml`](rune-preview/Cargo.toml) and [`installer/Cargo.toml`](installer/Cargo.toml) — for example `1.0.0` → `1.0.1`. The release script refuses to run if the two versions differ.
-2. Commit and push to `main`.
-3. GitHub Actions compares the source version with the latest published release. When the source is newer it builds the Rune app and installer, runs the tests, signs `latest.json` with the repository secret `DEWPOINT_UPDATE_SIGNING_KEY`, creates tag `vX.Y.Z` and publishes a GitHub Release with `Dewpoint-Setup.exe`, `Dewpoint-<version>-windows-x64.zip`, `latest.json` and `SHA256SUMS`. A complete existing release is skipped; an incomplete or orphaned release/tag fails visibly. Wait for each version to publish before pushing the next bump.
-
-Installed copies pick the release up through `releases/latest/download/latest.json` on their next check; the running app's **Check now** button does the same immediately. The signing secret never leaves GitHub Actions; only the matching public key is compiled into the app.
+When a tested candidate is approved, change VERSION to match it in a dedicated push. CI compares the entire push, checks the previous stable feed and tags, builds the binaries and runs the tests before signing and publishing. First-time marker creation, ordinary pushes, tags and manual checks cannot publish. Follow the [release and recovery guide](rune-parity/RELEASE.md).
 
 ## Credits and disclaimer
 
