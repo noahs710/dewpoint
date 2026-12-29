@@ -601,6 +601,24 @@ pub fn spoken(style: u64, answer: &str) -> Option<String> {
     if answer.len() > 180 || answer.chars().any(char::is_control) {
         return None;
     }
+    // Give the phonemizer a short, ordinary sentence, not UI punctuation or
+    // a repeated catchphrase. The source answer remains unchanged in captions.
+    if let Some(percent) = answer.strip_prefix("Battery: ").and_then(|v| v.strip_suffix("%.")).and_then(|v| v.parse::<u16>().ok()).filter(|v| *v <= 100) {
+        let value = spoken_number(percent);
+        return Some(match style {
+            1 => format!("{value} percent battery."),
+            2 | 4 => format!("You're at {value} percent battery."),
+            _ => format!("Battery is at {value} percent."),
+        });
+    }
+    if let Some(temp) = answer.strip_prefix("Current temperature: ").and_then(|v| v.strip_suffix(" F.")).and_then(|v| v.parse::<i16>().ok()).filter(|v| (-999..=999).contains(v)) {
+        let value = if temp < 0 { format!("minus {}", spoken_number(temp.unsigned_abs())) } else { spoken_number(temp as u16) };
+        return Some(match style {
+            1 => format!("{value} degrees Fahrenheit."),
+            2 | 4 => format!("It's at {value} degrees Fahrenheit."),
+            _ => format!("Current temperature is {value} degrees Fahrenheit."),
+        });
+    }
     if ![
         "Battery: ",
         "Current temperature: ",
@@ -620,6 +638,19 @@ pub fn spoken(style: u64, answer: &str) -> Option<String> {
         return None;
     }
     Some(format!("{prefix}{answer}"))
+}
+
+fn spoken_number(value: u16) -> String {
+    const SMALL: [&str;20] = ["zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen"];
+    const TENS: [&str;10] = ["","","twenty","thirty","forty","fifty","sixty","seventy","eighty","ninety"];
+    match value {
+        0..=19 => SMALL[value as usize].into(),
+        20..=99 if value % 10 == 0 => TENS[(value / 10) as usize].into(),
+        20..=99 => format!("{}-{}", TENS[(value / 10) as usize], SMALL[(value % 10) as usize]),
+        100..=999 if value % 100 == 0 => format!("{} hundred", SMALL[(value / 100) as usize]),
+        100..=999 => format!("{} hundred {}", SMALL[(value / 100) as usize], spoken_number(value % 100)),
+        _ => value.to_string(),
+    }
 }
 use dewpoint_core::{session::SessionRecord, snapshot::SessionSummary};
 pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> String {
@@ -756,8 +787,13 @@ mod tests {
         );
         assert!(dewpoint_voice::practice("start a dab", "puffco").contains("Missing wake"));
         for i in 1..=4 {
-            assert!(spoken(i, "Battery: 42%.").unwrap().contains("42%"));
+            assert!(spoken(i, "Battery: 42%.").unwrap().contains("forty-two percent"));
         }
+        assert_eq!(spoken(2, "Battery: 75%."),Some("You're at seventy-five percent battery.".into()));
+        assert_eq!(spoken(1, "Current temperature: 72 F."),Some("seventy-two degrees Fahrenheit.".into()));
+        assert_eq!(spoken(3, "Current temperature: -5 F."),Some("Current temperature is minus five degrees Fahrenheit.".into()));
+        assert_eq!(spoken_number(505),"five hundred five");
+        assert_eq!(spoken_number(100),"one hundred");
         assert!(spoken(0, "Battery: 42%.").is_none());
         assert!(spoken(2, "Start session").is_none());
         assert!(spoken(3, "Best in the last seven days: 92.1 points, grade S.").unwrap().starts_with("Device report."));
