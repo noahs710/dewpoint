@@ -62,6 +62,7 @@ async fn active_session_pairs_preserve_values_and_limit_read_overlap() {
 #[test]
 fn host_command_latency_labels_do_not_include_arguments() {
     assert_eq!(command_latency_kind(&Op::Connect { id: "sensitive-id".into() }), "connect");
+    assert_eq!(command_latency_kind(&Op::ConnectDiscovered { id: "sensitive-id".into() }), "connect");
     assert_eq!(command_latency_kind(&Op::Start { slot: Some(2) }), "start");
     assert_eq!(command_latency_kind(&Op::Stop), "stop");
     let cmd = Cmd::new(None, Op::Stop, None);

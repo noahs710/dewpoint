@@ -963,6 +963,24 @@ mod tests {
     }
 
     #[test]
+    fn discovered_connect_preview_receipt_is_inert_and_correlated() {
+        let mut fixture=Snapshot::default();
+        fixture.scan.scanning=true;
+        let mut bridge=CoreBridge::preview_with_snapshot(fixture.clone());
+        let op=Op::ConnectDiscovered {id:"fixture-only".into()};
+        assert_eq!(PendingKind::for_op(&op),PendingKind::Normal);
+        assert!(PendingDevice::from_op(&op).is_none());
+        let id=bridge.dispatch(op).unwrap();
+        let evidence=bridge.poll_evidence();
+        assert_eq!(evidence.len(),1);
+        assert_eq!(evidence[0].result,ActionResult{id,outcome:Ok(ActionOutcome::PreviewRecorded)});
+        assert!(evidence[0].snapshot_after_ack.is_none());
+        assert!(evidence[0].session_observation.is_none());
+        assert!(evidence[0].device_action.is_none());
+        assert_eq!(*bridge.snapshot(),fixture);
+        assert_eq!(bridge.pending_count(),0);
+    }
+    #[test]
     fn preview_evidence_is_absent_and_legacy_drain_is_not_a_second_copy() {
         let mut fixture = Snapshot::default();
         fixture.settings.theme = "fixture-only".into();

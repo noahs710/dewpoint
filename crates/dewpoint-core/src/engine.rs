@@ -130,6 +130,9 @@ pub enum Op {
     CancelAutoConnect { expected_id: String },
     RememberDevice(bool),
     Connect { id: String },
+    /// Picker-only connection from an exact supported row in the current scan.
+    /// Revalidate even if ScanDone wins the actor race before this op executes.
+    ConnectDiscovered { id: String },
     ConnectSimulator { family: Family },
     Disconnect,
     DisconnectCarta { id: String, generation: u64 },
@@ -752,7 +755,7 @@ fn command_latency_kind(op: &Op) -> &'static str {
         Op::SelectSlot { .. } => "select_profile",
         Op::SaveProfile { .. } | Op::SaveProfileIfCurrent { .. } => "save_profile",
         Op::RunCurve { .. } | Op::StopCurve => "curve",
-        Op::Connect { .. } | Op::ConnectSimulator { .. } => "connect",
+        Op::Connect { .. } | Op::ConnectDiscovered { .. } | Op::ConnectSimulator { .. } => "connect",
         Op::Disconnect | Op::DisconnectCarta { .. } => "disconnect",
         Op::RefreshAll | Op::ReloadProfiles => "refresh",
         Op::LanternSelect { .. } | Op::LanternStart { .. } | Op::LanternStartWith { .. }
@@ -2115,6 +2118,7 @@ impl Host {
             }
             Op::Scan => self.op_scan().await,
             Op::Connect { id } => self.op_connect(id).await,
+            Op::ConnectDiscovered { id } => self.op_connect_selected(id, true).await,
             Op::ConnectSimulator { family } => self.op_connect_simulator(family).await,
             Op::DisconnectCarta { id, generation } => {
                 if id.trim().is_empty()
@@ -2525,7 +2529,7 @@ impl Host {
     fn selected_scan_candidate(&self, id: &str) -> bool {
         if self.scan.error.is_some() || !self.scan.bluetooth_on || id.trim().is_empty() { return false; }
         let mut matching = self.scan.devices.iter().filter(|candidate| candidate.id == id);
-        matching.next().is_some_and(ScannedDevice::is_compatible_candidate) && matching.next().is_none()
+        matching.next().is_some_and(|candidate|candidate.candidate_support().can_attempt_connection()) && matching.next().is_none()
     }
 
     /// Retire a discovery before starting a new transport operation. A timeout
@@ -2581,6 +2585,21 @@ impl Host {
                 return Err(CoreError::Invalid("Bluetooth discovery did not confirm its stop. Rescan before connecting.".into()));
             }
             self.cancel_automatic_acquisition();
+        }
+        Ok(())
+    }
+
+    /// The picker must never degrade to the legacy registry-only API when
+    /// a completion event wins the race against its queued click. In the
+    /// completed path require a clean, observed scan, not a registry handle.
+    async fn prepare_discovered_connect(&mut self, id: &str) -> Result<(), CoreError> {
+        let observed_scan = self.scan.scanning || self.scan.last_scan.is_some();
+        if !observed_scan || !self.selected_scan_candidate(id) {
+            return Err(CoreError::Invalid("Selected device is not present in the current supported discovery results. Scan again.".into()));
+        }
+        self.prepare_manual_connect(id).await?;
+        if !self.selected_scan_candidate(id) || self.scan.last_scan.is_none() {
+            return Err(CoreError::Invalid("Selected device changed during discovery. Scan again.".into()));
         }
         Ok(())
     }
@@ -2732,7 +2751,15 @@ impl Host {
     }
 
     async fn op_connect(&mut self, id: String) -> Result<(), CoreError> {
-        self.prepare_manual_connect(&id).await?;
+        self.op_connect_selected(id, false).await
+    }
+
+    async fn op_connect_selected(&mut self, id: String, discovered_only: bool) -> Result<(), CoreError> {
+        if discovered_only {
+            self.prepare_discovered_connect(&id).await?;
+        } else {
+            self.prepare_manual_connect(&id).await?;
+        }
         if ble::is_carta_candidate(&id).await? {
             return self.op_connect_carta(id).await;
         }
@@ -5863,6 +5890,7 @@ mod physical_scope_tests {
             Op::Start { slot: None }, Op::Boost, Op::AddTemp { delta_f: 1.0 },
             Op::AddTime { delta_s: 1.0 }, Op::QuickTemp { temp_f: 480.0 },
             Op::Scan, Op::Connect { id: "fixture".into() },
+            Op::ConnectDiscovered { id: "fixture".into() },
         ] {
             assert!(host.admit_physical_scope(&scope, &op).is_err());
         }
@@ -6846,7 +6874,7 @@ mod tests {
         });
         host.scan_task = Some(ScanTask { generation:1, cancel, join });
         {
-            let connect = host.prepare_manual_connect("selected");
+            let connect = host.prepare_discovered_connect("selected");
             tokio::pin!(connect);
             tokio::select! {
                 early = &mut connect => panic!("connect admitted before radio stop: {early:?}"),
@@ -6873,6 +6901,37 @@ mod tests {
         assert!(!host.accept_scan_done(1, Ok(vec![selected])));
         assert_eq!(host.scan.devices, vec![newer]);
         assert!(host.scan.scanning);
+    }
+
+    #[tokio::test]
+    async fn discovered_connect_revalidates_when_scan_done_wins_before_click() {
+        let store = Store::load_in_memory();
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        host.scan.bluetooth_on = true;
+        let selected = scan_fixture("selected", "lorax");
+        host.scan.devices = vec![selected.clone()];
+        assert!(host.prepare_discovered_connect("selected").await.is_err(),
+            "registry-like row without a current scan witness cannot admit picker connect");
+        host.scan.scanning = true;
+        let (cancel, _rx) = watch::channel(false);
+        let join = tokio::spawn(async { Ok(Vec::<ScannedDevice>::new()) });
+        host.scan_task = Some(ScanTask { generation:1, cancel, join });
+        // ScanDone wins the Host actor race and invalidates the original row.
+        assert!(host.accept_scan_done(1, Ok(vec![scan_fixture("other", "lorax")])));
+        assert!(!host.scan.scanning);
+        assert!(host.prepare_discovered_connect("selected").await.is_err());
+        // Preserve legacy direct-ID preparation for explicitly authorized API
+        // callers; the actual registry/transport verification still happens later.
+        assert!(host.prepare_manual_connect("selected").await.is_ok());
+        host.scan.devices = vec![scan_fixture("selected", "legacy")];
+        assert!(host.prepare_discovered_connect("selected").await.is_err());
+        host.scan.devices = vec![selected.clone(), selected.clone()];
+        assert!(host.prepare_discovered_connect("selected").await.is_err());
+        host.scan.devices = vec![selected];
+        assert!(host.prepare_discovered_connect("selected").await.is_ok());
+        host.scan.error = Some("fixture failure".into());
+        assert!(host.prepare_discovered_connect("selected").await.is_err());
     }
 
     #[tokio::test]

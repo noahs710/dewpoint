@@ -354,7 +354,7 @@ impl EngineSession {
 
     pub fn dispatch(&mut self, op: Op) -> Result<ActionId, SessionError> {
         // StartupScan is explicitly rejected by CoreBridge in both modes.
-        if self.mode == SessionMode::SimulatorOnly && matches!(&op, Op::Scan | Op::Connect { .. } | Op::DisconnectCarta { .. } | Op::CancelAutoConnect { .. }) {
+        if self.mode == SessionMode::SimulatorOnly && matches!(&op, Op::Scan | Op::Connect { .. } | Op::ConnectDiscovered { .. } | Op::DisconnectCarta { .. } | Op::CancelAutoConnect { .. }) {
             return Err(SessionError::SimulatorPhysicalAction);
         }
         self.bridge
@@ -662,6 +662,10 @@ mod tests {
             session.dispatch(Op::Connect {
                 id: "fixture-only".into()
             }),
+            Err(SessionError::SimulatorPhysicalAction)
+        ));
+        assert!(matches!(
+            session.dispatch(Op::ConnectDiscovered { id: "fixture-only".into() }),
             Err(SessionError::SimulatorPhysicalAction)
         ));
         assert!(matches!(

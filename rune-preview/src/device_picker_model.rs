@@ -65,7 +65,7 @@ pub fn intent(
             // current-generation discovery results incrementally. A discovered
             // row is actionable before ScanDone; never require the previous
             // scan's completion timestamp to authorize a current streamed row.
-            if s.scan.error.is_some() || if s.scan.scanning { !s.scan.bluetooth_on } else { s.scan.last_scan.is_none() } {
+            if s.scan.error.is_some() || !s.scan.bluetooth_on || (!s.scan.scanning && s.scan.last_scan.is_none()) {
                 return Err(DeviceGate::NoScan);
             }
             if scanned_id.is_empty()
@@ -84,7 +84,9 @@ pub fn intent(
             if !device.candidate_support().can_attempt_connection() {
                 return Err(DeviceGate::Unsupported);
             }
-            Ok(Op::Connect { id: scanned_id })
+            // Picker-originated IDs must be revalidated by the serialized core even
+            // if ScanDone wins the race between UI admission and execution.
+            Ok(Op::ConnectDiscovered { id: scanned_id })
         }
         DeviceChoice::Disconnect { current_id } => {
             if current_id.is_empty() || s.connection.device_id.as_ref() != Some(&current_id) {
@@ -399,6 +401,7 @@ mod tests {
     fn mode_and_exact_scan_identity_gate() {
         let mut s = Snapshot::default();
         s.scan.last_scan = Some("fixture".into());
+        s.scan.bluetooth_on = true;
         s.scan.devices = vec![
             dev("P", "lorax", true),
             dev("C", "carta", false),
@@ -413,7 +416,7 @@ mod tests {
         }
         let mode = Some(SessionMode::CallerOwnedStore);
         assert!(
-            matches!(intent(mode,&s,0,DeviceChoice::Connect{scanned_id:"C".into()}),Ok(Op::Connect{id}) if id=="C")
+            matches!(intent(mode,&s,0,DeviceChoice::Connect{scanned_id:"C".into()}),Ok(Op::ConnectDiscovered{id}) if id=="C")
         );
         assert!(matches!(
             intent(
@@ -461,7 +464,7 @@ mod tests {
         assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::StaleIdentity)));
         s.scan.devices=vec![dev("A","lorax",true),dev("C","carta",false),dev("U","ble",false)];
         for id in ["A","C"] {
-            assert!(matches!(intent(mode,&s,0,connect(id)),Ok(Op::Connect{id:got}) if got==id));
+            assert!(matches!(intent(mode,&s,0,connect(id)),Ok(Op::ConnectDiscovered{id:got}) if got==id));
         }
         assert!(RememberFlow::can_preselect(mode,&s,0,"A"));
         assert!(!RememberFlow::can_preselect(mode,&s,0,"C"));
@@ -483,7 +486,7 @@ mod tests {
         s.connection.status=ConnStatus::Connecting;
         assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::Connecting)));
         s.scan.auto_connecting=true;
-        assert!(matches!(intent(mode,&s,0,connect("A")),Ok(Op::Connect{id}) if id=="A"));
+        assert!(matches!(intent(mode,&s,0,connect("A")),Ok(Op::ConnectDiscovered{id}) if id=="A"));
         assert!(matches!(intent(mode,&s,0,DeviceChoice::Scan),Err(DeviceGate::Connecting)));
         s.connection.status=ConnStatus::Disconnected;
         s.scan.auto_connecting=false;
@@ -493,6 +496,43 @@ mod tests {
         s.scan.devices.clear();
         s.scan.scanning=true;
         assert!(matches!(intent(mode,&s,0,connect("A")),Err(DeviceGate::StaleIdentity)));
+    }
+    #[test]
+    fn rendered_choice_is_rechecked_against_latest_scan_before_dispatch() {
+        let mode=Some(SessionMode::CallerOwnedStore);
+        let mut rendered=Snapshot::default();
+        rendered.scan.scanning=true;
+        rendered.scan.bluetooth_on=true;
+        rendered.scan.devices=vec![dev("selected","lorax",true)];
+        let choice=DeviceChoice::Connect{ scanned_id:"selected".into() };
+        assert!(matches!(intent(mode,&rendered,0,choice.clone()),Ok(Op::ConnectDiscovered{id}) if id=="selected"));
+        let mut latest=rendered.clone();
+        latest.scan.scanning=false;
+        latest.scan.last_scan=Some("complete".into());
+        assert!(matches!(intent(mode,&latest,0,choice.clone()),Ok(Op::ConnectDiscovered{id}) if id=="selected"));
+        latest.scan.devices.clear();
+        assert!(matches!(intent(mode,&latest,0,choice.clone()),Err(DeviceGate::StaleIdentity)));
+        latest.scan.devices=vec![dev("selected","legacy",true)];
+        assert!(matches!(intent(mode,&latest,0,choice.clone()),Err(DeviceGate::Unsupported)));
+        latest.scan.devices=rendered.scan.devices.clone();
+        latest.scan.bluetooth_on=false;
+        assert!(matches!(intent(mode,&latest,0,choice.clone()),Err(DeviceGate::NoScan)));
+        latest.scan.bluetooth_on=true;
+        let mut flow=RememberFlow::default();
+        flow.toggle(mode,&rendered,0,"selected".into());
+        assert!(flow.checked("selected"));
+        let admitted=intent(mode,&latest,0,choice).unwrap();
+        let Op::ConnectDiscovered{id}=admitted else {panic!("picker fell back to unscoped direct connection")};
+        flow.begin_connect(&id,ActionId(41));
+        // Simulate the serialized host finding an obsolete row after the UI click.
+        let rejected=ActionEvidence {
+            result:crate::core_bridge::ActionResult {id:ActionId(41),outcome:Err("selected device changed".into())},
+            snapshot_after_ack:None,session_observation:None,device_action:None,command_ack:None,
+        };
+        flow.finish(&rejected,&latest);
+        assert!(flow.pending.is_none());
+        assert!(flow.ready(mode,&latest,0).is_none());
+        assert!(!flow.checked("selected"),"a rejected connection cannot replay remember consent");
     }
     #[test]
     fn remembered_device_requires_real_puffco_identity_not_demo() {
@@ -678,6 +718,7 @@ mod tests {
         let mode = Some(SessionMode::CallerOwnedStore);
         let mut scan = Snapshot::default();
         scan.scan.last_scan = Some("fixture".into());
+        scan.scan.bluetooth_on = true;
         scan.scan.devices = vec![dev("A", "peak", true), dev("B", "proxy", true), dev("C", "carta", false)];
         let mut flow = RememberFlow::default();
         assert!(!RememberFlow::can_preselect(mode, &scan, 0, "C"));
