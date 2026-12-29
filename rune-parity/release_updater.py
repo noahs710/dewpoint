@@ -26,6 +26,12 @@ DEFAULT_KEY_ENV = "DEWPOINT_UPDATE_SIGNING_KEY"
 DEFAULT_OUT = REPO / "work" / "release"
 MAX_INSTALLER_BYTES = 5 * 1024 * 1024
 MAX_MANIFEST_BYTES = 256 * 1024
+# Current exact, locally verified Pocket helper. A public build must reproduce
+# these pins (or independently update the app, updater and packaging pins).
+RESIDENT_SHA256 = "f7dd9d23f5ad1fcb9151c701d8f47b765c813be8d0504e6d85db8f4957883ba2"
+RESIDENT_BYTES = 19_615_232
+RESIDENT_NOTICE_SHA256 = "fffbe902a22e95f99846545546fd4d5617e24b84cc46c384d1135ef97e5222a8"
+
 INSTALLER_SOURCE = REPO / "installer" / "src" / "main.rs"
 UPDATER_SOURCE = REPO / "rune-preview" / "src" / "updater.rs"
 
@@ -40,6 +46,25 @@ def sha256_file(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def resident_packaging_args(helper, notices):
+    if helper is None and notices is None:
+        return []
+    if helper is None or notices is None:
+        raise SystemExit("Both --resident-helper and --resident-notices are required")
+    manifest = notices / "manifest.json"
+    for path in (helper, manifest):
+        if not path.is_file() or path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400:
+            raise SystemExit("Resident helper and notice manifest must be regular files")
+    if notices.is_symlink() or getattr(notices.lstat(), "st_file_attributes", 0) & 0x400:
+        raise SystemExit("Resident notice directory must not be linked")
+    if helper.stat().st_size != RESIDENT_BYTES or sha256_file(helper) != RESIDENT_SHA256:
+        raise SystemExit("Resident helper does not match the app's verified runtime pin")
+    if manifest.stat().st_size > 512 * 1024 or sha256_file(manifest) != RESIDENT_NOTICE_SHA256:
+        raise SystemExit("Resident notice manifest does not match the updater's verified pin")
+    return ["--resident-helper", str(helper), "--resident-sha256", RESIDENT_SHA256,
+            "--resident-notices", str(notices)]
 
 
 def read_package_version(toml_path):
@@ -295,6 +320,8 @@ def main():
     parser.add_argument("--exe", type=pathlib.Path, help="Built dewpoint.exe (GUI x64 PE)")
     parser.add_argument("--notices", type=pathlib.Path, help="Dependency notices directory produced by collect_dependency_notices.py")
     parser.add_argument("--readme", type=pathlib.Path, help="Release README.txt (no @VERIFIED@ placeholder)")
+    parser.add_argument("--resident-helper", type=pathlib.Path, help="Optional exactly pinned resident Pocket executable")
+    parser.add_argument("--resident-notices", type=pathlib.Path, help="Complete pinned resident Pocket dependency notices")
     parser.add_argument("--version", help="Release version (default: rune-preview/Cargo.toml, checked against installer/Cargo.toml)")
     parser.add_argument("--sequence", type=int, default=None, help="Monotonic manifest sequence (default: 1; CI passes previous + 1)")
     parser.add_argument("--key-file", type=pathlib.Path, help=f"Seed file (default: env {DEFAULT_KEY_ENV})")
@@ -321,6 +348,7 @@ def main():
     for name in ("exe", "notices", "readme"):
         if getattr(args, name) is None:
             parser.error(f"--{name} is required")
+    resident_args = resident_packaging_args(args.resident_helper, args.resident_notices)
     if args.notes and args.notes_file:
         parser.error("--notes and --notes-file are mutually exclusive")
     if not (1 <= args.rollout <= 100):
@@ -378,7 +406,7 @@ def main():
     log(f"packaging {zip_path.name} ...")
     proc = subprocess.run(
         [sys.executable, str(PACKAGER), "--exe", str(exe), "--sha256", exe_digest,
-         "--notices", str(notices), "--readme", str(readme), "--out", str(zip_path)],
+         "--notices", str(notices), "--readme", str(readme), "--out", str(zip_path), *resident_args],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
