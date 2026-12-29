@@ -41,6 +41,18 @@ Private resident proof: exact upstream `v4.0.2` source commit `5d508edee5daec438
 
 The local candidate package may include this independently hash-pinned private helper with an explicit complete dependency notice manifest (370 compiled dependency versions, 652 exact notice files, manifest SHA256 `fffbe902a22e95f99846545546fd4d5617e24b84cc46c384d1135ef97e5222a8`). The notice tree retains exact source/lock/patch and build recipe for reproducibility. It does not contain model weights. Public CI must build and re-verify its own helper from pinned source, update the helper pin with the signed release, and verify updater packaging; no locally built helper is automatically trusted for public release.
 
+## Source-controlled reproduction gate
+
+The exact upstream lock, MIT license and resident entrypoint patch are now committed under `rune-parity/pocket-resident/` rather than relying only on the local notice directory. A pinned upstream ZIP can be prepared without downloads or execution:
+
+```powershell
+python -B rune-parity/prepare_resident_pocket.py <pinned-source.zip> work/pocket-resident-source
+```
+
+It verifies the archive, lock, license, original and patched entrypoint SHA256, refuses existing destinations, and rejects unsafe archive members. The one known upstream documentation symlink is flattened to its exact `../README.md` text on Windows (never followed or created). The local cached upstream archive passed this preparation gate. Four device-free Python tests exercise pins, unsafe paths/link payloads, case collisions and rejection without overwriting.
+
+This is source preparation only. The build recipe is in `rune-parity/pocket-resident/BUILD-RECIPE.md`. Public CI must still independently build and pin the resulting executable, collect complete notices for the compiled dependencies and include it in the signed updater payload before advertising the resident helper as publicly supplied. The official pinned one-shot provider remains distinct.
+
 ## Isolated Vulkan F32 research (not production)
 
 The exact upstream Pocket wrapper and pinned xn-ptts/xn sources were adapted in a separate research directory for Vulkan F32 compute with explicit physical-device identification and mandatory mapped device-local memory (no host-only fallback). The isolated helper compiled and ran one same-seed neutral 2.08-second sentence on RX 9060 XT. Resident CPU ready 92.6 ms, first PCM 14.0 ms, whole generation 108.2 ms; Vulkan ready 315.1 ms, first PCM 417.3 ms, whole generation 957.3 ms. Dedicated WDDM usage was 141,438,976 B at readiness and 645,586,944 B after generation (sampled process-local usage, not guaranteed instantaneous peak); strict allocator's device-local buffers rose from 124,766,720 to 561,432,576 B. Both waveforms had 49,920 samples, no clipping, and correlation 0.9999999983; isolated CPU ASR recovered the same neutral sentence. Both child processes were reaped. This demonstrates genuine device-local GPU compute but **does not justify GPU acceleration for Pocket**: CPU was ~30x faster to first PCM and ~8.85x faster overall in the bounded test. Keep the production resident CPU model; no GPU switch promoted. No speaker, microphone or physical device operation was performed.
