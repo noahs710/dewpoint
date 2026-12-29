@@ -161,6 +161,7 @@ const FIELDS: [&str; 14] = [
 
 impl Experience {
     pub fn layout_value(&self, field: &str) -> &Value {
+        if let Some((key,name,value)) = &self.inline_preference_drag && key == &self.key && *name == field { return value; }
         self.layout
             .as_ref()
             .and_then(|v| v.get(field))
@@ -176,6 +177,7 @@ impl Experience {
         self.dashboard_drag = None;
         self.dashboard_module_rects = [None;4];
         self.atmosphere_drag_start = None;
+        self.inline_preference_drag = None;
         if let Some(Value::Object(values)) = self.layout.take()
             && save
         {

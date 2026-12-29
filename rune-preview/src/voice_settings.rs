@@ -106,7 +106,7 @@ fn apply(x: &mut Experience, request: SettingRequest, live: bool, expected_key: 
     }
     // A pending layout transaction can shadow the same preference values. Avoid
     // changing them behind the editor; an explicit layout Save/Cancel resolves it.
-    if x.layout.is_some() || x.atmosphere_drag_start.is_some() || x.coach_pace_dragging || x.widget_size_dragging || x.moving_card.is_some() || x.dashboard_drag.is_some() {
+    if x.layout.is_some() || x.atmosphere_drag_start.is_some() || x.inline_preference_drag.is_some() || x.moving_card.is_some() || x.dashboard_drag.is_some() {
         return "Finish or cancel the current layout edit before changing local settings by voice. Nothing was changed.".into();
     }
     let value = match request {
@@ -284,7 +284,7 @@ fn appearance_desired(id: SettingId, request: SettingRequest, before: Option<Set
 
 fn appearance_drag_active(s: &State) -> bool {
     let x = &s.experience;
-    x.layout.is_some() || x.atmosphere_drag_start.is_some() || x.coach_pace_dragging || x.widget_size_dragging || x.moving_card.is_some() || x.dashboard_drag.is_some()
+    x.layout.is_some() || x.atmosphere_drag_start.is_some() || x.inline_preference_drag.is_some() || x.moving_card.is_some() || x.dashboard_drag.is_some()
         || s.hud_glass_drag_start.is_some() || s.opacity_model.is_dragging(true) || s.opacity_model.is_dragging(false)
 }
 
@@ -607,12 +607,14 @@ mod tests {
         assert_eq!(x.prefs, old);
         assert!(apply(&mut x, request, false, "device:other").contains("scope changed"));
         assert_eq!(x.prefs, old);
-        x.coach_pace_dragging = true;
-        assert!(apply(&mut x, request, false, "default").contains("layout edit"));
-        x.coach_pace_dragging = false;
-        x.widget_size_dragging = true;
-        assert!(apply(&mut x, request, false, "default").contains("layout edit"));
-        x.widget_size_dragging = false;
+        for (field, value) in [("coach_pace",json!(20)),("temp",json!(2))] {
+            x.inline_preference_gesture(field,rune::Phase::Down,false,Some(value.clone()),false);
+            assert_eq!(x.layout_value(field),&value);
+            assert!(apply(&mut x, request, false, "default").contains("layout edit"));
+            assert_eq!(x.prefs,old);
+            x.inline_preference_gesture(field,rune::Phase::Up,true,None,false);
+            assert_eq!(x.prefs,old);
+        }
         assert_eq!(x.prefs, old);
         x.begin_layout();
         x.preview_layout("atmosphere", json!(125));

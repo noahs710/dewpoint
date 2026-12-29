@@ -2545,12 +2545,8 @@ fn coach_pace_slider(p: Palette, x: &crate::experience::Experience) -> El {
                 .help("Fewer notifications at the left; more frequent status updates at the right. Not a device control.")
                 .size(w,24.).radius(12.).with_slider_feedback(p.secondary,true)
                 .on_drag(move |s:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx|{
-                    if matches!(d.phase,rune::Phase::Down){d.data=coach_pace(&s.experience) as f32;s.experience.coach_pace_dragging=true;}
-                    if d.cancelled() || matches!(d.phase,rune::Phase::Up){s.experience.coach_pace_dragging=false;}
-                    // Only commit on release; a lost/cancelled gesture restores
-                    // the exact preference and does not write it to disk.
-                    if d.cancelled(){set_coach_pace(s,d.data as u64,false);}
-                    else if d.w>0.&&d.x.is_finite(){set_coach_pace(s,(100.*d.x/d.w).round().clamp(0.,100.) as u64,matches!(d.phase,rune::Phase::Up));}
+                    let value=(d.w>0.&&d.x.is_finite()).then(||json!((100.*d.x/d.w).round().clamp(0.,100.) as u64));
+                    s.experience.inline_preference_gesture("coach_pace",d.phase,d.cancelled(),value,s.live_launch);
                     tx.instant();
                 })
                 .child(rune::el().absolute(0.,9.).size(w,6.).radius(3.).fill(ca(0xffffff,0.14)))
@@ -3694,6 +3690,7 @@ mod tests {
         rt.pointer_move(rect[0]+rect[2]*0.1,rect[1]+rect[3]*0.5);
         rt.frame(0.1);
         assert!(coach_pace(&rt.state.experience)<30);
+        assert_eq!(rt.state.experience.profile()["coach_pace"],60);
         rt.cancel_pointer();rt.frame(0.1);
         assert_eq!(coach_pace(&rt.state.experience),60);
         rt.pointer_down(rect[0]+rect[2]*0.85,rect[1]+rect[3]*0.5);

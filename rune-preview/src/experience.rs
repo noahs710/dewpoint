@@ -11,8 +11,7 @@ use std::{
 pub struct Experience {
     pub layout: Option<Value>,
     pub(crate) atmosphere_drag_start: Option<u64>,
-    pub(crate) coach_pace_dragging: bool,
-    pub(crate) widget_size_dragging: bool,
+    pub(crate) inline_preference_drag: Option<(String, &'static str, Value)>,
     pub moving_card: Option<usize>,
     pub(crate) dashboard_drag: Option<crate::bound_pages::dashboard::ModuleDrag>,
     pub(crate) dashboard_module_rects: [Option<[f32; 4]>;4],
@@ -73,6 +72,22 @@ impl Experience {
         response
     }
     pub fn set(&mut self,field:&str,value:Value,live:bool){ self.prefs[&self.key][field]=value; self.save(live); }
+    /// Keep in-progress sliders separate from the saved profile. A concurrent
+    /// settings save, cancellation or device change must never persist a preview.
+    pub(crate) fn inline_preference_gesture(&mut self, field: &'static str, phase: rune::Phase, cancelled: bool, value: Option<Value>, live: bool) {
+        if cancelled { self.inline_preference_drag = None; return; }
+        if phase == rune::Phase::Down {
+            self.inline_preference_drag = value.map(|v|(self.key.clone(),field,v));
+            return;
+        }
+        if !self.inline_preference_drag.as_ref().is_some_and(|(key,name,_)|key == &self.key && *name == field) { return; }
+        if phase == rune::Phase::Up {
+            self.inline_preference_drag = None;
+            if let Some(value) = value { self.set(field,value,live); }
+        } else if let Some(value) = value {
+            self.inline_preference_drag = Some((self.key.clone(),field,value));
+        }
+    }
     pub fn profile(&self) -> &Value {
         &self.prefs[&self.key]
     }
@@ -551,23 +566,9 @@ fn widget_editor(p: Palette, x: &Experience) -> El {
                                 .fill(ca(p.primary, 0.55)),
                         )
                         .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
-                            if d.phase == rune::Phase::Down { s.experience.widget_size_dragging = true; }
-                            if d.cancelled() || d.phase == rune::Phase::Up { s.experience.widget_size_dragging = false; }
-                            if !d.cancelled() && d.w > 0. {
-                                let value = if d.x < d.w / 3. {
-                                    1
-                                } else if d.x > d.w * 0.67 {
-                                    2
-                                } else {
-                                    0
-                                };
-                                let x = &mut s.experience;
-                                x.prefs[&x.key][field] = json!(value);
-                                if d.phase == rune::Phase::Up {
-                                    x.save(s.live_launch);
-                                }
-                                tx.instant();
-                            }
+                            let value = (d.w > 0. && d.x.is_finite()).then(|| json!(if d.x < d.w / 3. { 1 } else if d.x > d.w * 0.67 { 2 } else { 0 }));
+                            s.experience.inline_preference_gesture(field,d.phase,d.cancelled(),value,s.live_launch);
+                            tx.instant();
                         }),
                 )
                 .child(choice(p, x, field, "Size", &["Medium", "Small", "Large"])),
