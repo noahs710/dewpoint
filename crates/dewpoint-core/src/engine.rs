@@ -35,6 +35,10 @@ const TRACE_MIN_DT_MS: u64 = 150;
 const START_HINT_MAX_MS: u64 = 20_000;
 const PREHEAT_TIMEOUT_MS: u64 = 45_000;
 const STOP_GRACE_MS: u64 = 5_000;
+// A scoped Start/Select/Curve admission performs a bounded, read-only pass over
+// profile leaves plus chamber/battery/thermal/slot/state. Real BLE round trips
+// routinely total more than 1.5 s; keep a ceiling without rejecting a working link.
+const ADMISSION_READ_TIMEOUT: Duration = Duration::from_millis(5_000);
 const LANTERN_SEED: u64 = 0x5EED_DAB1;
 
 fn now_ms() -> u64 {
@@ -1790,7 +1794,7 @@ impl Host {
         if matches!(&scope.guard,PhysicalControlGuard::EmergencyStop){return Ok(());}
         // Bound the read-only admission window: an unresponsive optional
         // register must not retain the actor ahead of a pending emergency stop.
-        tokio::time::timeout(Duration::from_millis(1500),self.read_control_wire(scope,op)).await
+        tokio::time::timeout(ADMISSION_READ_TIMEOUT,self.read_control_wire(scope,op)).await
             .map_err(|_|control_denied("device verification timed out"))??;
         self.admit_physical_identity(&scope.device)?;
         check_control_observation(scope,op,self.control_observation(),now_ms())
@@ -1800,7 +1804,7 @@ impl Host {
         self.check_curve_scope_local(scope,op)?;
         // Retain the validated image instead of making the legacy handler
         // reread an unvalidated backup after admission.
-        let backup=tokio::time::timeout(Duration::from_millis(1500), self.read_curve_scope_wire(scope)).await
+        let backup=tokio::time::timeout(ADMISSION_READ_TIMEOUT, self.read_curve_scope_wire(scope)).await
             .map_err(|_|curve_scope_error("device verification timed out"))??;
         self.check_curve_scope_local(scope,op)?;
         Ok((scope.active.slot,backup))
@@ -5244,6 +5248,20 @@ mod physical_control_scope_tests {
         }
     }
 
+    struct SlowLink {
+        inner: Arc<dyn crate::link::Link>,
+        delay: Duration,
+    }
+    #[async_trait::async_trait]
+    impl crate::link::Link for SlowLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
     struct ControlProfileReadCountingLink {
         inner: Arc<dyn crate::link::Link>,
         profile_reads: std::sync::atomic::AtomicUsize,
@@ -5260,6 +5278,38 @@ mod physical_control_scope_tests {
         }
         async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
         async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn slow_but_working_ble_start_admission_uses_realistic_budget() {
+        let link = Arc::new(SlowLink { inner: virtual_link(Family::Peak, "Slow BLE admission"), delay: Duration::from_millis(170) });
+        let dev = PuffcoDevice::open(link).await.unwrap();
+        let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())), snap_tx, mpsc::unbounded_channel().0);
+        host.dev = Some(dev.clone());
+        host.settings.emergency_cutoff = true;
+        let mut observed = fixture();
+        let chamber = dev.read_chamber_type().await.unwrap();
+        let profile = dev.read_profile_verified(0).await.unwrap();
+        observed.device.as_mut().unwrap().serial = dev.identity.serial.clone();
+        observed.device.as_mut().unwrap().chamber = chamber;
+        observed.profiles[0] = profile.clone();
+        observed.live.updated_ms = now_ms();
+        let epoch = (*host.temp_display_tx.borrow()).cut();
+        host.temp_display_tx.send_replace(epoch);
+        observed.live.temp_display_epoch = epoch.epoch();
+        host.connection = observed.connection.clone();
+        host.device_info = observed.device.clone();
+        host.profiles = observed.profiles.clone();
+        host.active_slot = observed.active_slot;
+        host.live = observed.live.clone();
+        let scope = idle_scope(&observed, profile);
+        let started = Instant::now();
+        let result = host.admit_control_scope(&scope, &Op::Start { slot: Some(0) }).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(1500), "fixture must exceed the old budget: {elapsed:?}");
+        assert!(result.is_ok(), "slow working BLE link must not time out after {elapsed:?}: {result:?}");
+        dev.client.shutdown().await;
     }
 
     #[tokio::test]
