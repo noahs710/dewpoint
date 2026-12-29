@@ -22,17 +22,17 @@ mod tests {
             model_label: Some("Peak Pro V2".into()), services: Vec::new(),
         };
         let mut s = Snapshot::default();
-        assert_eq!(picker_labels(&s, &scanned).0, "Peak Pro V2 (advertised model)");
+        assert_eq!(picker_labels(&s, &scanned), ("Peak Pro V2".into(), "Lorax advertised; verify family on connect"));
         s.connection.status = ConnStatus::Connected;
         s.connection.device_id = Some("B".into());
         s.device = Some(DeviceInfo { family: Family::Proxy, ..Default::default() });
-        assert_eq!(picker_labels(&s, &scanned).0, "Peak Pro V2 (advertised model)");
+        assert_eq!(picker_labels(&s, &scanned).0, "Peak Pro V2");
         s.connection.device_id = Some("A".into());
         assert_eq!(picker_labels(&s, &scanned), ("Proxy (verified family)".into(), "Lorax family verified"));
         s.device.as_mut().unwrap().family = Family::Peak;
-        assert_eq!(picker_labels(&s, &scanned), ("Peak Pro V2 (advertised model)".into(), "Peak Pro family verified (Lorax)"));
+        assert_eq!(picker_labels(&s, &scanned), ("Peak Pro V2".into(), "Peak Pro family verified (Lorax)"));
         s.connection.status = ConnStatus::Error;
-        assert_eq!(picker_labels(&s, &scanned).0, "Peak Pro V2 (advertised model)");
+        assert_eq!(picker_labels(&s, &scanned).0, "Peak Pro V2");
     }
 
     #[test]
@@ -152,11 +152,9 @@ fn cancel_auto_connect_action(p: Palette, s: &Snapshot, mode: Option<SessionMode
 fn picker_labels(s: &Snapshot, d: &ScannedDevice) -> (String, &'static str) {
     let connected = s.connection.status == ConnStatus::Connected
         && s.connection.device_id.as_deref() == Some(d.id.as_str());
-    let advertised = || if d.model_label.is_some() {
-        format!("{} (advertised model)", d.display_model())
-    } else {
-        d.display_model().to_owned()
-    };
+    // Display the clean model name; the separate evidence line explains
+    // verification status and does not grant any device capabilities.
+    let advertised = || d.display_model().to_owned();
     if connected {
         if s.carta.is_some() {
             return (advertised(), "Read-only monitor connected");

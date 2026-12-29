@@ -12,7 +12,7 @@ use dewpoint_voice::{
     clamp_dab_duration, wake_word, VoicePrefs, VoiceReviewDecision, VoiceStartMode, VoiceState, VoiceStatusQuery,
     MAX_PHRASE_WINDOW_MS, MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS,
 };
-use rune::{El, Tx, TextEdit, TextStyle, col, el, row, text_input};
+use rune::{El, Tx, TextEdit, TextStyle, col, el, row};
 use std::time::{Duration, Instant};
 
 /// A live recognizer needs prompt event/status draining; other services retain
@@ -1798,8 +1798,8 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         let valid = validation.set_family_wake(carta, &editor.edit.text);
         let edit_ready = draft_eligible && editor.pending.is_none();
         let (editor_hint, editor_hint_color) = wake_editor_status(&editor.edit.text, valid, editor.pending.is_some());
-        body = body.child(text_input(&editor.edit, TextStyle::new(12., 500.))
-            .key("service-voice-wake-input").label("Your wake phrase").single_line().max_len(40).w_full().h(37.).px(10.).radius(8.)
+        body = body.child(crate::text_fields::single_line(&editor.edit, TextStyle::new(12., 500.))
+            .key("service-voice-wake-input").label("Your wake phrase").max_len(40).w_full().h(37.).px(10.).radius(8.)
             .fill(ca(p.base, 0.5)).border(1., ca(p.tint, 0.3)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
             .align(rune::Align::Center).align_y(rune::Align::Center)
             .placeholder("Type a new wake phrase",crate::c(DIM))
@@ -1827,7 +1827,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let phrase=alias.text.trim().to_ascii_lowercase();
     let valid=VoicePrefs::valid_alias(&phrase,target)&&prefs.aliases.len()<12;
     body=body.child(label("Shortcuts (optional). Say your wake phrase, then a phrase you choose. They only show local status and never control heating.",11.,500.,MUTED).w_full().wrap())
-        .child(text_input(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").single_line().max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
+        .child(crate::text_fields::single_line(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).child(button(p,"alias-target",target,true).on_press(|s:&mut State|s.service_ui.alias_target=(s.service_ui.alias_target+1)%10))
         .child(button(p,"alias-add","Save shortcut",prefs_eligible&&valid).on_press(move|s:&mut State|{
             let mut next=current_voice_prefs(s);
@@ -1846,7 +1846,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let vocab=s.service_ui.vocab.as_ref().unwrap_or(&empty);
     let words=VoicePrefs::vocabulary_words(&vocab.text);
     body=body.child(label("Words to recognize (optional). Add names or nicknames you say often. These are hints only, never commands.",11.,500.,MUTED).w_full().wrap())
-        .child(text_input(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").single_line().max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
+        .child(crate::text_fields::single_line(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).center_y()
             .child(label(if prefs.vocabulary.is_empty(){"No saved words.".into()}else{prefs.vocabulary.join(" · ")},11.,500.,MUTED).grow(1.).wrap())
             .child(button(p,"vocab-save","Save words",prefs_eligible).on_press(move|s:&mut State|{

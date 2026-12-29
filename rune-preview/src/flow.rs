@@ -1,7 +1,7 @@
 use crate::{MUTED, Palette, State, TEXT, c, ca, label};
 use dewpoint_core::session::SessionRecord;
 use dewpoint_core::snapshot::{ConnStatus, SessionSummary, Snapshot};
-use rune::{El, TextEdit, TextStyle, col, row, text_input};
+use rune::{El, TextEdit, TextStyle, col, row};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -3126,10 +3126,9 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             let edit_id = id.clone();
             let edit_note = saved_note;
             card = card.child(line(format!("Journal for {title}"))).child(
-                text_input(edit, TextStyle::new(12., 500.))
+                crate::text_fields::single_line(edit, TextStyle::new(12., 500.))
                     .key("journal-note")
                     .label("Session journal note")
-                    .single_line()
                     .max_len(600)
                     .w_full()
                     .h(32.)
@@ -3160,10 +3159,9 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             let label_id = id.clone();
             let label_saved = saved_label;
             card = card.child(
-                text_input(label_edit, TextStyle::new(12., 500.))
+                crate::text_fields::single_line(label_edit, TextStyle::new(12., 500.))
                     .key("journal-label")
                     .label("Strain or concentrate label")
-                    .single_line()
                     .max_len(40)
                     .w_full()
                     .h(32.)
@@ -3236,8 +3234,8 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                         s.experience.custom_tag=None;
                     }
                 });
-            tag_row=tag_row.child(text_input(tag,TextStyle::new(12.,500.)).key("journal-custom-tag").label("Custom tag")
-                .single_line().max_len(24).w(156.).h(30.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(c(TEXT))
+            tag_row=tag_row.child(crate::text_fields::single_line(tag,TextStyle::new(12.,500.)).key("journal-custom-tag").label("Custom tag")
+                .max_len(24).w(156.).h(30.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(c(TEXT))
                 .placeholder("Custom tag",c(MUTED)).on_edit_opt(move|s:&mut State|{
                     if s.experience.tag_for!=tag_id{s.experience.custom_tag=None;s.experience.tag_for=tag_id.clone();}
                     Some(s.experience.custom_tag.get_or_insert_with(||TextEdit::new("")))
@@ -3533,10 +3531,9 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         let search = x.collection_search.as_ref().unwrap_or(&search_local);
         let query = search.text.clone();
         card = card.child(
-            text_input(search, TextStyle::new(12., 500.))
+            crate::text_fields::single_line(search, TextStyle::new(12., 500.))
                 .key("collection-search")
                 .label("Search profile collections")
-                .single_line()
                 .max_len(40)
                 .w_full()
                 .h(32.)

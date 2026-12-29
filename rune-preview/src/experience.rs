@@ -1,6 +1,6 @@
 use crate::{MUTED, Palette, State, TEXT, c, ca, label, panel};
 use dewpoint_core::snapshot::Snapshot;
-use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, Tx, col, el, row};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -391,6 +391,25 @@ pub fn choice(
 fn line(value: impl Into<String>) -> El {
     label(value, 12., 450., MUTED).w_full().wrap()
 }
+fn accent_input(edit: &TextEdit, p: Palette) -> El {
+    // Use the editor's actual text alignment (rather than centering the
+    // container) so glyphs, selection, caret and IME share the same origin.
+    crate::text_fields::single_line(edit, TextStyle::new(12., 500.))
+        .key("custom-accent")
+        .label("Hex accent")
+        .max_len(6)
+        .w(90.)
+        .h(30.)
+        .px(8.)
+        .radius(8.)
+        .align(rune::Align::Center)
+        .align_y(rune::Align::Center)
+        .fill(ca(p.base, 0.6))
+        .color(c(TEXT))
+        .on_edit_opt(move |s: &mut State| {
+            Some(s.experience.accent.get_or_insert_with(|| TextEdit::new(format!("{:06X}", p.primary))))
+        })
+}
 pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     let x = &s.experience;
     let card = panel(p)
@@ -421,26 +440,7 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
         .center_y()
         .gap(7.)
         .child(label("Accent #", 12., 500., TEXT))
-        .child(
-            text_input(edit, TextStyle::new(12., 500.))
-                .key("custom-accent")
-                .label("Hex accent")
-                .single_line()
-                .max_len(6)
-                .w(90.)
-                .h(30.)
-                .px(8.)
-                .radius(8.)
-                .fill(ca(p.base, 0.6))
-                .color(c(TEXT))
-                .on_edit_opt(move |s: &mut State| {
-                    Some(
-                        s.experience
-                            .accent
-                            .get_or_insert_with(|| TextEdit::new(format!("{:06X}", p.primary))),
-                    )
-                }),
-        );
+        .child(accent_input(edit, p));
     if let Some(color) = u32::from_str_radix(&edit.text, 16)
         .ok()
         .filter(|_| edit.text.len() == 6)
@@ -816,6 +816,31 @@ mod tests {
         x.observe(&s, Instant::now(), false);
         assert!(x.drops[0].contains("link lost"));
         assert_eq!(x.setting("reward"), 0);
+    }
+    #[test]
+    fn accent_field_centers_the_actual_editor_and_remains_editable() {
+        let palette=crate::THEMES[0];
+        let edit=TextEdit::new("D3F57C");
+        let node=accent_input(&edit,palette);
+        let spec=node.text.as_ref().expect("actual Rune text editor");
+        assert_eq!(spec.align,rune::Align::Center);
+        assert_eq!(spec.cold.align_y,rune::Align::Center);
+        for dpi in [1.,1.25] {
+            let mut state=State::default();
+            state.experience.accent=Some(edit.clone());
+            let mut rt=rune::Runtime::new(state,|s:&State,_:&mut rune::Cx<State>| {
+                accent_input(s.experience.accent.as_ref().unwrap(),crate::THEMES[0])
+            },(160.,72.),rune::Env::new(true,dpi));
+            rt.frame(0.);
+            let (x,y)=rt.find("custom-accent").expect("accent editor");
+            rt.pointer_down(x,y); rt.pointer_up(x,y);
+            rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});
+            rt.key(rune::KeyEvent{key:rune::Key::Text("A1B2C3".into()),mods:Default::default()});
+            rt.frame(0.2);
+            assert_eq!(rt.state.experience.accent.as_ref().unwrap().text,"A1B2C3");
+            assert!(rt.state.experience.profile()["accent"].is_null());
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
     }
     #[test]
     fn search_opens_matching_personalization() {

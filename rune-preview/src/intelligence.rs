@@ -8,7 +8,7 @@ use dewpoint_core::{
     session::{SessionIndex, SessionRecord},
     snapshot::SessionSummary,
 };
-use rune::{Drag, El, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{Drag, El, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el, row};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -462,10 +462,9 @@ fn input(p: Palette, edit: &TextEdit, ask: bool) -> El {
     } else {
         "Search notes, tags, profiles or dates"
     };
-    text_input(edit, TextStyle::new(13., 500.))
+    crate::text_fields::single_line(edit, TextStyle::new(13., 500.))
         .key(if ask { "lab-question" } else { "lab-query" })
         .label(hint)
-        .single_line()
         .max_len(120)
         .grow(1.)
         .min_w(0.)

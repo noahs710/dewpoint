@@ -62,15 +62,9 @@ pub fn panel(p: Palette) -> El {
     let g = p.glass;
     let l = g.light();
     let pearl = p.pearl();
-    let hover_enter = rune::Curve::tween(0.16, rune::Easing::EASE_OUT);
-    let hover_exit = rune::Curve::tween(0.26, rune::Easing::EASE_IN_OUT);
+    // Passive cards are static glass; neither their color nor geometry is a
+    // pointer affordance. Real controls opt into feedback independently.
     let surface = col()
-        .hover_border(ca(mix(pearl, p.primary, 0.15), 0.24 + 0.32 * l))
-        .hover_brightness(1.025)
-        .hover_scale(1.0015)
-        .paint_order(1)
-        .hover_motion(hover_enter, hover_exit)
-        .hover_motion_within(hover_enter, hover_exit)
         .radius(24.)
         .fill(ca(mix(p.base, 0x060914, 0.70), (g.tint()+0.09).min(1.)))
         .linear_gradient(
@@ -328,13 +322,12 @@ mod hover_paint_tests {
     }
 
     #[test]
-    fn hovered_glass_card_paints_over_later_column_subtree() {
+    fn static_glass_card_does_not_reorder_or_scale_on_hover() {
         fn view(_: &(), _: &mut Cx<()>) -> El {
             let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
             row().size(400., 140.)
                 .child(col().key("left-column").size(200., 140.).padding(12.)
-                    .child(panel(p).key("hover-card").size(176., 116.)
-                        .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)))
+                    .child(panel(p).key("hover-card").size(176., 116.)))
                 .child(col().key("right-column").size(200., 140.).padding(12.)
                     .child(el().key("later-content").size(176., 116.).fill(Color::BLACK)))
         }
@@ -350,18 +343,18 @@ mod hover_paint_tests {
         rt.frame(0.0);
         rt.frame(0.2);
         let card = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("hover-card")).unwrap();
-        assert!(card.scale > 1., "hover scale is active: {card:?}");
-        assert!(card_order(&rt, "hover-card") > card_order(&rt, "later-content"),
-            "hovered glass card must paint over a later column subtree");
+        assert!((card.scale - 1.).abs() < 0.00001, "passive card stays at rest: {card:?}");
+        assert!(card_order(&rt, "hover-card") < card_order(&rt, "later-content"),
+            "passive card preserves its original paint order");
         rt.pointer_move(2., 2.);
         rt.frame(0.4);
         rt.frame(0.8);
         assert!(card_order(&rt, "hover-card") < card_order(&rt, "later-content"),
-            "lift is released after pointer leave");
+            "paint order stays stable after pointer leave");
     }
 
     #[test]
-    fn shared_glass_panel_has_no_outer_shadow_and_restrained_hover() {
+    fn shared_glass_panel_has_no_outer_shadow_or_hover_scale() {
         fn view(_: &(), _: &mut Cx<()>) -> El {
             let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
             col().size(260., 160.).padding(12.)
@@ -378,17 +371,54 @@ mod hover_paint_tests {
         rt.frame(0.0);
         rt.frame(0.2);
         let card = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("glass-card")).unwrap();
-        assert!(card.scale > 1.0001 && card.scale < 1.002,
-            "panel hover uses a restrained 1.0015 scale: {}", card.scale);
+        assert!((card.scale - 1.).abs() < 0.00001,
+            "panel does not rise or scale on pointer hover: {}", card.scale);
     }
 
     #[test]
-    fn hovered_glass_card_paints_over_later_sibling() {
+    fn glass_card_hover_keeps_static_fill_and_reflective_border() {
+        fn view(_: &(), _: &mut Cx<()>) -> El {
+            // Full reflection is the strongest case for the old white flash.
+            let p = Palette { glass: Glass([0, 1, 2]), ..crate::palette::THEMES[0] };
+            col().size(260., 160.).padding(12.)
+                .child(panel(p).key("stable-glass").grow(1.).w_full())
+        }
+        let mut rt = Runtime::new((), view, (260., 160.), Env::new(true, 1.));
+        let surface = |rt: &Runtime<()>| {
+            let card = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("stable-glass")).unwrap();
+            // Compare the emitted card-sized paint records, ignoring the tiny
+            // intentional geometry lift. The element's authored border alone
+            // would not detect a hovered solid-color override.
+            let colors: Vec<_> = rt.instances().iter().filter(|instance| {
+                (0..2).all(|axis| {
+                    let rect = instance.rect;
+                    ((rect[axis] + rect[axis+2]/2.) - (card.rect[axis] + card.rect[axis+2]/2.)).abs() < 0.5
+                        && (rect[axis+2]-card.rect[axis+2]).abs() < card.rect[axis+2]*0.025
+                })
+            }).map(|instance| (instance.fill, instance.border)).collect();
+            assert!(!colors.is_empty(), "glass card must still paint");
+            (card.effective_fill, colors, card.scale)
+        };
+        rt.frame(0.);
+        let (rest_fill, rest_colors, _) = surface(&rt);
+        let (x,y) = rt.find("stable-glass").unwrap();
+        rt.pointer_move(x,y);
+        rt.frame(0.);
+        rt.frame(0.2);
+        let (hover_fill, hover_colors, hover_scale) = surface(&rt);
+        assert!((hover_scale - 1.).abs() < 0.00001, "passive geometry stays static");
+        assert_eq!(rest_fill, hover_fill, "hover does not brighten the glass fill");
+        assert_eq!(rest_colors, hover_colors, "hover preserves the static glass paint colors");
+    }
+
+    #[test]
+    fn opt_in_clickable_glass_can_still_paint_over_later_sibling() {
         fn view(_: &(), _: &mut Cx<()>) -> El {
             let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
             col().size(180., 100.)
                 .child(panel(p).key("hover-card").absolute(10., 10.).size(100., 80.)
-                    .fill(Color::WHITE).hover_scale(1.1)
+                    .role("button").focusable(true).on_press(|_: &mut ()| {})
+                    .fill(Color::WHITE).hover_scale(1.1).paint_order(1)
                     .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT))
                 .child(el().key("later-content").absolute(105., 10.).size(60., 80.).fill(Color::BLACK))
         }

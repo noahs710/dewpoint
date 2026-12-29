@@ -67,6 +67,7 @@ mod simulator_picker;
 mod simulator_picker_view;
 mod simulator_state;
 mod tray_lifecycle_candidate;
+mod text_fields;
 mod ui_backend;
 
 mod palette;

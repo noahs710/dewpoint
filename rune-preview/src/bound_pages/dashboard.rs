@@ -414,10 +414,8 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
     // temperature row. Retain help for potentially truncated or wide names.
     let name=if !title.is_ascii() || title.chars().count() as f32*8.5 > (width-24.).max(0.){name.help(title)}else{name};
     panel(p)
-        // The containing Flash Profiles glass surface already lifts while
-        // hovered. Nested slots stay in that surface's paint subtree; retain
-        // their glass, hover brightness/border and press/focus feedback.
-        .hover_scale(1.0).paint_order(0)
+        // Glass is static. Enabled slot buttons receive their own interaction
+        // feedback after admission; a disabled slot stays a passive card.
         .key(format!("dashboard-slot-{slot}"))
         // Explicit equal tile budgets; text must not enlarge the parent.
         .w(width).min_w(0.0).max_w(width)
@@ -1369,11 +1367,11 @@ fn landing_feature(page: usize, title: &'static str, accent: u32) -> El {
         .child(label(title,13.,600.,TEXT).grow(1.).min_w(0.).wrap())
         .child(label("›",20.,500.,accent))
 }
-// Reserve room for the reflective glass rim while hover scale is active.
-// The scroll viewport itself remains fixed; its contents use the inner width.
+// Reserve room for the static reflective glass rim. Retain the existing
+// width budget so responsive card geometry does not change with this style fix.
 fn deck_hover_clearance(width:f32)->f32 {
-    // Hover scale is 1.0015. Half the extra width plus a two-pixel rim
-    // allowance is sufficient even on a full 3440-wide single column.
+    // Preserve the established conservative rim clearance even though panels
+    // no longer expand on hover.
     (width*0.00075).ceil().max(2.)+2.
 }
 fn deck_inner_width(width:f32)->f32 { (width-2.*deck_hover_clearance(width)).max(2.) }
@@ -1664,12 +1662,14 @@ mod interaction_tests {
             .find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
         let scroller = get(&rt, "dashboard-page");
         let card = get(&rt, "dashboard-pairing-card");
+        let resting_rect = card.rect;
         assert!(card.rect[1] >= scroller.rect[1] + 3.9, "top hover clearance: {:?} / {:?}", card.rect, scroller.rect);
         let (x, y) = rt.find("dashboard-pairing-card").expect("pairing card");
         rt.pointer_move(x, y);
         rt.frame(0.2);
         let card = get(&rt, "dashboard-pairing-card");
-        assert!(card.scale > 1., "the shared hover scale remains active: {card:?}");
+        assert!((card.scale - 1.).abs() < 0.00001, "the passive card stays at rest: {card:?}");
+        assert_eq!(card.rect, resting_rect, "pointer hover must not move the card");
         assert!(card.rect[1] >= scroller.rect[1] && card.rect[1] + card.rect[3] <= scroller.rect[1] + scroller.rect[3],
             "hovered card must stay within its scroll clip: {:?} / {:?}", card.rect, scroller.rect);
     }
@@ -1701,7 +1701,9 @@ mod interaction_tests {
             rt.frame(0.3);
             let card=get(&rt,"dashboard-daily-challenge");
             let page=get(&rt,"dashboard-page");
-            assert!(card.scale>1.0001,"hover motion is retained: {size:?}");
+            assert!((card.scale-resting.scale).abs()<0.00001 && (card.scale-1.).abs()<0.00001,
+                "passive daily card has no hover scaling: {size:?}");
+            assert_eq!(card.rect, resting.rect, "passive daily card has stable geometry on hover: {size:?}");
             // Leave at least one logical pixel for the glass's reflective rim on
             // each horizontal edge, not merely a nonempty clipped rectangle.
             assert!(card.rect[0]>=page.visible[0]+1. && card.rect[0]+card.rect[2]<=page.visible[0]+page.visible[2]-1.,

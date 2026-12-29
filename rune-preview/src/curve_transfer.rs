@@ -11,7 +11,7 @@ use dewpoint_core::{
     engine::Op,
     snapshot::Snapshot,
 };
-use rune::{El, TextEdit, TextStyle, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, col, el, row};
 const MAX_CODE: usize = 16384;
 #[derive(Clone, Debug)]
 struct PendingImport {
@@ -229,13 +229,12 @@ pub fn import_view(p: Palette, s: &State) -> El {
         && !s.curve_transfer.pending()
         && s.bridge.pending_count() == 0
         && preview.is_some();
-    let input = text_input(&s.curve_transfer.input, TextStyle::new(12., 400.))
+    let input = crate::text_fields::multiline(&s.curve_transfer.input, TextStyle::new(12., 400.))
         .key("curve-import-input")
         .label("Share code")
         .max_len(MAX_CODE)
         .h(100.)
         .w_full()
-        .padding(8.)
         .radius(10.)
         .fill(ca(p.base, 0.60))
         .border(1., ca(p.tint, 0.2))

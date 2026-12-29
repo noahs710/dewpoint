@@ -14,7 +14,7 @@ use dewpoint_core::{
     fields::Family,
     lantern::{self, LanternKind, LedParams},
 };
-use rune::{El, ScrollSpec, TextStyle, col, el, row, text_input};
+use rune::{El, ScrollSpec, TextStyle, col, el, row};
 
 const SWATCHES: [u32; 8] = [
     0xc9f25a, 0x5fe3d8, 0x9c7bff, 0xff6fb5, 0xffd166, 0x58e08f, 0x7aa7ff, 0xf0f4fc,
@@ -258,7 +258,7 @@ fn editor_field(
     let generation = e.generation();
     let edit_key = live_key.cloned();
     let change_key = live_key.cloned();
-    text_input(
+    crate::text_fields::single_line(
         value,
         TextStyle::new(
             if field == ProfileField::Name {
@@ -271,7 +271,6 @@ fn editor_field(
     )
     .key(format!("profile-{slot}-{key}-input"))
     .label(format!("Profile slot {} {key}", slot + 1))
-    .single_line()
     .max_len(if field == ProfileField::Name { 29 } else { 7 })
     .required(true)
     .invalid(e.invalid(slot, field))

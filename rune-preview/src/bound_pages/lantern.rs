@@ -14,7 +14,7 @@ use dewpoint_core::{
     led_show::{LedShow, LedStep},
     store::LedSchedule,
 };
-use rune::{El, ScrollSpec, TextStyle, col, el, row, text_input};
+use rune::{El, ScrollSpec, TextStyle, col, el, row};
 #[path = "receipt.rs"]
 mod receipt;
 #[path = "led_show_editor.rs"]
@@ -915,10 +915,9 @@ fn local_text(p: Palette, editor: &StudioEditor, field: Field) -> El {
             240,
         ),
     };
-    text_input(value, TextStyle::new(12.0, 500.0))
+    crate::text_fields::single_line(value, TextStyle::new(12.0, 500.0))
         .key(key)
         .label(title)
-        .single_line()
         .max_len(limit)
         .w_full()
         .h(30.0)

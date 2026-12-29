@@ -5,7 +5,7 @@ use crate::{DIM, MUTED, State, TEXT, ca, interactive_feedback, label};
 use dewpoint_ai::{InstallError, InstallProgress, InstallState, Status};
 use dewpoint_ai::store::Feature;
 use dewpoint_ai::catalog::{SpeechModel, VisionModel, VisionBackend};
-use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, Tx, col, el, row};
 use std::{
     sync::{
         Arc, Mutex, MutexGuard,
@@ -1211,8 +1211,8 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         if status.feature_available(Feature::Vision) {
             card = card.child(copy("LOCAL VISION ASSISTANT", 11., 600., MUTED))
                 .child(copy("Type a prompt and optionally select a PNG or 24-bit BMP. No microphone, live screen, device telemetry, or history is accessed. Image is used only for this request. Replies may be wrong; HUD suggestions require Apply.", 11., 400., MUTED))
-                .child(text_input(&service.prompt, TextStyle::new(12., 400.))
-                    .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).padding(8.).radius(8.)
+                .child(crate::text_fields::multiline(&service.prompt, TextStyle::new(12., 400.))
+                    .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).radius(8.)
                     .fill(ca(p.base, 0.52)).border(1., ca(p.primary, 0.2)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
                     .on_edit_opt(|s: &mut State| s.ai_service().filter(|ai| !ai.busy() && ai.status.feature_available(Feature::Vision)).map(|ai| &mut ai.prompt))
                     .on_input_change(|s: &mut State, _| if let Some(ai) = s.ai_service() { ai.reply = None; ai.notice = None; ai.discard_hud_caption(); }))

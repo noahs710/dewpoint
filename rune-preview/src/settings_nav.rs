@@ -1,7 +1,7 @@
 use crate::{
     DIM, MUTED, Palette, State, TEXT, c, ca, experience::chip, interactive_feedback, label, panel,
 };
-use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row};
 
 pub const VOICE: usize = 6;
 pub const API: usize = 7;
@@ -190,10 +190,9 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
         );
     }
     head = head.child(
-        text_input(search, TextStyle::new(13., 500.))
+        crate::text_fields::single_line(search, TextStyle::new(13., 500.))
             .key("settings-search")
             .label("Find a setting")
-            .single_line()
             .max_len(80)
             .grow(1.)
             .min_w(0.)

@@ -12,7 +12,7 @@ use crate::{
 };
 use dewpoint_core::{snapshot::Snapshot, store::VoiceInput};
 use dewpoint_voice::InputDevice;
-use rune::{El, TextEdit, TextStyle, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, col, el, row};
 fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     base_label(value, size, weight, color)
         .wrap_anywhere()
@@ -396,10 +396,9 @@ pub fn api_port_editor(p: Palette, s: &State, snapshot: &Snapshot) -> El {
         let valid = Preference::port(snapshot, d.base, &d.text.text).is_some();
         body = body
             .child(
-                text_input(&d.text, TextStyle::new(12.0, 600.0))
+                crate::text_fields::single_line(&d.text, TextStyle::new(12.0, 600.0))
                     .key("api-port-input")
                     .label("Saved API port")
-                    .single_line()
                     .max_len(5)
                     .w_full()
                     .h(32.)
