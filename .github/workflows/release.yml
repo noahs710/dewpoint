@@ -45,6 +45,12 @@ jobs:
       should_release: ${{ steps.detect.outputs.should_release }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            /rune-preview/Cargo.toml
+            /installer/Cargo.toml
+            /rune-parity/release_updater.py
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -137,6 +143,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CARGO_TERM_COLOR: never
@@ -193,9 +201,9 @@ jobs:
             target/release/.fingerprint
             target/release/deps
             target/release/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}
+            dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -228,7 +236,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $runeBuildTimer = [System.Diagnostics.Stopwatch]::StartNew()
-          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-release.log -- rustc --release --locked --manifest-path rune-preview/Cargo.toml --bin dewpoint-rune-preview --target-dir target --timings -- -C codegen-units=16
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-release.log -- build --release --locked --manifest-path rune-preview/Cargo.toml -p dewpoint-rune-preview --target-dir target --timings
           $runeBuildExit = $LASTEXITCODE
           $runeBuildTimer.Stop()
           "- Rune optimized executable build: $($runeBuildTimer.Elapsed.TotalSeconds.ToString('F1')) seconds (exit $runeBuildExit)." >> $env:GITHUB_STEP_SUMMARY
@@ -285,7 +293,7 @@ jobs:
             target/release/.fingerprint
             target/release/deps
             target/release/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
 
 
   tools:
@@ -298,6 +306,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CARGO_TERM_COLOR: never
@@ -354,9 +364,9 @@ jobs:
             target/release/.fingerprint
             target/release/deps
             target/release/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}
+            dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -448,6 +458,129 @@ jobs:
           retention-days: 3
 
 
+
+  warm:
+    name: Warm fast release cache
+    needs: version
+    if: needs.version.outputs.should_release != 'true' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: never
+      PYTHONIOENCODING: utf-8
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Remove nested SDK git metadata
+        shell: pwsh
+        run: Remove-Item -Recurse -Force rune-preview/sdk/.git -ErrorAction SilentlyContinue
+
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup default 1.98.1
+          rustc --version
+          cargo --version
+
+      - name: Derive stable Cargo cache key
+        id: cache-keys
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = (git rev-parse HEAD:rune-preview/sdk).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^[a-f0-9]{40}$') { throw 'Could not derive SDK cache key.' }
+          "sdk=$sdk" >> $env:GITHUB_OUTPUT
+          $files = @('Cargo.lock','rune-preview/Cargo.lock','crates/dewpoint-ai/Cargo.lock','installer/Cargo.lock','Cargo.toml','rune-preview/Cargo.toml','crates/dewpoint-ai/Cargo.toml','installer/Cargo.toml')
+          $builder = New-Object System.Text.StringBuilder
+          foreach ($f in $files) {
+            $text = Get-Content $f -Raw
+            # Ignore only package version bumps; dependency and feature changes still invalidate.
+            $text = $text -replace '(?m)^version\s*=\s*"[^"]+"\s*$','version = "x"'
+            [void]$builder.Append($f).Append("`n").Append($text)
+          }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $deps = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString())))).Replace('-','').ToLowerInvariant()
+          "deps=$deps" >> $env:GITHUB_OUTPUT
+
+      - name: Restore release and dependency cache
+        id: release-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/.fingerprint
+            target/release/deps
+            target/release/build
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
+          restore-keys: |
+            dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}
+
+      - name: Ensure vendored SDK build compatibility
+        shell: pwsh
+        working-directory: rune-preview/sdk
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python ../sdk-compat.py
+
+      - name: Refresh restored build timestamps
+        if: steps.release-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $now = Get-Date
+          foreach ($dir in @('target/release/.fingerprint', 'target/release/deps', 'target/release/build')) {
+            if (Test-Path $dir) { Get-ChildItem $dir -Recurse -File | ForEach-Object { $_.LastWriteTime = $now } }
+          }
+          # Local crates change between releases; rebuild them and reuse the exact-SDK cached dependencies.
+          Get-ChildItem target/release/.fingerprint -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'dewpoint-*' } | Remove-Item -Recurse -Force
+          Get-ChildItem target/release/deps -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(lib)?dewpoint[-_]' } | Remove-Item -Force
+
+      - name: Build release dependency cache when missing
+        if: steps.release-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-warm.log -- build --release --locked --manifest-path rune-preview/Cargo.toml -p dewpoint-rune-preview --target-dir target --timings
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed while warming release cache" }
+
+      - name: Measure Cargo cache admission budget
+        id: cache-budget
+        if: success() && steps.release-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: python rune-parity/cache_budget.py
+
+      - name: Save fast release cache
+        if: success() && steps.release-cache.outputs.cache-hit != 'true' && steps.cache-budget.outputs.release == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/.fingerprint
+            target/release/deps
+            target/release/build
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v5-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
   test-core:
     name: Core, voice, AI and installer tests
     needs: version
@@ -722,6 +855,14 @@ jobs:
       SEQUENCE: ${{ needs.version.outputs.sequence }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            /rune-parity/
+            /installer/src/main.rs
+            /installer/Cargo.toml
+            /rune-preview/src/updater.rs
+            /rune-preview/Cargo.toml
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

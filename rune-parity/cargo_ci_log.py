@@ -61,7 +61,7 @@ def main():
     cargo_args = args.cargo_args
     if cargo_args[:1] == ['--']:
         cargo_args = cargo_args[1:]
-    if not cargo_args or cargo_args[0] not in ('test', 'build', 'check', 'rustc') or '--locked' not in cargo_args:
+    if not cargo_args or cargo_args[0] not in ('test', 'build', 'check') or '--locked' not in cargo_args:
         parser.error('expected locked cargo test/build/check invocation')
     if any(a.startswith('--message-format') for a in cargo_args):
         parser.error('wrapper owns message format')
