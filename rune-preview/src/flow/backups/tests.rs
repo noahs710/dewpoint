@@ -63,7 +63,7 @@ fn schedule_and_cleanup_preserve_manual_recovery_and_unrelated_files() {
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 6);
     assert!(prune(dir, 1).unwrap().contains("2"));
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 4);
-    assert!(preview_backup(&fs::read_to_string(latest(dir, true).unwrap()).unwrap()).is_ok());
+    assert!(latest(dir, true).unwrap().name.starts_with("dewpoint-auto-"));
 }
 
 #[test]
@@ -85,4 +85,23 @@ fn pending_device_recovery_blocks_store_replacement() {
     assert!(queue_restore(&raw, dir).is_err());
     assert!(!dir.join("restore-pending.json").exists());
     assert_eq!(fs::read(dir.join("store.json")).unwrap(), active);
+}
+
+#[test]
+fn cleanup_preserves_latest_usable_backup_even_when_newest_is_corrupt() {
+    let Data(ref dir) = Data::new();
+    let backup = |n| dir.join("backups").join(format!("dewpoint-auto-{n}.json"));
+    write_backup(dir, &backup(1)).unwrap();
+    write_backup(dir, &backup(2)).unwrap();
+    fs::write(backup(3), "incomplete").unwrap();
+    execute(dir, Action::Cleanup).unwrap();
+    assert!(!backup(1).exists());
+    assert!(backup(2).exists());
+    assert_eq!(fs::read_to_string(backup(3)).unwrap(), "incomplete");
+    let Outcome::Preview(preview) = execute(dir, Action::Preview(true)).unwrap() else {
+        panic!("expected a backup preview")
+    };
+    assert_eq!(preview.name, "dewpoint-auto-2.json");
+    fs::remove_file(backup(2)).unwrap();
+    assert!(execute(dir, Action::Preview(true)).is_err());
 }

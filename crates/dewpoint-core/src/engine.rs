@@ -1033,6 +1033,16 @@ fn validate_schedule(mut schedule: LedSchedule) -> Result<LedSchedule, CoreError
     Ok(schedule)
 }
 
+fn daily_snapshot(store: &Store) -> DailyInfo {
+    let data = &store.data;
+    daily::evaluate_with_state(
+        &data.sessions,
+        chrono::Local::now().date_naive(),
+        &data.counters.challenges_completed,
+        &data.counters.daily,
+    ).retired_presentation()
+}
+
 fn base_snapshot(store: &Store) -> Snapshot {
     let (curves, sessions, achievements, level, stats, _) = stats_and_lists(store);
     let mut snap = Snapshot::default();
@@ -1043,7 +1053,7 @@ fn base_snapshot(store: &Store) -> Snapshot {
     snap.stats = stats;
     snap.settings = store.data.settings.clone();
     snap.api = ApiInfo { running: false, port: store.data.settings.api_port };
-    snap.daily = daily::evaluate_with_state(&store.data.sessions, chrono::Local::now().date_naive(), &store.data.counters.challenges_completed, &store.data.counters.daily);
+    snap.daily = daily_snapshot(store);
     snap.led = led_info_from_prefs(&store.data.led);
     snap
 }
@@ -1397,7 +1407,7 @@ impl Host {
     fn build_snapshot(&mut self) -> Snapshot {
         let (curves, sessions, achievements, level, stats, _, daily) = {
             let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            let daily = daily::evaluate_with_state(&guard.data.sessions, chrono::Local::now().date_naive(), &guard.data.counters.challenges_completed, &guard.data.counters.daily).retired_presentation();
+            let daily = daily_snapshot(&guard);
             let (curves, sessions, achievements, level, stats, n) = stats_and_lists(&guard);
             (curves, sessions, achievements, level, stats, n, daily)
         };
@@ -6033,6 +6043,14 @@ mod tests {
         assert!(!rx.borrow().live.stale);
         assert!(rx.borrow().live.updated_ms>0);
         host.drop_device(ConnStatus::Disconnected,"fixture".into()).await;
+    }
+
+    #[test]
+    fn initial_snapshot_has_no_active_daily_goal_before_host_runs() {
+        let initial = base_snapshot(&Store::load_in_memory());
+        assert!(initial.daily.retired);
+        assert_eq!(initial.daily.goal, 0.0);
+        assert_eq!(initial.daily.reward_xp, 0);
     }
 
     #[test]

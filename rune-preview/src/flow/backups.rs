@@ -85,35 +85,44 @@ fn list_auto(dir: &Path) -> Result<Vec<(i64, PathBuf)>, String> {
     Ok(list)
 }
 
-fn latest(dir: &Path, auto: bool) -> Result<PathBuf, String> {
-    if auto {
-        return list_auto(dir)?
-            .into_iter()
-            .next()
-            .map(|(_, p)| p)
-            .ok_or_else(|| "No automatic backup yet.".into());
+fn read_preview(path: &Path) -> Result<BackupPreview, String> {
+    if fs::metadata(path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
+        return Err("Backup exceeds 32 MiB.".into());
     }
-    files(dir)?
-        .into_iter()
-        .map(|entry| entry.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with("dewpoint-backup-") && s.ends_with(".json"))
-        })
-        .max()
-        .ok_or_else(|| "No manual backup yet.".into())
+    let mut preview = preview_backup(&fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+    preview.name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    Ok(preview)
+}
+
+fn latest(dir: &Path, auto: bool) -> Result<BackupPreview, String> {
+    let paths: Vec<_> = if auto {
+        list_auto(dir)?.into_iter().map(|(_, path)| path).collect()
+    } else {
+        let mut manual: Vec<_> = files(dir)?.into_iter()
+            .map(|entry| entry.path())
+            .filter(|p| p.file_name().and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("dewpoint-backup-") && s.ends_with(".json")))
+            .collect();
+        manual.sort_unstable_by(|a, b| b.cmp(a));
+        manual
+    };
+    let kind = if auto { "automatic" } else { "manual" };
+    let mut error = format!("No {kind} backup yet.");
+    for path in paths {
+        match read_preview(&path) {
+            Ok(preview) => return Ok(preview),
+            Err(reason) => error = format!("No usable {kind} backup. {reason}"),
+        }
+    }
+    Err(error)
 }
 
 fn prune(dir: &Path, keep: usize) -> Result<String, String> {
     let mut count = 0;
-    for (_, path) in list_auto(dir)?.into_iter().skip(keep.max(1)) {
-        if fs::metadata(&path).is_ok_and(|m| m.len() <= 32 * 1024 * 1024)
-            && fs::read_to_string(&path).is_ok_and(|raw| preview_backup(&raw).is_ok())
-        {
-            fs::remove_file(path).map_err(|e| e.to_string())?;
-            count += 1;
-        }
+    let usable = list_auto(dir)?.into_iter().filter(|(_, path)| read_preview(path).is_ok());
+    for (_, path) in usable.skip(keep.max(1)) {
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+        count += 1;
     }
     Ok(format!("Removed {count} older automatic backups."))
 }
@@ -124,8 +133,7 @@ fn automatic(dir: &Path, now: i64, days: i64, keep: usize) -> Result<String, Str
         || entries.iter().any(|(stamp, p)| {
             *stamp <= now
                 && now - *stamp < days * 86400
-                && fs::metadata(p).is_ok_and(|m| m.len() <= 32 * 1024 * 1024)
-                && fs::read_to_string(p).is_ok_and(|raw| preview_backup(&raw).is_ok())
+                && read_preview(p).is_ok()
         })
     {
         return Ok(String::new());
@@ -167,20 +175,7 @@ fn execute(dir: &Path, action: Action) -> Result<Outcome, String> {
             let count = write_backup(dir, &path)?;
             format!("Saved {count} files to {}.", path.display())
         }
-        Action::Preview(auto) => {
-            let path = latest(dir, auto)?;
-            if fs::metadata(&path).map_err(|e| e.to_string())?.len() > 32 * 1024 * 1024 {
-                return Err("Backup exceeds 32 MiB.".into());
-            }
-            let mut preview =
-                preview_backup(&fs::read_to_string(&path).map_err(|e| e.to_string())?)?;
-            preview.name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            return Ok(Outcome::Preview(preview));
-        }
+        Action::Preview(auto) => return latest(dir, auto).map(Outcome::Preview),
         Action::Restore(preview) => {
             queue_restore(&preview.filtered()?, dir)?;
             "Restore scheduled. Quit and reopen Dewpoint.".into()

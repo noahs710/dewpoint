@@ -419,9 +419,27 @@ impl Store {
         path: PathBuf,
         backup: impl FnOnce(&Path, &[u8]) -> std::io::Result<PathBuf>,
     ) -> Self {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u64,
+        }
+
         let mut load_warning = None;
         let data = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<StoreData>(&bytes) {
+                parsed if match &parsed {
+                    Ok(data) => data.version > STORE_VERSION,
+                    Err(_) => serde_json::from_slice::<Header>(&bytes)
+                        .is_ok_and(|header| header.version > u64::from(STORE_VERSION)),
+                } => {
+                    let warning = StoreLoadWarning {
+                        message: "This store was created by a newer Dewpoint version. Saving disabled. Update Dewpoint to open it.".into(),
+                        write_blocked: true,
+                    };
+                    tracing::warn!("{}", warning.message);
+                    load_warning = Some(warning);
+                    StoreData::default()
+                }
                 Ok(mut d) => {
                     d.version = STORE_VERSION;
                     d
@@ -668,6 +686,25 @@ mod tests {
         assert!(!store.is_dirty());
         assert_eq!(Store::load(&p).data.settings.api_port, 9002);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn newer_store_cannot_be_silently_downgraded() {
+        let p = temp_path("newer");
+        for sessions in [serde_json::json!([]), serde_json::json!({"new": true})] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": STORE_VERSION + 1, "sessions": sessions, "new_field": 17
+            })).unwrap();
+            std::fs::write(&p, &bytes).unwrap();
+            let mut store = Store::load(&p);
+            store.mutate(|data| data.settings.api_port = 9004);
+            assert!(store.save_if_dirty().is_err());
+            assert!(store.save().is_err());
+            assert!(store.load_warning().unwrap().contains("newer"));
+            assert_eq!(std::fs::read(&p).unwrap(), bytes);
+            assert!(!p.with_extension("json.corrupt").exists());
+        }
+        std::fs::remove_file(p).unwrap();
     }
 
     #[test]
