@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Simplify Settings and Appearance: keep essential microphone, device, and speech model controls visible, reveal advanced recognition, optional vision, practice, file management, device identifiers and HUD positioning on demand, and improve narrow-window layout. Settings search opens the matching disclosure; existing behavior and saved values are preserved.
+
 - Retire diary-style session annotation controls and keep Session History focused on recorded device telemetry, replay, comparisons and sharing. Preserve previously saved private data, local backups, and safety recovery records; do not delete existing session history.
 - Add a playful, forgiving device-temperature tracking grade with a reachable S+ on sufficiently observed, stable traces. No reward for longer heating or consumption; incomplete or unreliable observations remain ungraded. The grade does not infer draw strength, material extraction or personal skill. Existing scores, earned rewards and device safety constraints are unchanged. Device-free tests include ideal and imperfect tracking, missing observations and legacy compatibility; live acceptance remains separate.
 

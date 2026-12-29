@@ -394,13 +394,20 @@ fn snapshot_device_rows(snap: &Snapshot) -> Vec<(&'static str, String)> {
     rows
 }
 
-fn device_details(snap: &Snapshot) -> Option<El> {
-    let rows = snapshot_device_rows(snap);
+fn device_details(snap: &Snapshot, advanced: bool) -> Option<El> {
+    // Keep safety/status facts visible. Hardware identifiers and lifetime
+    // counters are still accessible on demand without crowding General.
+    let rows: Vec<_> = snapshot_device_rows(snap).into_iter()
+        .filter(|(name, _)| {
+            let technical = matches!(*name, "Serial" | "Bluetooth MAC" | "Hardware rev" |
+                "Protocol API" | "Uptime" | "Lifetime dabs" | "Heat cycles" | "Odometer time");
+            technical == advanced
+        }).collect();
     if rows.is_empty() {
         return None;
     }
     let mut details = col()
-        .key("settings-device-information")
+        .key(if advanced { "settings-device-technical" } else { "settings-device-information" })
         .w_full()
         .min_w(0.0)
         .gap(5.0)
@@ -584,8 +591,13 @@ pub fn view(
             .child(picker_button(p, "settings-device-picker"))
             .child(setting(p,"\u{E0DA}","Remember device","Reconnect on startup.",
                 model.confirmed.startup_device.is_some(),None,state));
-        if let Some(details) = device_details(snap) {
+        if let Some(details) = device_details(snap, false) {
             device = device.child(details);
+        }
+        if let Some(technical) = device_details(snap, true) {
+            device = device.child(settings_nav::disclosure(p, state, "device-details",
+                "Technical device information",
+                "Serial number, protocol, hardware and lifetime counters", || technical));
         }
         let mut safety = if carta_family {
             card(p, "MONITOR & APP")
@@ -800,11 +812,7 @@ pub fn view(
         1=>crate::experience::speech_preferences(p,state).key("voice-replies"),
         2=>crate::ai_controls::view(p,state),
         3=>crate::service_controls::hands_free::guide(p,state),
-        _=>col().w_full().gap(10.)
-            .child(prose(model.confirmed.voice_input.as_ref().map(|v|v.name.as_str())
-                .unwrap_or("Auto microphone (active input)"),15.,600.,TEXT))
-            .child(crate::service_controls::mic_picker(p,state,snap))
-            .child(crate::service_controls::voice_controls(p,state))
+        _=>crate::service_controls::voice_controls(p,state)
     };
     let voice=panel(p).w_full().padding(18.).gap(14.).child(tabs).child(content);
     shell(voice.key("section-voice"))
@@ -864,6 +872,9 @@ mod interaction_tests {
         let mut rt = Runtime::new(state, view, (1440., 1400.), rune::Env::new(true, 1.));
         rt.frame(0.0);
         assert!(rt.find("settings-device-information").is_some());
+        assert!(rt.find("settings-device-value-Serial").is_none());
+        rt.click("settings-disclosure-device-details");
+        rt.frame(0.);
         assert!(rt.find("settings-device-value-Serial").is_some());
         assert_eq!(*rt.state.bridge.snapshot(), before);
         assert_eq!(rt.state.bridge.pending_count(), 0);

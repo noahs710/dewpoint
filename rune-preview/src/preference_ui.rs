@@ -538,9 +538,9 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
     let selection_hint = if s.voice_auto_setup_pending() {
         "Cancel the current Whisper setup before changing the saved input."
     } else if s.service_ui.status.as_ref().is_some_and(|h| matches!(h.voice, Phase::Running { .. })) {
-        "You can inspect this list now. Stop the microphone below before choosing another input."
+        "You can inspect this list now. Stop the microphone above before choosing another input."
     } else if s.service_ui.status.as_ref().is_some_and(|h| matches!(h.voice, Phase::Failed { .. } | Phase::Unconfirmed { .. })) {
-        "Reset or verify microphone release below before changing the saved input."
+        "Reset or verify microphone release above before changing the saved input."
     } else {
         "Choosing an input leaves the microphone off."
     };

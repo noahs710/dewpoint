@@ -1638,15 +1638,15 @@ fn voice_next_step(
             Some(VoiceState::Starting) =>
                 ("Microphone is starting...", GuidanceTone::Attention),
             Some(VoiceState::NoMic) =>
-                ("No microphone found. Stop the microphone below, choose an input above, then enable voice again.", GuidanceTone::Error),
+                ("No microphone found. Stop the microphone, choose an input below, then enable voice again.", GuidanceTone::Error),
             Some(VoiceState::PermissionDenied) =>
-                ("Windows blocked microphone access. Allow microphone access for Dewpoint in Windows privacy settings, stop the microphone below, then enable voice again.", GuidanceTone::Error),
+                ("Windows blocked microphone access. Allow access in Windows privacy settings, stop the microphone, then enable voice again.", GuidanceTone::Error),
             Some(VoiceState::Unsupported) =>
-                ("This input cannot be used for speech capture. Stop the microphone below, choose another input above, then enable voice again.", GuidanceTone::Error),
+                ("This input cannot capture speech. Stop the microphone, choose another input below, then enable voice again.", GuidanceTone::Error),
             Some(VoiceState::Error) =>
                 ("Voice capture hit an error. Check the detail below, stop the microphone, then enable voice again.", GuidanceTone::Error),
             Some(VoiceState::Off) | None =>
-                ("Worker is running but capture is not confirmed. Stop the microphone below and enable voice again.", GuidanceTone::Attention),
+                ("Worker is running but capture is not confirmed. Stop the microphone and enable voice again.", GuidanceTone::Attention),
         };
         return (text.into(), tone);
     }
@@ -1803,9 +1803,9 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         };
         body = body.child(label(name, 12., 600., p.primary))
             .child(label(if prefs.wake_enabled {
-                "Local voice processes short speech locally. Say the wake phrase and your command in one utterance; a wake-only phrase allows a short UI-command follow-up. Device requests require the same-utterance wake; Start uses the saved Confirm or Direct mode. Stop uses scoped controls; profile changes require review; other requests remain manual. An exact stop-only follow-up is available briefly after a wake Start."
+                "Say the wake phrase with device commands. A wake-only phrase allows a short UI follow-up. Start uses your selected behavior; profile changes require review. You can say Stop briefly after a wake Start."
             } else {
-                "Local voice processes short speech locally. The wake phrase is optional: say a command directly, for example mute, stop or open settings. Device requests still need review and the usual safety checks; Start uses the saved Confirm or Direct mode. Stop uses scoped controls; profile changes require review; other requests remain manual."
+                "Say a command directly. Device requests keep the usual safety checks; Start uses your selected behavior. Profile changes require review."
             }, 11.5, 400., MUTED));
     } else if let Some(setup) = &s.service_ui.voice_auto_setup {
         let progress = s.ai.as_ref().and_then(|ai| ai.voice_auto_setup_progress(setup.ticket));
@@ -1903,6 +1903,24 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                 .child(label(format!("{:.0}%", level * 100.0), 10.5, 500., MUTED)),
         );
     }
+    if let Some(disposition) = &s.service_ui.voice_route_note {
+        body = body.child(label(format!("Last voice result: {disposition}"), 12., 550., TEXT).wrap_anywhere().role("status").key("service-voice-route-result"));
+    }
+    if let Some(feedback) = &s.service_ui.voice_feedback {
+        body = body.child(feedback_view(p, "service-voice-feedback", feedback));
+    }
+    if let Some(note) = &s.service_ui.note {
+        if s.service_ui.pending_control.is_none() && !note.starts_with("Service request") {
+            body = body.child(label(note, 11.5, 400., MUTED).key("service-voice-note"));
+        }
+    }
+
+    body = body.child(el().w_full().h(1.).mt(6.).mb(6.).fill(ca(p.tint,0.14)))
+        .child(label("Microphone input", 13., 650., TEXT));
+    let snapshot = s.bridge.snapshot();
+    body = body.child(label(snapshot.settings.voice_input.as_ref().map(|v| v.name.as_str())
+        .unwrap_or("Auto microphone (active input)"), 12., 500., p.secondary).wrap())
+        .child(crate::service_controls::mic_picker(p, s, &snapshot));
     // Adjustable wake-word options: saved to voice.json and applied live to a running engine.
     if s.can_live_services() && s.service_ui.status.is_none() {
         body = body.child(button(p, "voice-check-service-status", "Check service status", eligible)
@@ -1991,13 +2009,14 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                 }))
                 .child(button(p, "service-voice-wake-cancel", "Cancel", editor.pending.is_none()).on_press(|s: &mut State| s.service_ui.wake_editor = None)));
     }
+    let mut advanced = col().w_full().min_w(0.).gap(7.);
     let empty=TextEdit::new("");
     let alias=s.service_ui.alias.as_ref().unwrap_or(&empty);
     let targets=["battery","temperature","open history","open settings","open hud","best session this week","slot one","slot two","slot three","slot four"];
     let target=targets[s.service_ui.alias_target%targets.len()];
     let phrase=alias.text.trim().to_ascii_lowercase();
     let valid=VoicePrefs::valid_alias(&phrase,target)&&prefs.aliases.len()<12;
-    body=body.child(label("Shortcuts (optional). Say your wake phrase, then a phrase you choose. They only show local status and never control heating.",11.,500.,MUTED).w_full().wrap())
+    advanced=advanced.child(label("Shortcuts (optional). Say your wake phrase, then a phrase you choose. They only show local status and never control heating.",11.,500.,MUTED).w_full().wrap())
         .child(crate::text_fields::single_line(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).child(button(p,"alias-target",target,true).on_press(|s:&mut State|s.service_ui.alias_target=(s.service_ui.alias_target+1)%10))
         .child(button(p,"alias-add","Save shortcut",prefs_eligible&&valid).on_press(move|s:&mut State|{
@@ -2009,14 +2028,14 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         })));
     for (index,(name,action)) in prefs.aliases.iter().enumerate(){
         let name=name.clone();
-        body=body.child(row().gap(6.).child(label(format!("{name} → {action}"),11.,500.,TEXT).grow(1.).wrap())
+        advanced=advanced.child(row().gap(6.).child(label(format!("{name} → {action}"),11.,500.,TEXT).grow(1.).wrap())
             .child(button(p,"alias-remove","Remove",prefs_eligible).key(format!("alias-remove-{index}")).on_press(move|s:&mut State|{
                 let mut next=current_voice_prefs(s);next.aliases.remove(&name);s.request_live_service(HostRequest::VoicePrefs(next));
             })));
     }
     let vocab=s.service_ui.vocab.as_ref().unwrap_or(&empty);
     let words=VoicePrefs::vocabulary_words(&vocab.text);
-    body=body.child(label("Words to recognize (optional). Add names or nicknames you say often. These are hints only, never commands.",11.,500.,MUTED).w_full().wrap())
+    advanced=advanced.child(label("Words to recognize (optional). Add names or nicknames you say often. These are hints only, never commands.",11.,500.,MUTED).w_full().wrap())
         .child(crate::text_fields::single_line(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).center_y()
             .child(label(if prefs.vocabulary.is_empty(){"No saved words.".into()}else{prefs.vocabulary.join(" · ")},11.,500.,MUTED).grow(1.).wrap())
@@ -2029,10 +2048,11 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             })));
     let dec_enabled = prefs_eligible && prefs.phrase_window_ms > MIN_PHRASE_WINDOW_MS;
     let inc_enabled = prefs_eligible && prefs.phrase_window_ms < MAX_PHRASE_WINDOW_MS;
-    body = body.child(
+    advanced = advanced.child(
         row()
             .gap(6.)
             .center_y()
+            .flex_wrap()
             .child(
                 button(p, "service-voice-window-dec", "-0.5 s", dec_enabled).on_press(|s: &mut State| {
                     let mut next = current_voice_prefs(s);
@@ -2052,19 +2072,11 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                     s.request_live_service(HostRequest::VoicePrefs(next));
                 }),
             )
-            .child(label("How long Dewpoint waits after the wake phrase for a command. Start and Stop still need the wake phrase in the same sentence.", 11., 400., MUTED).grow(1.)),
+            .child(label("Wait for a UI command after a wake-only phrase. Device commands still use the addressed phrase.", 11., 400., MUTED).grow(1.)),
     );
-    if let Some(disposition) = &s.service_ui.voice_route_note {
-        body = body.child(label(format!("Last voice result: {disposition}"), 12., 550., TEXT).wrap_anywhere().role("status").key("service-voice-route-result"));
-    }
-    if let Some(feedback) = &s.service_ui.voice_feedback {
-        body = body.child(feedback_view(p, "service-voice-feedback", feedback));
-    }
-    if let Some(note) = &s.service_ui.note {
-        if s.service_ui.pending_control.is_none() && !note.starts_with("Service request") {
-            body = body.child(label(note, 11.5, 400., MUTED).key("service-voice-note"));
-        }
-    }
+    body = body.child(crate::settings_nav::disclosure(p, s, "voice-advanced", "Advanced recognition",
+        format!("{} shortcuts · {} recognition words · {:.1}s follow-up window",
+            prefs.aliases.len(), prefs.vocabulary.len(), window_s), || advanced));
     body
 }
 fn hud_delta_words(dx: i32, dy: i32) -> String {
@@ -2694,7 +2706,13 @@ mod tests {
         assert!(rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t.contains("Wake phrase required")));
         assert!(rt.find("service-voice-windows-fallback").is_none());
         assert!(rt.find("service-voice-wake-toggle").is_none());
+        assert!(rt.find("service-voice-window-inc").is_none());
+        rt.click("settings-disclosure-voice-advanced");
+        rt.frame(0.);
         assert!(rt.find("service-voice-window-inc").is_some());
+        assert!(rt.find("vocab-input").is_some());
+        assert!(rt.find("alias-input").is_some());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
         assert!(rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t=="Turn on Hands-Free"));
         assert!(!rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t.contains("Windows offline")));
     }
@@ -3361,11 +3379,11 @@ mod tests {
         let muted = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Muted), true, true, true);
         assert!(muted.0.contains("Unmute") && muted.1 == Attention, "{muted:?}");
         let no_mic = voice_next_step(true, true, false, false, None, true, Some(VoiceState::NoMic), true, true, true);
-        assert!(no_mic.0.contains("Stop the microphone below") && no_mic.1 == Error, "{no_mic:?}");
+        assert!(no_mic.0.contains("Stop the microphone") && no_mic.0.contains("input below") && no_mic.1 == Error, "{no_mic:?}");
         let denied = voice_next_step(true, true, false, false, None, true, Some(VoiceState::PermissionDenied), true, true, true);
         assert!(denied.0.contains("Windows blocked microphone access") && denied.0.contains("privacy settings") && denied.1 == Error, "{denied:?}");
         let unsupported = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Unsupported), true, true, true);
-        assert!(unsupported.0.contains("cannot be used for speech capture") && unsupported.1 == Error, "{unsupported:?}");
+        assert!(unsupported.0.contains("cannot capture speech") && unsupported.0.contains("another input below") && unsupported.1 == Error, "{unsupported:?}");
         let error = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Error), true, true, true);
         assert!(error.0.contains("hit an error") && error.1 == Error, "{error:?}");
         let worker = voice_next_step(true, true, false, false, None, true, Some(VoiceState::Off), true, true, true);

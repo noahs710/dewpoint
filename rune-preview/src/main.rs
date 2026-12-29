@@ -1850,31 +1850,36 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
         .max(1.0);
     let intro = panel(p)
         .w_full()
-        .h(134.0)
         .padding(18.0)
-        .justify_between()
         .gap(10.0)
         .child(
             row()
                 .center_y()
+                .w_full()
+                .min_w(0.0)
                 .gap(11.0)
                 .child(tile("\u{E6C8}", p.primary, 44.0))
                 .child(
                     col()
                         .gap(4.0)
-                        .child(label("Your glass, your atmosphere", 20.0, 600.0, TEXT))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(label("Themes and glass", 20.0, 600.0, TEXT).wrap())
                         .child(label(
-                            "Choose a crafted palette for the entire app and floating HUD.",
+                            "Choose a theme, adjust the window, or customize the floating HUD.",
                             12.0,
                             400.0,
                             MUTED,
-                        )),
+                        ).wrap()),
                 ),
         )
         .child(
             row()
                 .gap(9.0)
                 .center_y()
+                .w_full()
+                .min_w(0.)
+                .flex_wrap()
                 .child(pill("16 THEMES", p.primary))
                 .child(pill(format!("ACTIVE  •  {}", p.name), p.secondary))
                 .child(
@@ -1886,6 +1891,16 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
                             tx.scroll_center_in_instant("appearance-page","theme-catalogue-heading");
                         })
                         .child(label("Browse themes",12.,600.,p.secondary)),
+                )
+                .child(
+                    interactive_feedback(el().key("browse-hud-appearance")
+                        .role("button").label("HUD appearance").focusable(true)
+                        .px(10.).h(30.).radius(10.).center()
+                        .fill(ca(p.tint,0.07)),p.secondary,true)
+                        .on_press(|_:&mut State,tx:&mut rune::Tx| {
+                            tx.scroll_center_in_instant("appearance-page","hud-appearance-heading");
+                        })
+                        .child(label("HUD appearance",12.,600.,p.secondary)),
                 )
                 .child(
                     interactive_feedback(el().key("reset-theme")
@@ -1910,15 +1925,21 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
         grid = grid.child(line);
     }
     let half = (width - 12.) * 0.5;
+    let window_glass = if width >= 760. {
+        row().w_full().gap(12.)
+            .child(appearance_controls::material(s, p).w(half))
+            .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half))
+    } else {
+        col().w_full().gap(12.)
+            .child(appearance_controls::material(s, p).w_full())
+            .child(appearance_controls::view(p, &s.opacity_model, width, s.native_alpha_preview).w_full())
+    };
     col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.).gap(12.)
         .child(intro)
         .child(appearance_controls::atmosphere(p, &s.experience, width))
-        .child(row().w_full().gap(12.)
-            .child(appearance_controls::material(s, p).w(half))
-            .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half)))
-        .child(appearance_controls::hud_material(s, p, width))
-        .child(appearance_controls::hud_position(s,p))
-        .child(row().key("theme-catalogue-heading").w_full().center_y().gap(8.)
+        .child(window_glass)
+        .child(appearance_controls::toast_style(s, p))
+        .child(row().key("theme-catalogue-heading").w_full().center_y().gap(8.).flex_wrap()
             .child(label("THEME CATALOGUE",12.,600.,MUTED))
             .child(el().grow(1.))
             .child(interactive_feedback(el().key("appearance-back-to-top")
@@ -1930,7 +1951,19 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
                 })
                 .child(label("Back to top",12.,600.,p.secondary))))
         .child(grid)
-        .child(appearance_controls::toast_style(s, p))
+        .child(row().key("hud-appearance-heading").w_full().center_y().gap(8.).flex_wrap()
+            .child(label("HUD APPEARANCE",12.,600.,MUTED))
+            .child(el().grow(1.))
+            .child(interactive_feedback(el().key("appearance-hud-back-to-top")
+                .role("button").label("Back to top").focusable(true)
+                .px(10.).h(30.).radius(10.).center().fill(ca(p.tint,0.07)),
+                p.secondary,true)
+                .on_press(|_:&mut State,tx:&mut rune::Tx| {
+                    tx.scroll_to_instant("appearance-page",0.,0.);
+                })
+                .child(label("Back to top",12.,600.,p.secondary))))
+        .child(appearance_controls::hud_material(s, p, width))
+        .child(appearance_controls::hud_position(s,p))
 }
 fn unported(s: &State, p: Palette) -> El {
     panel(p)
@@ -3236,6 +3269,35 @@ mod tests {
         assert_eq!(catalogue_columns(884.0), 3);
         assert_eq!(catalogue_columns(1144.0), 4);
         assert_eq!(catalogue_columns(2000.0), 4);
+    }
+    #[test]
+    fn appearance_stacks_window_controls_narrow_and_jumps_to_hud_without_side_effects() {
+        for (size,narrow) in [((720.,760.),true),((1440.,900.),false)] {
+            let mut rt=Runtime::new(State::default(),view,size,rune::Env::new(true,1.));
+            rt.frame(0.);
+            let rect=|rt:&Runtime<State>,key:&str| rt.elements().into_iter()
+                .find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key).rect;
+            let glass=rect(&rt,"liquid-glass");
+            let opacity=rect(&rt,"appearance-transparency");
+            if narrow {
+                assert!((glass[0]-opacity[0]).abs()<=1.);
+                assert!(opacity[1]>=glass[1]+glass[3]-1.);
+            } else {
+                assert!(opacity[0]>=glass[0]+glass[2]-1.);
+                assert!((glass[1]-opacity[1]).abs()<=1.);
+            }
+            let is_visible=|rt:&Runtime<State>,key:&str| rt.elements().into_iter()
+                .find(|e|!e.exiting && e.key.as_deref()==Some(key))
+                .is_some_and(|e|e.visible[2]+1.>=e.rect[2] && e.visible[3]+1.>=e.rect[3]);
+            assert!(is_visible(&rt,"browse-hud-appearance"));
+            let prefs=rt.state.experience.prefs.clone();
+            rt.click("browse-hud-appearance");rt.frame(0.25);
+            assert!(is_visible(&rt,"appearance-hud-back-to-top"),"HUD jump at {size:?}");
+            rt.click("appearance-hud-back-to-top");rt.frame(0.5);
+            assert!(is_visible(&rt,"browse-hud-appearance"));
+            assert_eq!(rt.state.experience.prefs,prefs);
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
     }
     #[test]
     fn palette_switch_and_reset_are_local() {

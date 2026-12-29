@@ -17,7 +17,7 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
     let confirmed = model.confirmed(window);
     let dragging = model.is_dragging(window);
     let value_text = if dragging || v != confirmed {
-        format!("Draft {:.0}% / snapshot {:.0}%", v * 100., confirmed * 100.)
+        format!("{:.0}% (confirmed {:.0}%)", v * 100., confirmed * 100.)
     } else {
         format!("{:.0}%", v * 100.)
     };
@@ -29,9 +29,9 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
         "HUD opacity"
     };
     let desc = if window {
-        "Fade the main glass window over the desktop."
+        "How see-through the main window is."
     } else {
-        "Control the floating HUD glass independently."
+        "How see-through the floating HUD is."
     };
     col()
         .w_full()
@@ -54,7 +54,7 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
                     },
                 )),
         )
-        .child(label(desc, 11.0, 400.0, MUTED))
+        .child(label(desc, 11.0, 400.0, MUTED).wrap())
         .child(
             el().key(if window {
                 "opacity-window-slider"
@@ -117,10 +117,11 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
 pub fn view(p: Palette, model: &OpacityModel, width: f32, native_alpha: bool) -> El {
     let track = (width - 36.).max(100.);
     panel(p)
+        .key("appearance-transparency")
         .padding(18.)
         .gap(9.)
         .w_full()
-        .child(label("Opacity", 16., 600., TEXT))
+        .child(label("Transparency", 16., 600., TEXT))
         .child(slider(p, model, true, track))
         .child(el().w_full().h(1.).fill(ca(0xffffff, 0.10)))
         .child(slider(p, model, false, track))
@@ -133,7 +134,7 @@ pub fn view(p: Palette, model: &OpacityModel, width: f32, native_alpha: bool) ->
             10.5,
             400.,
             DIM,
-        ))
+        ).wrap())
 }
 
 fn set_atmosphere(s: &mut State, value: u64, layout: bool) {
@@ -209,8 +210,8 @@ pub fn atmosphere_slider(p: Palette, x: &Experience, layout: bool, width: f32) -
 
 pub fn atmosphere(p: Palette, x: &Experience, width: f32) -> El {
     panel(p).key("appearance-atmosphere").w_full().padding(16.).gap(8.)
-        .child(label("Atmosphere intensity", 16., 600., TEXT))
-        .child(label("Strengthen the wallpaper blooms and glass color gradients. 100% preserves the current appearance.", 11., 400., MUTED).wrap())
+        .child(label("Background colors", 16., 600., TEXT))
+        .child(label("Adjust the color glow behind the glass. 100% is the standard look.", 11., 400., MUTED).wrap())
         .child(atmosphere_slider(p, x, false, (width - 32.).max(100.)))
 }
 
@@ -395,7 +396,7 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
     }
     let mut card = panel(p).key("hud-glass-material").w_full().padding(16.).gap(8.)
         .child(label("Floating HUD glass", 16., 600., TEXT))
-        .child(label("Choose a translucent style, then tune the tint and reflection independently.", 11., 400., MUTED))
+        .child(label("Pick a glass style, or fine-tune its color and shine.", 11., 400., MUTED).wrap())
         .child(tabs);
     for (axis, title) in [(true, "HUD tint"), (false, "HUD reflection")] {
         let value = if axis { s.hud_glass.tint } else { s.hud_glass.reflection };
@@ -478,9 +479,10 @@ pub(crate) struct HudPositionPanel {
     y:rune::TextEdit,
     step:i32,
     feedback:Option<String>,
+    advanced_open:bool,
 }
 impl Default for HudPositionPanel {
-    fn default()->Self { Self {x:rune::TextEdit::new(""),y:rune::TextEdit::new(""),step:1,feedback:None} }
+    fn default()->Self { Self {x:rune::TextEdit::new(""),y:rune::TextEdit::new(""),step:1,feedback:None,advanced_open:false} }
 }
 impl HudPositionPanel {
     fn coordinates(&self)->Option<(i32,i32)> {
@@ -533,12 +535,9 @@ pub(crate) fn hud_position(s:&State,p:Palette)->El {
             .child(label("HUD position",16.,600.,TEXT)).child(el().grow(1.))
             .child(position_button(p,"hud-position-open",if s.hud_lifecycle.wants_open(){"Close HUD"}else{"Open HUD"},false,true)
                 .on_press(|s:&mut State,tx:&mut Tx|s.toggle_hud(tx))))
-        .child(label("Place on the current HUD monitor. Drag to another monitor first if needed.",11.,400.,MUTED).wrap())
-        .child(label(format!("Requested anchor: {} / offset X {} Y {} px",requested.anchor.label(),requested.offset[0],requested.offset[1]),12.,600.,TEXT))
-        .child(mono(readback,12.,p.secondary));
-    if let Some([l,t,r,b])=read.work_area {
-        card=card.child(mono(format!("Monitor work area: X {l}..{r}, Y {t}..{b} px"),11.,DIM));
-    }
+        .child(label("Choose a corner or edge. Drag the HUD to another monitor to position it there.",11.,400.,MUTED).wrap())
+        .child(label(format!("Placement: {}",requested.anchor.label()),12.,600.,TEXT).wrap())
+        .child(mono(readback,12.,p.secondary).wrap());
     let mut grid=col().w_full().gap(5.);
     for anchors in HudPlacementAnchor::ALL.chunks(3) {
         let mut line=row().w_full().gap(5.);
@@ -552,41 +551,55 @@ pub(crate) fn hud_position(s:&State,p:Palette)->El {
         }
         grid=grid.child(line);
     }
+    let advanced=s.hud_position_panel.advanced_open;
     card=card.child(grid)
-        .child(row().w_full().gap(6.).center_y()
-            .child(position_input(s,p,true)).child(position_input(s,p,false)))
         .child(row().w_full().gap(6.)
-            .child(position_button(p,"hud-position-use-current","Use observed / saved X/Y",false,read.observed.or(read.saved).is_some())
-                .on_press(|s:&mut State| {
-                    let r=s.hud_lifecycle.position_readback(std::time::Instant::now());
-                    if let Some(pos)=r.observed.or(r.saved) {s.hud_position_panel.use_coordinates(pos);}
-                }))
-            .child(position_button(p,"hud-position-apply","Apply X/Y",false,editable && s.hud_position_panel.coordinates().is_some())
-                .on_press(|s:&mut State|if let Some((x,y))=s.hud_position_panel.coordinates() {
-                    let result=s.set_hud_absolute_pixels(x,y);
+            .child(position_button(p,"hud-position-reset","Reset position",false,true)
+                .on_press(|s:&mut State,tx:&mut Tx|{
+                    let result=s.reset_hud_position(tx);
                     s.hud_position_panel.feedback=Some(result);
-                })));
-    let mut steps=row().w_full().gap(5.).center_y().child(label("Nudge step",12.,600.,TEXT));
-    for step in [1,5,20] {
-        steps=steps.child(position_button(p,format!("hud-step-{step}"),format!("{step} px"),s.hud_position_panel.step==step,true)
-            .on_press(move|s:&mut State|s.hud_position_panel.step=step));
+                }))
+            .child(position_button(p,"hud-position-advanced",if advanced {"Hide fine tuning"} else {"Fine-tune position"},advanced,true)
+                .on_press(|s:&mut State|s.hud_position_panel.advanced_open=!s.hud_position_panel.advanced_open)));
+    if advanced {
+        let mut details=col().key("hud-position-advanced-details").w_full().gap(7.)
+        .child(el().w_full().h(1.).fill(ca(0xffffff,0.10)))
+        .child(label("Exact desktop position",13.,600.,TEXT))
+        .child(label(format!("Requested offset: X {} / Y {} px",requested.offset[0],requested.offset[1]),11.,400.,MUTED).wrap());
+        if let Some([l,t,r,b])=read.work_area {
+            details=details.child(mono(format!("Monitor work area: X {l}..{r}, Y {t}..{b} px"),11.,DIM).wrap());
+        }
+        details=details
+            .child(row().w_full().gap(6.).center_y()
+                .child(position_input(s,p,true)).child(position_input(s,p,false)))
+            .child(row().w_full().gap(6.)
+                .child(position_button(p,"hud-position-use-current","Use observed / saved X/Y",false,read.observed.or(read.saved).is_some())
+                    .on_press(|s:&mut State| {
+                        let r=s.hud_lifecycle.position_readback(std::time::Instant::now());
+                        if let Some(pos)=r.observed.or(r.saved) {s.hud_position_panel.use_coordinates(pos);}
+                    }))
+                .child(position_button(p,"hud-position-apply","Apply X/Y",false,editable && s.hud_position_panel.coordinates().is_some())
+                    .on_press(|s:&mut State|if let Some((x,y))=s.hud_position_panel.coordinates() {
+                        let result=s.set_hud_absolute_pixels(x,y);
+                        s.hud_position_panel.feedback=Some(result);
+                    })));
+        let mut steps=row().w_full().gap(5.).center_y().child(label("Nudge step",12.,600.,TEXT));
+        for step in [1,5,20] {
+            steps=steps.child(position_button(p,format!("hud-step-{step}"),format!("{step} px"),s.hud_position_panel.step==step,true)
+                .on_press(move|s:&mut State|s.hud_position_panel.step=step));
+        }
+        let mut arrows=row().w_full().gap(5.);
+        for (key,title,dx,dy) in [("left","Left",-1,0),("up","Up",0,-1),("down","Down",0,1),("right","Right",1,0)] {
+            arrows=arrows.child(position_button(p,format!("hud-nudge-{key}"),title,false,editable)
+                .on_press(move|s:&mut State|{
+                    let (dx,dy)=s.hud_position_panel.delta(dx,dy);
+                    let result=s.nudge_hud_pixels(dx,dy);
+                    s.hud_position_panel.feedback=Some(result);
+                }));
+        }
+        card=card.child(details.child(steps).child(arrows)
+            .child(label("Voice: Move HUD top center; move HUD five pixels left; reset HUD position.",11.,400.,MUTED).wrap()));
     }
-    let mut arrows=row().w_full().gap(5.);
-    for (key,title,dx,dy) in [("left","Left",-1,0),("up","Up",0,-1),("down","Down",0,1),("right","Right",1,0)] {
-        arrows=arrows.child(position_button(p,format!("hud-nudge-{key}"),title,false,editable)
-            .on_press(move|s:&mut State|{
-                let (dx,dy)=s.hud_position_panel.delta(dx,dy);
-                let result=s.nudge_hud_pixels(dx,dy);
-                s.hud_position_panel.feedback=Some(result);
-            }));
-    }
-    card=card.child(steps).child(arrows)
-        .child(row().w_full().child(position_button(p,"hud-position-reset","Reset HUD position",false,true)
-            .on_press(|s:&mut State,tx:&mut Tx|{
-                let result=s.reset_hud_position(tx);
-                s.hud_position_panel.feedback=Some(result);
-            })))
-        .child(label("Voice (no vision AI): Move HUD top center; move HUD five pixels left; reset HUD position.",11.,400.,MUTED).wrap());
     if let Some(feedback)=&s.hud_position_panel.feedback {
         card=card.child(label(feedback,11.,600.,p.secondary).wrap());
     }
@@ -616,6 +629,14 @@ mod hud_position_panel_tests {
         for anchor in crate::hud_native::HudPlacementAnchor::ALL {
             assert!(rt.find(&format!("hud-anchor-{}",anchor.id())).is_some());
         }
+        assert!(rt.find("hud-position-advanced").is_some());
+        assert!(rt.find("hud-position-reset").is_some());
+        assert!(rt.find("hud-coordinate-x").is_none());
+        assert!(rt.find("hud-nudge-left").is_none());
+        let prefs=rt.state.experience.prefs.clone();
+        rt.click("hud-position-advanced");rt.frame(0.1);
+        assert!(rt.find("hud-coordinate-x").is_some());
+        assert_eq!(rt.state.experience.prefs,prefs,"disclosure is presentation-only");
         let initial=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("hud-nudge-left")).unwrap();
         assert!(initial.disabled);
         rt.click("hud-step-20");rt.frame(0.2);
@@ -623,6 +644,10 @@ mod hud_position_panel_tests {
         rt.click("hud-anchor-bottom_center");rt.frame(0.4);
         assert_eq!(rt.state.hud_lifecycle.placement().anchor,crate::hud_native::HudPlacementAnchor::BottomCenter);
         assert_eq!(rt.state.bridge.pending_count(),0,"placement must not be a physical device command");
+        rt.click("hud-position-advanced");rt.frame(0.5);
+        assert!(rt.find("hud-coordinate-x").is_none());
+        assert_eq!(rt.state.hud_position_panel.delta(-1,0),(-20,0));
+        assert_eq!(rt.state.hud_lifecycle.placement().anchor,crate::hud_native::HudPlacementAnchor::BottomCenter);
         rt.click("hud-position-reset");rt.frame(0.6);
         assert_eq!(rt.state.hud_lifecycle.placement(),crate::hud_native::HudPlacement::default());
     }

@@ -2582,15 +2582,12 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             s.live_launch && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000,
             voice_state, another_caption);
         card = card
-            .child(head(p, "HOW TO USE VOICE COACH", "coach-how-to"))
-            .child(line("Voice coach is an optional automatic status announcer, separate from Hands-Free requests. It uses device readings for short prewritten prompts around warm-up, target reached and session transitions. It never listens to you, starts a session or changes the device."))
-            .child(line("1. Connect your device first; these preferences are saved separately per device. 2. Set Voice coach to On above. 3. Open the HUD and watch for the Voice coach caption during a session."))
+            .child(label("Voice coach status", 13., 650., TEXT))
             .child(label(status, 12., 650., if enabled { p.primary } else { MUTED }).w_full().wrap().key("coach-status").role("status"))
-            .child(line("You can leave the microphone listening for Hands-Free requests; coach captions still appear between your own phrases and replies. Coach audio requires the microphone to be fully stopped, not just muted. Prompts pause during microphone mute, push-to-talk, other captions or replies, and errors."))
-            .child(line("Coach captions are device status only. The retired timed breathing option is no longer used; existing saved preferences are preserved. The coach does not measure breathing or provide breathing instructions or safety warnings. Keep using the device's own indicators."));
+            .child(line("Automatic announcements use device readings. The coach does not listen, start sessions, or change device settings."));
         card = card.child(coach_pace_slider(p, x))
             .child(crate::experience::choice(p, x, "coach_style", "Coach style", &COACH_STYLES))
-            .child(line("The slider spaces routine status updates only; warm-up, target reached, and session end remain timely. The app adapts spacing after a fully observed run, ignoring incomplete observations. Device and session timing never change."));
+            .child(line("Pacing changes how often routine updates appear, not device/session timing. Warm-up, target reached and session end remain timely."));
         card = card.child(crate::experience::choice(
             p,
             x,
@@ -2604,17 +2601,13 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             else if coach_can_speak(s) { "Coach audio: Local voice files present; verified before speaking." }
             else { "Coach audio: Paused until the microphone is confirmed stopped. Captions can still appear while listening." };
         card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
-            .child(line("Spoken replies Off means HUD captions only. Other modes also affect Hands-Free replies. Install or select the offline voice in Settings > Hands-Free & AI > Spoken replies."));
+            .child(line("Off means captions only. Voice selection and installation are in Hands-Free & AI > Spoken replies."));
         if enabled && let Some((text, _)) = &x.last_coach {
             card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }
         if let Some(hint) = conversation_hint(x, monotonic) {
             card = card.child(line(hint).key("flow-conversation"));
         }
-        for l in forecast_lines(&snap, x) {
-            card = card.child(line(l));
-        }
-
         let a = x;
         card = card
             .child(head(p, "ACCESSIBILITY", "flow-accessibility"))
@@ -2711,9 +2704,17 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                         }),
                     ),
             );
-        card = card.child(line(
-            "Use Tab to move between controls and Enter to select. Eligible coach prompts remain visible independently of voice-command captions.",
-        ));
+        card = card.child(crate::settings_nav::disclosure(p, s, "coach-details", "How the coach works",
+            "Captions, audio availability and automatic status pacing", || {
+                let mut details = col().w_full().min_w(0.).gap(6.)
+                    .child(head(p, "COACH DETAILS", "coach-how-to"))
+                    .child(line("Connect your device first; these preferences are saved per device. Switch on Voice coach and open the HUD to see announcements."))
+                    .child(line("Hands-Free can keep listening while coach captions appear between phrases. Coach audio needs the microphone fully stopped, not merely muted. Prompts pause during mute, push-to-talk, other captions/replies and errors."))
+                    .child(line("Pacing adapts after fully observed sessions, ignoring incomplete observations. It does not measure breathing, provide breathing instructions, or replace device safety indicators. Retired timed breathing preferences are preserved but unused."))
+                    .child(line("Use Tab to move between controls and Enter to select."));
+                for l in forecast_lines(&snap, x) { details = details.child(line(l)); }
+                details
+            }));
     }
     if section == 1 {
         for l in taste_guide(&snap.sessions, x, now) {

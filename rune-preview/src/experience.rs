@@ -45,6 +45,8 @@ pub struct Experience {
     device_changed: bool,
     was_online: bool,
     pub(crate) settings_menu: bool,
+    // UI-only disclosure state; never serialized or sent to a service.
+    pub(crate) settings_expanded: std::collections::BTreeSet<&'static str>,
     pub(crate) voice_panel: usize,
     pub(crate) pairing_help: bool,
     pub(crate) history_totals: bool,

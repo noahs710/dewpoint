@@ -7,6 +7,33 @@ pub const VOICE: usize = 6;
 pub const API: usize = 7;
 pub const HUD: usize = 8;
 pub const DIAGNOSTICS: usize = 9;
+/// A presentation-only section that keeps optional settings out of the way.
+/// It never dispatches, persists, or starts an app service.
+pub(crate) fn disclosure(p: Palette, s: &State, key: &'static str, title: &'static str,
+    summary: impl Into<String>, details: impl FnOnce() -> El) -> El {
+    let open = s.experience.settings_expanded.contains(key);
+    let summary = summary.into();
+    let mut content = col().w_full().min_w(0.).gap(8.)
+        .padding(10.).radius(12.).fill(ca(p.base, 0.22))
+        .border(1., ca(p.tint, 0.20));
+    let header = row().w_full().min_w(0.).gap(10.).center_y().radius(8.).padding(4.)
+        .key(format!("settings-disclosure-{key}")).role("button")
+        .label(format!("{} {title}", if open { "Hide" } else { "Show" }))
+        .checked(open).focusable(true)
+        .child(col().grow(1.).min_w(0.).gap(3.)
+            .child(label(title, 13., 650., TEXT).wrap().min_w(0.))
+            .child(label(summary, 11.5, 400., MUTED).wrap().min_w(0.)))
+        .child(label(if open { "Hide  −" } else { "Show  +" }, 11.5, 600., p.secondary));
+    content = content.child(interactive_feedback(header, p.primary, true)
+        .on_press(move |s: &mut State| {
+            if !s.experience.settings_expanded.remove(key) {
+                s.experience.settings_expanded.insert(key);
+            }
+        }));
+    if open { content = content.child(details()); }
+    content
+}
+
 struct Topic {
     title: &'static str,
     key: &'static str,
@@ -20,14 +47,14 @@ const TOPICS: &[Topic] = &[
         key: "nav-general",
         section: None,
         group: "ESSENTIALS",
-        terms: "device bluetooth scan pairing picker connection reconnect battery firmware remember recording auto-record sessions safety live scoring overlay tray minimize close open launch startup start windows achievements celebrate unlocks notifications",
+        terms: "device bluetooth scan pairing picker connection reconnect battery firmware serial hardware protocol uptime lifetime odometer remember recording auto-record sessions safety live scoring overlay tray minimize close open launch startup start windows achievements celebrate unlocks notifications",
     },
     Topic {
         title: "Hands-Free & AI",
         key: "nav-voice",
         section: Some(VOICE),
         group: "",
-        terms: "voice handsfree hands free microphone mic whisper gpu cpu vulkan hardware acceleration recognition quality backend wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio",
+        terms: "voice handsfree hands free microphone mic whisper gpu cpu vulkan hardware acceleration recognition quality backend wake word phrase window timeout vocabulary alias recognition words optional required direct start confirm speech local models vision command input practice shortcut custom shortcuts reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio uninstall installed files runtime repair downloads management",
     },
     Topic {
         title: "Voice coach & display",
@@ -68,7 +95,7 @@ const TOPICS: &[Topic] = &[
         title: "Device care",
         key: "tools-4",
         section: Some(4),
-        group: "SYSTEM",
+        group: "DEVICE & DATA",
         terms: "health maintenance chamber battery thermal link connection doctor timeline firmware workspace",
     },
     Topic {
@@ -82,7 +109,7 @@ const TOPICS: &[Topic] = &[
         title: "Local API",
         key: "nav-api",
         section: Some(API),
-        group: "",
+        group: "ADVANCED",
         terms: "rest server websocket port address copy localhost",
     },
     Topic {
@@ -114,14 +141,18 @@ fn topic_matches(topic: &Topic, query: &str) -> bool {
 
 fn voice_panel_for_query(query: &str) -> usize {
     let has = |word: &str| words(query).any(|w| w == word);
-    if has("shortcut") || has("speaker") || has("spoken") || has("humor") || has("kokoro") || has("pocket")
+    if has("vocabulary") || has("alias") || has("shortcuts") || (has("custom") && has("shortcut"))
+        || (has("recognition") && has("words")) || has("timeout") || (has("wake") && has("window"))
+    {
+        0
+    } else if has("shortcut") || has("speaker") || has("spoken") || has("humor") || has("kokoro") || has("pocket")
         || has("tts") || (has("windows") && has("voice"))
         || (has("text") && has("speech")) || words(query).any(|w| w.starts_with("repl"))
     {
         1
     } else if words(query).any(|w| matches!(w, "gpu" | "cpu" | "vulkan" | "hardware" | "acceleration" | "recognition" | "quality" | "backend"))
-        || has("ai") || has("model") || has("models") || has("vision")
-        || has("practice") || has("transcription") || has("transcribe") || has("audio")
+        || has("ai") || has("model") || has("models") || has("vision") || has("uninstall") || has("runtime") || has("downloads") || has("management")
+        || has("practice") || has("transcription") || has("transcribe") || has("audio") || has("record")
     {
         2
     } else {
@@ -182,20 +213,50 @@ pub fn open(s: &mut State, section: Option<usize>, tx: &mut Tx) {
         }
         s.clear_ai_reply();
     }
+    let query = s.experience.search.as_ref()
+        .map(|v| v.text.to_lowercase()).unwrap_or_default();
+    let has = |word: &str| words(&query).any(|w| w == word);
     if section == Some(VOICE) {
-        let query = s
-            .experience
-            .search
-            .as_ref()
-            .map(|v| v.text.to_lowercase())
-            .unwrap_or_default();
         let panel = voice_panel_for_query(&query);
         voice_tab(s, panel, tx);
+        if panel == 0 && (["vocabulary", "alias", "shortcut", "shortcuts", "window", "timeout"].iter().any(|w| has(w)) || (has("recognition") && has("words"))) {
+            s.experience.settings_expanded.insert("voice-advanced");
+        }
+        if panel == 2 {
+            if ["vision", "runtime"].iter().any(|w| has(w)) {
+                s.experience.settings_expanded.insert("ai-vision");
+            }
+            if ["practice", "transcription", "transcribe", "audio", "record"].iter().any(|w| has(w)) {
+                s.experience.settings_expanded.insert("ai-practice");
+            }
+            if ["uninstall", "downloads", "management", "files"].iter().any(|w| has(w)) {
+                s.experience.settings_expanded.insert("ai-files");
+            }
+        }
+    } else if section.is_none() && ["serial", "hardware", "protocol", "uptime", "lifetime", "odometer"].iter().any(|w| has(w)) {
+        s.experience.settings_expanded.insert("device-details");
     }
     s.experience.section = section;
     s.experience.search = None;
     s.experience.settings_menu = false;
     tx.scroll_to_instant("settings-page", 0., 0.);
+}
+
+fn section_summary(section: Option<usize>) -> &'static str {
+    match section {
+        None => "Connected devices, startup and everyday app preferences.",
+        Some(VOICE) => "Microphone commands, spoken replies and local recognition models.",
+        Some(0) => "Automatic session announcements and accessibility.",
+        Some(HUD) => "Choose which information your dashboard and HUD show.",
+        Some(1) => "Review measured session data and customize share cards.",
+        Some(2) => "Manage your saved profiles, collections and themes.",
+        Some(3) => "Personal preferences and earned milestones.",
+        Some(4) => "Device health and maintenance information.",
+        Some(5) => "Export, recover and manage local files and updates.",
+        Some(API) => "Optional local access for developer integrations.",
+        Some(DIAGNOSTICS) => "Connection timing, transport and troubleshooting details.",
+        _ => "",
+    }
 }
 
 pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
@@ -208,7 +269,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
         .iter()
         .find(|v| v.section == x.section)
         .unwrap_or(&TOPICS[0]);
-    let mut head = row().gap(6.).center_y().w_full().min_w(0.);
+    let mut head = if compact { col().gap(6.) } else { row().gap(6.).center_y() }.w_full().min_w(0.);
     if compact {
         head = head.child(
             chip(
@@ -216,7 +277,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
                 if x.settings_menu {
                     "Close sections".to_owned()
                 } else {
-                    format!("{}  ▾", current.title)
+                    format!("{}  · Sections", current.title)
                 },
             )
             .key("settings-menu")
@@ -357,6 +418,10 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
                     "settings-content-{:?}-{}",
                     x.section, x.voice_panel
                 ))
+                .gap(8.)
+                .child(col().w_full().min_w(0.).gap(3.).px(4.)
+                    .child(label(current.title, 19., 700., TEXT).wrap().min_w(0.))
+                    .child(label(section_summary(x.section), 12., 400., MUTED).wrap().min_w(0.)))
                 .child(body)
                 .mount_whole()
                 .transition(rune::Transition::asymmetric(
@@ -435,6 +500,38 @@ mod tests {
         assert_eq!(voice_panel_for_query("spoken replies"), 1);
         assert_eq!(voice_panel_for_query("local ai model"), 2);
         assert_eq!(voice_panel_for_query("wake microphone"), 0);
+        assert_eq!(voice_panel_for_query("recognition words"), 0);
+        assert_eq!(voice_panel_for_query("practice shortcut"), 1);
+        assert_eq!(voice_panel_for_query("uninstall models"), 2);
+    }
+
+    #[test]
+    fn search_opens_the_relevant_disclosure_without_changing_preferences() {
+        for (query, panel, disclosure) in [
+            ("recognition words", 0, "voice-advanced"),
+            ("vocabulary", 0, "voice-advanced"),
+            ("custom shortcuts", 0, "voice-advanced"),
+            ("wake window", 0, "voice-advanced"),
+            ("vision runtime", 2, "ai-vision"),
+            ("practice transcription", 2, "ai-practice"),
+            ("uninstall models", 2, "ai-files"),
+        ] {
+            let mut state = State::default();
+            state.page(6);
+            state.experience.search = Some(TextEdit::new(query));
+            let mut rt = Runtime::new(state, crate::view, (1440., 900.), Env::new(true, 1.));
+            let before = rt.state.bridge.snapshot();
+            let prefs = rt.state.experience.prefs.clone();
+            rt.frame(0.);
+            rt.click("search-section-voice");
+            rt.frame(0.);
+            assert_eq!(rt.state.experience.section, Some(VOICE), "{query}");
+            assert_eq!(rt.state.experience.voice_panel, panel, "{query}");
+            assert!(rt.state.experience.settings_expanded.contains(disclosure), "{query}");
+            assert_eq!(*rt.state.bridge.snapshot(), *before, "{query}");
+            assert_eq!(rt.state.experience.prefs, prefs, "{query}");
+            assert!(!rt.state.bridge.service_pending(), "{query}");
+        }
     }
 
     #[test]
