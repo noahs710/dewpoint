@@ -17,6 +17,25 @@ const MAX_RECORD_BYTES: u64 = 16 * 1024;
 const MAX_QUALIFICATION_AGE_S: u64 = 30 * 24 * 60 * 60;
 const MIB: u64 = 1024 * 1024;
 const MAX_AUTO_PEAK_BYTES: u64 = 512 * MIB;
+const SMALL_MAX_AUTO_PEAK_BYTES: u64 = 1024 * MIB;
+// Small's independent Radeon file-only witness measured a peak of 882,511,872
+// bytes. ceil(peak * 1.25) + 128 MiB is the minimum, never a universal bound.
+const SMALL_MINIMUM_RESERVE_BYTES: u64 = 1_237_357_568;
+
+pub const fn minimum_vulkan_reserve(model: SpeechModel) -> u64 {
+    match model {
+        SpeechModel::TinyFast => 472_880_128,
+        SpeechModel::BaseBalanced => 610_178_048,
+        SpeechModel::SmallAccuracy => SMALL_MINIMUM_RESERVE_BYTES,
+    }
+}
+
+pub const fn vulkan_budget_divisor(model: SpeechModel) -> u64 {
+    match model {
+        SpeechModel::TinyFast | SpeechModel::BaseBalanced => 20,
+        SpeechModel::SmallAccuracy => 10,
+    }
+}
 pub const RUNTIME_MANIFEST_SHA256: &str =
     "F157027EDFADC8812D859DA3D5825A699665EBBC8069876528B3876C121768D3";
 pub const GPU_DLL_SHA256: &str = "CBCBF3172BAC93E648976FEB9568EEB0633F0665EFE2F1ED9141A3240CE0EC5B";
@@ -139,10 +158,11 @@ fn validate(
     if preference == SpeechAcceleration::Cpu {
         return Err("CPU selected.");
     }
-    let minimum_reserve = match model {
-        SpeechModel::TinyFast => 472_880_128,
-        SpeechModel::BaseBalanced => 610_178_048,
-        SpeechModel::SmallAccuracy => return Err("Small Accuracy currently uses CPU only."),
+    let minimum_reserve = minimum_vulkan_reserve(model);
+    let budget_divisor = vulkan_budget_divisor(model);
+    let max_auto_peak = match model {
+        SpeechModel::TinyFast | SpeechModel::BaseBalanced => MAX_AUTO_PEAK_BYTES,
+        SpeechModel::SmallAccuracy => SMALL_MAX_AUTO_PEAK_BYTES,
     };
     if qualification.version != 1
         || !qualification
@@ -152,7 +172,7 @@ fn validate(
             .gpu_dll_sha256
             .eq_ignore_ascii_case(GPU_DLL_SHA256)
         || !valid_key(&qualification.adapter_key)
-        || qualification.tiers.len() > 2
+        || qualification.tiers.len() > 3
     {
         return Err("Local Vulkan qualification does not match the pinned runtime.");
     }
@@ -184,12 +204,12 @@ fn validate(
         (u128::from(tier.peak_bytes) * 125).div_ceil(100) + u128::from(128 * MIB);
     if tier.reserve_bytes < minimum_reserve
         || u128::from(tier.reserve_bytes) < required_reserve
-        || tier.reserve_bytes > tier.measured_budget_bytes / 20
+        || tier.reserve_bytes > tier.measured_budget_bytes / budget_divisor
     {
         return Err("Qualified GPU memory reserve is not conservative.");
     }
     if preference == SpeechAcceleration::Auto
-        && tier.peak_bytes > MAX_AUTO_PEAK_BYTES.min(tier.measured_budget_bytes / 20)
+        && tier.peak_bytes > max_auto_peak.min(tier.measured_budget_bytes / budget_divisor)
     {
         return Err("Measured GPU footprint is too large for Auto.");
     }
@@ -207,9 +227,6 @@ pub fn qualify(
     if preference == SpeechAcceleration::Cpu {
         return Err("CPU selected.");
     }
-    if model == SpeechModel::SmallAccuracy {
-        return Err("Small Accuracy currently uses CPU only.");
-    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Local clock cannot validate qualification.")?
@@ -223,10 +240,13 @@ mod tests {
     use serde_json::json;
 
     fn fixture(model: SpeechModel) -> Value {
+        let (peak, reserve, budget) = if model == SpeechModel::SmallAccuracy {
+            (882_511_872, SMALL_MINIMUM_RESERVE_BYTES, 16_168_480_768)
+        } else { (128*MIB, 700*MIB, 16*1024*MIB) };
         json!({"version":1,"runtime_manifest_sha256":RUNTIME_MANIFEST_SHA256,"gpu_dll_sha256":GPU_DLL_SHA256,
             "adapter_key":"00001002-00000001-00000001-00000000000000000000000000000001-00000000000000000000000000000002",
             "tiers":[{"model_id":model.model_id(),"model_sha256":catalog::component(model.model_id()).unwrap().sha256,
-                "peak_bytes":128*MIB,"reserve_bytes":700*MIB,"measured_budget_bytes":16*1024*MIB,
+                "peak_bytes":peak,"reserve_bytes":reserve,"measured_budget_bytes":budget,
                 "completed_runs":2,"qualified_at_unix_s":100}]})
     }
     fn check(doc: Value, model: SpeechModel, preference: SpeechAcceleration, now: u64) -> bool {
@@ -287,4 +307,79 @@ mod tests {
         wrong["tiers"][0]["reserve_bytes"] = json!(129 * MIB);
         assert!(!check(wrong, tiny, SpeechAcceleration::Gpu, 100));
     }
+
+    #[test]
+    fn small_measured_reserve_and_auto_limits_are_separate_and_fail_closed() {
+        let small = SpeechModel::SmallAccuracy;
+        let doc = fixture(small);
+        assert_eq!((882_511_872_u64 * 125).div_ceil(100) + 128 * MIB, SMALL_MINIMUM_RESERVE_BYTES);
+        assert!(check(doc.clone(), small, SpeechAcceleration::Gpu, 100));
+        assert!(check(doc.clone(), small, SpeechAcceleration::Auto, 100));
+        assert!(!check(doc.clone(), small, SpeechAcceleration::Cpu, 100));
+        let mut lower = doc.clone();
+        lower["tiers"][0]["reserve_bytes"] = json!(SMALL_MINIMUM_RESERVE_BYTES - 1);
+        assert!(!check(lower, small, SpeechAcceleration::Gpu, 100));
+        let mut budget = doc.clone();
+        budget["tiers"][0]["measured_budget_bytes"] = json!(SMALL_MINIMUM_RESERVE_BYTES * 10);
+        assert!(check(budget.clone(), small, SpeechAcceleration::Auto, 100));
+        budget["tiers"][0]["measured_budget_bytes"] = json!(SMALL_MINIMUM_RESERVE_BYTES * 10 - 1);
+        assert!(!check(budget.clone(), small, SpeechAcceleration::Auto, 100));
+        assert!(!check(budget, small, SpeechAcceleration::Gpu, 100));
+        let mut high = doc.clone();
+        high["tiers"][0]["peak_bytes"] = json!(SMALL_MAX_AUTO_PEAK_BYTES);
+        high["tiers"][0]["reserve_bytes"] = json!((SMALL_MAX_AUTO_PEAK_BYTES * 125).div_ceil(100) + 128*MIB);
+        assert!(check(high.clone(), small, SpeechAcceleration::Auto, 100));
+        high["tiers"][0]["peak_bytes"] = json!(SMALL_MAX_AUTO_PEAK_BYTES + 1);
+        high["tiers"][0]["reserve_bytes"] = json!(((SMALL_MAX_AUTO_PEAK_BYTES + 1) * 125).div_ceil(100) + 128*MIB);
+        assert!(!check(high.clone(), small, SpeechAcceleration::Auto, 100));
+        assert!(check(high, small, SpeechAcceleration::Gpu, 100));
+        let mut missing = doc.clone();
+        missing["tiers"] = json!([]);
+        assert!(!check(missing, small, SpeechAcceleration::Auto, 100));
+        let mut wrong = doc.clone();
+        wrong["tiers"][0]["model_sha256"] = json!(catalog::component(SpeechModel::BaseBalanced.model_id()).unwrap().sha256);
+        assert!(!check(wrong, small, SpeechAcceleration::Gpu, 100));
+        let mut wrong = doc.clone();
+        wrong["tiers"][0]["completed_runs"] = json!(1);
+        assert!(!check(wrong, small, SpeechAcceleration::Gpu, 100));
+        let mut wrong = doc.clone();
+        wrong["gpu_dll_sha256"] = json!("wrong");
+        assert!(!check(wrong, small, SpeechAcceleration::Auto, 100));
+        let mut wrong = doc.clone();
+        wrong["adapter_key"] = json!("00001002-00000001-00000001-00000000000000000000000000000000-00000000000000000000000000000002");
+        assert!(!check(wrong, small, SpeechAcceleration::Auto, 100));
+        let mut duplicate = doc.clone();
+        duplicate["tiers"].as_array_mut().unwrap().push(doc["tiers"][0].clone());
+        assert!(!check(duplicate, small, SpeechAcceleration::Auto, 100));
+        assert!(!check(doc.clone(), small, SpeechAcceleration::Auto, 99));
+        assert!(!check(doc, small, SpeechAcceleration::Auto, 100 + MAX_QUALIFICATION_AGE_S + 1));
+    }
+
+    #[test]
+    fn small_policy_does_not_relax_tiny_or_base_and_three_tiers_are_bounded() {
+        let small = SpeechModel::SmallAccuracy;
+        let mut doc = fixture(small);
+        for model in [SpeechModel::TinyFast, SpeechModel::BaseBalanced] {
+            let tier = fixture(model);
+            doc["tiers"].as_array_mut().unwrap().push(tier["tiers"][0].clone());
+            let mut high = fixture(model);
+            high["tiers"][0]["peak_bytes"] = json!(MAX_AUTO_PEAK_BYTES);
+            high["tiers"][0]["reserve_bytes"] = json!((MAX_AUTO_PEAK_BYTES*125).div_ceil(100)+128*MIB);
+            assert!(check(high.clone(), model, SpeechAcceleration::Auto, 100));
+            high["tiers"][0]["peak_bytes"] = json!(MAX_AUTO_PEAK_BYTES + 1);
+            high["tiers"][0]["reserve_bytes"] = json!(((MAX_AUTO_PEAK_BYTES+1)*125).div_ceil(100)+128*MIB);
+            assert!(!check(high.clone(), model, SpeechAcceleration::Auto, 100));
+            assert!(check(high, model, SpeechAcceleration::Gpu, 100));
+            let mut reserve = fixture(model);
+            reserve["tiers"][0]["reserve_bytes"] = json!(16*1024*MIB / 20 + 1);
+            assert!(!check(reserve, model, SpeechAcceleration::Gpu, 100));
+        }
+        for model in [SpeechModel::TinyFast, SpeechModel::BaseBalanced, small] {
+            assert!(check(doc.clone(), model, SpeechAcceleration::Auto, 100));
+        }
+        let duplicate = doc["tiers"][0].clone();
+        doc["tiers"].as_array_mut().unwrap().push(duplicate);
+        assert!(!check(doc, small, SpeechAcceleration::Gpu, 100));
+    }
+
 }

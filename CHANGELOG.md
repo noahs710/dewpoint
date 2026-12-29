@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Voice V2: typed local read/set/relative requests for 37 controls, including workspace scale, main/HUD glass and opacity, captions, coach, toast style, reminders and explicit General toggles using existing confirmed settings receipts; spoken absolute temperatures populate only the validated local target draft; natural addressed compound Start and Stop correction grammar, without bypassing wake, negation, review or physical admission. Separate text/ASR benchmark and verified model comparisons; retain Base Balanced.
 
+- Extend the pinned, locally qualified resident Vulkan Whisper path to Small Accuracy with model-specific memory caps, real prewarm and exact placement checks. On the development Radeon, difficult synthetic speech matched Small CPU routing in all 24 cases at approximately 103 ms median resident decode; actual human speech and other GPUs remain unverified.
+
 ## [1.5.0] - 2026-12-29
 
 - Adversarial remediation: exact device/session/temperature admission across producers, bounded normal command mailbox and reserved Stop, default-read-only loopback API with explicit per-listener write mode.

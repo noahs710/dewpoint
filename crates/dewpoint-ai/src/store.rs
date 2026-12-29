@@ -467,7 +467,6 @@ const WHISPER_VULKAN_PINS: &[(&str, u64, &str)] = &[
 
 /// Hold file locks across worker lifetime exactly as for the CPU runtime.
 pub fn verify_whisper_vulkan_runtime_and_model(dir: &Path, model: SpeechModel, cancel: &dyn Fn() -> bool) -> Result<VerifiedWhisperFiles, String> {
-    if model == SpeechModel::SmallAccuracy { return Err("Only qualified Whisper Tiny and Base currently support experimental Vulkan.".into()); }
     let component = catalog::component(model.model_id()).ok_or("Whisper model pin missing.")?;
     let base = whisper_vulkan_runtime_dir(dir);
     if !plain_whisper_metadata(&base)?.is_dir() { return Err("Vulkan speech runtime is not a regular directory.".into()); }

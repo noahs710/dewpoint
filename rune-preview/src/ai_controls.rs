@@ -1160,7 +1160,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     card = card.child(button(p, key, preference.label(), !selected).checked(selected)
                         .on_press(move |s: &mut State| if let Some(ai)=s.ai_service() { ai.request_speech_acceleration(preference); }));
                 }
-                card = card.child(copy("Applies to hands-free Whisper. Auto uses the qualified Vulkan GPU only when its measured footprint is small and current memory and prewarm checks pass; otherwise CPU. GPU explicitly requires those checks and reports failure. Small Accuracy, file transcription and Pocket TTS currently use CPU.", 11., 400., MUTED));
+                card = card.child(copy("Hands-free Whisper: Auto uses a qualified Vulkan GPU when the selected tier fits its measured memory budget and prewarm succeeds. Otherwise it uses CPU. GPU requires qualification and reports failure. Small Accuracy needs more VRAM; local file transcription and Pocket TTS still use CPU.", 11., 400., MUTED));
                 card = card.child(copy("SPEECH QUALITY TIERS", 11., 600., MUTED));
                 for tier in SpeechModel::ALL {
                     let (install_key, select_key) = match tier {
@@ -1173,7 +1173,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     let recommendation = match tier {
                         SpeechModel::BaseBalanced => " (recommended)",
                         SpeechModel::TinyFast => " (smaller, faster)",
-                        SpeechModel::SmallAccuracy => " (larger, slower)",
+                        SpeechModel::SmallAccuracy => " (accuracy-focused; slower on CPU)",
                     };
                     card = card.child(copy(format!("{}{} | {}", tier.label(), recommendation, if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }), 11., 450., TEXT));
                     if installed {
@@ -1183,7 +1183,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         card = card.child(button(p, install_key, "Install this tier", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_speech_model(tier); }));
                     }
                 }
-                card = card.child(copy("Fresh Windows desktop setup recommends Base Balanced (~150 MiB download including runtime). Tiny Fast is available for a smaller, faster setup. Installing a tier never changes the selected model; existing choices remain yours.", 11., 400., MUTED));
+                card = card.child(copy("Fresh Windows setup recommends Base Balanced (~150 MiB including runtime). If words blend together or your speech is often misunderstood, try Small Accuracy. A qualified GPU can keep it responsive. Installing a tier never changes the selection.", 11., 400., MUTED));
             } else {
                 card = card.child(copy("VISION QUALITY TIERS (EXPERIMENTAL)", 11., 600., MUTED));
                 for tier in VisionModel::ALL {

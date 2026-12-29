@@ -50,25 +50,82 @@ static Witness gpu_witness = nullptr;
 static char gpu_description[256]{};
 static std::string gpu_key;
 static uint64_t gpu_reserve = 0;
+static uint64_t gpu_budget_divisor = 0;
+static int gpu_expected_beam = 0;
+
+// ABI values must match Rust's explicit vulkan_model_tier(SpeechModel).
+// Beam width is a distinct decoding parameter, never used to choose reserve.
+struct VulkanTierPolicy { uint64_t minimum; uint64_t budget_divisor; int beam; const char *filename; };
+static constexpr VulkanTierPolicy vulkan_tier_policy(int tier) {
+    switch (tier) {
+    case 1: return {472880128,20,8,"ggml-tiny.en-q8_0.bin"};
+    case 2: return {610178048,20,5,"ggml-base.en.bin"};
+    // Small measured peak 882,511,872 bytes, reserve ceil(125%) + 128 MiB.
+    case 3: return {1237357568,10,5,"ggml-small.en.bin"};
+    default: return {0,0,0,nullptr};
+    }
+}
+constexpr uint64_t gib = uint64_t{1024}*1024*1024;
+static constexpr bool budget_admissible(uint64_t reserve, uint64_t divisor,
+    uint64_t budget, uint64_t usage, uint64_t dedicated, bool after_warm) {
+    // Division avoids overflow and subtraction happens only after bounds checks.
+    if (!divisor || !dedicated || usage > budget || reserve > dedicated/divisor
+        || reserve > budget/divisor || budget-usage < 2*gib) return false;
+    return after_warm ? usage <= reserve : reserve <= budget-usage-2*gib;
+}
+static_assert(vulkan_tier_policy(1).budget_divisor == 20 && vulkan_tier_policy(2).budget_divisor == 20,
+    "Tiny/Base remain limited to 5 percent budget");
+static_assert(vulkan_tier_policy(3).minimum == (882511872ULL*125+99)/100+128ULL*1024*1024,
+    "Small reserve must match measured peak and headroom");
+static_assert(vulkan_tier_policy(2).beam == vulkan_tier_policy(3).beam &&
+    vulkan_tier_policy(2).minimum != vulkan_tier_policy(3).minimum,
+    "Base/Small beam cannot identify the model");
+static_assert(vulkan_tier_policy(3).budget_divisor == 10 && vulkan_tier_policy(4).minimum == 0,
+    "Small has explicit 10 percent budget and unknown tiers are denied");
+static_assert(budget_admissible(1237357568,10,16168480768ULL,882511872,16*gib,true),
+    "Small measured warm allocation fits reserve and headroom");
+static_assert(!budget_admissible(1237357568,10,12373575679ULL,0,16*gib,false) &&
+    !budget_admissible(1237357568,10,16*gib,0,12373575679ULL,false),
+    "Both fresh budget and dedicated capacity must admit reserve");
+static_assert(!budget_admissible(1237357568,10,16*gib,1237357569,16*gib,true) &&
+    !budget_admissible(1237357568,10,16*gib,14*gib,16*gib,false),
+    "Warm reserve and 2 GiB fresh headroom stay enforced");
+static_assert(!budget_admissible(1237357568,20,16168480768ULL,0,16*gib,false),
+    "Do not reinterpret Small reserve as a Tiny/Base selection");
+
+static constexpr bool model_matches_policy(const char *model, VulkanTierPolicy policy) {
+    if (!model || !policy.filename) return false;
+    const char *basename = model;
+    for (const char *p=model; *p; ++p) if (*p=='/' || *p=='\\') basename=p+1;
+    const char *expected=policy.filename;
+    while (*basename && *basename==*expected) { ++basename; ++expected; }
+    return *basename==*expected;
+}
+static_assert(model_matches_policy("fixture/ggml-small.en.bin",vulkan_tier_policy(3)) &&
+    model_matches_policy("fixture\\ggml-base.en.bin",vulkan_tier_policy(2)),
+    "Exact model basename on either path separator");
+static_assert(!model_matches_policy("fixture/ggml-base.en.bin",vulkan_tier_policy(3)) &&
+    !model_matches_policy("fixture/ggml-small.en.bin.bak",vulkan_tier_policy(3)),
+    "Reject mismatched tier and ambiguous model name before allocating");
 
 static int check_vulkan_budget(bool after_warm) {
     char key[128]{};
     uint64_t budget=0, usage=0, dedicated=0;
     if (!gpu_witness || gpu_witness(gpu_description,key,sizeof(key),&budget,&usage,&dedicated) != 0 ||
         gpu_key != key || usage > budget || !dedicated) return -1;
-    constexpr uint64_t gib = uint64_t{1024}*1024*1024;
     // Conservative measured-qualification reserve, never a nominal model size.
     // At startup reserve is incremental; after warmup current use must fit it.
-    if (gpu_reserve > dedicated/20 || gpu_reserve > budget/20 ||
-        budget - usage < 2*gib ||
-        (after_warm ? usage > gpu_reserve : gpu_reserve > budget-usage-2*gib)) return -1;
+    if (!budget_admissible(gpu_reserve,gpu_budget_divisor,budget,usage,dedicated,after_warm)) return -1;
     return 0;
 }
 
 extern "C" int prepare_vulkan_pcm(const wchar_t *runtime, const char *directory,
-    const char *model, const char *expected_key, uint64_t reserve, int beam_width) {
-    const uint64_t minimum = beam_width == 8 ? 472880128 : beam_width == 5 ? 610178048 : 0;
-    if (ctx || dll || !expected_key || !minimum || reserve < minimum || load_runtime(runtime,directory,true) != 0) return -1;
+    const char *model, const char *expected_key, uint64_t reserve, int model_tier) {
+    const auto policy = vulkan_tier_policy(model_tier);
+    // Rust verifies and holds the exact model pin; the native boundary also
+    // rejects tier/name mismatch before loading runtime or allocating VRAM.
+    if (ctx || dll || !expected_key || !policy.minimum || reserve < policy.minimum
+        || !model_matches_policy(model,policy) || load_runtime(runtime,directory,true) != 0) return -1;
     auto vk = GetModuleHandleW(L"ggml-vulkan.dll");
     if (!vk) return -1;
     auto count = reinterpret_cast<int (*)()>(GetProcAddress(vk,"ggml_backend_vk_get_device_count"));
@@ -78,7 +135,6 @@ extern "C" int prepare_vulkan_pcm(const wchar_t *runtime, const char *directory,
     description(0,gpu_description,sizeof(gpu_description));
     if (!gpu_description[0] || gpu_description[sizeof(gpu_description)-1]) return -1;
     size_t free=0,total=0; memory(0,&free,&total);
-    constexpr uint64_t gib = uint64_t{1024}*1024*1024;
     if (!total || free >= total || free < 2*gib || reserve > free-2*gib) return -1;
     std::wstring path(runtime);path += L"\\dewpoint-whisper-vk-witness.dll";
     auto witness_dll = LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
@@ -86,6 +142,7 @@ extern "C" int prepare_vulkan_pcm(const wchar_t *runtime, const char *directory,
     if (!witness_dll) return -1;
     gpu_witness = reinterpret_cast<Witness>(GetProcAddress(witness_dll,"dewpoint_vk_witness"));
     gpu_key = expected_key;gpu_reserve = reserve;
+    gpu_budget_divisor=policy.budget_divisor;gpu_expected_beam=policy.beam;
     if (check_vulkan_budget(false) != 0) return -1;
     BIND(whisper_context_default_params);
     BIND(whisper_init_from_file_with_params);
@@ -108,7 +165,7 @@ extern "C" int decode_pcm(const wchar_t *runtime, const char *directory, const c
     int threads, int beam_width, const float *samples, int count, char *out, int capacity, float *score_mean, float *score_min, int *score_count) {
     *score_mean = *score_min = 0;
     *score_count = 0;
-    if (beam_width != 5 && beam_width != 8) return -1;
+    if ((beam_width != 5 && beam_width != 8) || (gpu_witness && beam_width != gpu_expected_beam)) return -1;
     if (!ctx) {
         if (load_runtime(runtime,directory,false) != 0) return -1;
         BIND(whisper_context_default_params);

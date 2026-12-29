@@ -13,7 +13,7 @@ use std::{
 };
 
 unsafe extern "C" {
-    fn prepare_vulkan_pcm(runtime: *const u16, directory: *const i8, model: *const i8, expected_key: *const i8, reserve: u64, beam_width: i32) -> i32;
+    fn prepare_vulkan_pcm(runtime: *const u16, directory: *const i8, model: *const i8, expected_key: *const i8, reserve: u64, model_tier: i32) -> i32;
     fn confirm_vulkan_prewarm() -> i32;
     fn decode_pcm(
         runtime: *const u16,
@@ -50,16 +50,22 @@ fn send(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
+/// Stable ABI selector for `native/decode.cpp`. The decoding beam is a distinct
+/// quality option: Base and Small both use beam 5 but have different reserves.
+const fn vulkan_model_tier(model: SpeechModel) -> i32 {
+    match model {
+        SpeechModel::TinyFast => 1,
+        SpeechModel::BaseBalanced => 2,
+        SpeechModel::SmallAccuracy => 3,
+    }
+}
+
 /// An explicit qualification supplied by the owner-facing acceleration policy.
 #[derive(Clone, Debug)]
 pub struct VulkanSpeechSelection { model: SpeechModel, key: String, reserve: u64 }
 impl VulkanSpeechSelection {
     pub fn new(model: SpeechModel, key: String, reserve: u64) -> Result<Self, &'static str> {
-        let minimum = match model {
-            SpeechModel::TinyFast => 472_880_128,
-            SpeechModel::BaseBalanced => 610_178_048,
-            SpeechModel::SmallAccuracy => return Err("No measured Vulkan qualification for Whisper Small."),
-        };
+        let minimum = dewpoint_ai::speech_acceleration::minimum_vulkan_reserve(model);
         let lengths = [8, 8, 8, 32, 32];
         let parts: Vec<_> = key.split('-').collect();
         if parts.len() != lengths.len() || parts.iter().zip(lengths).any(|(part, len)| part.len() != len ||
@@ -76,7 +82,7 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(3);
     let selection = match args.next().as_deref() {
         None => None,
-        Some("vulkan-qualified") if model != SpeechModel::SmallAccuracy => {
+        Some("vulkan-qualified") => {
             let key = args.next().ok_or("missing Vulkan identity")?;
             let reserve = args.next().ok_or("missing Vulkan reserve")?.parse::<u64>()?;
             if args.next().is_some() { return Err("unexpected speech worker parameters".into()); }
@@ -101,7 +107,7 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
         let key = CString::new(selection.key)?;
         // SAFETY: All NUL-terminated paths/key are owned, exact files are locked,
         // and this process exclusively owns the native context.
-        if unsafe { prepare_vulkan_pcm(wide.as_ptr(), base.as_ptr(), model_path.as_ptr(), key.as_ptr(), selection.reserve, beam_width) } != 0 {
+        if unsafe { prepare_vulkan_pcm(wide.as_ptr(), base.as_ptr(), model_path.as_ptr(), key.as_ptr(), selection.reserve, vulkan_model_tier(selection.model)) } != 0 {
             return Err("Vulkan adapter, memory or model placement was not confirmed.".into());
         }
         let bytes = std::fs::read(runtime.join("prewarm.pcm16"))?;
@@ -185,10 +191,12 @@ impl Drop for Process {
 }
 impl Process {
     fn spawn(dir: &std::path::Path, model: SpeechModel, selection: Option<&VulkanSpeechSelection>) -> io::Result<Self> {
+        if selection.is_some_and(|q| q.model != model) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Missing qualification for selected Vulkan speech model."));
+        }
         let mut command = Command::new(std::env::current_exe()?);
         command.args(["--speech-worker", model.id()]).env("DEWPOINT_AI_DIR", std::path::absolute(dir)?).env_remove("GGML_BACKEND_PATH");
         if let Some(selection) = selection {
-            if selection.model != model || model == SpeechModel::SmallAccuracy { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Missing qualification for selected Vulkan speech model.")); }
             command.arg("vulkan-qualified").arg(&selection.key).arg(selection.reserve.to_string());
             for (name, _) in std::env::vars_os() {
                 let upper = name.to_string_lossy().to_ascii_uppercase();
@@ -308,6 +316,9 @@ impl Decoder {
         wake: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Result<LocalTranscript, String> {
+        if self.selection.as_ref().is_some_and(|selection| selection.model != model) {
+            return Err("Local speech model changed; restart the qualified Vulkan worker.".into());
+        }
         if rate != 16000 {
             if self.selection.is_some() { return Err("Verified Vulkan speech requires 16 kHz PCM.".into()); }
             return speech::transcribe_pcm_for_model_with_wake_cancellable_in(
@@ -444,13 +455,35 @@ mod tests {
 mod vulkan_selection_tests {
     use super::*;
     #[test]
+    fn explicit_native_tier_is_not_a_beam_width_heuristic() {
+        assert_eq!(vulkan_model_tier(SpeechModel::TinyFast), 1);
+        assert_eq!(vulkan_model_tier(SpeechModel::BaseBalanced), 2);
+        assert_eq!(vulkan_model_tier(SpeechModel::SmallAccuracy), 3);
+        assert_eq!(speech::whisper_beam_width(SpeechModel::BaseBalanced), speech::whisper_beam_width(SpeechModel::SmallAccuracy));
+        assert_ne!(vulkan_model_tier(SpeechModel::BaseBalanced), vulkan_model_tier(SpeechModel::SmallAccuracy));
+    }
+
+    #[test]
+    fn mismatched_qualification_rejects_before_worker_spawn_or_decode() {
+        let key = format!("00001002-00007590-00000001-{}-{}", "1".repeat(32), "2".repeat(32));
+        let small = VulkanSpeechSelection::new(SpeechModel::SmallAccuracy, key, 1_237_357_568).unwrap();
+        let path = std::path::Path::new("unused-synthetic-path");
+        assert_eq!(Process::spawn(path, SpeechModel::BaseBalanced, Some(&small)).err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        let decoder = Decoder { selection: Some(small), ..Default::default() };
+        assert_eq!(decoder.decode(path,SpeechModel::BaseBalanced,&[1,2],16000,"puffco",&||false).unwrap_err(),
+            "Local speech model changed; restart the qualified Vulkan worker.");
+    }
+
+    #[test]
     fn qualification_rejects_unbound_or_low_reserve() {
         let key = format!("00001002-00007590-00000001-{}-{}", "1".repeat(32), "2".repeat(32));
         assert!(VulkanSpeechSelection::new(SpeechModel::TinyFast, key.clone(), 472_880_128).is_ok());
         assert!(VulkanSpeechSelection::new(SpeechModel::TinyFast, key.clone(), 472_880_127).is_err());
         assert!(VulkanSpeechSelection::new(SpeechModel::BaseBalanced, key.clone(), 610_178_048).is_ok());
         assert!(VulkanSpeechSelection::new(SpeechModel::BaseBalanced, key.clone(), 610_178_047).is_err());
-        assert!(VulkanSpeechSelection::new(SpeechModel::SmallAccuracy, key, u64::MAX).is_err());
+        assert!(VulkanSpeechSelection::new(SpeechModel::SmallAccuracy, key.clone(), 1_237_357_568).is_ok());
+        assert!(VulkanSpeechSelection::new(SpeechModel::SmallAccuracy, key.clone(), 1_237_357_567).is_err());
+        assert!(VulkanSpeechSelection::new(SpeechModel::SmallAccuracy, key, 610_178_048).is_err());
         assert!(VulkanSpeechSelection::new(SpeechModel::TinyFast, "Vulkan0".into(), 512*1024*1024).is_err());
     }
 }
