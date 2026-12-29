@@ -732,3 +732,7 @@ mod tests {
         );
     }
 }
+
+#[path = "pocket_tts/resident.rs"]
+mod resident;
+pub use resident::{Resident, ResidentTiming};
