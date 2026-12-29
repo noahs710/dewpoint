@@ -1523,6 +1523,87 @@ scores	Scores now please
 scores	Could you show my scores
 scores	May I see my scores
 scores	Can you show live scores
+close_dialog	Close this dialog
+close_dialog	Dismiss popup
+close_dialog	Close the modal
+close_dialog	Dismiss this dialog
+close_dialog	Close popup
+close_dialog	Get rid of this popup
+close_dialog	Exit this modal
+close_dialog	Close current dialog
+close_dialog	Dismiss the popup
+close_dialog	Shut this modal
+close_dialog	Hide this dialog
+close_dialog	Close dialog box
+close_dialog	Dismiss current popup
+close_dialog	Close the popup window
+close_dialog	Drop this modal
+close_dialog	Dismiss this window
+close_dialog	Exit the dialog
+close_dialog	Clear this popup
+close_dialog	Close out this modal
+close_dialog	Dismiss popup window
+close_dialog	Close the popup
+close_dialog	Dismiss the dialog
+close_dialog	Bin this popup
+close_dialog	Get this popup off my screen
+command_palette	Open command palette
+command_palette	Bring up command palette
+command_palette	Show command search
+command_palette	Open action search
+command_palette	Pull up command menu
+command_palette	Search available commands
+command_palette	Show action menu
+command_palette	Open commands menu
+command_palette	Find a command
+command_palette	Bring up action palette
+command_palette	Display command palette
+command_palette	Open command palette screen
+command_palette	Open command search
+command_palette	Show command finder
+command_palette	Launch command palette
+command_palette	Pop open action search
+command_palette	Open action search panel
+command_palette	Open command lookup
+command_palette	Show searchable commands
+command_palette	Gimme action search
+daily	open daily challenge
+daily	show daily challenge card
+daily	bring up daily challenge
+daily	pull up daily challenge progress
+daily	view daily challenge
+daily	check daily challenge progress
+daily	display daily challenge card
+daily	launch daily challenge
+daily	pop open daily challenge
+daily	take me to daily challenge
+daily	go to daily challenge
+daily	show my daily challenge progress
+daily	give us the daily challenge
+daily	gimme the daily challenge
+daily	fire up daily challenge
+daily	show us the daily challenge
+daily	lemme see the daily challenge
+daily	show me that daily challenge
+daily	bring up me daily challenge
+daily	have a squiz at the daily challenge
+device_picker	Open device picker
+device_picker	Bring up the device list
+device_picker	Pick which device to use
+device_picker	Choose a device to connect
+device_picker	Let me pick a device
+device_picker	Switch to a different device
+device_picker	Pull up device options
+device_picker	Open device selection
+device_picker	Change the connected device
+device_picker	Show me device choices
+device_picker	Open device picker screen
+device_picker	Pop open the device list
+device_picker	Show us the device picker
+device_picker	Select which device connects
+device_picker	Display all my devices
+device_picker	Gimme the device list
+device_picker	Open the device chooser
 effect:aurora	Set the mood lights to aurora
 effect:aurora	Switch my lantern to aurora mode
 effect:aurora	Can you make the lights aurora please
@@ -2069,6 +2150,67 @@ effect:waterfall	Engage waterfall flow on the lantern
 effect:waterfall	Bung the mood lights on waterfall
 effect:waterfall	Y'all run that waterfall light effect
 effect:waterfall	Aye show waterfalls on the lantern
+history_all	show all sessions
+history_all	view full session history
+history_all	display all sessions
+history_all	list all sessions
+history_all	show complete session history
+history_all	pull up all sessions
+history_all	open full history
+history_all	see all sessions
+history_all	show every session
+history_all	view all recorded sessions
+history_all	go to full history
+history_all	lemme see all sessions
+history_all	show me that full session history
+history_all	bring up all recorded sessions
+history_curves	show curve sessions only
+history_curves	filter history to curves
+history_curves	only curve sessions
+history_curves	curve sessions only
+history_curves	filter session history to curve sessions
+history_curves	show only curve sessions
+history_curves	history for curves only
+history_curves	bring up curve sessions
+history_curves	display curve sessions only
+history_curves	filter history for curves
+history_curves	view curve sessions only
+history_curves	pull up curve sessions only
+history_curves	session history curve filter
+history_curves	limit history to curves
+history_curves	show curve session history
+history_curves	filter sessions to curves
+history_curves	open curve sessions filter
+history_curves	show history for curves
+history_curves	show us only curve sessions
+history_curves	give me curve sessions only
+history_curves	lemme see curve sessions only
+history_curves	show me only curve sessions
+history_curves	bring up curve session history
+history_profiles	show profile sessions only
+history_profiles	filter history to profiles
+history_profiles	only profile sessions
+history_profiles	profile sessions only
+history_profiles	filter session history to profile sessions
+history_profiles	show only profile sessions
+history_profiles	history for profiles only
+history_profiles	bring up profile sessions
+history_profiles	display profile sessions only
+history_profiles	filter history for profiles
+history_profiles	view profile sessions only
+history_profiles	pull up profile sessions only
+history_profiles	session history profile filter
+history_profiles	apply profile session filter
+history_profiles	limit history to profiles
+history_profiles	show profile session history
+history_profiles	filter sessions to profiles
+history_profiles	open profile sessions filter
+history_profiles	show history for profiles
+history_profiles	show us only profile sessions
+history_profiles	give me profile sessions only
+history_profiles	lemme see profile sessions only
+history_profiles	show me only profile sessions
+history_profiles	bring up profile session history
 hud:bottom_center	put the hud at the bottom center
 hud:bottom_center	move the overlay to bottom center
 hud:bottom_center	hud bottom center
@@ -2331,6 +2473,54 @@ hud:top_right	Whack the HUD to the top right
 hud:top_right	Could you park the HUD top right
 hud:top_right	Bung the floating HUD in the top right
 hud:top_right	Plonk the overlay in the top right corner
+last_session	open last session
+last_session	replay most recent dab
+last_session	show latest session
+last_session	bring up last recorded session
+last_session	play back most recent dab
+last_session	load recent session
+last_session	pull up latest dab
+last_session	revisit last session
+last_session	rerun most recent session
+last_session	show last recorded dab
+last_session	open newest session
+last_session	replay latest dab
+last_session	pull up most recent session
+last_session	display last recorded session
+last_session	bring back last dab
+last_session	fire up latest session
+last_session	show recent dab recording
+last_session	play last recorded session
+last_session	view most recent session
+last_session	go to last session
+last_session	take me to latest dab
+last_session	throw on latest dab replay
+last_session	show us last session
+last_session	give me most recent dab
+last_session	chuck on latest dab
+last_session	lemme see the latest dab
+last_session	show me that latest dab
+last_session	pull up me last session
+last_session	play back that recent session
+last_session	show us the latest dab
+last_session	give us last session
+last_session	open the newest recorded dab
+next_theme	next theme
+next_theme	switch to next theme
+next_theme	switch the app to next theme
+next_theme	go to next visual theme
+next_theme	cycle to next theme
+next_theme	advance one theme forward
+next_theme	change to the next theme
+next_theme	flip to next theme
+next_theme	step to next theme
+next_theme	jump to next theme
+next_theme	load the next theme
+next_theme	show me the next theme
+next_theme	give us the next theme
+next_theme	chuck on the next theme
+next_theme	whack on the next theme
+next_theme	move to next theme
 palette:fire	Set the mood lights to fire
 palette:fire	Switch the mood lights to fire palette
 palette:fire	Fire palette please
@@ -2482,6 +2672,245 @@ palette:sunset	Bathe mood lights in sunset hues
 palette:sunset	Give mood lights sunset vibes
 palette:sunset	Mosey mood lights over to sunset
 palette:sunset	Set the mood lights to sunset will ye
+pref:ambient:off	turn off ambient particles
+pref:ambient:off	ambient particles off
+pref:ambient:off	disable ambient background
+pref:ambient:off	switch ambient stars off
+pref:ambient:off	ambient background off
+pref:ambient:off	kill ambient particles
+pref:ambient:off	stop ambient stars
+pref:ambient:off	hide ambient background stars
+pref:ambient:on	turn on ambient particles
+pref:ambient:on	ambient particles on
+pref:ambient:on	enable ambient background
+pref:ambient:on	switch ambient stars on
+pref:ambient:on	ambient background on
+pref:ambient:on	activate ambient particles
+pref:ambient:on	start ambient stars
+pref:ambient:on	show ambient background stars
+pref:ambient:toggle	toggle ambient particles
+pref:ambient:toggle	flip ambient background
+pref:ambient:toggle	swap ambient stars setting
+pref:ambient:toggle	ambient particles toggle
+pref:ambient:toggle	switch ambient particles
+pref:ambient:toggle	alternate ambient background mode
+pref:ambient:toggle	invert ambient starfield setting
+pref:ambient:toggle	cycle ambient background
+pref:captions:off	Subtitles off
+pref:captions:off	Turn captions off
+pref:captions:off	Switch off subtitles
+pref:captions:off	Disable captions
+pref:captions:off	Cut off captions
+pref:captions:off	Bin captions
+pref:captions:off	Ditch subtitles
+pref:captions:off	Kill captions
+pref:captions:on	Captions on
+pref:captions:on	Turn captions on
+pref:captions:on	Switch on subtitles
+pref:captions:on	Enable captions
+pref:captions:on	Bring captions up
+pref:captions:on	Slap captions on
+pref:captions:on	Cut on captions
+pref:captions:on	Whack captions on
+pref:captions:toggle	Toggle captions
+pref:captions:toggle	Flip subtitles
+pref:captions:toggle	Cycle captions
+pref:captions:toggle	Swap caption state
+pref:captions:toggle	Toggle captions on or off
+pref:captions:toggle	Flip subtitle setting
+pref:captions:toggle	Switch captions on or off
+pref:captions:toggle	Give captions a flip
+pref:contrast:off	High contrast off
+pref:contrast:off	Turn high contrast off
+pref:contrast:off	Disable high contrast mode
+pref:contrast:off	Switch off high contrast
+pref:contrast:off	Bin high contrast
+pref:contrast:off	Cut off high contrast
+pref:contrast:off	Ditch high contrast
+pref:contrast:off	Chuck high contrast off
+pref:contrast:on	High contrast on
+pref:contrast:on	Turn high contrast on
+pref:contrast:on	Enable high contrast mode
+pref:contrast:on	Switch on high contrast
+pref:contrast:on	Whack high contrast on
+pref:contrast:on	Cut on high contrast
+pref:contrast:on	Slap high contrast on
+pref:contrast:on	Stick high contrast on
+pref:contrast:toggle	Toggle high contrast
+pref:contrast:toggle	Flip high contrast mode
+pref:contrast:toggle	Cycle high contrast mode
+pref:contrast:toggle	Swap high contrast state
+pref:contrast:toggle	Toggle high contrast on or off
+pref:contrast:toggle	Flip high contrast on or off
+pref:contrast:toggle	Switch high contrast on or off
+pref:contrast:toggle	Give high contrast a flip
+pref:humor:off	turn off humor
+pref:humor:off	humorous replies off
+pref:humor:off	disable jokes
+pref:humor:off	switch humor off
+pref:humor:off	serious mode
+pref:humor:off	be serious
+pref:humor:off	kill the jokes
+pref:humor:off	ditch the jokes
+pref:humor:on	turn on humor
+pref:humor:on	humorous replies on
+pref:humor:on	enable jokes
+pref:humor:on	switch humor on
+pref:humor:on	activate humorous replies
+pref:humor:on	jokes on
+pref:humor:on	fire up the jokes
+pref:humor:on	crank up humor
+pref:humor:toggle	toggle humor
+pref:humor:toggle	flip humor mode
+pref:humor:toggle	swap humorous replies
+pref:humor:toggle	humor toggle
+pref:humor:toggle	switch humor mode
+pref:humor:toggle	alternate humor setting
+pref:humor:toggle	invert funny replies
+pref:humor:toggle	cycle humor mode
+pref:humor:toggle	toggle the jokes
+pref:large_hud:off	turn off large hud
+pref:large_hud:off	large hud off
+pref:large_hud:off	disable large hud
+pref:large_hud:off	switch the large hud off
+pref:large_hud:off	normal hud size
+pref:large_hud:off	revert to regular hud sizing
+pref:large_hud:off	kill large hud mode
+pref:large_hud:off	ditch the large hud
+pref:large_hud:on	turn on large hud
+pref:large_hud:on	large hud on
+pref:large_hud:on	enable large hud mode
+pref:large_hud:on	switch the large hud on
+pref:large_hud:on	bigger overlay sizing on
+pref:large_hud:on	activate large hud
+pref:large_hud:on	bump hud to large size
+pref:large_hud:on	fire up large hud
+pref:large_hud:toggle	toggle large hud
+pref:large_hud:toggle	flip large hud sizing
+pref:large_hud:toggle	swap large hud mode
+pref:large_hud:toggle	large hud toggle
+pref:large_hud:toggle	switch large hud sizing
+pref:large_hud:toggle	cycle large hud size
+pref:large_hud:toggle	invert large hud setting
+pref:large_hud:toggle	toggle big overlay sizing
+pref:motion:off	Reduced motion off
+pref:motion:off	Turn reduced motion off
+pref:motion:off	Disable reduced motion
+pref:motion:off	Switch off reduced motion
+pref:motion:off	Turn full animations on
+pref:motion:off	Enable full animations
+pref:motion:off	Allow full animations
+pref:motion:off	Bin reduced motion
+pref:motion:off	Ditch reduced motion
+pref:motion:on	Reduced motion on
+pref:motion:on	Turn reduced motion on
+pref:motion:on	Enable reduced motion
+pref:motion:on	Switch on reduced motion
+pref:motion:on	Turn fewer animations on
+pref:motion:on	Reduce animations
+pref:motion:on	Whack reduced motion on
+pref:motion:on	Cut on reduced motion
+pref:motion:on	Slap reduced motion on
+pref:motion:toggle	Toggle reduced motion
+pref:motion:toggle	Flip reduced motion mode
+pref:motion:toggle	Cycle reduced motion
+pref:motion:toggle	Swap reduced motion state
+pref:motion:toggle	Toggle reduced motion on or off
+pref:motion:toggle	Flip reduced motion on or off
+pref:motion:toggle	Switch reduced motion on or off
+pref:motion:toggle	Give reduced motion a flip
+prev_theme	previous theme
+prev_theme	switch to previous theme
+prev_theme	switch the app to previous theme
+prev_theme	go to previous visual theme
+prev_theme	cycle to previous theme
+prev_theme	step back one theme
+prev_theme	change to prior theme
+prev_theme	flip to previous theme
+prev_theme	return to previous theme
+prev_theme	go back one theme
+prev_theme	move to earlier theme
+prev_theme	load the prior theme
+prev_theme	show me the previous theme
+prev_theme	give us the previous theme
+prev_theme	chuck on the previous theme
+prev_theme	whack on the prior theme
+prev_theme	cycle backward one theme
+reply_length:0	Set reply length to normal
+reply_length:0	Switch spoken replies to normal length
+reply_length:0	Change reply length to normal
+reply_length:0	Select normal spoken reply length
+reply_length:0	Use normal reply length
+reply_length:0	Sort reply length to normal
+reply_length:0	Whack reply length to normal
+reply_length:0	Chuck reply length to normal
+reply_length:0	Set reply length to normal yaar
+reply_length:0	Set reply length to normal fam
+reply_length:0	Set reply length to normal honey
+reply_length:0	Set reply length to normal bestie
+reply_length:0	Replies should be normal length
+reply_length:0	Can you set reply length to normal
+reply_length:0	Set reply length to normal pal
+reply_length:0	Make replies normal length
+reply_length:1	Set reply length to short
+reply_length:1	Switch spoken replies to brief
+reply_length:1	Change reply length to brief
+reply_length:1	Select brief spoken reply length
+reply_length:1	Use short reply length
+reply_length:1	Sort reply length to brief
+reply_length:1	Whack reply length to brief
+reply_length:1	Chuck reply length to short
+reply_length:1	Set reply length to brief yaar
+reply_length:1	Set reply length to brief fam
+reply_length:1	Set reply length to short honey
+reply_length:1	Set reply length to brief bestie
+reply_length:1	Replies should be brief
+reply_length:1	Can you set reply length to short
+reply_length:1	Set reply length to brief pal
+reply_length:1	Make replies brief
+reply_length:2	Set reply length to detailed
+reply_length:2	Switch spoken replies to long
+reply_length:2	Change reply length to detailed
+reply_length:2	Select detailed spoken reply length
+reply_length:2	Use long reply length
+reply_length:2	Sort reply length to detailed
+reply_length:2	Whack reply length to detailed
+reply_length:2	Chuck reply length to long
+reply_length:2	Set reply length to detailed yaar
+reply_length:2	Set reply length to detailed fam
+reply_length:2	Set reply length to long honey
+reply_length:2	Set reply length to detailed bestie
+reply_length:2	Replies should be detailed
+reply_length:2	Can you set reply length to detailed
+reply_length:2	Set reply length to detailed pal
+reply_length:2	Make replies detailed
+shortcuts	Show keyboard shortcuts
+shortcuts	Open shortcut help
+shortcuts	List all keyboard shortcuts
+shortcuts	What are the keyboard shortcuts
+shortcuts	Display shortcut sheet
+shortcuts	Show voice command help
+shortcuts	Open voice command cheat sheet
+shortcuts	Open keyboard shortcut reference
+shortcuts	Bring up shortcuts list
+shortcuts	Show me shortcut options
+shortcuts	Open the help sheet
+shortcuts	Where are my shortcuts
+shortcuts	Open command help sheet
+shortcuts	Show available shortcuts
+shortcuts	Pull up keyboard help
+shortcuts	What commands can I say
+shortcuts	List voice commands
+shortcuts	Show the shortcut guide
+shortcuts	Display voice command list
+shortcuts	Gimme the shortcut sheet
+shortcuts	Show shortcut cheat sheet
+shortcuts	Open keyboard shortcut guide
+shortcuts	Reveal keyboard shortcuts
+shortcuts	Bring up command help
+shortcuts	Pop open shortcut list
+shortcuts	Show us the shortcuts
+shortcuts	What shortcuts have you got
 slot:0	Switch to profile one
 slot:0	Select profile one
 slot:0	Use the first profile
@@ -2902,6 +3331,37 @@ status:temperature	What temperature are we at
 status:temperature	What's the temp like
 status:temperature	Tell me the temperature please
 status:temperature	What's the temperature in the chamber
+status:theme	Which theme is active
+status:theme	What skin am I using
+status:theme	Tell me the current theme
+status:theme	Which interface skin is active
+status:theme	What look am I running
+status:theme	Which vibe is on screen
+status:theme	What theme is loaded
+status:theme	Which look is showing
+status:theme	What is my active skin
+status:theme	Can you name the active theme
+status:theme	What style is currently active
+status:theme	Which theme is in play
+status:theme	Which look am I sporting
+status:theme	What is the live interface theme
+status:theme	Which theme did I pick
+status:theme	Which visual style is live
+status:theme	What appearance is active
+status:theme	Which theme is selected
+status:theme	What theme have I got on
+status:theme	What theme am I after picking
+status:theme	What theme is on the go
+status:theme	What theme are you folks running
+status:theme	What theme we on
+status:theme	Which theme we rocking
+status:theme	Which theme is there currently
+status:theme	What theme is going on
+status:theme	Which theme are we vibing with
+status:theme	What theme is the current vibe
+status:theme	Which theme is lowkey active
+status:theme	Which theme is up on screen
+status:theme	What theme is the app wearing
 status:week_best	What is my best session this week
 status:week_best	What was my best score this week
 status:week_best	Tell me my best session this week
@@ -3420,3 +3880,131 @@ tab:settings	preferences please
 tab:settings	open the preferences tab
 tab:settings	gee us a look at settings
 tab:settings	show me them settings
+text_size:0	Set app text size to standard
+text_size:0	Switch text size over to normal
+text_size:0	Change the text size to standard
+text_size:0	Select standard text size for the app
+text_size:0	Use normal text size
+text_size:0	Sort the app text size to standard
+text_size:0	Whack app text size to standard
+text_size:0	Chuck text size to standard
+text_size:0	Set text size to standard yaar
+text_size:0	Set text size to standard fam
+text_size:0	Set text size to normal honey
+text_size:0	Set text size to standard bestie
+text_size:0	Text size should be normal
+text_size:0	Can you set text size to standard
+text_size:0	Set text size to standard pal
+text_size:0	Make app text normal size
+text_size:1	Set app text size to compact
+text_size:1	Switch text size down to small
+text_size:1	Change the text size to compact
+text_size:1	Select small text size for the app
+text_size:1	Use compact text size
+text_size:1	Sort the app text size to compact
+text_size:1	Whack app text size to compact
+text_size:1	Chuck text size to compact
+text_size:1	Set text size to compact yaar
+text_size:1	Set text size to compact fam
+text_size:1	Set text size to small honey
+text_size:1	Set text size to compact bestie
+text_size:1	Text size should be compact
+text_size:1	Can you set text size to small
+text_size:1	Set text size to compact pal
+text_size:1	Make app text compact
+text_size:2	Set app text size to large
+text_size:2	Switch text size up to big
+text_size:2	Change the text size to large
+text_size:2	Select big text size for the app
+text_size:2	Use large text size
+text_size:2	Sort the app text size to large
+text_size:2	Whack app text size to big
+text_size:2	Chuck text size to large
+text_size:2	Set text size to large yaar
+text_size:2	Set text size to large fam
+text_size:2	Set text size to big honey
+text_size:2	Set text size to large bestie
+text_size:2	Text size should be large
+text_size:2	Can you set text size to big
+text_size:2	Set text size to large pal
+text_size:2	Crank text size up to large
+theme:aurora	switch the app to Dewpoint Aurora
+theme:aurora	use the Aurora lime theme
+theme:aurora	set Aurora as the theme
+theme:aurora	go with the lime default theme
+theme:aurora	chuck on Dewpoint Aurora
+theme:dracula	switch to Night Ritual
+theme:dracula	use the Dracula violet theme
+theme:dracula	set Night Ritual theme
+theme:dracula	activate the violet Dracula look
+theme:dracula	flip to Night Ritual
+theme:ember	switch to Ember Glass
+theme:ember	use the copper honey theme
+theme:ember	set Ember Glass theme
+theme:ember	load the copper Ember look
+theme:ember	choose Ember Glass
+theme:forest	switch to Forest Mist
+theme:forest	use the botanical green theme
+theme:forest	set Forest Mist theme
+theme:forest	load the botanical Forest look
+theme:forest	pick Forest Mist
+theme:graphite	switch to Graphite theme
+theme:graphite	use the monochrome gray theme
+theme:graphite	set Graphite as theme
+theme:graphite	load the gray Graphite look
+theme:graphite	pick Graphite
+theme:gruvbox	switch to Retro Ember
+theme:gruvbox	use the gruvbox warm theme
+theme:gruvbox	set Retro Ember theme
+theme:gruvbox	load the warm vintage look
+theme:gruvbox	pick Retro Ember
+theme:jade	switch to Jade Gold theme
+theme:jade	use the polished green gold theme
+theme:jade	set Jade Gold as theme
+theme:jade	load the polished Jade look
+theme:jade	choose Jade Gold
+theme:lavender	switch to Lavender Haze
+theme:lavender	use the soft lilac theme
+theme:lavender	set Lavender Haze theme
+theme:lavender	load the lilac Lavender look
+theme:lavender	choose Lavender Haze
+theme:mocha	switch to Mocha Dream
+theme:mocha	use the pastel Mocha theme
+theme:mocha	set Mocha Dream as theme
+theme:mocha	bring up the pastel mocha look
+theme:mocha	choose Mocha Dream
+theme:nord	switch to Nordic Frost
+theme:nord	use the icy blue Nord theme
+theme:nord	set Nordic Frost as theme
+theme:nord	make it Nordic Frost
+theme:nord	load the icy Nord theme
+theme:oceanic	switch to Oceanic Glass
+theme:oceanic	use the midnight teal theme
+theme:oceanic	set Oceanic Glass theme
+theme:oceanic	load the Oceanic teal look
+theme:oceanic	choose Oceanic Glass
+theme:rose	switch to Rose Quartz
+theme:rose	use the dusty pink theme
+theme:rose	set Rose Quartz theme
+theme:rose	load the dusty Rose look
+theme:rose	choose Rose Quartz
+theme:sapphire	switch to Sapphire theme
+theme:sapphire	use the electric blue theme
+theme:sapphire	set Sapphire as theme
+theme:sapphire	load the electric Sapphire look
+theme:sapphire	pick Sapphire
+theme:solarized	switch to Solarized Deep
+theme:solarized	use the petrol amber theme
+theme:solarized	set Solarized Deep theme
+theme:solarized	load the Solarized petrol look
+theme:solarized	choose Solarized Deep
+theme:tokyo-night	switch to Tokyo Night
+theme:tokyo-night	use the indigo city theme
+theme:tokyo-night	set Tokyo Night theme
+theme:tokyo-night	activate the Tokyo indigo look
+theme:tokyo-night	gimme Tokyo Night
+theme:vaporwave	switch to Vaporwave theme
+theme:vaporwave	use the neon magenta cyan theme
+theme:vaporwave	set Vaporwave as theme
+theme:vaporwave	load the neon Vaporwave look
+theme:vaporwave	pick Vaporwave

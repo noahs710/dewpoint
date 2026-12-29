@@ -590,15 +590,24 @@ impl State {
                 }
                 VoiceRoute::ReadStatus(query) => {
                     let snapshot=self.bridge.snapshot();
-                    let answer=crate::insights::history_answer(&mut self.experience,&snapshot.sessions,query,Instant::now()).unwrap_or_else(||voice_status_summary(query,&snapshot,now_ms()));
+                    let answer=if query==VoiceStatusQuery::Theme {
+                        format!("Theme: {}.", crate::THEMES[self.theme].name)
+                    } else {
+                        crate::insights::history_answer(&mut self.experience,&snapshot.sessions,query,Instant::now()).unwrap_or_else(||voice_status_summary(query,&snapshot,now_ms()))
+                    };
                     #[cfg(windows)]
-                    if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature|VoiceStatusQuery::WeekBest|VoiceStatusQuery::LatestScore|VoiceStatusQuery::PreviousProfile) {
+                    if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature|VoiceStatusQuery::WeekBest|VoiceStatusQuery::LatestScore|VoiceStatusQuery::PreviousProfile|VoiceStatusQuery::Theme) {
                         if let Some(text)=crate::experience::spoken(self.experience.setting("voice"),&answer){
                             dewpoint_rune_preview::speak(self.experience.reply(text), self.experience.setting("speaker"));
                         }
                     }
                     answer
                 },
+                route @ (VoiceRoute::SetTheme(_) | VoiceRoute::NextTheme | VoiceRoute::PreviousTheme
+                    | VoiceRoute::SetPreference { .. } | VoiceRoute::SetTextSize(_) | VoiceRoute::SetReplyLength(_)
+                    | VoiceRoute::OpenDevicePicker | VoiceRoute::ShowShortcuts | VoiceRoute::OpenCommandPalette
+                    | VoiceRoute::CloseDialog | VoiceRoute::ShowDailyChallenge | VoiceRoute::OpenLastSession
+                    | VoiceRoute::FilterHistory(_)) => self.apply_voice_app_route(&route).unwrap_or_default(),
                 VoiceRoute::OpenHud => {
                     if !self.hud_lifecycle.wants_open() {
                         self.toggle_hud(tx);
@@ -894,8 +903,32 @@ fn direct_lighting_label(command:&dewpoint_voice::VoiceCommand)->Option<&'static
         V::LanternOff=>Some("Mood Lights off"),
         V::LanternSelect(_)=>Some("Select lighting effect"),
         V::SetBrightness(_)=>Some("Set brightness"),
+        V::AutoSessionGlow(true)=>Some("Mood Lights follow session on"),
+        V::AutoSessionGlow(false)=>Some("Mood Lights follow session off"),
+        V::RunLedShow(_)=>Some("Run lighting show"),
+        V::StopLedShow=>Some("Stop lighting show"),
+        V::SetPalette(_)=>Some("Set lighting palette"),
         _=>None,
     }
+}
+fn preference_field(option:dewpoint_voice::AppPreference)->(&'static str,&'static str) {
+    use dewpoint_voice::AppPreference as P;
+    match option {
+        P::Captions=>("a11y_captions","Captions"),
+        P::HighContrast=>("a11y_contrast","High contrast"),
+        P::ReducedMotion=>("a11y_motion","Reduced motion"),
+        P::LargeHud=>("a11y_large","Large HUD"),
+        P::Ambient=>("ambient","Ambient particles"),
+        P::Humor=>("humor","Humor"),
+    }
+}
+/// Captions are persisted inverted (0 = on); every other preference is 1 = on.
+fn preference_stored(option:dewpoint_voice::AppPreference,current:u64,on:Option<bool>)->(bool,u64) {
+    use dewpoint_voice::AppPreference as P;
+    let currently_on=if option==P::Captions {current==0} else {current!=0};
+    let desired=on.unwrap_or(!currently_on);
+    let stored=if option==P::Captions {u64::from(!desired)} else {u64::from(desired)};
+    (desired,stored)
 }
 /// Consume each direct lighting event once, even if the current snapshot
 /// rejects the operation. A later snapshot cannot revive a rejected event.
@@ -911,6 +944,167 @@ fn voice_lighting_plan_once(review:&LocalVoiceReview,ctx:crate::live_device_cont
     *last=Some((review.generation,review.emitted_at()));
     review.lighting_plan(ctx,now,wall)
 }
+impl State {
+    /// Local, reversible UI routes that need no device work and no window
+    /// handle. Returns None for routes handled by the main voice loop.
+    fn apply_voice_app_route(&mut self, route: &VoiceRoute) -> Option<String> {
+        use crate::navigation_model::Overlay;
+        use crate::read_views::SessionFilter;
+        use dewpoint_core::scoring::SessionKind;
+        Some(match route {
+            VoiceRoute::SetTheme(id) => {
+                let Some((idx, palette)) = crate::THEMES.iter().enumerate().find(|(_, p)| p.id.eq_ignore_ascii_case(id)) else {
+                    return Some(format!("Unknown theme: {id}."));
+                };
+                self.select_theme(idx);
+                if self.bridge.mode() == crate::core_bridge::BridgeMode::Preview {
+                    format!("Theme set to {}.", palette.name)
+                } else {
+                    format!("Theme requested: {}.", palette.name)
+                }
+            }
+            VoiceRoute::NextTheme => {
+                let idx = (self.theme + 1) % crate::THEMES.len();
+                self.select_theme(idx);
+                let name = crate::THEMES[idx].name;
+                if self.bridge.mode() == crate::core_bridge::BridgeMode::Preview {
+                    format!("Theme set to {name}.")
+                } else {
+                    format!("Theme requested: {name}.")
+                }
+            }
+            VoiceRoute::PreviousTheme => {
+                let idx = (self.theme + crate::THEMES.len() - 1) % crate::THEMES.len();
+                self.select_theme(idx);
+                let name = crate::THEMES[idx].name;
+                if self.bridge.mode() == crate::core_bridge::BridgeMode::Preview {
+                    format!("Theme set to {name}.")
+                } else {
+                    format!("Theme requested: {name}.")
+                }
+            }
+            VoiceRoute::SetPreference { option, on } => {
+                let (field, label) = preference_field(*option);
+                let current = self.experience.setting(field);
+                let (desired, stored) = preference_stored(*option, current, *on);
+                if stored == current {
+                    format!("{label} is already {}.", if desired { "on" } else { "off" })
+                } else {
+                    self.experience.set(field, serde_json::json!(stored), self.live_launch);
+                    format!("{label} {}.", if desired { "on" } else { "off" })
+                }
+            }
+            VoiceRoute::SetTextSize(value) => {
+                const LABELS: [&str; 3] = ["Standard", "Compact", "Large"];
+                let value = (*value).min(2);
+                let current = self.experience.setting("type_size");
+                if current == u64::from(value) {
+                    format!("Text size is already {}.", LABELS[value as usize])
+                } else {
+                    self.experience.set("type_size", serde_json::json!(value), self.live_launch);
+                    format!("Text size set to {}.", LABELS[value as usize])
+                }
+            }
+            VoiceRoute::SetReplyLength(value) => {
+                const LABELS: [&str; 3] = ["Normal", "Short", "Detailed"];
+                let value = (*value).min(2);
+                let current = self.experience.setting("length");
+                if current == u64::from(value) {
+                    format!("Reply length is already {}.", LABELS[value as usize])
+                } else {
+                    self.experience.set("length", serde_json::json!(value), self.live_launch);
+                    format!("Reply length set to {}.", LABELS[value as usize])
+                }
+            }
+            VoiceRoute::OpenDevicePicker => {
+                self.overlay(Overlay::DevicePicker);
+                "Device picker opened.".into()
+            }
+            VoiceRoute::ShowShortcuts => {
+                self.overlay(Overlay::Shortcuts);
+                "Shortcuts shown.".into()
+            }
+            VoiceRoute::OpenCommandPalette => {
+                self.overlay(Overlay::Palette);
+                "Command palette opened.".into()
+            }
+            VoiceRoute::CloseDialog => {
+                if self.error_popup.is_some() {
+                    self.dismiss_error_popup();
+                    "Dialog closed.".into()
+                } else if self.navigation.overlay != Overlay::None {
+                    self.overlay(Overlay::None);
+                    "Dialog closed.".into()
+                } else {
+                    "No dialog is open.".into()
+                }
+            }
+            VoiceRoute::ShowDailyChallenge => {
+                let snap = self.bridge.snapshot();
+                if self.bridge.pending_count() != 0 {
+                    return Some("Wait for the current device action before changing the daily challenge.".into());
+                }
+                if !snap.daily.completed {
+                    "No completed daily challenge to show yet.".into()
+                } else if snap.daily.dismissed && !snap.daily.id.trim().is_empty() {
+                    let view = crate::dashboard_view_model::DeckView::from_snapshot(
+                        &snap, &self.bridge.temperature_display(), Instant::now(),
+                    );
+                    if let Some(op) = view.daily_action(crate::dashboard_view_model::DailyAction::Show) {
+                        self.page(0);
+                        self.submit_daily_action(op);
+                        "Daily challenge restored on Control Deck.".into()
+                    } else {
+                        "Daily challenge cannot be restored right now.".into()
+                    }
+                } else {
+                    self.page(0);
+                    "Daily challenge is on Control Deck.".into()
+                }
+            }
+            VoiceRoute::OpenLastSession => {
+                self.page(4);
+                self.voice_open_primary();
+                self.history_filter = SessionFilter::All;
+                let snap = self.bridge.snapshot();
+                if let Some(id) = snap.sessions.first().map(|s| s.id.clone()) {
+                    self.select_history_record(&id);
+                    if self.selected_session_detail.is_some() {
+                        "Opened latest session replay.".into()
+                    } else {
+                        "Opened latest session summary; full replay record unavailable.".into()
+                    }
+                } else {
+                    "No recorded sessions yet.".into()
+                }
+            }
+            VoiceRoute::FilterHistory(filter) => {
+                self.page(4);
+                self.voice_open_primary();
+                self.history_filter = *filter;
+                let snap = self.bridge.snapshot();
+                let visible = self.selected_session.as_deref().is_some_and(|id| {
+                    snap.sessions.iter().any(|s| {
+                        s.id == id
+                            && (*filter == SessionFilter::All
+                                || matches!((*filter, s.kind), (SessionFilter::Profile, SessionKind::Profile) | (SessionFilter::Curve, SessionKind::Curve)))
+                    })
+                });
+                if !visible {
+                    self.selected_session = None;
+                    self.selected_session_detail = None;
+                }
+                match filter {
+                    SessionFilter::All => "Showing all sessions.",
+                    SessionFilter::Profile => "Showing profile sessions.",
+                    SessionFilter::Curve => "Showing curve sessions.",
+                }.into()
+            }
+            _ => return None,
+        })
+    }
+}
+
 impl State {
     pub(crate) fn cancel_pending_voice_start(&mut self,why:&str)->bool {
         self.service_ui.voice_stop_grace=None;
@@ -2124,6 +2318,13 @@ mod tests {
         let later=later+Duration::from_millis(1);
         let event=LocalVoiceReview::fixture(generation,V::SetBrightness(128),&s,later);
         assert!(matches!(voice_lighting_plan_once(&event,ctx(&s),later,wall,&mut last),Ok((_,Op::SetBrightness{value:128}))));
+        let later=later+Duration::from_millis(1);
+        let event=LocalVoiceReview::fixture(generation,V::SetPalette("ocean".into()),&s,later);
+        assert!(matches!(voice_lighting_plan_once(&event,ctx(&s),later,wall,&mut last),Ok((_,Op::SetLedParams{params})) if params.palette.as_deref()==Some("ocean")));
+        assert!(direct_lighting_label(&V::AutoSessionGlow(true)).is_some());
+        assert!(direct_lighting_label(&V::RunLedShow(None)).is_some());
+        assert!(direct_lighting_label(&V::StopLedShow).is_some());
+        assert!(direct_lighting_label(&V::SetPalette("neon".into())).is_some());
         assert!(direct_lighting_label(&V::BrightnessUp).is_none());
         assert!(direct_lighting_label(&V::StartDabSpecified{temp_f:510.,duration_s:60}).is_none());
         assert!(direct_lighting_label(&V::StartSession).is_none());
@@ -2181,6 +2382,78 @@ mod tests {
         assert_eq!(current_voice_prefs(&rt.state).effective_wake(false),"hello deck");
         assert!(observed().iter().all(|entry|!entry.contains("voice-start")));
         assert_eq!(owner.shutdown(Duration::from_secs(2)).unwrap().services,ServiceShutdown::Verified);
+    }
+
+    #[test]
+    fn voice_app_routes_apply_theme_preferences_and_navigation_locally() {
+        use crate::navigation_model::Overlay;
+        use crate::read_views::SessionFilter;
+        use dewpoint_core::snapshot::{SessionSummary, Snapshot};
+        use dewpoint_voice::AppPreference as P;
+        let mut state = State::from_preview_snapshot(Snapshot::default());
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::SetTheme("nord".into())).as_deref(), Some("Theme set to Nordic Frost."));
+        assert_eq!(state.theme, 1);
+        assert!(state.apply_voice_app_route(&VoiceRoute::SetTheme("nope".into())).unwrap().contains("Unknown theme"));
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::NextTheme).as_deref(), Some("Theme set to Tokyo Night."));
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::PreviousTheme).as_deref(), Some("Theme set to Nordic Frost."));
+        let pref = |option, on| VoiceRoute::SetPreference { option, on };
+        assert_eq!(state.apply_voice_app_route(&pref(P::Captions, Some(false))).as_deref(), Some("Captions off."));
+        assert_eq!(state.experience.setting("a11y_captions"), 1);
+        assert_eq!(state.apply_voice_app_route(&pref(P::Captions, None)).as_deref(), Some("Captions on."));
+        assert_eq!(state.experience.setting("a11y_captions"), 0);
+        assert_eq!(state.apply_voice_app_route(&pref(P::HighContrast, None)).as_deref(), Some("High contrast on."));
+        assert_eq!(state.experience.setting("a11y_contrast"), 1);
+        assert_eq!(state.apply_voice_app_route(&pref(P::HighContrast, None)).as_deref(), Some("High contrast off."));
+        assert_eq!(state.experience.setting("a11y_contrast"), 0);
+        assert_eq!(state.apply_voice_app_route(&pref(P::ReducedMotion, Some(true))).as_deref(), Some("Reduced motion on."));
+        assert_eq!(state.experience.setting("a11y_motion"), 1);
+        assert_eq!(state.apply_voice_app_route(&pref(P::LargeHud, Some(true))).as_deref(), Some("Large HUD on."));
+        assert_eq!(state.experience.setting("a11y_large"), 1);
+        assert_eq!(state.apply_voice_app_route(&pref(P::Ambient, Some(true))).as_deref(), Some("Ambient particles on."));
+        assert_eq!(state.experience.setting("ambient"), 1);
+        assert_eq!(state.apply_voice_app_route(&pref(P::Humor, Some(true))).as_deref(), Some("Humor on."));
+        assert_eq!(state.experience.setting("humor"), 1);
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::SetTextSize(2)).as_deref(), Some("Text size set to Large."));
+        assert_eq!(state.experience.setting("type_size"), 2);
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::SetTextSize(2)).as_deref(), Some("Text size is already Large."));
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::SetReplyLength(1)).as_deref(), Some("Reply length set to Short."));
+        assert_eq!(state.experience.setting("length"), 1);
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::OpenDevicePicker).as_deref(), Some("Device picker opened."));
+        assert_eq!(state.navigation.overlay, Overlay::DevicePicker);
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::CloseDialog).as_deref(), Some("Dialog closed."));
+        assert_eq!(state.navigation.overlay, Overlay::None);
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::CloseDialog).as_deref(), Some("No dialog is open."));
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::ShowShortcuts).as_deref(), Some("Shortcuts shown."));
+        assert_eq!(state.navigation.overlay, Overlay::Shortcuts);
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::OpenCommandPalette).as_deref(), Some("Command palette opened."));
+        assert_eq!(state.navigation.overlay, Overlay::Palette);
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::ShowDailyChallenge).as_deref(), Some("No completed daily challenge to show yet."));
+        let mut daily = Snapshot::default();
+        daily.daily.completed = true; daily.daily.id = "daily-1".into();
+        let mut daily_state = State::from_preview_snapshot(daily);
+        assert_eq!(daily_state.apply_voice_app_route(&VoiceRoute::ShowDailyChallenge).as_deref(), Some("Daily challenge is on Control Deck."));
+        assert_eq!(daily_state.page, 0);
+        daily_state = State::from_preview_snapshot({
+            let mut snap = Snapshot::default();
+            snap.daily.completed = true; snap.daily.dismissed = true; snap.daily.id = "daily-1".into();
+            snap
+        });
+        let restored = daily_state.apply_voice_app_route(&VoiceRoute::ShowDailyChallenge).unwrap();
+        assert!(restored.contains("Daily challenge"), "{restored}");
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::FilterHistory(SessionFilter::Profile)).as_deref(), Some("Showing profile sessions."));
+        assert_eq!(state.page, 4);
+        assert_eq!(state.history_filter, SessionFilter::Profile);
+        let mut snap = Snapshot::default();
+        let record = crate::scored_result_fixture::scored_result_fixture(Snapshot::default()).last_result.unwrap();
+        let summary = SessionSummary::from(&record);
+        let latest_id = summary.id.clone();
+        snap.sessions.push(summary);
+        let mut state = State::from_preview_snapshot(snap);
+        let message = state.apply_voice_app_route(&VoiceRoute::OpenLastSession).unwrap();
+        assert!(message.contains("latest session"), "{message}");
+        assert_eq!(state.page, 4);
+        assert_eq!(state.history_filter, SessionFilter::All);
+        assert_eq!(state.selected_session.as_deref(), Some(latest_id.as_str()));
     }
 
     #[test]

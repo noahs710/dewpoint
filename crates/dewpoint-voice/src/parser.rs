@@ -4,7 +4,7 @@
 //! [`VoiceCommand`]. Every matcher validates that *all* tokens belong to the pattern, so unrelated
 //! speech such as "stop the music" is rejected instead of triggering a partial match.
 
-use crate::types::{HudPosition, VoiceCommand, VoiceStatusQuery};
+use crate::types::{AppPreference, HistoryFilterVoice, HudPosition, VoiceCommand, VoiceStatusQuery};
 
 /// Delta applied by "more time" / "less time" / "add time" when no number is spoken.
 pub const DEFAULT_TIME_STEP: f64 = 30.0;
@@ -204,6 +204,10 @@ fn parse_tokens_base(tokens: &[String]) -> Option<VoiceCommand> {
     parse_read_status(tokens)
         .or_else(|| parse_natural_alias(tokens))
         .or_else(|| parse_mute(tokens))
+        .or_else(|| parse_preferences(tokens))
+        .or_else(|| parse_display_style(tokens))
+        .or_else(|| parse_theme(tokens))
+        .or_else(|| parse_app_actions(tokens))
         .or_else(|| parse_hud(&tokens))
         .or_else(|| parse_scores(&tokens))
         .or_else(|| parse_stop_curve(&tokens))
@@ -409,8 +413,7 @@ fn phrase_merge(rest: &[String]) -> Option<(Option<&'static str>, usize)> {
         (Some("fire"), Some("works")) | (Some("fire"), Some("work")) => Some((Some("fireworks"), 2)),
         (Some("shooting"), Some("star")) | (Some("shooting"), Some("stars")) => Some((Some("meteor"), 2)),
         (Some("color"), Some("palette")) | (Some("colour"), Some("palette"))
-        | (Some("color"), Some("scheme")) | (Some("colors"), Some("scheme"))
-        | (Some("color"), Some("theme")) | (Some("colors"), Some("theme")) => Some((Some("palette"), 2)),
+        | (Some("color"), Some("scheme")) | (Some("colors"), Some("scheme")) => Some((Some("palette"), 2)),
         (Some("control"), Some("deck")) => Some((Some("dashboard"), 2)),
         (Some("flash"), Some("profiles")) => Some((Some("profiles"), 2)),
         (Some("mood"), Some("lights")) => Some((Some("lantern"), 2)),
@@ -884,6 +887,7 @@ fn parse_read_status(s: &[String]) -> Option<VoiceCommand> {
         "session status" | "check session" | "check my session" | "show session status" | "how much time is left" | "how much time left" | "time remaining" | "session time left" | "whats the session status" | "is my session running" | "is my sesh running" | "is the session running" | "is it heating" | "am i still heating" | "how much longer on my sesh" | "how much longer on my session" | "how much longer is my session" | "how much longer is my sesh" | "is my dab done" | "hows my sesh going" | "is the session done" => VoiceStatusQuery::Session,
         "device status" | "connection status" | "check device" | "check connection" | "show device status" | "is my device connected" | "is the device connected" | "am i connected" | "what device am i connected to" | "which device is connected" | "whats connected" | "which device am i using" | "which device am i connected to" | "whats my connected device" | "hows the connection" | "is it still connected" => VoiceStatusQuery::Device,
         "active profile" | "current profile" | "selected profile" | "check active profile" | "show current profile" | "show active profile" | "what profile am i on" | "what profile is active" | "which profile is active" | "whats my profile" | "whats my active profile" | "what slot am i on" | "which slot is selected" | "which profile am i using" | "whats my current profile" | "which preset am i on" | "what active profile do i have" => VoiceStatusQuery::Profile,
+        "what theme is this" | "what theme am i using" | "what theme am i on" | "current theme" | "active theme" | "which theme is active" | "whats my theme" | "whats the theme" | "show current theme" | "which theme am i using" | "which theme am i on" | "theme" => VoiceStatusQuery::Theme,
         _ => return parse_status_flexible(s),
     };
     Some(VoiceCommand::ReadStatus(query))
@@ -988,7 +992,7 @@ fn parse_status_flexible(s: &[String]) -> Option<VoiceCommand> {
     }
     const LATEST_SCORE: &[&str] = &[
         "what", "whats", "was", "is", "my", "the", "last", "latest", "recent", "score", "scores", "result",
-        "results", "session", "dab", "run", "did", "do", "have", "i", "get", "got", "how", "show", "tell",
+        "results", "session", "dab", "run", "did", "do", "have", "i", "get", "got", "how", "tell",
         "give", "me", "check", "in", "on", "from", "that", "this", "just", "previous", "prior", "went",
         "go", "scored", "rate", "rating", "well", "session",
     ];
@@ -997,6 +1001,414 @@ fn parse_status_flexible(s: &[String]) -> Option<VoiceCommand> {
         && has(&["last", "latest", "recent", "how", "did", "just", "previous", "prior", "that", "went", "scored"])
     {
         return Some(VoiceCommand::ReadStatus(VoiceStatusQuery::LatestScore));
+    }
+    const THEME_Q: &[&str] = &[
+        "what", "whats", "which", "is", "am", "i", "using", "on", "current", "active", "theme", "themes",
+        "appearance", "color", "scheme", "my", "the", "a", "an", "now", "currently", "show", "tell", "me",
+        "check", "right",
+    ];
+    if all(THEME_Q)
+        && has(&["theme", "themes", "appearance"])
+        && has(&["what", "whats", "which", "is", "current", "active", "using", "tell", "check", "am"])
+    {
+        return Some(VoiceCommand::ReadStatus(VoiceStatusQuery::Theme));
+    }
+    None
+}
+
+fn theme_id(words: &[String]) -> Option<&'static str> {
+    Some(match words.join(" ").as_str() {
+        "aurora" | "dewpoint aurora" | "default" | "signature" | "lime" | "cool ink" => "aurora",
+        "nord" | "nordic" | "nordic frost" | "frost" | "glacial" => "nord",
+        "tokyo" | "tokyo night" | "tokyo-night" | "indigo" | "indigo city" | "after rain" => "tokyo-night",
+        "mocha" | "mocha dream" | "catppuccin" | "pastel" | "pastels" | "pastel dream" => "mocha",
+        "dracula" | "night ritual" | "violet" | "violet mint" => "dracula",
+        "solarized" | "solarized deep" | "solar" | "petrol" | "amber" | "petrol glass" => "solarized",
+        "gruvbox" | "retro ember" | "retro" | "vintage" | "vintage warm" => "gruvbox",
+        "oceanic" | "oceanic glass" | "midnight teal" | "teal" | "material" => "oceanic",
+        "graphite" | "monochrome" | "monochromatic" | "grey" | "gray" | "graphite glass" => "graphite",
+        "rose" | "rose quartz" | "quartz" | "dusty rose" | "pink" => "rose",
+        "forest" | "forest mist" | "forest green" | "botanical" | "sage" => "forest",
+        "ember" | "ember glass" | "copper" | "burnished copper" | "honey" => "ember",
+        "vaporwave" | "neon" | "synthwave" | "cyberpunk" | "digital cyan" => "vaporwave",
+        "lavender" | "lavender haze" | "lilac" | "moonlight" | "soft lilac" => "lavender",
+        "sapphire" | "blue" | "electric blue" | "icy blue" | "icy cyan" => "sapphire",
+        "jade" | "jade and gold" | "jade gold" | "jade & gold" | "gold" | "polished jade" => "jade",
+        _ => return None,
+    })
+}
+
+/// Theme switching stays local and reversible. Ambiguous filler like "open the
+/// theme page" falls through to OpenTab; only a known theme name is selected.
+fn parse_theme(s: &[String]) -> Option<VoiceCommand> {
+    let has_theme_word = any(s, &["theme", "themes", "appearance", "look"]);
+    if !has_theme_word {
+        return None;
+    }
+    if any(s, &["default", "reset", "restore", "original", "signature"]) {
+        return Some(VoiceCommand::SetTheme("aurora".into()));
+    }
+    if any(s, &["previous", "prev", "prior", "last", "earlier", "back", "backward", "backwards"]) {
+        return Some(VoiceCommand::PreviousTheme);
+    }
+    if any(s, &["next", "cycle", "forward"]) {
+        return Some(VoiceCommand::NextTheme);
+    }
+    const VERBS: &[&str] = &[
+        "set", "change", "switch", "use", "make", "turn", "put", "activate", "enable", "apply", "flip",
+        "pick", "select", "open", "go", "try", "give",
+    ];
+    const CONNECTORS: &[&str] = &[
+        "theme", "themes", "appearance", "look", "to", "into", "for", "as", "the", "a", "an", "my", "it",
+        "this", "that", "on", "over", "color", "colors", "scheme", "mode", "new",
+    ];
+    let mut words: Vec<String> = Vec::new();
+    let mut has_verb = false;
+    let mut changes = false;
+    for t in s {
+        let t = t.as_str();
+        if matches!(t, "theme" | "themes" | "appearance" | "look") {
+            continue;
+        }
+        if VERBS.contains(&t) {
+            has_verb = true;
+            if matches!(t, "change" | "switch" | "flip") {
+                changes = true;
+            }
+            continue;
+        }
+        if CONNECTORS.contains(&t) {
+            continue;
+        }
+        words.push(t.to_string());
+    }
+    if words.is_empty() {
+        return (has_verb && changes).then_some(VoiceCommand::NextTheme);
+    }
+    theme_id(&words).map(|id| VoiceCommand::SetTheme(id.to_string()))
+}
+
+fn parse_preferences(s: &[String]) -> Option<VoiceCommand> {
+    use AppPreference as P;
+    let has = |w: &str| s.iter().any(|t| t == w);
+    let any_word = |ws: &[&str]| s.iter().any(|t| ws.contains(&t.as_str()));
+    const CONTROL: &[&str] = &[
+        "set", "turn", "switch", "put", "make", "keep", "flip", "toggle", "change", "enable", "disable",
+        "activate", "deactivate", "start", "stop", "show", "hide", "on", "off", "the", "a", "an", "my",
+        "it", "this", "that", "me", "for", "to", "into", "mode", "right", "back", "up", "down", "be", "get",
+        "with", "without", "currently", "active", "all", "please", "now", "just", "really", "use", "apply",
+        "some", "say", "more", "less",
+    ];
+    const ON: &[&str] = &["on", "enable", "enabled", "activate", "start", "show", "increase", "more", "some"];
+    const OFF: &[&str] = &["off", "disable", "disabled", "deactivate", "stop", "hide", "less", "decrease", "without"];
+    const TOGGLE: &[&str] = &["toggle", "flip", "cycle", "switch", "change"];
+
+    // Captions and subtitles are stored inverted: 0 means captions on.
+    if any_word(&["caption", "captions", "subtitle", "subtitles"]) {
+        const EXTRA: &[&str] = &["caption", "captions", "subtitle", "subtitles", "closed", "cc"];
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let on = if any_word(ON) && !any_word(OFF) {
+            Some(true)
+        } else if any_word(OFF) && !any_word(ON) {
+            Some(false)
+        } else if any_word(ON) && any_word(OFF) {
+            return None;
+        } else {
+            None
+        };
+        return Some(VoiceCommand::SetPreference { option: P::Captions, on });
+    }
+
+    if has("contrast") {
+        const EXTRA: &[&str] = &[
+            "contrast", "high", "low", "max", "maximum", "boost", "full", "stronger", "soft", "normal",
+        ];
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let toggle = any_word(TOGGLE) && !any_word(&["on", "off", "enable", "disable", "start", "stop"]);
+        let on = if any_word(ON) && any_word(OFF) {
+            return None;
+        } else if any_word(ON) {
+            Some(true)
+        } else if any_word(OFF) {
+            Some(false)
+        } else if toggle {
+            None
+        } else if any_word(&["high", "stronger", "full", "max", "maximum", "boost"]) {
+            Some(true)
+        } else if any_word(&["low", "soft", "normal"]) {
+            Some(false)
+        } else {
+            None
+        };
+        return Some(VoiceCommand::SetPreference { option: P::HighContrast, on });
+    }
+
+    let animation = any_word(&["animation", "animations", "animating", "transitions", "transition", "movement"]);
+    let motion = has("motion") || has("moving");
+    if animation || motion {
+        const EXTRA: &[&str] = &[
+            "motion", "moving", "reduce", "reduced", "reducing", "less", "animation", "animations",
+            "animating", "transitions", "transition", "movement", "minimal", "minimum", "smooth", "more", "full",
+        ];
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let explicit_on = any_word(&["on", "enable", "enabled", "activate", "start"]);
+        let explicit_off = any_word(&["off", "disable", "disabled", "deactivate", "stop"]);
+        let toggle = any_word(TOGGLE) && !explicit_on && !explicit_off;
+        if explicit_on && explicit_off {
+            return None;
+        }
+        if animation && !motion {
+            let on = if explicit_on {
+                Some(false)
+            } else if explicit_off || any_word(&["reduce", "reduced", "reducing", "less", "minimal", "minimum"]) {
+                Some(true)
+            } else {
+                None
+            };
+            return Some(VoiceCommand::SetPreference { option: P::ReducedMotion, on });
+        }
+        let on = if has("reduced") || has("reduce") || has("reducing") {
+            if explicit_on || any_word(&["more"]) {
+                Some(true)
+            } else if explicit_off || any_word(&["less"]) {
+                Some(false)
+            } else if toggle {
+                None
+            } else {
+                Some(true)
+            }
+        } else if toggle {
+            None
+        } else if explicit_off || any_word(&["reduce", "less", "minimal", "minimum"]) {
+            Some(true)
+        } else if explicit_on || any_word(&["more", "smooth"]) {
+            Some(false)
+        } else {
+            None
+        };
+        return Some(VoiceCommand::SetPreference { option: P::ReducedMotion, on });
+    }
+
+    if any_word(&["hud", "overlay"])
+        && any_word(&["large", "big", "bigger", "larger", "largest", "huge", "small", "smaller", "compact", "size", "shrink"])
+    {
+        const EXTRA: &[&str] = &[
+            "hud", "overlay", "large", "big", "bigger", "larger", "largest", "huge", "small", "smaller",
+            "compact", "size", "shrink", "normal", "default", "regular",
+        ];
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let explicit_on = any_word(&["on", "enable", "enabled", "activate", "start", "show"]);
+        let explicit_off = any_word(&["off", "disable", "disabled", "deactivate", "stop", "hide"]);
+        let toggle = any_word(TOGGLE) && !explicit_on && !explicit_off;
+        let on = if explicit_on && explicit_off {
+            return None;
+        } else if explicit_off {
+            Some(false)
+        } else if explicit_on {
+            Some(true)
+        } else if toggle {
+            None
+        } else if any_word(&["small", "smaller", "compact", "shrink", "normal", "default", "regular"]) {
+            Some(false)
+        } else if any_word(&["large", "big", "bigger", "larger", "largest", "huge"]) {
+            Some(true)
+        } else {
+            None
+        };
+        return Some(VoiceCommand::SetPreference { option: P::LargeHud, on });
+    }
+
+    if any_word(&["ambient", "particles", "particle", "starfield"]) {
+        const EXTRA: &[&str] = &["ambient", "particles", "particle", "starfield", "background", "bg", "effect", "animation", "animations", "stars"];
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let on = if any_word(ON) && any_word(OFF) {
+            return None;
+        } else if any_word(ON) {
+            Some(true)
+        } else if any_word(OFF) {
+            Some(false)
+        } else {
+            None
+        };
+        return Some(VoiceCommand::SetPreference { option: P::Ambient, on });
+    }
+
+    if any_word(&["humor", "humour", "jokes", "joke", "funny", "funnier", "serious", "laugh", "laughs", "laughing"]) {
+        const EXTRA: &[&str] = &[
+            "humor", "humour", "jokes", "joke", "funny", "funnier", "serious", "straight", "tell", "say",
+            "laugh", "laughs", "laughing", "mode", "replies", "reply", "answers", "something", "anything",
+        ];
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let off = any_word(&["off", "disable", "disabled", "deactivate", "stop", "hide", "serious", "straight", "less", "without"]);
+        let on = any_word(&["on", "enable", "enabled", "activate", "start", "show", "more", "funny", "funnier", "laugh", "laughs", "laughing"])
+            || (has("tell") && any_word(&["joke", "jokes"]));
+        if on && off {
+            return None;
+        }
+        return Some(VoiceCommand::SetPreference { option: P::Humor, on: if off { Some(false) } else if on { Some(true) } else { None } });
+    }
+    None
+}
+
+fn parse_display_style(s: &[String]) -> Option<VoiceCommand> {
+    let has = |w: &str| s.iter().any(|t| t == w);
+    let any_word = |ws: &[&str]| s.iter().any(|t| ws.contains(&t.as_str()));
+    const CONTROL: &[&str] = &[
+        "set", "make", "change", "use", "put", "keep", "turn", "switch", "flip", "give", "choose", "pick",
+        "reset", "restore", "default", "the", "a", "an", "my", "it", "to", "for", "of", "on", "off", "up",
+        "down", "more", "less", "size", "style", "mode", "be", "length", "into",
+    ];
+    const TEXT_EXTRA: &[&str] = &[
+        "text", "font", "type", "typography", "letters", "standard", "normal", "regular", "medium",
+        "compact", "small", "smaller", "dense", "tight", "tiny", "large", "big", "bigger", "larger",
+        "huge", "giant", "increase", "decrease", "bump",
+    ];
+    if any_word(&["text", "font", "type", "typography", "letters"]) {
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || TEXT_EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let value = if any_word(&["standard", "normal", "regular", "medium", "reset", "restore", "default"]) {
+            0
+        } else if any_word(&["compact", "small", "smaller", "dense", "tight", "tiny", "decrease"]) {
+            1
+        } else if any_word(&["large", "big", "bigger", "larger", "huge", "giant", "increase"]) {
+            2
+        } else {
+            return None;
+        };
+        return Some(VoiceCommand::SetTextSize(value));
+    }
+    const REPLY_EXTRA: &[&str] = &[
+        "reply", "replies", "answer", "answers", "response", "responses", "short", "shorter", "brief",
+        "briefer", "concise", "terse", "quick", "normal", "standard", "regular", "medium", "detailed",
+        "detail", "details", "long", "longer", "full", "verbose", "elaborate", "complete", "budget",
+    ];
+    let reply_trigger = any_word(&["reply", "replies", "answer", "answers", "response", "responses", "detail", "details", "verbose", "elaborate"])
+        || (any_word(&["brief", "concise"]) && any_word(&["keep", "make", "be", "it"]));
+    if reply_trigger {
+        if !s.iter().all(|t| CONTROL.contains(&t.as_str()) || REPLY_EXTRA.contains(&t.as_str())) {
+            return None;
+        }
+        let value = if any_word(&["normal", "standard", "regular", "medium", "reset", "restore", "default"]) {
+            0
+        } else if any_word(&["short", "shorter", "brief", "briefer", "concise", "terse", "quick"])
+            || (has("less") && any_word(&["detail", "details", "detailed", "long", "longer", "full"]))
+        {
+            1
+        } else if any_word(&["detailed", "detail", "details", "long", "longer", "full", "verbose", "elaborate", "complete", "more"]) {
+            2
+        } else {
+            return None;
+        };
+        return Some(VoiceCommand::SetReplyLength(value));
+    }
+    None
+}
+
+fn parse_app_actions(s: &[String]) -> Option<VoiceCommand> {
+    let has = |w: &str| s.iter().any(|t| t == w);
+    let any_word = |ws: &[&str]| s.iter().any(|t| ws.contains(&t.as_str()));
+    let all_in = |ws: &[&str]| s.iter().all(|t| ws.contains(&t.as_str()));
+    if any_word(&["picker"]) && any_word(&["device", "devices", "connection"]) {
+        return Some(VoiceCommand::OpenDevicePicker);
+    }
+    const PICKER_VERBS: &[&str] = &["choose", "pick", "select", "change", "switch", "connect", "manage"];
+    const PICKER_ALLOWED: &[&str] = &[
+        "device", "devices", "picker", "list", "choose", "pick", "select", "change", "switch", "connect",
+        "manage", "another", "new", "different", "bluetooth", "open", "show", "the", "a", "an", "my", "to",
+        "for", "me", "now", "pairing",
+    ];
+    if any_word(PICKER_VERBS) && any_word(&["device", "devices"]) && all_in(PICKER_ALLOWED) {
+        return Some(VoiceCommand::OpenDevicePicker);
+    }
+
+    const HELP_ALLOWED: &[&str] = &[
+        "help", "voice", "show", "give", "me", "list", "commands", "command", "shortcuts", "shortcut",
+        "sheet", "keyboard", "keys", "what", "can", "i", "say", "the", "my", "available", "options",
+        "quick", "guide", "how", "do", "use", "open", "view", "see", "check", "display", "all",
+    ];
+    let help_trigger = any_word(&["help", "shortcuts", "shortcut", "guide"])
+        || (has("commands") && any_word(&["show", "list", "what", "voice", "available", "my"]))
+        || (has("what") && any_word(&["say", "commands"]))
+        || (has("keyboard") && has("shortcuts"));
+    if help_trigger && all_in(HELP_ALLOWED) {
+        return Some(VoiceCommand::ShowShortcuts);
+    }
+
+    const PALETTE_ALLOWED: &[&str] = &[
+        "open", "show", "view", "launch", "command", "commands", "palette", "actions", "action",
+        "search", "find", "the", "my", "a", "an", "menu", "popup", "dialog",
+    ];
+    if all_in(PALETTE_ALLOWED)
+        && (any_word(&["actions", "action"])
+            || (has("palette") && any_word(&["command", "commands"]))
+            || (any_word(&["search", "find"]) && any_word(&["command", "commands", "palette"])))
+    {
+        return Some(VoiceCommand::OpenCommandPalette);
+    }
+
+    const DIALOG_ALLOWED: &[&str] = &[
+        "close", "dismiss", "hide", "cancel", "exit", "get", "rid", "of", "the", "a", "this", "that", "my",
+        "it", "now", "dialog", "dialogue", "popup", "modal", "prompt",
+    ];
+    if all_in(DIALOG_ALLOWED) && any_word(&["dialog", "dialogue", "popup", "modal"]) {
+        return Some(VoiceCommand::CloseDialog);
+    }
+
+    const DAILY_ALLOWED: &[&str] = &[
+        "show", "open", "view", "see", "check", "whats", "what", "how", "is", "the", "my", "today",
+        "todays", "daily", "challenge", "progress", "status", "now", "on", "go", "to", "lets", "give",
+        "me", "bring", "up",
+    ];
+    if has("daily") && all_in(DAILY_ALLOWED) {
+        return Some(VoiceCommand::ShowDailyChallenge);
+    }
+
+    const REPLAY_ALLOWED: &[&str] = &[
+        "open", "show", "view", "see", "play", "replay", "load", "pull", "up", "the", "my", "a", "an",
+        "last", "latest", "recent", "most", "session", "sessions", "dab", "dabs", "record", "recording",
+        "history", "again", "it", "one", "that", "this", "for", "me",
+    ];
+    if (any_word(&["replay", "play"]) || any_word(&["open", "show", "view", "see", "load", "pull"]))
+        && any_word(&["last", "latest", "recent"])
+        && any_word(&["session", "sessions", "dab", "dabs", "replay", "record", "recording"])
+        && all_in(REPLAY_ALLOWED)
+    {
+        return Some(VoiceCommand::OpenLastSession);
+    }
+
+    const HIST_WORDS: &[&str] = &["history", "sessions", "session", "dabs", "dab", "records", "record", "log", "logs"];
+    const FILTER_ALLOWED: &[&str] = &[
+        "show", "view", "open", "filter", "history", "to", "for", "from", "by", "the", "my", "all",
+        "everything", "every", "session", "sessions", "dabs", "dab", "profile", "profiles", "preset",
+        "presets", "curve", "curves", "records", "record", "only", "just", "me", "display", "list",
+        "kind", "type", "logs", "log",
+    ];
+    if all_in(FILTER_ALLOWED) && any_word(HIST_WORDS) {
+        let profile = any_word(&["profile", "profiles", "preset", "presets"]);
+        let curve = any_word(&["curve", "curves"]);
+        let all = any_word(&["all", "everything", "every"]);
+        if profile && !curve && !all {
+            return Some(VoiceCommand::FilterHistory(HistoryFilterVoice::Profiles));
+        }
+        if curve && !profile && !all {
+            return Some(VoiceCommand::FilterHistory(HistoryFilterVoice::Curves));
+        }
+        if all && !profile && !curve {
+            return Some(VoiceCommand::FilterHistory(HistoryFilterVoice::All));
+        }
     }
     None
 }
@@ -1396,7 +1808,7 @@ fn parse_set_palette(s: &[String]) -> Option<VoiceCommand> {
     let mut name: Vec<&str> = s[idx + 1..].iter().map(String::as_str).collect();
     while name
         .first()
-        .is_some_and(|t| matches!(*t, "to" | "at" | "on" | "into" | "as" | "the" | "a" | "an" | "my" | "called" | "named" | "for" | "of"))
+        .is_some_and(|t| matches!(*t, "to" | "at" | "on" | "into" | "as" | "the" | "a" | "an" | "my" | "called" | "named" | "for" | "of" | "palette" | "palettes" | "scheme" | "theme" | "style" | "mode"))
     {
         name.remove(0);
     }
@@ -3593,4 +4005,79 @@ mod tests {
         assert_eq!(parse_command("send it to the moon"), Some(Boost));
         assert_none(&["don't let's get started", "never get the session going", "not reveal the dashboard screen", "do not send it to the moon"]);
     }
+
+    #[test]
+    fn themes_status_and_catalog_aliases_parse() {
+        for (phrase, id) in [
+            ("set theme to nord", "nord"), ("switch to nord theme", "nord"),
+            ("change the theme to tokyo night", "tokyo-night"), ("use the dracula theme", "dracula"),
+            ("make it the graphite theme", "graphite"), ("set appearance to rose quartz", "rose"),
+            ("go back to the default theme", "aurora"), ("reset the theme", "aurora"),
+            ("use forest mist theme", "forest"), ("switch appearance to vaporwave", "vaporwave"),
+        ] {
+            assert_eq!(parse_command(phrase), Some(SetTheme(id.into())), "phrase: {phrase}");
+        }
+        assert_parse(&["next theme", "cycle the theme", "change the theme", "next color theme"], NextTheme);
+        assert_parse(&["previous theme", "last theme", "go back a theme", "previous appearance"], PreviousTheme);
+        assert_none(&["theme park", "set theme to banana", "open the theme page and start"]);
+        assert_eq!(parse_command("open themes"), Some(OpenTab("appearance".into())));
+        assert_eq!(parse_command("open the theme page"), Some(OpenTab("appearance".into())));
+        assert_parse(&["what theme is this", "whats my theme", "which theme am i using", "show current theme"], ReadStatus(VoiceStatusQuery::Theme));
+    }
+
+    #[test]
+    fn app_preferences_and_accessibility_commands_parse() {
+        use AppPreference as P;
+        let pref = |option, on| SetPreference { option, on };
+        assert_parse(&["turn on captions", "enable subtitles", "captions on"], pref(P::Captions, Some(true)));
+        assert_parse(&["turn off captions", "disable subtitles", "captions off"], pref(P::Captions, Some(false)));
+        assert_parse(&["captions", "toggle captions", "switch captions"], pref(P::Captions, None));
+        assert_parse(&["turn on high contrast", "high contrast on", "high contrast", "enable high contrast"], pref(P::HighContrast, Some(true)));
+        assert_parse(&["turn off high contrast", "disable high contrast", "low contrast"], pref(P::HighContrast, Some(false)));
+        assert_parse(&["toggle high contrast", "contrast"], pref(P::HighContrast, None));
+        assert_parse(&["turn on reduced motion", "enable reduced motion", "reduced motion", "reduce motion", "less motion"], pref(P::ReducedMotion, Some(true)));
+        assert_parse(&["turn off reduced motion", "disable reduced motion"], pref(P::ReducedMotion, Some(false)));
+        assert_parse(&["toggle reduced motion", "motion"], pref(P::ReducedMotion, None));
+        assert_parse(&["turn off animations", "disable animations", "stop animations", "reduce animations"], pref(P::ReducedMotion, Some(true)));
+        assert_parse(&["turn on animations", "enable animations"], pref(P::ReducedMotion, Some(false)));
+        assert_parse(&["toggle animations"], pref(P::ReducedMotion, None));
+        assert_parse(&["turn on large hud", "make the hud bigger", "large hud", "big hud"], pref(P::LargeHud, Some(true)));
+        assert_parse(&["turn off large hud", "make the hud smaller", "compact hud"], pref(P::LargeHud, Some(false)));
+        assert_parse(&["toggle large hud"], pref(P::LargeHud, None));
+        assert_parse(&["turn on ambient particles", "enable particles", "ambient on"], pref(P::Ambient, Some(true)));
+        assert_parse(&["turn off ambient particles", "particles off"], pref(P::Ambient, Some(false)));
+        assert_parse(&["toggle ambient", "ambient"], pref(P::Ambient, None));
+        assert_parse(&["be funny", "turn on humor", "tell jokes", "more humor", "make me laugh"], pref(P::Humor, Some(true)));
+        assert_parse(&["stop jokes", "turn off humor", "be serious", "less humor"], pref(P::Humor, Some(false)));
+        assert_parse(&["toggle humor", "humor", "jokes"], pref(P::Humor, None));
+        assert_none(&["the captions were funny", "stop talking", "move the hud up", "light it up", "do not turn on captions", "never be funny", "turn on captions and humor"]);
+    }
+
+    #[test]
+    fn text_reply_style_and_utility_app_actions_parse() {
+        use HistoryFilterVoice as F;
+        assert_parse(&["small text", "compact text", "make the text smaller", "decrease text size", "compact typography"], SetTextSize(1));
+        assert_parse(&["large text", "bigger text", "increase text size", "make my text bigger", "large font"], SetTextSize(2));
+        assert_parse(&["normal text", "reset text size", "standard text", "default typography"], SetTextSize(0));
+        assert_parse(&["short replies", "keep it brief", "give short answers", "make replies shorter", "concise replies"], SetReplyLength(1));
+        assert_parse(&["normal replies", "reset reply length", "standard answers"], SetReplyLength(0));
+        assert_parse(&["detailed replies", "more detail", "longer answers", "full answers", "verbose replies"], SetReplyLength(2));
+        assert_none(&["shortest", "text", "reply"]);
+        assert_eq!(parse_command("make it shorter"), Some(AddTime(-DEFAULT_TIME_STEP)));
+        assert_parse(&["open the device picker", "show device picker", "change device", "switch devices", "choose a device", "connect device", "manage devices"], OpenDevicePicker);
+        assert_parse(&["show shortcuts", "keyboard shortcuts", "what can i say", "help", "voice help", "list commands", "shortcut sheet", "what commands can i use"], ShowShortcuts);
+        assert_parse(&["open the command palette", "command palette", "quick actions", "search commands", "show quick actions"], OpenCommandPalette);
+        assert_parse(&["close dialog", "dismiss the popup", "close the modal", "dismiss this dialog"], CloseDialog);
+        assert_parse(&["show daily challenge", "open daily challenge", "daily challenge", "daily", "check daily progress"], ShowDailyChallenge);
+        assert_parse(&["replay last session", "open last session", "show latest session", "replay last dab", "last session replay", "open recent dab"], OpenLastSession);
+        assert_parse(&["show profile sessions", "profile history", "show history for profiles", "filter history to profiles"], FilterHistory(F::Profiles));
+        assert_parse(&["show curve sessions", "curve history", "show history for curves", "filter history to curves"], FilterHistory(F::Curves));
+        assert_parse(&["show all sessions", "all history", "show all history", "all sessions"], FilterHistory(F::All));
+        assert_eq!(parse_command("show history"), Some(OpenTab("sessions".into())));
+        assert_eq!(parse_command("show sessions"), Some(OpenTab("sessions".into())));
+        assert_eq!(parse_command("show profiles"), Some(OpenTab("profiles".into())));
+        assert_none(&["open the pod bay doors", "scan the room", "disconnect the call", "the show was great", "daily bread"]);
+    }
+
+
 }

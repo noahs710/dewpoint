@@ -312,6 +312,11 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
             VoiceCommand::OpenTab(_) | VoiceCommand::OpenHud | VoiceCommand::CloseHud
             | VoiceCommand::MoveHud(_) | VoiceCommand::NudgeHud { .. }
             | VoiceCommand::ResetHudPosition | VoiceCommand::ShowScores | VoiceCommand::Mute | VoiceCommand::ReadStatus(_)
+            | VoiceCommand::SetTheme(_) | VoiceCommand::NextTheme | VoiceCommand::PreviousTheme
+            | VoiceCommand::SetPreference { .. } | VoiceCommand::SetTextSize(_) | VoiceCommand::SetReplyLength(_)
+            | VoiceCommand::OpenDevicePicker | VoiceCommand::ShowShortcuts | VoiceCommand::OpenCommandPalette
+            | VoiceCommand::CloseDialog | VoiceCommand::ShowDailyChallenge | VoiceCommand::OpenLastSession
+            | VoiceCommand::FilterHistory(_)
                 => LocalIntent::Ui(command),
             // Every other command (including timed heating, Stop, profile/LED
             // writes and persistent changes) is only a separate review proposal.
@@ -696,6 +701,13 @@ mod tests {
         assert_eq!(local_intent("Puffco, open prefs.", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("settings".into())));
         assert_eq!(local_intent("Puffco, what's my charge left?", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Battery)));
         assert_eq!(local_intent("Puffco, don't fire it up.", &prefs), LocalIntent::Unsupported);
+        assert_eq!(local_intent("Puffco, switch to nord theme.", &prefs), LocalIntent::Ui(VoiceCommand::SetTheme("nord".into())));
+        assert_eq!(local_intent("Puffco, turn on high contrast.", &prefs), LocalIntent::Ui(VoiceCommand::SetPreference { option: crate::AppPreference::HighContrast, on: Some(true) }));
+        assert_eq!(local_intent("Puffco, replay last session.", &prefs), LocalIntent::Ui(VoiceCommand::OpenLastSession));
+        assert_eq!(local_intent("Puffco, open the device picker.", &prefs), LocalIntent::Ui(VoiceCommand::OpenDevicePicker));
+        assert_eq!(local_intent("Puffco, what theme is this?", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Theme)));
+        assert_eq!(local_intent("Puffco, run show chill vibe.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::RunLedShow(Some("chill vibe".into()))));
+        assert_eq!(local_intent("Puffco, turn off animations.", &prefs), LocalIntent::Ui(VoiceCommand::SetPreference { option: crate::AppPreference::ReducedMotion, on: Some(true) }));
         for phrase in ["Okay, hey Puffco, um start sesh please.", "Puffco, start dab start sesh thanks.", "Puffco, could you start a session thank you."] {
             assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
         }

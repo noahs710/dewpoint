@@ -21,6 +21,8 @@ pub(crate) struct VoiceLightingBasis {
     app_output: bool,
     device_output: bool,
     active_show: Option<String>,
+    shows: Vec<(String, String)>,
+    auto_session: bool,
     brightness: u8,
     stealth: bool,
     firmware_api: u32,
@@ -30,7 +32,7 @@ pub(crate) struct VoiceLightingBasis {
 pub(crate) enum LightingDenied {
     WrongOwner, Stale, Changed, Busy, Unavailable, UnverifiedCapabilities,
     InvalidSelection, InvalidBrightness, AlreadySelected, AlreadyOn, AlreadyOff,
-    ActiveEffectNeedsReview, Unsupported,
+    ActiveEffectNeedsReview, Unsupported, NoActiveShow, UnknownShow, UnknownPalette,
 }
 impl LightingDenied {
     pub(crate) fn reason(&self) -> String {
@@ -43,6 +45,9 @@ impl LightingDenied {
             Self::UnverifiedCapabilities => "Lighting capability or brightness is unverified.",
             Self::InvalidSelection => "Choose an exact named effect from Mood Lights.",
             Self::InvalidBrightness => "Brightness is outside the device's supported raw range.",
+            Self::NoActiveShow => "No LED show is currently running.",
+            Self::UnknownShow => "Choose an exact show name from Mood Lights.",
+            Self::UnknownPalette => "Choose an exact palette name from Mood Lights.",
             Self::AlreadySelected => "Effect is already selected.",
             Self::AlreadyOn => "Mood Lights are already on.",
             Self::AlreadyOff => "Mood Lights are already off.",
@@ -78,8 +83,42 @@ impl VoiceLightingBasis {
             output_kind:s.lantern.kind, output_color:s.lantern.color,
             params:s.led.params.clone(), palettes:s.led.palettes.clone(), caps:s.led.capabilities.clone(),
             app_output:s.lantern.active, device_output:s.live.lantern_on,
-            active_show:s.led.active_show.clone(), brightness:d.brightness, stealth:d.stealth,
+            active_show:s.led.active_show.clone(),
+            shows:s.led.shows.iter().map(|show| (show.id.clone(), show.name.to_lowercase())).collect(),
+            auto_session:s.led.auto_session_led,
+            brightness:d.brightness, stealth:d.stealth,
             firmware_api:d.fw_api })
+    }
+
+    fn resolve_show(&self, requested: Option<&str>) -> Option<String> {
+        match requested {
+            None => self.active_show.clone().or_else(|| self.shows.first().map(|(id, _)| id.clone())),
+            Some(name) => {
+                let key = name.trim().to_lowercase();
+                let spaced = key.replace('-', " ");
+                let mut found = self.shows.iter().filter(|(id, label)| {
+                    id.eq_ignore_ascii_case(&key) || id.eq_ignore_ascii_case(&spaced) || *label == key || *label == spaced
+                });
+                let first = found.next()?.0.clone();
+                found.next().is_none().then_some(first)
+            }
+        }
+    }
+
+    fn resolve_palette(&self, requested: &str) -> Option<String> {
+        let raw = requested.trim().to_lowercase();
+        let key = match raw.as_str() {
+            "fire" => "ember",
+            "deep sea" | "deep-sea" | "deepsea" => "ocean",
+            "monochrome" | "grey" | "gray" => "mono",
+            _ => raw.as_str(),
+        };
+        let mut found = self.palettes.iter().filter(|p| {
+            p.id.eq_ignore_ascii_case(key) || p.name.eq_ignore_ascii_case(key)
+                || p.id.eq_ignore_ascii_case(&raw) || p.name.eq_ignore_ascii_case(&raw)
+        });
+        let first = found.next()?.id.clone();
+        found.next().is_none().then_some(first)
     }
 
     /// Produce only one existing scoped absolute operation. No relative
@@ -143,6 +182,29 @@ impl VoiceLightingBasis {
                 if !matches!(&planned,Op::SetBrightness{value:v} if v==value) {return Err(D::InvalidBrightness);}
                 planned
             },
+            VoiceCommand::AutoSessionGlow(on)=>{
+                if *on==self.auto_session {return Err(D::AlreadySelected);}
+                LanternViewModel::request_auto_session_led(*on)
+            },
+            VoiceCommand::RunLedShow(name)=>{
+                if output_now {return Err(D::ActiveEffectNeedsReview);}
+                let id=self.resolve_show(name.as_deref()).ok_or(D::UnknownShow)?;
+                LanternViewModel::request_run_show(s,&id).map_err(|_|D::UnknownShow)?
+            },
+            VoiceCommand::StopLedShow=>{
+                LanternViewModel::request_stop_show(s).map_err(|_|D::NoActiveShow)?
+            },
+            VoiceCommand::SetPalette(name)=>{
+                if output_now {return Err(D::ActiveEffectNeedsReview);}
+                let id=self.resolve_palette(name).ok_or(D::UnknownPalette)?;
+                if self.params.palette.as_deref()==Some(id.as_str()) {return Err(D::AlreadySelected);}
+                let mut params=self.params.clone();
+                params.palette=Some(id.clone());
+                model.set_params(s,params).map_err(|_|D::UnknownPalette)?;
+                let planned=model.request_params(s).map_err(|_|D::Unavailable)?;
+                if !matches!(&planned,Op::SetLedParams{params:p} if p.palette.as_deref()==Some(id.as_str())) {return Err(D::UnknownPalette);}
+                planned
+            },
             _=>return Err(D::Unsupported),
         };
         gate::authorize(&self.key,ctx,&op).map_err(|_|D::Changed)?;
@@ -185,6 +247,29 @@ mod tests {
         assert!(matches!(plan(&s,VoiceCommand::LanternOff),Ok((_,Op::LanternStop))));
         assert!(matches!(plan(&s,VoiceCommand::LanternOn),Err(LightingDenied::AlreadyOn)));
         assert!(matches!(plan(&s,VoiceCommand::LanternSelect("disco".into())),Err(LightingDenied::ActiveEffectNeedsReview)));
+    }
+    #[test]
+    fn absolute_show_palette_and_auto_session_lighting_plan(){
+        let mut s=fixture();
+        assert!(matches!(plan(&s,VoiceCommand::AutoSessionGlow(true)),Ok((_,Op::SetAutoSessionLed{on:true}))));
+        assert!(matches!(plan(&s,VoiceCommand::AutoSessionGlow(false)),Err(LightingDenied::AlreadySelected)));
+        s.led.auto_session_led=true;
+        assert!(matches!(plan(&s,VoiceCommand::AutoSessionGlow(true)),Err(LightingDenied::AlreadySelected)));
+        assert!(matches!(plan(&s,VoiceCommand::AutoSessionGlow(false)),Ok((_,Op::SetAutoSessionLed{on:false}))));
+        s=fixture();
+        assert!(matches!(plan(&s,VoiceCommand::RunLedShow(Some("chill vibe".into()))),Ok((_,Op::RunLedShow{id})) if id=="chill-vibe"));
+        assert!(matches!(plan(&s,VoiceCommand::RunLedShow(None)),Ok((_,Op::RunLedShow{id})) if id=="chill-vibe"));
+        assert!(matches!(plan(&s,VoiceCommand::RunLedShow(Some("party-mode".into()))),Ok((_,Op::RunLedShow{id})) if id=="party-mode"));
+        assert!(matches!(plan(&s,VoiceCommand::RunLedShow(Some("missing show".into()))),Err(LightingDenied::UnknownShow)));
+        assert!(matches!(plan(&s,VoiceCommand::StopLedShow),Err(LightingDenied::NoActiveShow)));
+        assert!(matches!(plan(&s,VoiceCommand::SetPalette("ocean".into())),Ok((_,Op::SetLedParams{params})) if params.palette.as_deref()==Some("ocean")));
+        assert!(matches!(plan(&s,VoiceCommand::SetPalette("fire".into())),Ok((_,Op::SetLedParams{params})) if params.palette.as_deref()==Some("ember")));
+        assert!(matches!(plan(&s,VoiceCommand::SetPalette("banana".into())),Err(LightingDenied::UnknownPalette)));
+        let mut active=fixture(); active.lantern.active=true; active.live.lantern_on=true;
+        assert!(matches!(plan(&active,VoiceCommand::RunLedShow(Some("party mode".into()))),Err(LightingDenied::ActiveEffectNeedsReview)));
+        assert!(matches!(plan(&active,VoiceCommand::SetPalette("ocean".into())),Err(LightingDenied::ActiveEffectNeedsReview)));
+        let mut show=fixture(); show.lantern.active=true; show.led.active_show=Some("chill-vibe".into());
+        assert!(matches!(plan(&show,VoiceCommand::StopLedShow),Ok((_,Op::StopLedShow))));
     }
     #[test]
     fn exact_identity_and_current_idle_baseline_required(){

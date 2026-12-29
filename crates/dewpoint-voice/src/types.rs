@@ -25,6 +25,26 @@ pub enum VoiceStatusQuery {
     Session,
     Device,
     Profile,
+    Theme,
+}
+
+/// Safe, local appearance preferences that voice may change directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppPreference {
+    Captions,
+    HighContrast,
+    ReducedMotion,
+    LargeHud,
+    Ambient,
+    Humor,
+}
+
+/// Read-only history filters that voice may select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryFilterVoice {
+    All,
+    Profiles,
+    Curves,
 }
 
 /// A control command recognized from a spoken phrase.
@@ -93,6 +113,23 @@ pub enum VoiceCommand {
     Sleep,
     Mute,
     Unmute,
+    /// Switch to a named built-in theme (canonical theme id, e.g. "nord").
+    SetTheme(String),
+    NextTheme,
+    PreviousTheme,
+    /// Toggle or explicitly set a local appearance preference (`on: None` toggles).
+    SetPreference { option: AppPreference, on: Option<bool> },
+    /// Typography size: 0 standard, 1 compact, 2 large.
+    SetTextSize(u8),
+    /// Spoken reply length: 0 normal, 1 short, 2 detailed.
+    SetReplyLength(u8),
+    OpenDevicePicker,
+    ShowShortcuts,
+    OpenCommandPalette,
+    CloseDialog,
+    ShowDailyChallenge,
+    OpenLastSession,
+    FilterHistory(HistoryFilterVoice),
 }
 
 /// Lifecycle state of the voice engine.
@@ -555,11 +592,25 @@ pub fn command_label(command: &VoiceCommand) -> String {
             VoiceStatusQuery::Profile => "Read active profile",
             VoiceStatusQuery::SavedSlot(_)=>"Read saved profile",
             VoiceStatusQuery::WeekBest | VoiceStatusQuery::PreviousProfile | VoiceStatusQuery::LatestScore => "Read session history",
+            VoiceStatusQuery::Theme => "Read current theme",
         }.to_string(),
         VoiceCommand::PowerOff => "Power off".to_string(),
         VoiceCommand::Sleep => "Sleep".to_string(),
         VoiceCommand::Mute => "Mute".to_string(),
         VoiceCommand::Unmute => "Unmute".to_string(),
+        VoiceCommand::SetTheme(id) => format!("Theme: {id}"),
+        VoiceCommand::NextTheme => "Next theme".to_string(),
+        VoiceCommand::PreviousTheme => "Previous theme".to_string(),
+        VoiceCommand::SetPreference { option, on } => format!("Preference: {option:?} {}", match on { Some(true) => "on", Some(false) => "off", None => "toggle" }),
+        VoiceCommand::SetTextSize(size) => format!("Text size: {size}"),
+        VoiceCommand::SetReplyLength(length) => format!("Reply length: {length}"),
+        VoiceCommand::OpenDevicePicker => "Open device picker".to_string(),
+        VoiceCommand::ShowShortcuts => "Show shortcuts".to_string(),
+        VoiceCommand::OpenCommandPalette => "Open command palette".to_string(),
+        VoiceCommand::CloseDialog => "Close dialog".to_string(),
+        VoiceCommand::ShowDailyChallenge => "Show daily challenge".to_string(),
+        VoiceCommand::OpenLastSession => "Open latest session replay".to_string(),
+        VoiceCommand::FilterHistory(filter) => format!("History filter: {filter:?}"),
     }
 }
 

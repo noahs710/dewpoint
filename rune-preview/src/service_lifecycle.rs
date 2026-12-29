@@ -774,7 +774,8 @@ fn review_age_valid(emitted: std::time::Instant, now: std::time::Instant) -> boo
     now.checked_duration_since(emitted).is_some_and(|age| age <= std::time::Duration::from_secs(2))
 }
 pub(crate) fn is_absolute_voice_lighting(command:&VoiceCommand)->bool {
-    matches!(command,VoiceCommand::LanternOn|VoiceCommand::LanternOff|VoiceCommand::LanternSelect(_)|VoiceCommand::SetBrightness(_))
+    matches!(command,VoiceCommand::LanternOn|VoiceCommand::LanternOff|VoiceCommand::LanternSelect(_)|VoiceCommand::SetBrightness(_)
+        |VoiceCommand::AutoSessionGlow(_)|VoiceCommand::RunLedShow(_)|VoiceCommand::StopLedShow|VoiceCommand::SetPalette(_))
 }
 fn review_is_physical(command: &VoiceCommand) -> bool {
     use VoiceCommand as V;
@@ -786,7 +787,10 @@ fn review_is_physical(command: &VoiceCommand) -> bool {
         | V::LedSpeedDown | V::RunLedShow(_) | V::StopLedShow | V::AutoSessionGlow(_)
         | V::SetPalette(_) | V::Scan | V::Disconnect | V::PowerOff | V::Sleep => true,
         V::OpenTab(_) | V::OpenHud | V::CloseHud | V::MoveHud(_) | V::NudgeHud { .. }
-        | V::ResetHudPosition | V::ShowScores | V::ReadStatus(_) | V::Mute | V::Unmute => false,
+        | V::ResetHudPosition | V::ShowScores | V::ReadStatus(_) | V::Mute | V::Unmute
+        | V::SetTheme(_) | V::NextTheme | V::PreviousTheme | V::SetPreference { .. } | V::SetTextSize(_)
+        | V::SetReplyLength(_) | V::OpenDevicePicker | V::ShowShortcuts | V::OpenCommandPalette
+        | V::CloseDialog | V::ShowDailyChallenge | V::OpenLastSession | V::FilterHistory(_) => false,
     }
 }
 fn unique_review_profile(s: &Snapshot, slot: u8) -> Option<dewpoint_core::profile::Profile> {
@@ -988,6 +992,19 @@ pub enum VoiceRoute {
     /// Start the active profile now with only the session length overridden (15-120 s).
     StartDabTimed { duration_s: u32, scope: TimedVoiceScope },
     ShowScores,
+    SetTheme(String),
+    NextTheme,
+    PreviousTheme,
+    SetPreference { option: dewpoint_voice::AppPreference, on: Option<bool> },
+    SetTextSize(u8),
+    SetReplyLength(u8),
+    OpenDevicePicker,
+    ShowShortcuts,
+    OpenCommandPalette,
+    CloseDialog,
+    ShowDailyChallenge,
+    OpenLastSession,
+    FilterHistory(crate::read_views::SessionFilter),
     /// A UI-only read of the latest observed Snapshot at receipt. Never
     /// invokes a device operation, extra BLE poll or external transmission.
     ReadStatus(VoiceStatusQuery),
@@ -1043,6 +1060,23 @@ fn plan_voice(cmd: &VoiceCommand, snap: &Snapshot) -> VoiceRoute {
             .map(|scope| VoiceRoute::StartDabTimed {duration_s:*duration_s,scope})
             .unwrap_or_else(|| VoiceRoute::OwnerReview(cmd.clone())),
         V::ShowScores => VoiceRoute::ShowScores,
+        V::SetTheme(theme) => VoiceRoute::SetTheme(theme.clone()),
+        V::NextTheme => VoiceRoute::NextTheme,
+        V::PreviousTheme => VoiceRoute::PreviousTheme,
+        V::SetPreference { option, on } => VoiceRoute::SetPreference { option: *option, on: *on },
+        V::SetTextSize(value) => VoiceRoute::SetTextSize(*value),
+        V::SetReplyLength(value) => VoiceRoute::SetReplyLength(*value),
+        V::OpenDevicePicker => VoiceRoute::OpenDevicePicker,
+        V::ShowShortcuts => VoiceRoute::ShowShortcuts,
+        V::OpenCommandPalette => VoiceRoute::OpenCommandPalette,
+        V::CloseDialog => VoiceRoute::CloseDialog,
+        V::ShowDailyChallenge => VoiceRoute::ShowDailyChallenge,
+        V::OpenLastSession => VoiceRoute::OpenLastSession,
+        V::FilterHistory(filter) => VoiceRoute::FilterHistory(match filter {
+            dewpoint_voice::HistoryFilterVoice::All => crate::read_views::SessionFilter::All,
+            dewpoint_voice::HistoryFilterVoice::Profiles => crate::read_views::SessionFilter::Profile,
+            dewpoint_voice::HistoryFilterVoice::Curves => crate::read_views::SessionFilter::Curve,
+        }),
         V::ReadStatus(query)=>VoiceRoute::ReadStatus(*query),
         V::Mute => VoiceRoute::VoiceAlreadyMuteRequested,
         V::Unmute => VoiceRoute::ExplicitUnmuteRequired,
@@ -1492,6 +1526,31 @@ mod tests {
             VoiceRoute::UnknownPage);
         let command = VoiceCommand::SelectSlot(2);
         assert_eq!(plan_voice(&command, &snap), VoiceRoute::OwnerReview(command));
+        use dewpoint_voice::{AppPreference, HistoryFilterVoice};
+        assert_eq!(plan_voice(&VoiceCommand::SetTheme("nord".into()), &snap), VoiceRoute::SetTheme("nord".into()));
+        assert_eq!(plan_voice(&VoiceCommand::NextTheme, &snap), VoiceRoute::NextTheme);
+        assert_eq!(plan_voice(&VoiceCommand::PreviousTheme, &snap), VoiceRoute::PreviousTheme);
+        let pref = VoiceCommand::SetPreference { option: AppPreference::HighContrast, on: Some(true) };
+        assert_eq!(plan_voice(&pref, &snap), VoiceRoute::SetPreference { option: AppPreference::HighContrast, on: Some(true) });
+        assert_eq!(plan_voice(&VoiceCommand::SetTextSize(2), &snap), VoiceRoute::SetTextSize(2));
+        assert_eq!(plan_voice(&VoiceCommand::SetReplyLength(1), &snap), VoiceRoute::SetReplyLength(1));
+        assert_eq!(plan_voice(&VoiceCommand::OpenDevicePicker, &snap), VoiceRoute::OpenDevicePicker);
+        assert_eq!(plan_voice(&VoiceCommand::ShowShortcuts, &snap), VoiceRoute::ShowShortcuts);
+        assert_eq!(plan_voice(&VoiceCommand::OpenCommandPalette, &snap), VoiceRoute::OpenCommandPalette);
+        assert_eq!(plan_voice(&VoiceCommand::CloseDialog, &snap), VoiceRoute::CloseDialog);
+        assert_eq!(plan_voice(&VoiceCommand::ShowDailyChallenge, &snap), VoiceRoute::ShowDailyChallenge);
+        assert_eq!(plan_voice(&VoiceCommand::OpenLastSession, &snap), VoiceRoute::OpenLastSession);
+        assert_eq!(plan_voice(&VoiceCommand::FilterHistory(HistoryFilterVoice::Profiles), &snap), VoiceRoute::FilterHistory(crate::read_views::SessionFilter::Profile));
+        assert_eq!(plan_voice(&VoiceCommand::FilterHistory(HistoryFilterVoice::Curves), &snap), VoiceRoute::FilterHistory(crate::read_views::SessionFilter::Curve));
+        for ui in [pref, VoiceCommand::SetTheme("nord".into()), VoiceCommand::OpenDevicePicker, VoiceCommand::OpenLastSession] {
+            assert!(!review_is_physical(&ui));
+        }
+        for light in [VoiceCommand::AutoSessionGlow(true), VoiceCommand::RunLedShow(None), VoiceCommand::StopLedShow, VoiceCommand::SetPalette("ocean".into())] {
+            assert!(is_absolute_voice_lighting(&light));
+            assert!(review_is_physical(&light));
+        }
+        assert!(review_is_physical(&VoiceCommand::BrightnessUp));
+        assert!(!is_absolute_voice_lighting(&VoiceCommand::BrightnessUp));
     }
 
     #[test]

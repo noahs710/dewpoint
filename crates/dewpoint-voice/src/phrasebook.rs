@@ -5,12 +5,40 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::types::{VoiceCommand, VoiceStatusQuery};
+use crate::types::{AppPreference, HistoryFilterVoice, VoiceCommand, VoiceStatusQuery};
 
 const RAW: &str = include_str!("../phrasebook.tsv");
 
 fn parse_action(code: &str) -> Option<VoiceCommand> {
     use VoiceCommand as V;
+    if let Some(arg) = code.strip_prefix("theme:") {
+        return Some(V::SetTheme(arg.to_string()));
+    }
+    if let Some(arg) = code.strip_prefix("pref:") {
+        let (option, state) = arg.split_once(':')?;
+        let option = match option {
+            "captions" => AppPreference::Captions,
+            "contrast" => AppPreference::HighContrast,
+            "motion" => AppPreference::ReducedMotion,
+            "large_hud" => AppPreference::LargeHud,
+            "ambient" => AppPreference::Ambient,
+            "humor" => AppPreference::Humor,
+            _ => return None,
+        };
+        let on = match state {
+            "on" => Some(true),
+            "off" => Some(false),
+            "toggle" => None,
+            _ => return None,
+        };
+        return Some(V::SetPreference { option, on });
+    }
+    if let Some(arg) = code.strip_prefix("text_size:") {
+        return arg.parse::<u8>().ok().filter(|v| *v <= 2).map(V::SetTextSize);
+    }
+    if let Some(arg) = code.strip_prefix("reply_length:") {
+        return arg.parse::<u8>().ok().filter(|v| *v <= 2).map(V::SetReplyLength);
+    }
     if let Some(arg) = code.strip_prefix("tab:") {
         return Some(V::OpenTab(arg.to_string()));
     }
@@ -24,6 +52,7 @@ fn parse_action(code: &str) -> Option<VoiceCommand> {
             "session" => VoiceStatusQuery::Session,
             "device" => VoiceStatusQuery::Device,
             "profile" => VoiceStatusQuery::Profile,
+            "theme" => VoiceStatusQuery::Theme,
             _ => return None,
         }));
     }
@@ -78,6 +107,17 @@ fn parse_action(code: &str) -> Option<VoiceCommand> {
         "sleep" => V::Sleep,
         "mute" => V::Mute,
         "unmute" => V::Unmute,
+        "next_theme" => V::NextTheme,
+        "prev_theme" => V::PreviousTheme,
+        "device_picker" => V::OpenDevicePicker,
+        "shortcuts" => V::ShowShortcuts,
+        "command_palette" => V::OpenCommandPalette,
+        "close_dialog" => V::CloseDialog,
+        "daily" => V::ShowDailyChallenge,
+        "last_session" => V::OpenLastSession,
+        "history_all" => V::FilterHistory(HistoryFilterVoice::All),
+        "history_profiles" => V::FilterHistory(HistoryFilterVoice::Profiles),
+        "history_curves" => V::FilterHistory(HistoryFilterVoice::Curves),
         _ => return None,
     })
 }

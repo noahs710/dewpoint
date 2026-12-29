@@ -66,7 +66,7 @@ pub use parser::{
     DEFAULT_TIME_STEP, DEFAULT_WAKE_WORD, WAKE_WORDS,
 };
 pub use types::{
-    clamp_dab_duration, command_label, HudPosition, VoiceCommand, VoiceEvent, VoicePrefs, VoiceStatusQuery,
+    clamp_dab_duration, command_label, AppPreference, HistoryFilterVoice, HudPosition, VoiceCommand, VoiceEvent, VoicePrefs, VoiceStatusQuery,
     VoiceReviewDecision, VoiceReviewDecisionEvent, VoiceReviewEvent, VoiceStartEvidence, VoiceStartMode, VoiceStopEvidence, VoiceState, VoiceStatus, DAB_MAX_DURATION_S, DAB_MIN_DURATION_S, DEFAULT_HUD_ANCHOR,
     DEFAULT_PHRASE_WINDOW_MS, HUD_ANCHORS, MAX_HUD_OFFSET_PX, MAX_PHRASE_WINDOW_MS,
     MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS,
