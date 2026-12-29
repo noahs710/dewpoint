@@ -6,6 +6,7 @@ use crate::lantern::{LanternKind, LedParams};
 use crate::led_show::LedShow;
 use crate::session::SessionRecord;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -429,27 +430,30 @@ struct StoreLoadWarning {
     write_blocked: bool,
 }
 
-// Exact byte equality needs no hash/JSON reparse. Cap the one retained
-// witness at 8 MiB, so unusually long trace libraries use the original path.
 const MAX_COMMITTED_WITNESS_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone)]
-struct CommittedHistory {
-    bytes: Vec<u8>,
-    session_ids: Vec<String>,
+enum CommittedStore {
+    Exact { bytes: Vec<u8>, session_ids: Vec<String> },
+    Large { hash: [u8; 32], has_sessions: bool },
 }
-impl std::fmt::Debug for CommittedHistory {
+impl std::fmt::Debug for CommittedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CommittedHistory").field("bytes", &self.bytes.len())
-            .field("session_count", &self.session_ids.len()).finish()
+        f.write_str("CommittedStore(..)")
     }
 }
-impl CommittedHistory {
-    fn new(bytes: Vec<u8>, data: &StoreData) -> Option<Self> {
-        if bytes.len() > MAX_COMMITTED_WITNESS_BYTES { return None; }
-        Some(Self { bytes, session_ids: data.sessions.iter().map(|r| r.id.clone()).collect() })
+impl CommittedStore {
+    fn new(bytes: Vec<u8>, data: &StoreData) -> Self {
+        if bytes.len() > MAX_COMMITTED_WITNESS_BYTES {
+            return Self::Large { hash: Sha256::digest(&bytes).into(), has_sessions: !data.sessions.is_empty() };
+        }
+        Self::Exact { bytes, session_ids: data.sessions.iter().map(|r| r.id.clone()).collect() }
     }
-    fn matches(&self, bytes: &[u8], data: &StoreData) -> bool {
-        self.session_ids.iter().eq(data.sessions.iter().map(|r| &r.id)) && self.bytes == bytes
+
+    fn matches(&self, current: &[u8]) -> bool {
+        match self {
+            Self::Exact { bytes, .. } => bytes == current,
+            Self::Large { hash, .. } => Sha256::digest(current)[..] == hash[..],
+        }
     }
 }
 
@@ -459,9 +463,21 @@ pub struct Store {
     pub data: StoreData,
     dirty: bool,
     load_warning: Option<StoreLoadWarning>,
-    // Exact disk bytes from our last verified load/commit, never a timestamp
-    // or length-only assumption about an independently edited file.
-    committed_history: Option<CommittedHistory>,
+    save_error: Option<String>,
+    committed: Option<CommittedStore>,
+}
+
+fn lock_store(path: &Path) -> std::io::Result<std::fs::File> {
+    let lock = std::fs::File::options()
+        .read(true).write(true).create(true).truncate(false)
+        .open(path.with_added_extension("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock, "Another Dewpoint process is saving. Try again.",
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 impl Store {
@@ -479,7 +495,7 @@ impl Store {
         }
 
         let mut load_warning = None;
-        let mut committed_history = None;
+        let mut committed = None;
         let data = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<StoreData>(&bytes) {
                 parsed if match &parsed {
@@ -496,7 +512,7 @@ impl Store {
                     StoreData::default()
                 }
                 Ok(mut d) => {
-                    committed_history = CommittedHistory::new(bytes, &d);
+                    committed = Some(CommittedStore::new(bytes, &d));
                     d.version = STORE_VERSION;
                     d
                 }
@@ -513,7 +529,9 @@ impl Store {
                     };
                     tracing::warn!("{}", warning.message);
                     load_warning = Some(warning);
-                    StoreData::default()
+                    let empty = StoreData::default();
+                    committed = Some(CommittedStore::new(bytes, &empty));
+                    empty
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreData::default(),
@@ -530,10 +548,11 @@ impl Store {
                 StoreData::default()
             }
         };
-        Self { path, data, dirty: false, load_warning, committed_history }
+        Self { path, data, dirty: false, load_warning, save_error: None, committed }
     }
 
     pub fn request_history_recovery(path: &Path) -> std::io::Result<()> {
+        let _lock = lock_store(path)?;
         let archive = path.with_extension("history.json");
         let data = read_supported_history(&archive)?;
         if data.sessions.is_empty() {
@@ -547,6 +566,8 @@ impl Store {
         let marker = self.path.with_extension("recover");
         if self.load_warning.is_some() || !marker.is_file() { return; }
         let recovered = (|| -> Result<(), String> {
+            let _lock = lock_store(&self.path).map_err(|e| e.to_string())?;
+            if !marker.try_exists().map_err(|e| e.to_string())? { return Ok(()); }
             let data = read_supported_history(&self.path.with_extension("history.json")).map_err(|e| e.to_string())?;
             let mut next = self.data.clone();
             let mut ids: std::collections::HashSet<_> = next.sessions.iter().map(|r| r.id.clone()).collect();
@@ -556,9 +577,8 @@ impl Store {
             }
             // Commit first. A failed replacement must not expose a recovered
             // in-memory history that never reached disk.
-            write_atomic(&self.path, &next).map_err(|e| e.to_string())?;
+            self.committed = Some(self.commit_locked(&next).map_err(|e| e.to_string())?);
             self.data = next;
-            self.committed_history = None; // The next save revalidates the recovered bytes.
             std::fs::remove_file(marker).map_err(|e| e.to_string())
         })();
         if let Err(e) = recovered {
@@ -566,17 +586,39 @@ impl Store {
         }
     }
 
-    fn archive_history(&self) -> Result<(), CoreError> {
-        if self.path.with_extension("recover").exists() { return Ok(()); }
-        let Ok(bytes) = std::fs::read(&self.path) else { return Ok(()) };
-        // Same exact committed bytes and same session IDs: the established
-        // archive rule would return without writing. Skip only deserialization.
-        // Any externally changed bytes or history membership take the old path.
-        if self.committed_history.as_ref().is_some_and(|known| known.matches(&bytes, &self.data)) {
+    fn commit_locked(&self, data: &StoreData) -> Result<CommittedStore, CoreError> {
+        let current = match std::fs::read(&self.path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(CoreError::Storage(format!("Cannot verify the current store: {e}"))),
+        };
+        match (&self.committed, &current) {
+            (None, None) => {}
+            (Some(known), Some(bytes)) if known.matches(bytes) => {}
+            _ => return Err(CoreError::Storage(
+                "Store changed on disk. Changes were not saved. Close other Dewpoint instances and reopen the app.".into()
+            )),
+        }
+        let bytes = serde_json::to_vec_pretty(data)?;
+        if let Some(old) = current {
+            self.archive_history(&old, data)?;
+        }
+        write_atomic_bytes_with(&self.path, &bytes, |tmp, dest| std::fs::rename(tmp, dest))?;
+        Ok(CommittedStore::new(bytes, data))
+    }
+
+    fn archive_history(&self, bytes: &[u8], data: &StoreData) -> Result<(), CoreError> {
+        if self.path.with_extension("recover").try_exists().map_err(|e| CoreError::Storage(e.to_string()))? {
             return Ok(());
         }
-        let Ok(old) = serde_json::from_slice::<StoreData>(&bytes) else { return Ok(()) };
-        if old.sessions.is_empty() || old.sessions.iter().map(|r| &r.id).eq(self.data.sessions.iter().map(|r| &r.id)) { return Ok(()); }
+        match &self.committed {
+            Some(CommittedStore::Exact { session_ids, .. }) if session_ids.is_empty()
+                || session_ids.iter().eq(data.sessions.iter().map(|r| &r.id)) => return Ok(()),
+            Some(CommittedStore::Large { has_sessions: false, .. }) => return Ok(()),
+            _ => {}
+        }
+        let old: StoreData = serde_json::from_slice(bytes)?;
+        if old.sessions.is_empty() || old.sessions.iter().map(|r| &r.id).eq(data.sessions.iter().map(|r| &r.id)) { return Ok(()); }
         let archive = self.path.with_extension("history.json");
         // A separate history archive may outlive a downgrade or become
         // unreadable. Do not overwrite unknown recovery data while saving.
@@ -595,12 +637,16 @@ impl Store {
     }
 
     pub fn load_in_memory() -> Self {
-        Self { path: PathBuf::new(), data: StoreData::default(), dirty: false, load_warning: None, committed_history: None }
+        Self { path: PathBuf::new(), data: StoreData::default(), dirty: false, load_warning: None, save_error: None, committed: None }
     }
 
     /// Explain startup recovery to the owner without exposing any stored data.
     pub(crate) fn load_warning(&self) -> Option<&str> {
         self.load_warning.as_ref().map(|warning| warning.message.as_str())
+    }
+
+    pub(crate) fn storage_warning(&self) -> Option<&str> {
+        self.save_error.as_deref().or_else(|| self.load_warning())
     }
 
     pub fn path(&self) -> &Path {
@@ -623,12 +669,20 @@ impl Store {
             self.dirty = false;
             return Ok(());
         }
-        self.archive_history()?;
-        let bytes = serde_json::to_vec_pretty(&self.data).map_err(|e| CoreError::Storage(e.to_string()))?;
-        write_atomic_bytes_with(&self.path, &bytes, |tmp, dest| std::fs::rename(tmp, dest))?;
-        self.committed_history = CommittedHistory::new(bytes, &self.data);
+        let result = self.save_to_disk();
+        self.save_error = result.as_ref().err().map(|e| match e {
+            CoreError::Storage(message) => message.clone(),
+            other => other.to_string(),
+        });
+        self.committed = Some(result?);
         self.dirty = false;
         Ok(())
+    }
+
+    fn save_to_disk(&self) -> Result<CommittedStore, CoreError> {
+        ensure_store_parent(&self.path)?;
+        let _lock = lock_store(&self.path).map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.commit_locked(&self.data)
     }
 
     pub fn save_if_dirty(&mut self) -> Result<(), CoreError> {
@@ -703,7 +757,15 @@ fn write_atomic_with(
     replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), CoreError> {
     let bytes = serde_json::to_vec_pretty(data).map_err(|e| CoreError::Storage(e.to_string()))?;
+    ensure_store_parent(path)?;
     write_atomic_bytes_with(path, &bytes, replace)
+}
+
+fn ensure_store_parent(path: &Path) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| CoreError::Storage(format!("create store directory: {e}")))?;
+    }
+    Ok(())
 }
 
 fn write_atomic_bytes_with(
@@ -711,9 +773,6 @@ fn write_atomic_bytes_with(
     bytes: &[u8],
     replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| CoreError::Storage(format!("create dir {}: {e}", parent.display())))?;
-    }
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     // create_new prevents truncating a temp file owned by another writer, even
     // in the unlikely event of a random-name collision.
@@ -748,10 +807,11 @@ mod tests {
 
     #[test]
     fn committed_history_witness_has_explicit_memory_cap() {
-        assert!(CommittedHistory::new(vec![0; MAX_COMMITTED_WITNESS_BYTES + 1], &StoreData::default()).is_none());
+        let large = CommittedStore::new(vec![0; MAX_COMMITTED_WITNESS_BYTES + 1], &StoreData::default());
+        assert!(matches!(large, CommittedStore::Large { .. }));
     }
     #[test]
-    fn verified_committed_history_skips_reparse_but_external_bytes_are_archived() {
+    fn settings_only_save_skips_archive_and_rejects_external_replacement() {
         let p = temp_path("history-digest");
         let archive = p.with_extension("history.json");
         let mut data = StoreData::default();
@@ -762,19 +822,16 @@ mod tests {
         store.mark_dirty();
         store.save().unwrap();
         assert!(!archive.exists());
-        assert!(store.committed_history.as_ref().unwrap().matches(&std::fs::read(&p).unwrap(), &store.data));
-        // Independent writer replaced disk bytes and session membership. Never
-        // skip archival solely because our in-memory IDs are unchanged.
         let mut external = StoreData::default();
         external.sessions.push(SessionRecord::new("outside", "a", "b"));
         write_atomic(&p, &external).unwrap();
         store.data.settings.api_port = 8139;
         store.mark_dirty();
-        store.save().unwrap();
-        assert_eq!(read_supported_history(&archive).unwrap().sessions[0].id, "outside");
-        assert_eq!(Store::load(&p).data.sessions[0].id, "original");
+        assert!(store.save().is_err());
+        assert!(!archive.exists());
+        assert_eq!(Store::load(&p).data.sessions[0].id, "outside");
+        std::fs::remove_file(p.with_added_extension("lock")).unwrap();
         std::fs::remove_file(&p).unwrap();
-        std::fs::remove_file(&archive).unwrap();
     }
     #[test]
     fn curve_vault_legacy_backup_keeps_missing_scratch_provenance() {
@@ -837,6 +894,83 @@ mod tests {
         assert!(!store.is_dirty());
         assert_eq!(Store::load(&p).data.settings.api_port, 9002);
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn stale_save_preserves_newer_history_settings_and_previous_archive() {
+        let path = temp_path("stale-owner");
+        let archive = path.with_extension("history.json");
+        let mut writer = Store::load(&path);
+        writer.data.push_session(SessionRecord::new("first", "a", "b"));
+        writer.save().unwrap();
+        let mut stale = Store::load(&path);
+        writer.data.push_session(SessionRecord::new("second", "c", "d"));
+        writer.data.settings.api_port = 9001;
+        writer.save().unwrap();
+        let active_bytes = std::fs::read(&path).unwrap();
+        let archive_bytes = std::fs::read(&archive).unwrap();
+
+        stale.mutate(|d| d.settings.theme = "night".into());
+        let result = stale.save_if_dirty();
+        let reopened = Store::load(&path);
+        assert_eq!(reopened.data.sessions.len(), 2);
+        assert_eq!(reopened.data.settings.api_port, 9001);
+        assert!(matches!(result, Err(CoreError::Storage(_))));
+        assert!(stale.is_dirty());
+        assert!(stale.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), active_bytes);
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+        std::fs::remove_file(path.with_added_extension("lock")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(archive).unwrap();
+    }
+
+    #[test]
+    fn busy_store_defers_save_and_recovery_without_rotating_history() {
+        let path = temp_path("concurrent-owner");
+        let archive = path.with_extension("history.json");
+        let marker = path.with_extension("recover");
+        let lock_path = path.with_extension("json.lock");
+        let mut store = Store::load(&path);
+        store.data.push_session(SessionRecord::new("original", "a", "b"));
+        store.save().unwrap();
+        store.data.push_session(SessionRecord::new("active", "c", "d"));
+        store.save().unwrap();
+        let active_bytes = std::fs::read(&path).unwrap();
+        let archive_bytes = std::fs::read(&archive).unwrap();
+        let writer = std::fs::File::options().write(true).create(true).truncate(false).open(&lock_path).unwrap();
+        writer.try_lock().unwrap();
+        store.mutate(|d| d.sessions.clear());
+        assert!(store.save_if_dirty().is_err());
+        assert!(store.is_dirty());
+        assert!(Store::request_history_recovery(&path).is_err());
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), active_bytes);
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+
+        drop(writer);
+        store.save_if_dirty().unwrap();
+        assert!(Store::load(&path).data.sessions.is_empty());
+        Store::request_history_recovery(&path).unwrap();
+        let writer = std::fs::File::open(&lock_path).unwrap();
+        writer.try_lock().unwrap();
+        let mut blocked = Store::load(&path);
+        blocked.recover_history();
+        assert!(blocked.load_warning().is_some());
+        assert!(blocked.data.sessions.is_empty());
+        assert!(Store::load(&path).data.sessions.is_empty());
+        assert!(marker.exists());
+        drop(writer);
+        let mut retry = Store::load(&path);
+        retry.recover_history();
+        assert_eq!(retry.data.sessions.len(), 2);
+        assert!(!marker.exists());
+        retry.mutate(|d| d.settings.api_port = 9003);
+        retry.save_if_dirty().unwrap();
+        assert_eq!(Store::load(&path).data.settings.api_port, 9003);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(archive).unwrap();
+        std::fs::remove_file(lock_path).unwrap();
     }
 
     #[test]

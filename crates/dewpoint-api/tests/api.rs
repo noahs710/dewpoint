@@ -20,6 +20,97 @@ fn test_app(engine: Engine) -> axum::Router {
     dewpoint_api::server::router_with_writes(engine, true)
 }
 
+struct TestStore(std::path::PathBuf);
+
+impl TestStore {
+    fn new(case: &str) -> Self {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("dewpoint-api-{case}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir.join("store.json"))
+    }
+}
+
+impl Drop for TestStore {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.with_added_extension("lock"));
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir(self.0.parent().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn stale_settings_writes_fail_through_rest_and_websocket_without_changing_live_state() {
+    let fixture = TestStore::new("settings");
+    let path = &fixture.0;
+    let mut writer = Store::load(path);
+    writer.data.settings.theme = "before".into();
+    writer.save().unwrap();
+    let engine = Engine::spawn(Store::load(path));
+    let app = test_app(engine.clone());
+    let before = engine.snapshot();
+    writer.data.settings.theme = "newest".into();
+    writer.save().unwrap();
+    let bytes = std::fs::read(path).unwrap();
+
+    let patch = json!({"theme": "stale", "api_port": 9911});
+    let (status, response) = call(&app, Method::PATCH, "/api/settings", Some(patch.clone())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response["error"].as_str().unwrap().contains("changed on disk"));
+    assert!(handle_ws_command(&engine, "settings.patch", &patch).await.is_err());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.settings, before.settings);
+    assert_eq!(snapshot.api.port, before.api.port);
+    assert_eq!(engine.store_data().settings, before.settings);
+    let warnings: Vec<_> = snapshot.activity.iter().filter(|item| item.kind == "storage").collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].message.contains("changed on disk"));
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert!(!engine.update_store_recovery_clear());
+}
+
+#[tokio::test]
+async fn busy_store_rejects_library_edits_and_clears_warning_after_retry() {
+    let fixture = TestStore::new("library");
+    let path = &fixture.0;
+    let mut store = Store::load(path);
+    store.save().unwrap();
+    let engine = Engine::spawn(store);
+    let app = test_app(engine.clone());
+    let curve = json!({
+        "id": "even", "name": "Even", "duration_s": 40.0,
+        "keyframes": [{"t": 0.0, "temp_f": 420.0}, {"t": 20.0, "temp_f": 420.0}]
+    });
+    let show = demo_show("Evening");
+    let lock = std::fs::File::open(path.with_added_extension("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let curve_status = call(&app, Method::POST, "/api/curves", Some(curve.clone())).await.0;
+    let show_status = call(&app, Method::POST, "/api/led/shows", Some(show.clone())).await.0;
+    assert_eq!((curve_status, show_status), (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::INTERNAL_SERVER_ERROR));
+    assert!(engine.store_data().curves.is_empty());
+    assert!(engine.store_data().led_shows.is_empty());
+    assert!(engine.snapshot().activity.iter().any(|entry| entry.kind == "storage"));
+    drop(lock);
+    assert_eq!(call(&app, Method::POST, "/api/curves", Some(curve)).await.0, StatusCode::OK);
+    assert!(engine.update_store_recovery_clear());
+    assert!(engine.snapshot().activity.iter().all(|entry| entry.kind != "storage"));
+    assert!(Store::load(path).data.led_shows.is_empty());
+    assert_eq!(call(&app, Method::POST, "/api/led/shows", Some(show)).await.0, StatusCode::OK);
+    let saved = Store::load(path);
+    assert_eq!(saved.data.curves.len(), 1);
+    assert_eq!(saved.data.led_shows.len(), 1);
+    let lock = std::fs::File::open(path.with_added_extension("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let original = saved.data.curves[0].clone();
+    assert!(engine.call(Op::DeleteCurve { id: original.id.clone() }).await.is_err());
+    assert!(engine.call(Op::ImportCurve { code: original.share_code() }).await.is_err());
+    assert!(engine.call(Op::DeleteLedShow { id: saved.data.led_shows[0].id.clone() }).await.is_err());
+    let library = engine.store_data();
+    assert_eq!(library.curves, saved.data.curves);
+    assert_eq!(library.counters.curves_imported, saved.data.counters.curves_imported);
+    assert_eq!(library.led_shows, saved.data.led_shows);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_api_policy_denies_rest_and_websocket_mutations() {
     use tokio_tungstenite::tungstenite::Message as WsMsg;

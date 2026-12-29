@@ -1224,7 +1224,7 @@ impl Engine {
     }
 
     pub fn update_store_recovery_clear(&self) -> bool {
-        self.store.lock().ok().is_some_and(|store| store.load_warning().is_none() && store.data.curve_vault.is_none())
+        self.store.lock().ok().is_some_and(|store| store.storage_warning().is_none() && store.data.curve_vault.is_none())
     }
 
     pub fn store_data(&self) -> StoreData {
@@ -1349,6 +1349,10 @@ fn daily_snapshot(store: &Store) -> DailyInfo {
     ).retired_presentation()
 }
 
+fn storage_activity(message: &str) -> ActivityEntry {
+    ActivityEntry { at: now_rfc3339(), kind: "storage".into(), message: message.into() }
+}
+
 fn base_snapshot(store: &Store) -> Snapshot {
     let (curves, sessions, achievements, level, stats, _) = stats_and_lists(store);
     let mut snap = Snapshot::default();
@@ -1358,6 +1362,7 @@ fn base_snapshot(store: &Store) -> Snapshot {
     snap.level = level;
     snap.stats = stats;
     snap.settings = store.data.settings.clone();
+    snap.activity.extend(store.storage_warning().map(storage_activity));
     snap.api = ApiInfo { running: false, port: store.data.settings.api_port };
     snap.daily = daily_snapshot(store);
     snap.led = led_info_from_prefs(&store.data.led);
@@ -1526,9 +1531,7 @@ impl Host {
     fn new(store: Arc<StdMutex<Store>>, snap_tx: watch::Sender<Arc<Snapshot>>, ev_tx: mpsc::UnboundedSender<Internal>) -> Self {
         let (settings, prefs, storage_warning) = {
             let guard = store.lock().unwrap_or_else(|p| p.into_inner());
-            let warning = guard.load_warning().map(|message| ActivityEntry {
-                at: now_rfc3339(), kind: "storage".into(), message: message.into(),
-            });
+            let warning = guard.storage_warning().map(storage_activity);
             (guard.data.settings.clone(), guard.data.led.clone(), warning)
         };
         Self {
@@ -1609,6 +1612,16 @@ impl Host {
             tracing::warn!("store save failed: {e}");
         }
         r
+    }
+
+    fn save_field<T>(&self, field: fn(&mut StoreData) -> &mut T, value: T) -> Result<(), CoreError> {
+        let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let prior = std::mem::replace(field(&mut store.data), value);
+        if let Err(e) = store.save() {
+            *field(&mut store.data) = prior;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn activity(&mut self, kind: &str, message: impl Into<String>) {
@@ -1715,6 +1728,10 @@ impl Host {
     fn build_snapshot(&mut self) -> Snapshot {
         let (curves, sessions, achievements, level, stats, _, daily) = {
             let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
+            let warning = guard.storage_warning();
+            if self.storage_warning.as_ref().map(|entry| entry.message.as_str()) != warning {
+                self.storage_warning = warning.map(storage_activity);
+            }
             let daily = daily_snapshot(&guard);
             let (curves, sessions, achievements, level, stats, n) = stats_and_lists(&guard);
             (curves, sessions, achievements, level, stats, n, daily)
@@ -1869,7 +1886,7 @@ impl Host {
         }};
         let succeeded = res.is_ok();
         if cmd.reply.is_some() {
-            if succeeded {
+            if succeeded || matches!(res, Err(CoreError::Storage(_))) {
                 // Publish before replying so callers observing the snapshot see the effect.
                 self.publish();
             }
@@ -2663,11 +2680,8 @@ impl Host {
             Op::RunCurve { id } => self.op_run_curve(&id).await,
             Op::StopCurve => self.op_stop_curve().await,
             Op::SetCurveDriver { live } => {
+                self.save_field(|data| &mut data.settings.curve_driver_live, live)?;
                 self.settings.curve_driver_live = live;
-                self.with_store(|s| {
-                    s.data.settings.curve_driver_live = live;
-                    s.mark_dirty();
-                });
                 Ok(())
             }
             Op::LanternSelect { kind, color } => {
@@ -2762,72 +2776,71 @@ impl Host {
                 if patch.emergency_cutoff_f.is_some_and(|v| validated_emergency_cutoff_f(v).is_none()) {
                     return Err(control_denied("invalid thermal limit"));
                 }
+                let mut next = self.settings.clone();
                 let mut changed_port = None;
                 if let Some(v) = patch.api_enabled {
-                    self.settings.api_enabled = v;
+                    next.api_enabled = v;
                 }
                 if let Some(v) = patch.api_port {
                     if v >= 1024 {
-                        self.settings.api_port = v;
-                        self.api_port = v;
+                        next.api_port = v;
                         changed_port = Some(v);
                     }
                 }
                 if let Some(v) = patch.auto_record {
-                    self.settings.auto_record = v;
+                    next.auto_record = v;
                 }
                 if let Some(v) = patch.emergency_cutoff {
-                    self.settings.emergency_cutoff = v;
+                    next.emergency_cutoff = v;
                 }
                 if let Some(v) = patch.emergency_cutoff_f {
                     // Reject malformed thresholds rather than changing them.
-                    self.settings.emergency_cutoff_f = validated_emergency_cutoff_f(v)
+                    next.emergency_cutoff_f = validated_emergency_cutoff_f(v)
                         .ok_or_else(|| control_denied("invalid thermal limit"))?;
                 }
                 if let Some(v) = patch.notify_unlocks {
-                    self.settings.notify_unlocks = v;
+                    next.notify_unlocks = v;
                 }
                 if let Some(v) = patch.curve_driver_live {
-                    self.settings.curve_driver_live = v;
+                    next.curve_driver_live = v;
                 }
                 if let Some(v) = patch.live_scoring {
-                    self.settings.live_scoring = v;
+                    next.live_scoring = v;
                 }
                 if let Some(v) = patch.onboarding_done {
-                    self.settings.onboarding_done = v;
+                    next.onboarding_done = v;
                 }
                 if let Some(v) = patch.pairing_experienced {
-                    self.settings.pairing_experienced = v;
+                    next.pairing_experienced = v;
                 }
                 if let Some(v) = patch.pairing_tutorial_done {
-                    self.settings.pairing_tutorial_done = v;
+                    next.pairing_tutorial_done = v;
                 }
                 if let Some(v) = patch.minimize_to_tray {
-                    self.settings.minimize_to_tray = v;
+                    next.minimize_to_tray = v;
                 }
-                if let Some(theme) = patch.theme.filter(|t| t.len() <= 64) { self.settings.theme = theme; }
+                if let Some(theme) = patch.theme.filter(|t| t.len() <= 64) { next.theme = theme; }
                 if let Some(v) = patch.window_opacity {
                     if v.is_finite() {
-                        self.settings.window_opacity = v.clamp(crate::store::MIN_OPACITY, 1.0);
+                        next.window_opacity = v.clamp(crate::store::MIN_OPACITY, 1.0);
                     }
                 }
                 if let Some(v) = patch.hud_opacity {
                     if v.is_finite() {
-                        self.settings.hud_opacity = v.clamp(crate::store::MIN_OPACITY, 1.0);
+                        next.hud_opacity = v.clamp(crate::store::MIN_OPACITY, 1.0);
                     }
                 }
                 if let Some(v) = patch.voice_input {
-                    self.settings.voice_input = v;
+                    next.voice_input = v;
                 }
                 if let Some(v) = patch.last_device_family {
-                    self.settings.last_device_family = v;
+                    next.last_device_family = v;
                 }
-                let s = self.settings.clone();
-                self.with_store(|st| {
-                    st.data.settings = s;
-                    st.mark_dirty();
-                });
-                let _ = changed_port;
+                self.save_field(|data| &mut data.settings, next.clone())?;
+                self.settings = next;
+                if let Some(port) = changed_port {
+                    self.api_port = port;
+                }
                 Ok(())
             }
             Op::DeleteSession { id } => {
@@ -3572,42 +3585,52 @@ impl Host {
         Ok(())
     }
 
+    fn edit_curves<R>(&self, edit: impl FnOnce(&mut StoreData) -> Result<R, CoreError>) -> Result<R, CoreError> {
+        let mut store = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let prior = (store.data.curves.clone(), store.data.curve_presets.clone(), store.data.counters.curves_imported);
+        let result = edit(&mut store.data).and_then(|value| {
+            store.save()?;
+            Ok(value)
+        });
+        if result.is_err() {
+            (store.data.curves, store.data.curve_presets, store.data.counters.curves_imported) = prior;
+        }
+        result
+    }
+
     fn op_save_curve(&mut self, curve: Curve) -> Result<(), CoreError> {
         let now = now_rfc3339();
         let preset_id = curve.builtin && Curve::builtin_presets().iter().any(|b| b.id == curve.id);
         if preset_id && self.curve_run.as_ref().is_some_and(|r| r.curve.id == curve.id) {
             return Err(CoreError::Invalid("This preset is running. Stop the curve before editing it.".into()));
         }
-        let saved = self.with_store(|s| -> Result<Curve, CoreError> {
-            let mut c = curve.clone();
+        let saved = self.edit_curves(|data| {
+            let mut c = curve;
             if preset_id {
                 c.builtin = true;
-                c.name = s.data.unique_curve_name(&c.name, Some(&c.id));
-                let saved = s.data.upsert_curve_preset(c)?;
-                s.mark_dirty();
-                return Ok(saved);
+                c.name = data.unique_curve_name(&c.name, Some(&c.id));
+                return data.upsert_curve_preset(c);
             }
             c.builtin = false;
             if c.created_at.trim().is_empty() {
-                c.created_at = now.clone();
+                c.created_at = now;
             }
             if c.id.trim().is_empty() || Curve::builtin_presets().iter().any(|b| b.id == c.id) {
                 let base = crate::curve::slug(&c.name);
                 let mut id = base.clone();
                 let mut n = 2;
-                while s.data.all_curves().iter().any(|b| b.id == id) {
+                while data.all_curves().iter().any(|b| b.id == id) {
                     id = format!("{base}-{n}");
                     n += 1;
                 }
                 c.id = id;
             }
-            c.name = s.data.unique_curve_name(&c.name, Some(&c.id));
+            c.name = data.unique_curve_name(&c.name, Some(&c.id));
             c = c.validate_and_fix()?;
             if c.id.is_empty() {
                 c.id = crate::curve::slug(&c.name);
             }
-            s.data.upsert_curve(c.clone())?;
-            s.mark_dirty();
+            data.upsert_curve(c.clone())?;
             Ok(c)
         })?;
         self.refresh_unlocks();
@@ -3619,12 +3642,9 @@ impl Host {
         if self.curve_run.is_some() {
             return Err(CoreError::Invalid("Stop the active curve before resetting presets to factory defaults.".into()));
         }
-        let changed = self.with_store(|s| {
-            let changed = s.data.reset_curve_presets();
-            if changed { s.mark_dirty(); }
-            changed
-        });
+        let changed = !self.store.lock().unwrap_or_else(|p| p.into_inner()).data.curve_presets.is_empty();
         if changed {
+            self.save_field(|data| &mut data.curve_presets, Vec::new())?;
             self.activity("curve", "Factory curve presets restored");
         }
         Ok(())
@@ -3638,28 +3658,23 @@ impl Host {
         if builtin {
             return Err(CoreError::Invalid("Built-in presets cannot be deleted.".into()));
         }
-        let removed = self.with_store(|s| {
-            let ok = s.data.delete_curve(id);
-            if ok {
-                s.mark_dirty();
+        self.edit_curves(|data| {
+            if !data.delete_curve(id) {
+                return Err(CoreError::Invalid("Curve not found.".into()));
             }
-            ok
-        });
-        if !removed {
-            return Err(CoreError::Invalid("Curve not found.".into()));
-        }
+            Ok(())
+        })?;
         self.activity("curve", "Curve deleted");
         Ok(())
     }
 
     fn op_import_curve(&mut self, code: &str) -> Result<(), CoreError> {
         let now = now_rfc3339();
-        let saved = self.with_store(|s| -> Result<Curve, CoreError> {
-            let mut c = Curve::prepare_import_code(code, &s.data.all_curves())?;
+        let saved = self.edit_curves(|data| {
+            let mut c = Curve::prepare_import_code(code, &data.all_curves())?;
             c.created_at = now;
-            s.data.upsert_curve(c.clone())?;
-            s.data.counters.curves_imported += 1;
-            s.mark_dirty();
+            data.upsert_curve(c.clone())?;
+            data.counters.curves_imported += 1;
             Ok(c)
         })?;
         self.refresh_unlocks();
@@ -4719,9 +4734,10 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         }
         show.builtin = false;
         show.validate()?;
+        let mut shows = self.custom_shows();
         if id_was_empty {
             let mut existing: Vec<String> = led_show::builtin_shows().into_iter().map(|b| b.id).collect();
-            existing.extend(self.custom_shows().into_iter().map(|s| s.id));
+            existing.extend(shows.iter().map(|s| s.id.clone()));
             show.id = led_show::slug_id(&show.name, &existing);
         } else if led_show::builtin_shows().iter().any(|b| b.id == show.id) {
             return Err(CoreError::Invalid("Built-in LED shows cannot be overwritten; save a copy instead.".into()));
@@ -4729,16 +4745,14 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         if show.created_at.trim().is_empty() {
             show.created_at = now_rfc3339();
         }
-        let saved = self.with_store(|s| -> Result<LedShow, CoreError> {
-            if let Some(existing) = s.data.led_shows.iter_mut().find(|x| x.id == show.id) {
-                *existing = show.clone();
-            } else {
-                s.data.led_shows.push(show.clone());
-            }
-            s.mark_dirty();
-            Ok(show.clone())
-        })?;
-        self.activity("led", format!("LED show saved: {}", saved.name));
+        let name = show.name.clone();
+        if let Some(existing) = shows.iter_mut().find(|x| x.id == show.id) {
+            *existing = show;
+        } else {
+            shows.push(show);
+        }
+        self.save_field(|data| &mut data.led_shows, shows)?;
+        self.activity("led", format!("LED show saved: {name}"));
         Ok(())
     }
 
@@ -4746,18 +4760,13 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
         if led_show::builtin_shows().iter().any(|b| b.id == id) {
             return Err(CoreError::Invalid("built-in LED shows cannot be deleted".into()));
         }
-        let removed = self.with_store(|s| {
-            let before = s.data.led_shows.len();
-            s.data.led_shows.retain(|x| x.id != id);
-            let ok = s.data.led_shows.len() != before;
-            if ok {
-                s.mark_dirty();
-            }
-            ok
-        });
-        if !removed {
+        let mut shows = self.custom_shows();
+        let before = shows.len();
+        shows.retain(|show| show.id != id);
+        if shows.len() == before {
             return Err(CoreError::Invalid("LED show not found".into()));
         }
+        self.save_field(|data| &mut data.led_shows, shows)?;
         let active = self.show_run.as_ref().map(|r| r.show.id == id).unwrap_or(false);
         if active {
             if self.dev.is_some() {
@@ -6684,7 +6693,7 @@ mod tests {
         // an unnecessary save would erase the harmless trailing whitespace.
         untouched.extend_from_slice(b"  \n");
         std::fs::write(&path, &untouched).unwrap();
-        let store = Arc::new(StdMutex::new(initial));
+        let store = Arc::new(StdMutex::new(Store::load(&path)));
         let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
         let mut host = Host::new(store.clone(), snap_tx, mpsc::unbounded_channel().0);
         assert!(host.refresh_unlocks().is_empty());
