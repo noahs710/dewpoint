@@ -783,7 +783,7 @@ pub fn view(
             .on_press(move |s:&mut crate::State,tx:&mut rune::Tx|crate::settings_nav::voice_tab(s,i,tx)));
     }
     let content=match x.voice_panel{
-        1=>crate::experience::speech_preferences(p,x).key("voice-replies"),
+        1=>crate::experience::speech_preferences(p,state).key("voice-replies"),
         2=>crate::ai_controls::view(p,state),
         _=>col().w_full().gap(10.)
             .child(prose(model.confirmed.voice_input.as_ref().map(|v|v.name.as_str())

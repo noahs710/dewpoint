@@ -3056,10 +3056,12 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             &["Off", "Minimal", "Friendly", "Professional", "Playful"],
         ));
         let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
-            else if coach_can_speak(s) { "Coach audio: Available when a prompt is shown." }
+            else if !s.live_launch { "Coach audio: Preview only." }
+            else if !dewpoint_rune_preview::local_tts::status().present { "Coach audio: Install the optional Kokoro voice in Voice & AI. Captions only until ready." }
+            else if coach_can_speak(s) { "Coach audio: Local voice files present; verified before speaking." }
             else { "Coach audio: Paused until the microphone is confirmed stopped. Captions can still appear while listening." };
         card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
-            .child(line("Spoken replies Off means HUD captions only. Other modes also affect voice-command replies. Choose the Windows voice in Settings > Voice & AI > Spoken replies."));
+            .child(line("Spoken replies Off means HUD captions only. Other modes also affect voice-command replies. Install/select the offline Kokoro voice in Settings > Voice & AI > Spoken replies."));
         if enabled && let Some((text, _)) = &x.last_coach {
             card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }

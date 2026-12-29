@@ -6,7 +6,9 @@
 #define BIND(name) auto name = reinterpret_cast<decltype(&::name)>(GetProcAddress(dll, #name)); if (!name) return -1
 
 extern "C" int decode_pcm(const wchar_t *runtime, const char *directory, const char *model, const char *prompt,
-    int threads, const float *samples, int count, char *out, int capacity) {
+    int threads, int beam_width, const float *samples, int count, char *out, int capacity) {
+    // Only the explicitly supported, tier-selected search widths are admitted.
+    if (beam_width != 5 && beam_width != 8) return -1;
     static whisper_context *ctx = nullptr;
     static HMODULE dll = nullptr;
     if (!dll) {
@@ -33,6 +35,7 @@ extern "C" int decode_pcm(const wchar_t *runtime, const char *directory, const c
     BIND(whisper_full_get_segment_text);
     auto p = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
     p.greedy.best_of = whisper_full_default_params(WHISPER_SAMPLING_GREEDY).greedy.best_of;
+    p.beam_search.beam_size = beam_width;
     p.n_threads = threads;
     p.no_context = true;
     p.print_progress = p.print_realtime = p.print_timestamps = p.print_special = false;

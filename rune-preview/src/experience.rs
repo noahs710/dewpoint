@@ -466,15 +466,30 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     let widget = widget_editor(p, x);
     card.child(colors).child(widget)
 }
-pub fn speech_preferences(p: Palette, x: &Experience) -> El {
-    col().w_full().gap(8.)
+pub fn speech_preferences(p: Palette, s: &State) -> El {
+    let x=&s.experience;
+    let mut body=col().w_full().gap(8.)
+        .child(label("LOCAL VOICE OUTPUT",12.,700.,p.primary))
+        .child(line("Natural neural speech powered by Kokoro (offline, CPU). Separate from Whisper microphone recognition. No Microsoft synthesizer or cloud voice fallback."))
         .child(row().gap(6.).flex_wrap()
-            .child(choice(p,x,"speaker","Windows voice",&["Default","1","2","3","4"]))
+            .child(choice(p,x,"voice","Spoken replies",&["Off","Minimal","Friendly","Professional","Playful"]))
+            .child(choice(p,x,"speaker","Kokoro voice",dewpoint_ai::tts::VOICE_NAMES))
             .child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"]))
-            .child(choice(p,x,"humor","Humor",&["Off","On"]))
             .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();})))
-        .child(line("Unavailable voices use the system default."))
-        .child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
+        .child(line("Short replies are compact; other modes use the available actual response, without repeated canned lines. If the local voice is unavailable, captions remain."));
+    if s.live_launch {
+        let status=dewpoint_rune_preview::local_tts::status();
+        body=body.child(label(status.text,12.,600.,if status.verified{p.primary}else{MUTED}).w_full().wrap().key("local-tts-status").role("status"))
+            .child(line("Optional install: approximately 143 MiB download / 181 MiB installed. Local-only synthesis; a short reply may take a few seconds. No microphone recording is needed."));
+        if status.installing {
+            body=body.child(chip(p,"Cancel voice install").key("local-tts-cancel").on_press(|_:&mut State|dewpoint_rune_preview::local_tts::cancel_install()));
+        } else {
+            body=body.child(chip(p,if status.present{"Verify / repair Kokoro voice"}else{"Install Kokoro voice"}).key("local-tts-install").on_press(|s:&mut State|{
+                if s.live_launch && let Err(error)=dewpoint_rune_preview::local_tts::request_install(){s.experience.note=error;}
+            }));
+        }
+    } else {body=body.child(line("Preview only. Open the live app to install or use the local voice."));}
+    body.child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
         .child(line("Stop live voice first. Hold the shortcut for up to 8 seconds to practice without running a command."))
 }
 pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {

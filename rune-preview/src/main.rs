@@ -2510,7 +2510,7 @@ fn main() {
         families: ("Inter", "JetBrains Mono"),
         min_size: Some(main_window_spec::MIN_SIZE),
         on_key: Some(on_key),
-        setup: Some(|s, wake| { s.bridge.install_wake(wake.clone()); s.start_updater(wake.clone()); s.start_ai(wake); }),
+        setup: Some(|s, wake| { s.bridge.install_wake(wake.clone()); s.start_updater(wake.clone()); dewpoint_rune_preview::local_tts::install_wake(wake.clone()); s.start_ai(wake); }),
         poll: Some(|s, now, tx| {
             let changed = s.refresh();
             if std::mem::take(&mut s.update_handoff) { tx.quit(); }
@@ -2520,7 +2520,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            crate::intelligence::tick(s,tx) | crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+            crate::intelligence::tick(s,tx) | crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | dewpoint_rune_preview::local_tts::take_update() | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),

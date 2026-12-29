@@ -27,7 +27,7 @@ const TOPICS: &[Topic] = &[
         key: "nav-voice",
         section: Some(VOICE),
         group: "",
-        terms: "microphone mic whisper wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker windows transcription transcribe humor length text to speech tts record audio",
+        terms: "microphone mic whisper wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker kokoro neural voice output windows transcription transcribe humor length text to speech tts record audio",
     },
     Topic {
         title: "Voice coach & display",
@@ -110,7 +110,7 @@ fn topic_matches(topic: &Topic, query: &str) -> bool {
 
 fn voice_panel_for_query(query: &str) -> usize {
     let has = |word: &str| words(query).any(|w| w == word);
-    if has("shortcut") || has("speaker") || has("spoken") || has("humor")
+    if has("shortcut") || has("speaker") || has("spoken") || has("humor") || has("kokoro")
         || has("tts") || (has("windows") && has("voice"))
         || (has("text") && has("speech")) || words(query).any(|w| w.starts_with("repl"))
     {

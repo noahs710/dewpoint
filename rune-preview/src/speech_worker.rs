@@ -18,6 +18,7 @@ unsafe extern "C" {
         model: *const i8,
         prompt: *const i8,
         threads: i32,
+        beam_width: i32,
         samples: *const f32,
         count: i32,
         out: *mut u8,
@@ -58,6 +59,7 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     let threads = speech::whisper_threads() as i32;
+    let beam_width = speech::whisper_beam_width(model) as i32;
     loop {
         let wake = String::from_utf8(frame(&mut input, 256)?)?;
         let vocabulary = String::from_utf8(frame(&mut input, 256)?)?;
@@ -80,6 +82,7 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
                 model_path.as_ptr(),
                 prompt.as_ptr(),
                 threads,
+                beam_width,
                 pcm.as_ptr(),
                 pcm.len() as i32,
                 buf.as_mut_ptr(),

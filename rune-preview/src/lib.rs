@@ -153,43 +153,7 @@ pub fn shortcut(key:u64)->bool{
 #[cfg(not(windows))]
 pub fn shortcut(_:u64)->bool{false}
 
+pub mod local_tts;
 #[cfg(windows)]
-static REPLY: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-#[cfg(windows)]
-pub fn interrupt(){
-    REPLY.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
-}
-#[cfg(windows)]
-static SPEAKING:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
-#[cfg(windows)]
-pub fn speaking()->bool { SPEAKING.load(std::sync::atomic::Ordering::SeqCst)>0 }
-#[cfg(not(windows))]
-pub fn speaking()->bool {false}
-#[cfg(windows)]
-pub fn speak(text:String,index:u64){
-    use std::sync::atomic::Ordering::SeqCst;
-    use windows::{core::{HSTRING,PCWSTR},Win32::{Media::Speech::*,System::Com::*}};
-    let id=REPLY.fetch_add(1,SeqCst).wrapping_add(1);
-    SPEAKING.fetch_add(1,SeqCst);
-    std::thread::spawn(move||unsafe{
-        if CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_err(){SPEAKING.fetch_sub(1,SeqCst);return}
-        let _=(||->windows::core::Result<()>{
-            let voice:ISpVoice=CoCreateInstance(&SpVoice,None,CLSCTX_INPROC_SERVER)?;
-            if index>0 {
-                let category:ISpObjectTokenCategory=CoCreateInstance(&SpObjectTokenCategory,None,CLSCTX_INPROC_SERVER)?;
-                category.SetId(SPCAT_VOICES,false)?;
-                let tokens=category.EnumTokens(PCWSTR::null(),PCWSTR::null())?;
-                if let Ok(token)=tokens.Item((index-1) as u32){voice.SetVoice(&token)?;}
-            }
-            if REPLY.load(SeqCst)!=id{return Ok(())}
-            voice.Speak(&HSTRING::from(text),(SPF_IS_NOT_XML.0|SPF_ASYNC.0) as u32,None)?;
-            for _ in 0..400 {
-                if REPLY.load(SeqCst)!=id {break}
-                if (windows::core::Interface::vtable(&voice).WaitUntilDone)(windows::core::Interface::as_raw(&voice),30)==windows::core::HRESULT(0){return Ok(())}
-            }
-            voice.Speak(PCWSTR::null(),SPF_PURGEBEFORESPEAK.0 as u32,None)
-        })();
-        CoUninitialize();
-        SPEAKING.fetch_sub(1,SeqCst);
-    });
-}
+pub use local_tts::{speak, interrupt};
+pub use local_tts::speaking;
