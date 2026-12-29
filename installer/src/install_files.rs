@@ -43,7 +43,8 @@ fn admit(target: &Path, hash_exe: &impl Fn(&Path) -> io::Result<String>) -> io::
     }
     let exe = target.join("dewpoint.exe");
     let marker = target.join("SHA256.txt");
-    // Both published 1.0.0 and 1.0.2 use this exact executable receipt.
+    // Older releases have one executable receipt. The optional resident helper
+    // adds a second, exact named entry; no arbitrary receipt paths are admitted.
     // Reject arbitrary folders and malformed, missing or mismatched markers.
     if plain_file(&exe)?.len() < 2 || plain_file(&marker)?.len() > 512 {
         return Err(io::Error::other("invalid Dewpoint package marker"));
@@ -52,11 +53,29 @@ fn admit(target: &Path, hash_exe: &impl Fn(&Path) -> io::Result<String>) -> io::
     File::open(&exe)?.read_exact(&mut magic)?;
     let line = fs::read_to_string(&marker)?;
     let fields: Vec<_> = line.split_whitespace().collect();
-    if magic != *b"MZ" || fields.len() != 2 || fields[1] != "dewpoint.exe"
+    if magic != *b"MZ" || !matches!(fields.len(), 2 | 4) || fields[1] != "dewpoint.exe"
         || fields[0].len() != 64 || !fields[0].bytes().all(|c| c.is_ascii_hexdigit())
         || !fields[0].eq_ignore_ascii_case(&hash_exe(&exe)?)
     {
         return Err(io::Error::other("existing executable does not match the Dewpoint package receipt"));
+    }
+    let helper = target.join("pocket-tts-resident.exe");
+    let helper_present = inspect(&helper)?.is_some();
+    if helper_present != (fields.len() == 4) {
+        return Err(io::Error::other("resident helper receipt is incomplete"));
+    }
+    if helper_present {
+        if fields[3] != "pocket-tts-resident.exe" || fields[2].len() != 64
+            || !fields[2].bytes().all(|c| c.is_ascii_hexdigit())
+            || plain_file(&helper)?.len() < 2
+        {
+            return Err(io::Error::other("invalid resident helper receipt"));
+        }
+        let mut magic = [0u8; 2];
+        File::open(&helper)?.read_exact(&mut magic)?;
+        if magic != *b"MZ" || !fields[2].eq_ignore_ascii_case(&hash_exe(&helper)?) {
+            return Err(io::Error::other("resident helper does not match its receipt"));
+        }
     }
     Ok(Existing::Dewpoint)
 }
@@ -262,6 +281,28 @@ mod tests {
         assert_eq!(fs::read(target.join("Licenses/notice.txt")).unwrap(), b"fixture notice");
         src = t.bundle("source2");
         assert_eq!(replace_install(&src, &target, 13, fake_hash).unwrap(), ReplaceOutcome::AlreadyIdentical);
+    }
+    #[test]
+    fn optional_resident_receipt_is_validated_before_replacement() {
+        let t = Temp::new("resident");
+        let source = t.bundle("source");
+        let target = t.bundle("target");
+        let helper = target.join("pocket-tts-resident.exe");
+        fs::write(&helper, b"MZ resident fixture").unwrap();
+        let marker = target.join("SHA256.txt");
+        assert!(replace_install(&source, &target, 100, fake_hash).is_err());
+        fs::write(&marker, format!("{HASH}  dewpoint.exe\r\n{HASH}  pocket-tts-resident.exe\r\n")).unwrap();
+        assert_eq!(admit(&target, &fake_hash).unwrap(), Existing::Dewpoint);
+        fs::write(&marker, format!("{HASH}  dewpoint.exe\r\n{}  pocket-tts-resident.exe\r\n", "0".repeat(64))).unwrap();
+        assert!(replace_install(&source, &target, 101, fake_hash).is_err());
+        assert!(helper.is_file() && source.is_dir());
+        fs::write(&marker, format!("{HASH}  dewpoint.exe\r\n{HASH}  ../helper.exe\r\n")).unwrap();
+        assert!(replace_install(&source, &target, 102, fake_hash).is_err());
+        fs::write(&marker, format!("{HASH}  dewpoint.exe\r\n{HASH}  pocket-tts-resident.exe\r\n")).unwrap();
+        let outcome = replace_install(&source, &target, 103, fake_hash).unwrap();
+        let ReplaceOutcome::Installed { backup: Some(backup) } = outcome else { panic!("missing backup") };
+        assert_eq!(fs::read(backup.join("pocket-tts-resident.exe")).unwrap(), b"MZ resident fixture");
+        assert!(!target.join("pocket-tts-resident.exe").exists());
     }
     #[test]
     fn new_or_empty_destination_installs_without_backup() {

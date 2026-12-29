@@ -7,6 +7,16 @@ use std::path::{Component, Path, PathBuf};
 
 const ROOT_FILES: &[&str] = &["dewpoint.exe", "SHA256.txt", "README.txt", "Dewpoint.cmd",
     "Dewpoint-Isolated-Data.cmd", "Device-Free-Preview.cmd", "Simulator.cmd", "CARTA Test.cmd"];
+const RESIDENT_HELPER: &str = "pocket-tts-resident.exe";
+// The exact local candidate helper and notice manifest. Future signed builds must
+// independently verify and update these pins, alongside the resident runtime pin.
+const RESIDENT_SHA: &str = "f7dd9d23f5ad1fcb9151c701d8f47b765c813be8d0504e6d85db8f4957883ba2";
+const RESIDENT_BYTES: u64 = 19_615_232;
+const RESIDENT_MANIFEST_SHA: &str = "fffbe902a22e95f99846545546fd4d5617e24b84cc46c384d1135ef97e5222a8";
+const RESIDENT_MANIFEST: &str = "Pocket-Resident/manifest.json";
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
 pub(super) const STATIC_LICENSE_FILES: &[&str] = &[
     "index.json", "Dewpoint-fonts/Inter-OFL.txt", "Dewpoint-fonts/JetBrainsMono-OFL.txt",
     "Dewpoint-fonts/Phosphor-LICENSE-APACHE", "Dewpoint-fonts/Phosphor-LICENSE-MIT",
@@ -121,7 +131,7 @@ fn license_tree(root: &Path, expected: &BTreeSet<String>) -> Result<(), String> 
 /// Hash and index readers are injectable for CPU-only regression tests.
 pub(super) fn admit(
     exe: &Path, protected: &[PathBuf],
-    sha256: impl FnOnce(&Path) -> Result<String, String>,
+    sha256: impl Fn(&Path) -> Result<String, String>,
     license_index: impl FnOnce(&Path) -> Result<BTreeSet<String>, String>,
 ) -> Result<(), String> {
     if !exe.is_absolute() || exe.file_name().and_then(|n| n.to_str()) != Some("dewpoint.exe") {
@@ -135,7 +145,7 @@ pub(super) fn admit(
     for path in protected { check_protected(root, path)?; }
     for e in fs::read_dir(root).map_err(|e| e.to_string())? {
         let name = e.map_err(|e| e.to_string())?.file_name();
-        if !name.to_str().is_some_and(|n| ROOT_FILES.contains(&n) || n == "Licenses") {
+        if !name.to_str().is_some_and(|n| ROOT_FILES.contains(&n) || n == "Licenses" || n == RESIDENT_HELPER) {
             return Err(format!("Unlisted file in the update directory: {}", name.to_string_lossy()));
         }
     }
@@ -148,18 +158,80 @@ pub(super) fn admit(
     if plain(&marker, false)?.len() > 512 { return Err("Malformed executable receipt".into()); }
     let text = fs::read_to_string(marker).map_err(|e| e.to_string())?;
     let parts: Vec<_> = text.split_whitespace().collect();
-    if parts.len() != 2 || parts[1] != "dewpoint.exe" || parts[0].len() != 64
-        || !parts[0].bytes().all(|b| b.is_ascii_hexdigit())
-        || !parts[0].eq_ignore_ascii_case(&sha256(exe)?)
+    if !matches!(parts.len(), 2 | 4) || parts[1] != "dewpoint.exe"
+        || !valid_digest(parts[0]) || !parts[0].eq_ignore_ascii_case(&sha256(exe)?)
     {
         return Err("Executable does not match its release receipt".into());
+    }
+    let helper = root.join(RESIDENT_HELPER);
+    let resident_present = match fs::symlink_metadata(&helper) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.to_string()),
+    };
+    if resident_present != (parts.len() == 4) {
+        return Err("Resident helper does not match its release receipt".into());
+    }
+    let mut resident_notices = Vec::new();
+    if resident_present {
+        if parts[3] != RESIDENT_HELPER || !parts[2].eq_ignore_ascii_case(RESIDENT_SHA)
+            || plain(&helper, false)?.len() != RESIDENT_BYTES
+            || !sha256(&helper)?.eq_ignore_ascii_case(RESIDENT_SHA)
+        {
+            return Err("Resident helper failed exact release verification".into());
+        }
+        let notices = root.join("Licenses/Pocket-Resident");
+        plain(&notices, true)?;
+        let manifest = root.join("Licenses").join(RESIDENT_MANIFEST);
+        if plain(&manifest, false)?.len() > 512 * 1024
+            || !sha256(&manifest)?.eq_ignore_ascii_case(RESIDENT_MANIFEST_SHA)
+        {
+            return Err("Resident notice manifest failed exact release verification".into());
+        }
+        let raw = fs::read(manifest).map_err(|e| e.to_string())?;
+        let manifest: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if manifest.get("schema").and_then(|v| v.as_u64()) != Some(1)
+            || manifest.get("complete").and_then(|v| v.as_bool()) != Some(true)
+            || manifest.get("helper_bytes").and_then(|v| v.as_u64()) != Some(RESIDENT_BYTES)
+            || !manifest.get("helper_sha256").and_then(|v| v.as_str()).is_some_and(|h| h.eq_ignore_ascii_case(RESIDENT_SHA))
+        {
+            return Err("Invalid resident notice manifest".into());
+        }
+        let files = manifest.get("notice_files").and_then(|v| v.as_object())
+            .ok_or("Missing resident notice inventory")?;
+        if files.is_empty() || files.len() > 1024 {
+            return Err("Invalid resident notice inventory size".into());
+        }
+        for (relative, hash) in files {
+            if relative == "manifest.json" || normalized_relative(Path::new(relative)).as_deref() != Some(relative.as_str()) {
+                return Err("Unsafe resident notice path".into());
+            }
+            let digest = hash.as_str().filter(|h| valid_digest(h)).ok_or("Invalid resident notice hash")?;
+            resident_notices.push((format!("Pocket-Resident/{relative}"), digest.to_owned()));
+        }
     }
     let index = root.join("Licenses/index.json");
     if plain(&index, false)?.len() > 2 * 1024 * 1024 { return Err("Dependency index too large".into()); }
     let mut expected = license_index(&index)?;
     if expected.len() > 4096 { return Err("Dependency index too large".into()); }
     expected.extend(STATIC_LICENSE_FILES.iter().map(|n| (*n).to_owned()));
-    license_tree(&root.join("Licenses"), &expected)
+    if resident_present {
+        expected.insert(RESIDENT_MANIFEST.to_owned());
+        expected.extend(resident_notices.iter().map(|(path, _)| path.clone()));
+    }
+    let licenses = root.join("Licenses");
+    license_tree(&licenses, &expected)?;
+    // Tree validation above rejects all extra files, missing members, and reparse
+    // ancestors before any resident notice content is read.
+    let mut total = 0u64;
+    for (relative, digest) in resident_notices {
+        let path = licenses.join(relative);
+        total = total.checked_add(plain(&path, false)?.len()).ok_or("Resident notice size overflow")?;
+        if total > 20 * 1024 * 1024 || !sha256(&path)?.eq_ignore_ascii_case(&digest) {
+            return Err("Resident notice content failed verification".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -197,6 +269,44 @@ mod tests {
         assert!(STATIC_LICENSE_FILES.contains(&"whisper.cpp-LICENSE.txt"));
         assert!(exe.parent().unwrap().join("Licenses/whisper.cpp-LICENSE.txt").is_file());
         assert!(verify(&exe, &[f.0.join("data")]).is_ok());
+    }
+    #[test]
+    fn optional_pinned_resident_bundle_is_admitted_but_tampering_is_not() {
+        let f = Fixture::new("resident");
+        let exe = f.package();
+        let root = exe.parent().unwrap();
+        let helper = root.join(RESIDENT_HELPER);
+        let file = fs::File::create(&helper).unwrap();
+        file.set_len(RESIDENT_BYTES).unwrap();
+        drop(file);
+        let marker = root.join("SHA256.txt");
+        let licenses = root.join("Licenses/Pocket-Resident");
+        fs::create_dir_all(licenses.join("dep")).unwrap();
+        let notice = licenses.join("dep/LICENSE");
+        fs::write(&notice, b"fixture").unwrap();
+        let manifest = licenses.join("manifest.json");
+        let witness = serde_json::json!({
+            "schema":1, "complete":true, "helper_sha256":RESIDENT_SHA,
+            "helper_bytes":RESIDENT_BYTES, "notice_files":{"dep/LICENSE":SHA}
+        });
+        fs::write(&manifest, witness.to_string()).unwrap();
+        let check = |tamper: Option<&Path>| admit(&exe, &[], |path| {
+            Ok(if tamper == Some(path) { "0".repeat(64) }
+               else if path == helper { RESIDENT_SHA.to_owned() }
+               else if path == manifest { RESIDENT_MANIFEST_SHA.to_owned() }
+               else { SHA.to_owned() })
+        }, |_| Ok(BTreeSet::from(["dep-1/LICENSE".to_owned()])));
+        assert!(check(None).is_err(), "extra unreceipted helper must be denied");
+        fs::write(&marker, format!("{SHA}  dewpoint.exe\r\n{RESIDENT_SHA}  {RESIDENT_HELPER}\r\n")).unwrap();
+        assert!(check(None).is_ok());
+        for changed in [&helper, &manifest, &notice] {
+            assert!(check(Some(changed)).is_err());
+        }
+        fs::write(licenses.join("unlisted.txt"), b"owner data").unwrap();
+        assert!(check(None).is_err());
+        fs::remove_file(licenses.join("unlisted.txt")).unwrap();
+        fs::remove_file(&notice).unwrap();
+        assert!(check(None).is_err());
     }
     #[test]
     fn dev_or_standalone_directory_never_enters_whole_folder_swap() {
