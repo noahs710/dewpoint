@@ -5,18 +5,18 @@
 No account, no cloud, no telemetry. Sessions, profiles, curves, preferences and journals stay in local files on your PC.
 
 ```
-Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.5.0 (Connect development)
+Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.5.0 (Connect)
 ```
 
 ![Dewpoint Control Deck](docs/screenshots/rune/01_dashboard.png)
 
 > Screenshots are real Rune renders of the app in its device-free preview mode. Device telemetry shown in fixture captures (scores, profiles, themes) is synthetic.
 
-## Dewpoint 1.5 — Connect (in development)
+## Dewpoint 1.5 — Connect
 
-The next release focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. All development happens on **main**. The stable download remains at 1.4.1 while the 1.5 candidate is tested. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
+The next release focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. All development happens on **main**. The signed stable download is published through the release workflow; check GitHub Releases for the currently available version. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
 
-Optional spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or the existing [Kokoro](docs/local-kokoro-tts.md) provider. Pocket is recommended for fresh users; existing verified Kokoro installations remain selectable. Both use local CPU inference in this candidate. The spoken model is independent of microphone recognition and must be explicitly installed. The local development [qualified Whisper Vulkan path](docs/local-whisper-vulkan.md) supports prewarmed Tiny/Base speech recognition with Auto/CPU/GPU preference, checked device placement and current memory reserve.
+Optional spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or the existing [Kokoro](docs/local-kokoro-tts.md) provider. Pocket is recommended for fresh users; existing verified Kokoro installations remain selectable. The public package uses CPU speech output on demand; resident Pocket streaming and the separately qualified Whisper Vulkan runtime remain optional development qualifications, not bundled public runtimes. The spoken model is independent of microphone recognition and must be explicitly installed. The local development [qualified Whisper Vulkan path](docs/local-whisper-vulkan.md) supports prewarmed Tiny/Base speech recognition with Auto/CPU/GPU preference, checked device placement and current memory reserve.
 
 ## Dewpoint 1.4.1 · Session Intelligence & visual polish
 

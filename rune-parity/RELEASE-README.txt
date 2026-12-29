@@ -68,8 +68,8 @@ settings are changed.
 
 VOICE, HUD AND DEVICE FAMILY
 - Voice control is off until explicitly enabled. In Settings, Enable voice prepares
-  the selected local Whisper speech tier (Tiny Fast by default), configures the
-  selected or Windows default microphone, and starts the local voice worker after
+  the selected local Whisper speech tier (Base Balanced for fresh supported desktops),
+  configures the selected or automatically detected microphone, and starts the local voice worker after
   verifying the runtime and model. No voice downloads or capture start at app launch.
   Say Puffco or Carta (or your configured wake) and a UI/HUD command. A short
   wake-only window accepts UI commands only. Common conversational fillers and
@@ -95,12 +95,15 @@ VOICE, HUD AND DEVICE FAMILY
 OPTIONAL LOCAL AI (EARS + SIGHT)
 - The speech models and runtime are downloaded on demand into
   %LOCALAPPDATA%\Dewpoint\ai (override with DEWPOINT_AI_DIR). Enable voice prepares
-  speech only, not the optional vision model. The default Tiny speech download is
-  about 53 MB; Base/Small and optional vision are larger. Signed/pinned checksums
+  speech only, not the optional vision model. Tiny Fast is about 53 MB and
+  remains available; Base/Small and optional vision are larger. Signed/pinned checksums
   verify required speech artifacts. Capture is opt-in and can be stopped or muted.
+- Optional Pocket TTS or Kokoro spoken replies use explicitly installed local
+  CPU runtimes; this public package does not bundle the private resident Pocket
+  helper, speech models or the separately qualified Whisper Vulkan runtime.
 
 HARDWARE & SERVICES
-- Supervised release candidate: physical hardware behavior still needs controlled
+- Physical hardware behavior in this version still needs controlled
   acceptance. Check the device state and its own indicators before using controls.
 - CARTA 2/Sport support is read-only and experimental; physical hardware has not
   been verified. No CARTA heater or firmware support is claimed.
