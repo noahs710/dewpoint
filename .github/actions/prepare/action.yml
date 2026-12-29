@@ -1,0 +1,68 @@
+name: Prepare Dewpoint
+description: Set up the Windows toolchain and restore one Cargo cache.
+inputs:
+  profile:
+    description: Cargo output profile
+    required: true
+  suite:
+    description: Cache group
+    required: true
+outputs:
+  paths:
+    value: ${{ steps.keys.outputs.paths }}
+    description: Cargo paths used for both restore and save
+  key:
+    value: ${{ steps.keys.outputs.key }}
+    description: Exact Cargo cache key
+  hit:
+    value: ${{ steps.cache.outputs.cache-hit }}
+    description: Exact cache match
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        rustup toolchain install 1.98.1 --profile minimal --no-self-update
+        if ($LASTEXITCODE) { throw "Rust toolchain install failed" }
+        "RUSTUP_TOOLCHAIN=1.98.1" >> $env:GITHUB_ENV
+        rustc +1.98.1 --version
+        cargo +1.98.1 --version
+
+    - id: keys
+      shell: pwsh
+      env:
+        PROFILE: ${{ inputs.profile }}
+        SUITE: ${{ inputs.suite }}
+        DEPS: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.*', 'installer/Cargo.*', 'rune-preview/Cargo.*', 'rune-preview/sdk-compat.py', '.cargo/config.toml', '.github/actions/prepare/action.yml') }}
+      run: |
+        "paths<<CACHE_PATHS" >> $env:GITHUB_OUTPUT
+        if ($env:PROFILE -eq 'release') {
+          "~/.cargo/registry/index" >> $env:GITHUB_OUTPUT
+          "~/.cargo/registry/cache" >> $env:GITHUB_OUTPUT
+          "~/.cargo/git/db" >> $env:GITHUB_OUTPUT
+        }
+        foreach ($part in '.fingerprint', 'deps', 'build') {
+          "target/$env:PROFILE/$part" >> $env:GITHUB_OUTPUT
+        }
+        "CACHE_PATHS" >> $env:GITHUB_OUTPUT
+        $sdk = (git rev-parse HEAD:rune-preview/sdk).Trim()
+        if ($LASTEXITCODE -or $sdk -notmatch '^[a-f0-9]{40}$' -or !$env:DEPS) { throw 'Missing cache inputs' }
+        $prefix = "dewpoint-$env:RUNNER_OS-1.98.1-v6-$env:PROFILE-$env:SUITE-$sdk-"
+        "prefix=$prefix" >> $env:GITHUB_OUTPUT
+        "key=$prefix$env:DEPS" >> $env:GITHUB_OUTPUT
+
+    - id: cache
+      uses: actions/cache/restore@v6
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: ${{ steps.keys.outputs.prefix }}
+        path: ${{ steps.keys.outputs.paths }}
+
+    - shell: pwsh
+      working-directory: rune-preview/sdk
+      run: python ../sdk-compat.py

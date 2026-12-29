@@ -1,0 +1,76 @@
+name: Device-free checks
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - VERSION
+      - "**/*.md"
+      - docs/**
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test ${{ matrix.suite }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, rune]
+    concurrency:
+      group: checks-${{ matrix.suite }}-${{ inputs.release_version || github.ref }}
+      cancel-in-progress: ${{ !inputs.release_version }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CARGO_TERM_COLOR: never
+      PYTHONIOENCODING: utf-8
+      RELEASE_VERSION: ${{ inputs.release_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: prepare
+        uses: ./.github/actions/prepare
+        with:
+          profile: debug
+          suite: ${{ matrix.suite }}
+
+      - name: Run locked tests
+        shell: pwsh
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          python -B rune-parity/check.py $env:SUITE --release-version "$env:RELEASE_VERSION"
+
+      - name: Archive diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-${{ matrix.suite }}-diagnostics
+          path: |
+            work/ci-diagnostics/
+            target/cargo-timings/cargo-timing.html
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - id: budget
+        if: success() && steps.prepare.outputs.hit != 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: python rune-parity/cache_budget.py
+
+      - name: Save bounded test cache
+        if: success() && steps.budget.outputs.debug == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.prepare.outputs.key }}
+          path: ${{ steps.prepare.outputs.paths }}
