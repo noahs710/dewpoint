@@ -75,7 +75,7 @@ pub fn intent(
             if matches.next().is_some() {
                 return Err(DeviceGate::StaleIdentity);
             }
-            if !device.is_compatible_candidate() || device.hint == "legacy" {
+            if !device.candidate_support().can_attempt_connection() {
                 return Err(DeviceGate::Unsupported);
             }
             Ok(Op::Connect { id: scanned_id })
@@ -107,6 +107,20 @@ pub fn intent(
         }
     }
 }
+/// Cancellation only applies to the exact remembered-device scan intent. It
+/// does not cancel a manual scan, an active transport connect, or another
+/// device's newly chosen startup preference.
+pub fn can_cancel_auto_connect(
+    mode: Option<SessionMode>, s: &Snapshot, pending: usize, expected_id: &str,
+) -> bool {
+    mode == Some(SessionMode::CallerOwnedStore)
+        && pending == 0
+        && s.scan.auto_connecting
+        && !active(s)
+        && !expected_id.is_empty()
+        && s.settings.startup_device.as_ref().is_some_and(|d| d.id == expected_id)
+}
+
 /// Whether the picker should begin scanning automatically when it opens.
 pub fn should_auto_scan(
     mode: Option<SessionMode>,
@@ -210,7 +224,7 @@ impl RememberFlow {
 
     pub fn can_preselect(mode: Option<SessionMode>, s: &Snapshot, pending: usize, id: &str) -> bool {
         intent(mode, s, pending, DeviceChoice::Connect { scanned_id: id.into() }).is_ok()
-            && s.scan.devices.iter().any(|d| d.id == id && d.is_puffco && d.hint != "carta")
+            && s.scan.devices.iter().any(|d| d.id == id && d.candidate_support().is_puffco_candidate())
     }
     pub fn checked(&self, id: &str) -> bool {
         self.prechoice.as_ref().is_some_and(|(selected, enabled)| selected == id && *enabled)
@@ -543,6 +557,29 @@ mod tests {
     }
 
     #[test]
+    fn auto_connect_cancel_is_scoped_to_remembered_scan_not_transport() {
+        let mut s = Snapshot::default();
+        s.settings.startup_device = Some(dewpoint_core::store::StartupDevice { id: "A".into(), name: "fixture".into() });
+        let mode = Some(SessionMode::CallerOwnedStore);
+        assert!(!can_cancel_auto_connect(mode, &s, 0, "A"));
+        s.scan.auto_connecting = true;
+        assert!(can_cancel_auto_connect(mode, &s, 0, "A"));
+        assert!(!can_cancel_auto_connect(None, &s, 0, "A"));
+        assert!(!can_cancel_auto_connect(mode, &s, 1, "A"));
+        assert!(!can_cancel_auto_connect(mode, &s, 0, "B"));
+        s.live.heating = true;
+        assert!(!can_cancel_auto_connect(mode, &s, 0, "A"));
+        s.live.heating = false;
+        s.scan.auto_connecting = false;
+        s.connection.status = ConnStatus::Connecting;
+        assert!(!can_cancel_auto_connect(mode, &s, 0, "A"));
+        s.connection.status = ConnStatus::Disconnected;
+        s.scan.auto_connecting = true;
+        s.settings.startup_device = Some(dewpoint_core::store::StartupDevice { id: "B".into(), name: "new fixture".into() });
+        assert!(!can_cancel_auto_connect(mode, &s, 0, "A"));
+    }
+
+    #[test]
     fn explicit_not_now_survives_failed_scoped_save_and_same_device_reconnect() {
         let mut first = Snapshot::default();
         first.connection.status = ConnStatus::Connected;
@@ -567,6 +604,7 @@ mod tests {
             snapshot_after_ack: None,
             session_observation: None,
             device_action: None,
+            command_ack: None,
         };
         flow.finish(&failure, &reconnected);
         assert!(remember_prompt_condition(&reconnected), "disk was not updated");
@@ -609,6 +647,7 @@ mod tests {
             snapshot_after_ack: Some(Arc::new(snapshot.clone())),
             session_observation: None,
             device_action: None,
+            command_ack: None,
         };
         flow.finish(&accepted(1, &s), &s);
         assert!(flow.ready(mode, &s, 0).is_none(), "A's choice cannot follow B");
@@ -630,6 +669,7 @@ mod tests {
             snapshot_after_ack: None,
             session_observation: None,
             device_action: None,
+            command_ack: None,
         };
         flow.finish(&failure, &s);
         assert!(!flow.holds_prompt(&s));

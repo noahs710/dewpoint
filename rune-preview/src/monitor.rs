@@ -16,10 +16,17 @@ pub struct MonitorUpdate {
     pub events: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TelemetryQuality {
+    Offline,
+    Stale,
+    Fresh,
+}
+
 #[derive(Default, Debug)]
 pub struct Monitor {
     baseline: Option<(Instant, f64)>,
-    last: Option<(u64, bool)>,
+    last: Option<(u64, TelemetryQuality)>,
     samples: std::collections::VecDeque<String>,
     last_sample: Option<Instant>,
     minutes: Option<f64>,
@@ -58,41 +65,52 @@ impl Monitor {
                 ));
             }
         }
+        let quality = if !online {
+            TelemetryQuality::Offline
+        } else if l.stale || l.updated_ms == 0 {
+            TelemetryQuality::Stale
+        } else {
+            TelemetryQuality::Fresh
+        };
+        // A loss of observation is not a heater/charger state transition. An
+        // uninterrupted discharge estimate likewise cannot span the gap, even
+        // if the same device identity remains present or later reconnects.
+        if quality != TelemetryQuality::Fresh {
+            self.heating = None;
+            self.charging = None;
+            self.baseline = None;
+            self.minutes = None;
+            self.run_recorded = false;
+        }
         if s.device.is_none() {
+            self.last = None;
             return update;
         }
-        let bad = l.stale || l.updated_ms == 0;
-        let heating = !bad && l.heating;
-        if let Some(previous) = self.heating.replace(heating) {
-            if previous != heating {
-                update.events.push(format!(
-                    "{at_time}  {}",
-                    if heating {
-                        "Heating started"
-                    } else {
-                        "Heating stopped or cooled"
-                    }
-                ));
-            }
-        }
-        let charging = !bad && l.charging();
-        if let Some(previous) = self.charging.replace(charging) {
-            if previous != charging {
-                update.events.push(format!(
-                    "{at_time}  {}",
-                    if charging {
-                        "Charging started"
-                    } else {
-                        "Running on battery"
-                    }
-                ));
-            }
-        }
-        if self.last == Some((l.updated_ms, bad)) {
+        if self.last == Some((l.updated_ms, quality)) {
             return update;
         }
-        self.last = Some((l.updated_ms, bad));
-        if bad || l.charge_source != 3 || !(0.0..=100.).contains(&l.battery_pct) {
+        self.last = Some((l.updated_ms, quality));
+        if quality == TelemetryQuality::Fresh {
+            let heating = l.heating;
+            if let Some(previous) = self.heating.replace(heating) {
+                if previous != heating {
+                    update.events.push(format!(
+                        "{at_time}  {}",
+                        if heating { "Heating started" } else { "Heating stopped or cooled" }
+                    ));
+                }
+            }
+            let charging = l.charging();
+            if let Some(previous) = self.charging.replace(charging) {
+                if previous != charging {
+                    update.events.push(format!(
+                        "{at_time}  {}",
+                        if charging { "Charging started" } else { "Running on battery" }
+                    ));
+                }
+            }
+        }
+        if quality != TelemetryQuality::Fresh || l.charge_source != 3 || !(0.0..=100.).contains(&l.battery_pct) {
             self.baseline = None;
             self.minutes = None;
             self.run_recorded = false;
@@ -113,7 +131,9 @@ impl Monitor {
                 }
             }
         }
-        let status = if bad {
+        let status = if quality == TelemetryQuality::Offline {
+            "offline".to_owned()
+        } else if quality == TelemetryQuality::Stale {
             "stale".to_owned()
         } else if let Some(c) = &l.temp_cadence {
             format!(
@@ -125,8 +145,9 @@ impl Monitor {
             "fresh".into()
         };
         let quality_changed = self.samples.front().is_none_or(|previous| {
-            previous.contains("  stale") != bad
-                || (!bad && previous.contains("read /") != status.contains("read /"))
+            previous.ends_with("  stale") != (quality == TelemetryQuality::Stale)
+                || previous.ends_with("  offline") != (quality == TelemetryQuality::Offline)
+                || (quality == TelemetryQuality::Fresh && previous.contains("read /") != status.contains("read /"))
         });
         if quality_changed
             || self
@@ -260,6 +281,7 @@ fn estimate_requires_uninterrupted_discharge() {
     let mut m = Monitor::default();
     let mut s = Snapshot::default();
     s.device = Some(Default::default());
+    s.connection.status = ConnStatus::Connected;
     s.live.stale = false;
     s.live.updated_ms = 1;
     s.live.battery_pct = 80.;
@@ -333,4 +355,74 @@ fn monitor_emits_events_and_restores_saved_timeline() {
             .count(),
         1
     );
+}
+
+
+#[test]
+fn stale_gap_does_not_invent_heating_or_charging_transitions() {
+    use std::time::Duration;
+    let mut m = Monitor::default();
+    let mut s = Snapshot::default();
+    s.device = Some(Default::default());
+    s.connection.status = ConnStatus::Connected;
+    s.live.updated_ms = 1;
+    s.live.heating = true;
+    s.live.charge_source = 2;
+    s.live.charge_state = 0;
+    s.live.battery_pct = 80.;
+    assert!(s.live.charging());
+    let now = Instant::now();
+    assert!(m.observe(&s, now, true).events.is_empty());
+    // A stale snapshot may retain its old true values or contain placeholders.
+    s.live.stale = true;
+    s.live.heating = false;
+    s.live.charge_source = 3;
+    assert!(m.observe(&s, now + Duration::from_secs(1), false).events.is_empty());
+    s.live.stale = false;
+    s.live.updated_ms = 2;
+    s.live.heating = true;
+    s.live.charge_source = 2;
+    assert!(m.observe(&s, now + Duration::from_secs(2), false).events.is_empty());
+    // Once two successive observations exist, a real change is still reported.
+    s.live.updated_ms = 3;
+    s.live.heating = false;
+    s.live.charge_source = 3;
+    let update = m.observe(&s, now + Duration::from_secs(3), false);
+    assert!(update.events.iter().any(|e| e.contains("Heating stopped")));
+    assert!(update.events.iter().any(|e| e.contains("Running on battery")));
+}
+
+#[test]
+fn same_device_reconnect_resets_discharge_even_when_identity_is_retained() {
+    use std::time::Duration;
+    let mut m = Monitor::default();
+    let mut s = Snapshot::default();
+    s.device = Some(Default::default());
+    s.connection.status = ConnStatus::Connected;
+    s.live.updated_ms = 1;
+    s.live.battery_pct = 80.;
+    let now = Instant::now();
+    m.observe(&s, now, true);
+    s.live.updated_ms = 2;
+    s.live.battery_pct = 78.;
+    let update = m.observe(&s, now + Duration::from_secs(300), false);
+    assert_eq!(update.run_minutes, Some(195.));
+    s.connection.status = ConnStatus::Disconnected;
+    let update = m.observe(&s, now + Duration::from_secs(301), false);
+    assert!(update.events.iter().any(|e| e.contains("Connection lost")));
+    assert!(m.baseline.is_none() && m.minutes.is_none() && !m.run_recorded);
+    assert!(update.sample.unwrap().ends_with("offline"));
+    s.connection.status = ConnStatus::Connected;
+    s.live.updated_ms = 3;
+    s.live.battery_pct = 70.;
+    let resumed = now + Duration::from_secs(600);
+    let update = m.observe(&s, resumed, false);
+    assert!(update.events.iter().any(|e| e.contains("Connected")));
+    assert_eq!(update.run_minutes, None);
+    assert_eq!(m.baseline, Some((resumed, 70.)));
+    assert!(m.minutes.is_none());
+    // A device-free snapshot also invalidates an in-progress estimate.
+    s.device = None;
+    m.observe(&s, now + Duration::from_secs(601), false);
+    assert!(m.baseline.is_none() && m.last.is_none());
 }

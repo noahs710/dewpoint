@@ -26,6 +26,16 @@ const FORMAT: WAVEFORMATEX = WAVEFORMATEX {
     cbSize: 0,
 };
 
+/// Integrity of one live PCM packet. A gap makes the whole utterance
+/// ineligible for recognition; copying its suffix could invert a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawPacket { Empty, Samples, Discontinuity }
+
+fn raw_packet_discontinuous(flags: u32) -> bool {
+    flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32
+        | AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32) != 0
+}
+
 pub struct Capture {
     client: IAudioClient,
     reader: IAudioCaptureClient,
@@ -86,25 +96,54 @@ impl Capture {
         }
     }
 
-    /// One raw PCM packet, no SAPI feed, AGC, or command recognition. Caller owns
-    /// the microphone lease and supplies the remaining sample bound.
+    /// Pause the owned WASAPI stream and flush unread samples. The COM client
+    /// stays initialized, but no PCM is recorded while the decoder is busy.
+    pub(crate) fn pause_and_discard(&self) -> Result<()> {
+        // SAFETY: this capture client is exclusively owned on the worker,
+        // with no outstanding GetBuffer borrow. Reset requires a stopped client.
+        unsafe { self.client.Stop()?; self.client.Reset() }
+    }
+
+    /// Resume the same selected endpoint from an empty buffer after decoding.
+    pub(crate) fn resume_empty(&self) -> Result<()> {
+        // SAFETY: only the capture owner calls this after pause_and_discard.
+        unsafe { self.client.Start() }
+    }
+
+    /// One bounded raw PCM packet for explicit recording. Recording may end
+    /// part-way through the last packet and does not enter the command parser.
     pub(crate) fn pump_raw(&self, samples: &mut Vec<i16>, remaining: usize) -> Result<bool> {
-        if remaining == 0 { return Ok(false); }
-        // SAFETY: capture client is exclusively owned on this COM worker. Returned
-        // packet is borrowed only before ReleaseBuffer and the copy is sample-bounded.
+        Ok(self.pump_raw_inner(samples, remaining, false)? == RawPacket::Samples)
+    }
+
+    /// The command listener must not recognize a truncated or discontinuous
+    /// packet. The caller abandons the entire previous segment on a gap.
+    pub(crate) fn pump_command_raw(&self, samples: &mut Vec<i16>, remaining: usize) -> Result<RawPacket> {
+        self.pump_raw_inner(samples, remaining, true)
+    }
+
+    fn pump_raw_inner(&self, samples: &mut Vec<i16>, remaining: usize, strict: bool) -> Result<RawPacket> {
+        if remaining == 0 { return Ok(RawPacket::Empty); }
+        // SAFETY: exclusive capture ownership; copy only the bounded samples
+        // before ReleaseBuffer. Every acquired nonempty packet is released.
         unsafe {
-            if self.reader.GetNextPacketSize()? == 0 { return Ok(false); }
+            if self.reader.GetNextPacketSize()? == 0 { return Ok(RawPacket::Empty); }
             let (mut data, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
             self.reader.GetBuffer(&mut data, &mut count, &mut flags, None, None)?;
-            if count == 0 { return Ok(false); }
+            if count == 0 { return Ok(RawPacket::Empty); }
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            if strict && (raw_packet_discontinuous(flags) || count as usize > remaining || (!silent && data.is_null())) {
+                self.reader.ReleaseBuffer(count)?;
+                return Ok(RawPacket::Discontinuity);
+            }
             let n = (count as usize).min(remaining);
-            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
+            if silent || data.is_null() {
                 samples.resize(samples.len() + n, 0);
             } else {
                 samples.extend_from_slice(std::slice::from_raw_parts(data.cast::<i16>(), n));
             }
             self.reader.ReleaseBuffer(count)?;
-            Ok(n != 0)
+            Ok(RawPacket::Samples)
         }
     }
 
@@ -358,5 +397,21 @@ mod conditioning_tests {
         assert_eq!(output.len(), 16_000);
         assert!(output.iter().all(|v| *v == 0));
         assert!(!feed.signal);
+    }
+}
+
+#[cfg(test)]
+mod raw_packet_tests {
+    use super::*;
+    #[test]
+    fn command_packet_rejects_missing_audio_or_timing_flags_not_silence() {
+        let silence = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+        let gap = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+        let timing = AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32;
+        assert!(!raw_packet_discontinuous(0));
+        assert!(!raw_packet_discontinuous(silence));
+        for flags in [gap, timing, gap | silence, timing | silence, gap | timing] {
+            assert!(raw_packet_discontinuous(flags));
+        }
     }
 }

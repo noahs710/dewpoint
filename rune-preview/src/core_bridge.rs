@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
     sync::{Arc, Mutex, mpsc},
+    time::Instant,
 };
 use tokio::{
     runtime::Handle,
@@ -72,6 +73,8 @@ pub struct ActionEvidence {
     pub(crate) session_observation: Option<SessionObservation>,
     /// Presentation-only identity of the exact completed device request.
     pub(crate) device_action: Option<(PendingDevice, Option<u64>)>,
+    /// Exact host enqueue-to-successful-call-return timing; this is not device actuation proof.
+    pub(crate) command_ack: Option<CommandAckTiming>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +105,7 @@ impl ActionEvidence {
             snapshot_after_ack: None,
             session_observation: None,
             device_action: None,
+            command_ack: None,
         }
     }
 }
@@ -209,10 +213,67 @@ enum Scope {
     History(HistoryScope),
     Curve(CurveRunScope),
 }
+
+/// Accepted, bounded presentation-only timing; no transport ID, serial, name,
+/// payload or acknowledgment error is written to this record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CommandAckTiming {
+    pub(crate) epoch: u64,
+    pub(crate) action: PendingDevice,
+    pub(crate) elapsed_ms: u64,
+}
+
+const MAX_ACK_MS: u64 = 300_000;
+
+/// In-flight-only identity used to discard timings that cross links. It is
+/// never stored in the timing history or exposed to the diagnostic view.
+struct PendingAckTiming {
+    connection: PhysicalDeviceScope,
+    epoch: u64,
+    action: PendingDevice,
+    enqueued: Instant,
+}
+
+impl PendingAckTiming {
+    fn for_request(
+        op: &Op,
+        scope: Option<&Scope>,
+        snapshot: &Snapshot,
+        enqueued: Instant,
+    ) -> Option<Self> {
+        let action = PendingDevice::from_op(op)?;
+        let connection = PhysicalDeviceScope::from_snapshot(snapshot)?;
+        match scope {
+            Some(Scope::Device(bound)) if bound == &connection => {}
+            // A successful control-scoped call proves the inner device scope;
+            // the observed connection is independently compared before/after.
+            Some(Scope::Control(_)) => {}
+            _ => return None,
+        }
+        let epoch = snapshot.live.temp_display_epoch?;
+        Some(Self { connection, epoch, action, enqueued })
+    }
+
+    fn matches(&self, snapshot: &Snapshot, epoch: Option<u64>) -> bool {
+        epoch == Some(self.epoch) && self.connection.matches_snapshot(snapshot)
+    }
+
+    fn accepted(self, at: Instant, snapshot: &Snapshot, epoch: Option<u64>) -> Option<CommandAckTiming> {
+        if !self.matches(snapshot, epoch) {
+            return None;
+        }
+        let elapsed_ms = u64::try_from(at.checked_duration_since(self.enqueued)?.as_millis()).ok()?;
+        (elapsed_ms <= MAX_ACK_MS).then_some(CommandAckTiming {
+            epoch: self.epoch, action: self.action, elapsed_ms,
+        })
+    }
+}
+
 struct Request {
     id: ActionId,
     op: Op,
     scope: Option<Scope>,
+    timing: Option<PendingAckTiming>,
 }
 
 struct Attached {
@@ -311,6 +372,8 @@ impl CoreBridge {
                 let session_command = device_action.filter(|command|
                     matches!(command, PendingDevice::Start | PendingDevice::StartTimed | PendingDevice::Stop));
                 let before_epoch = device_action.and_then(|_| worker_engine.display_temperature_state().epoch());
+                let timing = request.timing.filter(|pending| pending.matches(
+                    &worker_engine.snapshot(), before_epoch));
                 let accepted = match request.scope {
                     Some(Scope::Device(scope)) => {
                         worker_engine.call_scoped(scope, request.op).await
@@ -326,6 +389,9 @@ impl CoreBridge {
                     }
                     None => worker_engine.call(request.op).await,
                 };
+                // Capture the return instant before snapshot/UI work; queue time is
+                // intentionally included, observation/rendering after ack is not.
+                let acknowledged_at = Instant::now();
                 let (outcome, snapshot_after_ack) = match accepted {
                     Ok(()) => (
                         Ok(ActionOutcome::EngineAccepted),
@@ -338,6 +404,9 @@ impl CoreBridge {
                 let session_observation = session_command.zip(snapshot_after_ack.as_deref())
                     .map(|(command, snapshot)| SessionObservation::after_ack(command, before_epoch,
                         snapshot, worker_engine.display_temperature_state()));
+                let command_ack = timing.zip(snapshot_after_ack.as_deref())
+                    .and_then(|(pending, snapshot)| pending.accepted(
+                        acknowledged_at, snapshot, worker_engine.display_temperature_state().epoch()));
                 if completed
                     .send(ActionEvidence {
                         result: ActionResult {
@@ -347,6 +416,7 @@ impl CoreBridge {
                         snapshot_after_ack,
                         session_observation,
                         device_action: device_action.map(|action| (action, before_epoch)),
+                        command_ack,
                     })
                     .is_err()
                 {
@@ -553,7 +623,7 @@ impl CoreBridge {
         if self.closed {
             return Err(DispatchError::Closed);
         }
-        if matches!(&op, Op::StartupScan) {
+        if matches!(&op, Op::StartupScan | Op::StartupScanFor { .. }) {
             return Err(DispatchError::AutomaticStartupForbidden);
         }
         if matches!(&op, Op::SaveProfileIfCurrent { .. }) && !matches!(&scope, Some(Scope::Device(_))) {
@@ -569,7 +639,9 @@ impl CoreBridge {
         if !remembered_startup_admitted(self.mode(), self.pending_count(), &snapshot, expected_id) {
             return Err(DispatchError::AutomaticStartupForbidden);
         }
-        self.dispatch_admitted(Op::StartupScan, None)
+        // The expected ID travels into the serialized core owner, which must
+        // recheck it at execution and again after scan completion.
+        self.dispatch_admitted(Op::StartupScanFor { expected_id: expected_id.to_owned() }, None)
     }
 
     fn dispatch_admitted(&mut self, op: Op, scope: Option<Scope>) -> Result<ActionId, DispatchError> {
@@ -600,7 +672,15 @@ impl CoreBridge {
                 }));
             }
             Backend::Attached(attached) => {
-                if attached.requests.send(Request { id, op, scope }).is_err() {
+                let timing = if matches!(&scope, Some(Scope::Device(_) | Scope::Control(_)))
+                    && PendingDevice::from_op(&op).is_some()
+                {
+                    // The Instant is captured at the enqueue boundary, not
+                    // at click, engine start, completion polling or repaint.
+                    PendingAckTiming::for_request(&op, scope.as_ref(),
+                        &attached.engine.snapshot(), Instant::now())
+                } else { None };
+                if attached.requests.send(Request { id, op, scope, timing }).is_err() {
                     self.closed = true;
                     return Err(DispatchError::Closed);
                 }
@@ -680,6 +760,11 @@ mod tests {
         assert!(!permit(super::BridgeMode::Attached, 0, &s, "fixture-other"));
         assert!(!permit(super::BridgeMode::Preview, 0, &s, "fixture-exact-id"));
         assert!(!permit(super::BridgeMode::Attached, 1, &s, "fixture-exact-id"));
+        assert!(!permit(super::BridgeMode::Attached, 0, &s, ""));
+        let mut preview = super::CoreBridge::preview_with_snapshot(s.clone());
+        assert_eq!(preview.dispatch(Op::StartupScanFor { expected_id: "fixture-exact-id".into() }),
+            Err(super::DispatchError::AutomaticStartupForbidden));
+        assert_eq!(preview.pending_count(), 0);
         s.scan.scanning = true;
         assert!(!permit(super::BridgeMode::Attached, 0, &s, "fixture-exact-id"));
         s.scan.scanning = false;
@@ -689,6 +774,34 @@ mod tests {
     use super::*;
     use dewpoint_core::{engine::SettingsPatch, store::Store};
     use std::time::Duration;
+
+    #[test]
+    fn command_ack_timing_is_monotonic_scoped_and_drops_invalid_observations() {
+        let mut s = Snapshot::default();
+        s.connection.status = dewpoint_core::snapshot::ConnStatus::Connected;
+        s.connection.device_id = Some("fixture transport".into());
+        s.device = Some(dewpoint_core::snapshot::DeviceInfo {
+            serial: "fixture serial".into(), ..Default::default()
+        });
+        s.live.temp_display_epoch = Some(4);
+        let bound = PhysicalDeviceScope::from_snapshot(&s).unwrap();
+        let scope = Scope::Device(bound);
+        let op = Op::SelectSlot { slot: 1 };
+        let t = Instant::now();
+        let timing = || PendingAckTiming::for_request(&op, Some(&scope), &s, t).unwrap();
+        assert_eq!(timing().accepted(t + Duration::from_millis(71), &s, Some(4)),
+            Some(CommandAckTiming { epoch: 4, action: PendingDevice::SelectSlot(1), elapsed_ms: 71 }));
+        assert!(timing().accepted(t - Duration::from_millis(1), &s, Some(4)).is_none());
+        assert!(timing().accepted(t + Duration::from_millis(MAX_ACK_MS + 1), &s, Some(4)).is_none());
+        assert!(timing().accepted(t, &s, Some(5)).is_none());
+        let mut changed = s.clone();
+        changed.device.as_mut().unwrap().serial = "another fixture".into();
+        assert!(!timing().matches(&changed, Some(4)));
+        assert!(timing().accepted(t, &changed, Some(4)).is_none());
+        assert!(PendingAckTiming::for_request(&op, Some(&scope), &changed, t).is_none());
+        assert!(PendingAckTiming::for_request(&op, None, &s, t).is_none());
+        assert!(PendingAckTiming::for_request(&Op::Scan, Some(&scope), &s, t).is_none());
+    }
 
     #[test]
     fn conditional_profile_save_requires_device_scope_and_retains_pending_feedback() {

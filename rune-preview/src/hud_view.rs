@@ -228,6 +228,23 @@ impl<'a> HudModel<'a> {
             d.state_color = GOLD;
             return d;
         }
+        // A newly connected physical device may publish identity and an early
+        // temperature/state pair before the first full telemetry observation.
+        // Render only that pair if present, never cached/default session, heater
+        // or battery values from an unobserved full snapshot.
+        if d.source == Source::Puffco && s.live.updated_ms == 0 {
+            d.state_pending = true;
+            d.heater_readout = Some(HeaterReadout::Unobserved);
+            if let Some(sample) = accepted {
+                d.state = sample.state.label();
+                d.state_color = state_color(p, sample.state);
+                d.hot = sample.state.is_heating();
+            } else {
+                d.state = "Telemetry waiting";
+                d.state_color = GOLD;
+            }
+            return d;
+        }
         let state = accepted.map_or(s.live.state, |sample| sample.state);
         d.apply_session_state(p, s, state);
         // Puffco uses a zero-valued initial/fallback reading; without battery
@@ -293,8 +310,12 @@ impl<'a> HudModel<'a> {
                 };
                 d.progress = elapsed.zip(planned).and_then(|(e, p)| ratio(e, p));
             } else {
-                d.remaining_s = nonnegative(s.live.remaining_s);
+                // No session timer has been observed yet during warm-up: zero
+                // is a raw fallback, not an actual countdown to completion.
                 d.progress = ratio(s.live.elapsed_s, s.live.total_s);
+                d.remaining_s = pos(s.live.total_s)
+                    .and_then(|_| nonnegative(s.live.remaining_s))
+                    .or_else(|| valid(s.live.remaining_s).filter(|v| *v > 0.));
             }
         }
         d.score = if s.session.active && s.settings.live_scoring {
@@ -353,7 +374,7 @@ impl<'a> HudModel<'a> {
                     let n = v.round() as u64;
                     format!("{}:{:02}", n / 60, n % 60)
                 })
-                .unwrap_or_else(|| "\u{2014}".into())
+                .unwrap_or_else(|| self.state.to_string())
         } else {
             self.state.to_string()
         }
@@ -903,21 +924,26 @@ fn compact(
             );
         }
     }
-    let state = label(
-        d.status_label().chars().take(17).collect::<String>(),
-        12.,
-        600.,
-        d.state_color,
-    );
-    band = band.child(if let Some(warning)=heater_warning(d,true) {
-        col().gap(2.).child(state).child(warning)
-    } else { state });
+    let state = label(d.status_label(), 12., 600., d.state_color)
+        .key("hud-compact-state").min_w(0.).truncate();
+    let mut status = col().grow(1.).min_w(0.).gap(2.).child(state);
+    if let Some(warning)=heater_warning(d,true) {
+        status=status.child(warning);
+    }
+    if d.hot && !d.state_pending && height >= 84. {
+        if let Some(progress) = d.progress {
+            status = status.child(track(Some(progress), if d.curve {p.secondary} else {p.primary}, 3.)
+                .key("hud-compact-progress").help("Progress calculated from observed elapsed and planned duration."));
+        }
+    }
+    band = band.child(status);
     if width >= 490. {
         if let Some(sc) = d.score {
             band = band.child(score_cluster(p, sc, false));
         }
     }
-    if layout.compact_battery && d.score.is_none() {
+    let crowded = d.hot || d.state_pending || d.heater_readout.is_some_and(|h| h.warning().is_some());
+    if layout.compact_battery && d.score.is_none() && (!crowded || width >= 540.) {
         if let Some(b) = d.battery_label() {
             band = band.child(capsule(b, MUTED, 20.));
         }
@@ -1097,7 +1123,11 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
             .w_full()
             .h_full()
             .center()
-            .child(label("Offline, please connect", 24., 700., DIM))
+            .px(8.)
+            .child(label(
+                if matches!(layout.tier,HudTier::Micro) {"Offline"} else {"Offline, please connect"},
+                match layout.tier { HudTier::Micro => 12., HudTier::Tiny => 18., _ => 24. },
+                700., DIM).min_w(0.).truncate())
     } else {
         match layout.tier {
             HudTier::Full if prefs.is_some_and(|x|x.setting("mini")==1) => compact(p,&d,layout,w,base_h,gate),
@@ -1343,7 +1373,10 @@ fn subtitle_layer(
             .scroll(rune::ScrollSpec::stick_bottom())
             .child(text(raw).reveal_graphemes(if prefs.is_some_and(|x|x.setting("a11y_motion")==1){0.}else{0.08}).font(TextStyle::new(body_px,600.).lh(body_lh).tracking(0.05))
                 .color(c(body_color)).key("hud-subtitle-text")
-                .w_full().wrap_anywhere().min_w(0.))))
+                .w_full().wrap_anywhere().min_w(0.)))
+        .mount_whole().transition(rune::Transition::asymmetric(
+            rune::Transition::offset(0., 3.), rune::Transition::none(),
+        )))
 }
 #[cfg(test)]
 mod tests {
@@ -1561,6 +1594,39 @@ mod tests {
         assert_eq!(d.temp_f, None);
     }
     #[test]
+    fn connected_physical_hud_waits_for_full_observation_without_inventing_status() {
+        let mut s=physical_fixture();
+        s.live.updated_ms=0;
+        s.live.state=OpState::Active;
+        s.live.heating=true;
+        s.live.target_f=500.;
+        s.live.battery_pct=80.;
+        s.live.remaining_s=50.;
+        s.session.active=true;
+        s.live_score=Some(LiveScore::default());
+        let d=HudModel::from_snapshot(THEMES[0],&s,&Default::default(),Instant::now());
+        assert_eq!(d.state,"Telemetry waiting");
+        assert!(d.state_pending);
+        assert_eq!(d.heater_readout,Some(HeaterReadout::Unobserved));
+        assert!(d.temp_f.is_none() && d.target_f.is_none() && d.remaining_s.is_none()
+            && d.battery_pct.is_none() && d.progress.is_none() && d.score.is_none());
+    }
+    #[test]
+    fn unknown_heating_timer_shows_state_until_countdown_is_observed() {
+        let mut s=physical_fixture();
+        s.live.state=OpState::Preheat;
+        s.live.heating=true;
+        let d=HudModel::from_snapshot(THEMES[0],&s,&Default::default(),Instant::now());
+        assert_eq!(d.status_label(),OpState::Preheat.label());
+        assert!(d.remaining_s.is_none() && d.progress.is_none());
+        s.live.state=OpState::Active;
+        s.live.total_s=60.;
+        s.live.elapsed_s=60.;
+        let d=HudModel::from_snapshot(THEMES[0],&s,&Default::default(),Instant::now());
+        assert_eq!(d.status_label(),"0:00");
+        assert_eq!(d.progress,Some(1.));
+    }
+    #[test]
     fn simulator_label_and_actual_score_only_from_snapshot() {
         let mut s = Snapshot::default();
         s.connection.status = ConnStatus::Connected;
@@ -1625,6 +1691,42 @@ mod tests {
         s.device = Some(DeviceInfo::default());
         let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
         assert!(!d.shows_stop_boost());
+    }
+    #[test]
+    fn compact_active_hud_keeps_countdown_progress_and_stop_inside_hud() {
+        fn view(timed: &bool,cx:&mut rune::Cx<bool>)->El {
+            let mut s=physical_fixture();
+            s.live.heating=true;
+            s.live.state=OpState::Active;
+            s.live.target_f=480.;
+            if *timed {
+                s.live.total_s=60.;
+                s.live.elapsed_s=15.;
+                s.live.remaining_s=45.;
+            }
+            let gate=HudControls::capture(Some(SessionMode::CallerOwnedStore),true,false,&s,10_000,false);
+            view_with_hud_glass(THEMES[0],&s,&Default::default(),cx.window_size(),
+                Instant::now(),gate.as_ref(),None,crate::glass_surface_candidate::HudGlass::CLEAR,None,None)
+        }
+        for size in [(390.,84.),(470.,88.),(540.,100.)] {
+            for timed in [false,true] {
+                let mut rt=rune::Runtime::new(timed,view,size,rune::Env::new(true,1.25));
+                rt.frame(0.);
+                let elements=rt.elements();
+                let get=|key:&str| elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key));
+                let status=get("hud-compact-state").expect("state is visible");
+                let action=get("hud-live-stop").expect("Stop is available for verified heating");
+                assert_eq!(status.text.as_deref(),Some(if timed {"0:45"} else {OpState::Active.label()}));
+                assert!(status.rect[2]>15. && status.rect[0]+status.rect[2]<=action.rect[0]+1.,"{size:?}: {:?} {:?}",status.rect,action.rect);
+                assert!(action.rect[0]+action.rect[2]<=size.0-CARD_MARGIN+1.,"{size:?}: {:?}",action.rect);
+                assert!(get("hud-live-start").is_none());
+                assert_eq!(get("hud-compact-progress").is_some(),timed);
+                if let Some(progress)=get("hud-compact-progress") {
+                    assert!(progress.rect[2]>15. && progress.rect[3]>=2.,"{size:?}: {:?}",progress.rect);
+                    assert!(progress.rect[0]+progress.rect[2]<=action.rect[0]+1.);
+                }
+            }
+        }
     }
     #[test]
     fn hud_glass_and_caption_use_real_separate_drawn_regions() {

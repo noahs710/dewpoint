@@ -428,7 +428,7 @@ pub fn view(
 ) -> El {
     use crate::{
         experience::{chip, choice},
-        settings_nav::{self, API, HUD, VOICE},
+        settings_nav::{self, API, DIAGNOSTICS, HUD, VOICE},
     };
     let x = &state.experience;
     let mut page = col().w_full().min_w(0.).gap(12.);
@@ -477,6 +477,9 @@ pub fn view(
         && !state.bridge.is_closed();
     let simulated =
         state.bridge.owned_mode() == Some(SessionMode::SimulatorOnly) && !state.bridge.is_closed();
+    if x.section == Some(DIAGNOSTICS) {
+        return shell(crate::connect_diagnostics::view(p, snap, &state.connect_diagnostics, live));
+    }
     let (status, status_color) = match snap.connection.status {
         ConnStatus::Disconnected => ("Disconnected", DIM),
         ConnStatus::Connecting => ("Connecting", p.primary),

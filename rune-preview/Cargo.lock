@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "dewpoint-rune-preview"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "cc",
  "chrono",

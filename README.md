@@ -5,12 +5,16 @@
 No account, no cloud, no telemetry. Sessions, profiles, curves, preferences and journals stay in local files on your PC.
 
 ```
-Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.4.1
+Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.5.0 (Connect development)
 ```
 
 ![Dewpoint Control Deck](docs/screenshots/rune/01_dashboard.png)
 
 > Screenshots are real Rune renders of the app in its device-free preview mode. Device telemetry shown in fixture captures (scores, profiles, themes) is synthetic.
+
+## Dewpoint 1.5 — Connect (in development)
+
+The next release focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. The 1.4.1 public release remains separate while 1.5 is developed and tested. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
 
 ## Dewpoint 1.4.1 · Session Intelligence & visual polish
 

@@ -173,6 +173,43 @@ impl Inner {
         recognition_note(&mut st.detail, Some(reason));
     }
 
+    /// Publish a display-only caption under the same epoch gate as finalized
+    /// commands. A preference change must not surface an older partial.
+    #[cfg(any(windows, test))]
+    pub(crate) fn on_local_partial(&self, epoch: u64, text: &str) {
+        let _gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.local_current(epoch) { return; }
+        let text = text.trim();
+        let mut status = self.lock_status();
+        status.partial_phrase = if text.is_empty() { None } else {
+            // Captions are never command evidence; bound oversized decoder output.
+            Some(text.chars().take(1024).collect())
+        };
+    }
+
+    /// Lost/truncated audio is not silence or command evidence. Revoke every
+    /// armed follow-up and prior unconfirmed proposal; retain the last actual
+    /// transcript but do not present its prior action as this phrase's status.
+    #[cfg(any(windows, test))]
+    pub(crate) fn local_discard(&self, epoch: u64, reason: &str) {
+        let _gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.local_current(epoch) { return; }
+        self.disarm();
+        self.clear_stop_grace();
+        let mut status = self.lock_status();
+        status.partial_phrase = None;
+        status.input_level = 0.0;
+        status.last_command = None;
+        status.last_command_at = None;
+        recognition_note(&mut status.detail, Some(reason));
+        drop(status);
+        let now = Instant::now();
+        let _ = self.review_decisions.send(VoiceReviewDecisionEvent {
+            decision: VoiceReviewDecision::Invalidate,
+            phrase: String::new(), utterance_started_at: now, emitted_at: now,
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn on_local_result(&self, epoch: u64, text: &str) {
         self.on_local_result_at(epoch, text, Instant::now());
@@ -344,6 +381,7 @@ impl Inner {
             if recognition_changed {
                 self.invalidate_local();
                 self.disarm();
+                if self.local_transcription { self.lock_status().partial_phrase = None; }
             }
             drop(current);
             if wake_changed {
@@ -1196,6 +1234,37 @@ mod tests {
         prefs.wake_word = "carta".into(); inner.set_prefs(prefs);
         inner.on_local_result_at(inner.local_epoch(), "stop", t + Duration::from_secs(1));
         assert!(reviews.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_caption_and_discard_are_epoch_scoped_and_disarm_followups() {
+        let inner = Inner::new_local(VoicePrefs::default());
+        let epoch = inner.local_epoch();
+        inner.set_listening("Local Whisper", "Listening");
+        let mut decisions = inner.review_decisions.subscribe();
+        let now = Instant::now();
+        *inner.lock_wake() = Some(now + Duration::from_secs(3));
+        *inner.local_stop_grace_until.lock().unwrap() = Some(now + Duration::from_secs(8));
+        *inner.status_until.lock().unwrap() = Some(now + Duration::from_secs(5));
+        inner.on_local_partial(epoch, "untrusted caption");
+        assert_eq!(inner.status().partial_phrase.as_deref(), Some("untrusted caption"));
+        inner.local_discard(epoch, "Microphone gap");
+        assert!(inner.status().partial_phrase.is_none());
+        assert!(!inner.status().wake_armed);
+        assert!(inner.local_stop_grace_until.lock().unwrap().is_none());
+        assert!(inner.status_until.lock().unwrap().is_none());
+        assert!(inner.status().detail.contains("Microphone gap"));
+        assert_eq!(decisions.try_recv().unwrap().decision, VoiceReviewDecision::Invalidate);
+        inner.on_local_partial(epoch, "before change");
+        let mut prefs = inner.prefs();
+        prefs.wake_word = "carta".into();
+        inner.set_prefs(prefs);
+        assert!(inner.status().partial_phrase.is_none());
+        inner.on_local_partial(epoch, "stale worker");
+        inner.local_discard(epoch, "stale reason");
+        assert!(inner.status().partial_phrase.is_none());
+        assert!(!inner.status().detail.contains("stale reason"));
+        assert!(decisions.try_recv().is_err());
     }
 
     #[test]

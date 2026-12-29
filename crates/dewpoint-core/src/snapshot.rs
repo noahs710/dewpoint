@@ -421,6 +421,10 @@ pub fn palettes_info() -> Vec<PaletteInfo> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ScanInfo {
     pub scanning: bool,
+    /// Automatic acquisition has not yet begun connecting. A user may cancel
+    /// that intent; the discovery scan itself can still complete normally.
+    #[serde(default)]
+    pub auto_connecting: bool,
     pub devices: Vec<ScannedDevice>,
     pub error: Option<String>,
     pub last_scan: Option<String>,

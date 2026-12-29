@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, process::CommandExt},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc},
     time::{Duration, Instant},
 };
 
@@ -37,7 +37,8 @@ fn frame(input: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 fn send(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
-    out.write_all(&(data.len() as u32).to_le_bytes())?;
+    let len = u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    out.write_all(&len.to_le_bytes())?;
     out.write_all(data)?;
     out.flush()
 }
@@ -85,10 +86,9 @@ pub fn worker() -> Result<(), Box<dyn std::error::Error>> {
                 buf.len() as i32,
             )
         };
-        if n < 0 {
-            return Err("decode failed".into());
-        }
-        send(&mut out, &buf[..n as usize])?;
+        let n = usize::try_from(n).map_err(|_| "decode failed")?;
+        if n > buf.len() { return Err("decoder output exceeded its bound".into()); }
+        send(&mut out, &buf[..n])?;
     }
 }
 
@@ -149,6 +149,26 @@ impl Process {
     }
 }
 
+const SPEECH_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCELLED: &str = "Local speech request cancelled.";
+const TIMED_OUT: &str = "Speech worker timed out.";
+
+/// Caption and final-decoder users share a resident worker. Waiting for its
+/// slot must honor cancellation and the original deadline, not block on a
+/// Mutex until another inference finishes or submit an already-stale request.
+fn lock_cancellable<'a, T>(mutex: &'a Mutex<T>, start: Instant, timeout: Duration,
+    cancel: &dyn Fn() -> bool) -> Result<MutexGuard<'a, T>, &'static str> {
+    loop {
+        if cancel() { return Err(CANCELLED); }
+        if start.elapsed() >= timeout { return Err(TIMED_OUT); }
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(_)) => return Err("Speech worker unavailable."),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Decoder {
     process: Arc<Mutex<Option<Process>>>,
@@ -204,20 +224,20 @@ impl Decoder {
             .lock()
             .map(|v| v.clone())
             .unwrap_or_default();
-        let mut cache = self
-            .process
-            .lock()
-            .map_err(|_| "Speech worker unavailable.")?;
-        if cancel() {
-            return Err("Local speech request cancelled.".into());
-        }
         let start = Instant::now();
+        let mut cache = lock_cancellable(&self.process, start, SPEECH_TIMEOUT, cancel)?;
+        if cancel() { return Err(CANCELLED.into()); }
         let process = match cache.take() {
             Some(p) => p,
             None => {
                 Process::spawn(dir, model).map_err(|_| "Could not start verified speech worker.")?
             }
         };
+        if cancel() || start.elapsed() >= SPEECH_TIMEOUT {
+            // No request was sent: safe to retain the resident model.
+            *cache = Some(process);
+            return Err(if cancel() { CANCELLED } else { TIMED_OUT }.into());
+        }
         process
             .requests
             .send((
@@ -231,8 +251,8 @@ impl Decoder {
             if cancel() {
                 return Err("Local speech request cancelled.".into());
             }
-            if start.elapsed() >= Duration::from_secs(30) {
-                return Err("Speech worker timed out.".into());
+            if start.elapsed() >= SPEECH_TIMEOUT {
+                return Err(TIMED_OUT.into());
             }
             match reply {
                 Ok(text) => {
@@ -252,6 +272,22 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resident_worker_lock_honors_cancel_and_original_timeout() {
+        let mutex = Mutex::new(7);
+        let held = mutex.lock().unwrap();
+        assert_eq!(lock_cancellable(&mutex, Instant::now(), SPEECH_TIMEOUT, &|| true).unwrap_err(), CANCELLED);
+        let start = Instant::now();
+        assert_eq!(lock_cancellable(&mutex, start, Duration::ZERO, &|| false).unwrap_err(), TIMED_OUT);
+        let attempts = std::cell::Cell::new(0);
+        assert_eq!(lock_cancellable(&mutex, start, SPEECH_TIMEOUT, &|| {
+            attempts.set(attempts.get() + 1);
+            attempts.get() == 2
+        }).unwrap_err(), CANCELLED);
+        drop(held);
+        assert_eq!(*lock_cancellable(&mutex, Instant::now(), SPEECH_TIMEOUT, &|| false).unwrap(), 7);
+    }
+
     #[test]
     fn framing_rejects_oversize_and_truncation() {
         let mut data = vec![];

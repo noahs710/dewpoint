@@ -533,7 +533,7 @@ mod tests {
         post.live.stale = false;
         post.active_slot = Some(2);
         let evidence = ActionEvidence { result: accepted(1), snapshot_after_ack: Some(Arc::new(post.clone())),
-            session_observation: None, device_action: Some((PendingDevice::SelectSlot(2), Some(7))) };
+            session_observation: None, device_action: Some((PendingDevice::SelectSlot(2), Some(7))), command_ack: None };
         assert_eq!(selected_slot_epoch(&evidence, &post), Some(7));
         for changed in [0, 1, 2, 3] {
             let mut current = post.clone();

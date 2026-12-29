@@ -5,6 +5,11 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - Unreleased
+
+- Dewpoint Connect: improve Bluetooth host responsiveness, model detection and recovery, HUD presentation, local voice handling and connection diagnostics.
+- Local-only development candidate; physical-device, microphone and installed-update acceptance tracked separately.
+
 ## [1.4.1] - 2026-12-29
 
 - Refine action notifications into compact, icon-free rows with exact acknowledgment and observed-state feedback, selectable Compact/Clear glass/Solid styles, and top-layer placement that remains above hovered navigation.

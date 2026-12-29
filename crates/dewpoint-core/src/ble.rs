@@ -14,7 +14,6 @@ use btleplug::api::{
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
 use futures::StreamExt;
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
@@ -26,25 +25,17 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(700);
 const BOND_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const BOND_MAX_POLLS: u32 = 24;
 const BOND_FAIL_AFTER: u32 = 8;
-/// Link health is checked while idle; a short radio hiccup must recover in place.
+/// Check the current GATT generation even while idle. Confirmed disconnect
+/// retires it permanently; ambiguous health-query failures get a short grace.
 const LINK_CHECK_MS: u64 = 1500;
-const LINK_MISSES_BEFORE_RECOVERY: u32 = 2;
-const LINK_RECONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const SEND_WAIT_FOR_LINK: Duration = Duration::from_millis(3500);
+const LINK_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+const LINK_HEALTH_ERRORS_BEFORE_RETIRE: u32 = 2;
 /// Minimum spacing between streamed (non-Puffco / RSSI) scan updates.
 const EMIT_INTERVAL: Duration = Duration::from_millis(150);
 /// Poll cadence if the adapter event stream ever ends mid-scan.
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// RSSI change (dB) that counts as a visible update worth streaming.
 const RSSI_REPORT_DELTA: i16 = 6;
-
-type NotificationStream = Pin<Box<dyn futures::Stream<Item = ValueNotification> + Send>>;
-
-fn recovery_backoff(failures: u32) -> Duration {
-    const STEPS: [u64; 5] = [250, 600, 1200, 2000, 3000];
-    Duration::from_millis(STEPS[(failures.saturating_sub(1) as usize).min(STEPS.len() - 1)])
-}
-
 
 /// Devices found by the last scan, keyed by platform peripheral id.
 fn registry() -> &'static StdMutex<HashMap<String, Peripheral>> {
@@ -65,6 +56,38 @@ pub struct ScannedDevice {
     #[serde(default)]
     pub model_label: Option<String>,
     pub services: Vec<String>,
+}
+
+/// Discovery evidence, not an authorization to control a device. Only a
+/// successful protocol handshake and verified family can admit control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceCandidateSupport {
+    LoraxCandidate,
+    PuffcoCandidate,
+    CartaMonitorCandidate,
+    LegacyFirmware,
+    Unrecognized,
+}
+
+impl DeviceCandidateSupport {
+    pub fn can_attempt_connection(self) -> bool {
+        matches!(self, Self::LoraxCandidate | Self::PuffcoCandidate | Self::CartaMonitorCandidate)
+    }
+
+    pub fn is_puffco_candidate(self) -> bool {
+        matches!(self, Self::LoraxCandidate | Self::PuffcoCandidate)
+    }
+
+    /// Keep the discovery label honest about capabilities and evidence.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::LoraxCandidate => "Lorax advertised; verify family on connect",
+            Self::PuffcoCandidate => "Puffco candidate; verify protocol on connect",
+            Self::CartaMonitorCandidate => "Read-only monitor; verify service on connect",
+            Self::LegacyFirmware => "Legacy firmware; official update required",
+            Self::Unrecognized => "Not identified as a supported device",
+        }
+    }
 }
 
 pub fn map_ble_error(e: btleplug::Error) -> CoreError {
@@ -199,8 +222,20 @@ impl ScannedDevice {
         })
     }
 
+    /// Includes firmware-update candidates for discovery visibility, but not
+    /// permission to attempt a connection (see `candidate_support`).
     pub fn is_compatible_candidate(&self) -> bool {
         self.is_puffco || self.hint == "carta"
+    }
+
+    pub fn candidate_support(&self) -> DeviceCandidateSupport {
+        match self.hint.as_str() {
+            "carta" => DeviceCandidateSupport::CartaMonitorCandidate,
+            "legacy" if self.is_puffco => DeviceCandidateSupport::LegacyFirmware,
+            "lorax" if self.is_puffco => DeviceCandidateSupport::LoraxCandidate,
+            _ if self.is_puffco => DeviceCandidateSupport::PuffcoCandidate,
+            _ => DeviceCandidateSupport::Unrecognized,
+        }
     }
 }
 
@@ -479,6 +514,14 @@ fn find_char(chars: &[Characteristic], uuid_str: &str) -> Option<Characteristic>
     chars.iter().find(|c| c.uuid == want).cloned()
 }
 
+fn find_lorax_char(chars: &[Characteristic], uuid_str: &str) -> Option<Characteristic> {
+    let want = crate::protocol::uuid(uuid_str);
+    let service = crate::protocol::uuid(SVC_LORAX);
+    let mut candidates = chars.iter().filter(|c| c.uuid == want && c.service_uuid == service);
+    let selected = candidates.next()?;
+    (candidates.next().is_none()).then(|| selected.clone())
+}
+
 fn has_service(p: &Peripheral, uuid_str: &str) -> bool {
     let want = crate::protocol::uuid(uuid_str);
     p.services().iter().any(|s| s.uuid == want)
@@ -671,69 +714,49 @@ async fn tune_control_link(peripheral: &Peripheral) {
     }
 }
 
-async fn subscribe_reply_stream(
-    peripheral: &Peripheral,
-    reply: &Characteristic,
-    event: &Characteristic,
-) -> Result<NotificationStream, btleplug::Error> {
-    peripheral.connect().await?;
-    peripheral.discover_services().await?;
-    tune_control_link(peripheral).await;
-    let stream = peripheral.notifications().await?;
-    peripheral.subscribe(reply).await?;
-    if let Err(error) = peripheral.subscribe(event).await {
-        tracing::warn!("subscribing to event characteristic failed: {error}");
-    }
-    Ok(stream)
+/// Monotonic ownership of one subscribed Lorax connection. A lost link can
+/// never become ready again, because its actor still holds old sequence numbers,
+/// negotiated window and access state. A new owner must create a new handshake.
+struct LinkGeneration {
+    retired: Arc<AtomicBool>,
+    disconnect_started: AtomicBool,
+    terminal: watch::Sender<bool>,
 }
 
-async fn recover_link(
-    peripheral: &Peripheral,
-    reply: &Characteristic,
-    event: &Characteristic,
-    notifications: &mpsc::Sender<Vec<u8>>,
-    stop: &Arc<AtomicBool>,
-    ready: &watch::Sender<bool>,
-    keep_alive: &KeepAliveSlot,
-    address: u64,
-) -> Option<NotificationStream> {
-    let _ = ready.send_replace(false);
-    let mut failures = 0u32;
-    loop {
-        if stop.load(Ordering::Acquire) || notifications.is_closed() {
-            return None;
-        }
-        let attempt = tokio::time::timeout(LINK_RECONNECT_TIMEOUT, async {
-            let stream = subscribe_reply_stream(peripheral, reply, event)
-                .await
-                .map_err(|error| error.to_string())?;
-            if !keepalive_present(keep_alive) {
-                let keep_alive_retry = Arc::new(AtomicBool::new(false));
-                schedule_keepalive(keep_alive, &keep_alive_retry, address, stop);
-            }
-            Ok::<_, String>(stream)
-        })
-        .await;
-        match attempt {
-            Ok(Ok(stream)) => {
-                let _ = ready.send_replace(true);
-                tracing::info!("Bluetooth link restored in place without a reconnect scan");
-                return Some(stream);
-            }
-            Ok(Err(error)) => {
-                failures = failures.saturating_add(1);
-                tracing::debug!("in-place Bluetooth recovery attempt {failures} failed: {error}");
-            }
-            Err(_) => {
-                failures = failures.saturating_add(1);
-                tracing::debug!("in-place Bluetooth recovery attempt {failures} timed out");
-            }
-        }
-        tokio::select! {
-            _ = notifications.closed() => return None,
-            _ = tokio::time::sleep(recovery_backoff(failures)) => {}
+impl Default for LinkGeneration {
+    fn default() -> Self {
+        let (terminal, _) = watch::channel(false);
+        Self { retired: Arc::new(AtomicBool::new(false)), disconnect_started: AtomicBool::new(false), terminal }
+    }
+}
+
+impl LinkGeneration {
+    fn ensure_live(&self) -> Result<(), CoreError> {
+        if self.retired.load(Ordering::Acquire) {
+            Err(CoreError::NotConnected)
+        } else {
+            Ok(())
         }
     }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.terminal.send_replace(true);
+    }
+
+    /// Only the owning link's explicit shutdown may disconnect the peripheral.
+    /// The supervisor never launches a delayed disconnect or reconnect.
+    fn claim_disconnect(&self) -> bool {
+        self.retire();
+        !self.disconnect_started.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// `CHAR_EVENT` has a different wire contract. Until a validated event decoder
+/// exists, keep it out of the transaction actor, regardless of payload/sequence.
+fn is_reply_notification(notification: &ValueNotification) -> bool {
+    notification.uuid == crate::protocol::uuid(CHAR_REPLY)
+        && notification.service_uuid == crate::protocol::uuid(SVC_LORAX)
 }
 
 pub struct BleLink {
@@ -742,10 +765,7 @@ pub struct BleLink {
     write_without_response: bool,
     rx: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     keep_alive: KeepAliveSlot,
-    ready: watch::Receiver<bool>,
-    force_reconnect: Arc<AtomicBool>,
-    wake: Arc<tokio::sync::Notify>,
-    stop: Arc<AtomicBool>,
+    generation: Arc<LinkGeneration>,
 }
 
 impl std::fmt::Debug for BleLink {
@@ -754,57 +774,35 @@ impl std::fmt::Debug for BleLink {
     }
 }
 
-async fn wait_for_link_ready(mut ready: watch::Receiver<bool>, wait: Duration) -> Result<(), CoreError> {
-    if *ready.borrow() {
-        return Ok(());
-    }
-    let deadline = tokio::time::Instant::now() + wait;
-    loop {
-        let is_ready = *ready.borrow();
-        if is_ready {
-            return Ok(());
-        }
-        match tokio::time::timeout_at(deadline, ready.changed()).await {
-            Ok(Ok(())) => continue,
-            Ok(Err(_)) => return Err(CoreError::NotConnected),
-            Err(_) => return Err(CoreError::Timeout),
-        }
-    }
-}
-
-impl BleLink {
-    async fn wait_until_ready(&self) -> Result<(), CoreError> {
-        wait_for_link_ready(self.ready.clone(), SEND_WAIT_FOR_LINK).await
-    }
-}
-
 #[async_trait]
 impl Link for BleLink {
     fn mtu(&self) -> Option<u16> { Some(self.peripheral.mtu()) }
     async fn send(&self, data: Vec<u8>) -> Result<(), CoreError> {
-        self.wait_until_ready().await?;
+        self.generation.ensure_live()?;
         let wt = if self.write_without_response { WriteType::WithoutResponse } else { WriteType::WithResponse };
         match self.peripheral.write(&self.cmd_char, &data, wt).await {
-            Ok(()) => Ok(()),
+            // If the generation was lost while the OS write was pending, its
+            // effect is unknown; never promote the result as a healthy send.
+            Ok(()) => self.generation.ensure_live(),
             Err(error) => {
-                self.force_reconnect.store(true, Ordering::Release);
-                self.wake.notify_one();
+                self.generation.retire();
                 Err(map_ble_error(error))
             }
         }
     }
 
     async fn recv(&self) -> Result<Vec<u8>, CoreError> {
+        self.generation.ensure_live()?;
         let mut rx = self.rx.lock().await;
-        match rx.recv().await {
-            Some(v) => Ok(v),
-            None => Err(CoreError::NotConnected),
-        }
+        self.generation.ensure_live()?;
+        let frame = rx.recv().await.ok_or(CoreError::NotConnected)?;
+        // Replies queued just before a cut may not complete an old request.
+        self.generation.ensure_live()?;
+        Ok(frame)
     }
 
     async fn disconnect(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.wake.notify_one();
+        if !self.generation.claim_disconnect() { return; }
         if let Ok(mut keep_alive) = self.keep_alive.lock() {
             keep_alive.take();
         }
@@ -850,7 +848,7 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
     }
     connect_and_discover(&p).await?;
     let address = u64::from(p.address());
-    let stop = Arc::new(AtomicBool::new(false));
+    let generation = Arc::new(LinkGeneration::default());
     let keep_alive: KeepAliveSlot = Arc::new(StdMutex::new(None));
     // Install the OS keep-alive before bonding/subscription so a long setup cannot idle the link out.
     let initial_keepalive = open_gatt_keepalive(address).await;
@@ -882,15 +880,15 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
     tune_control_link(&p).await;
     ensure_bonded(&p, &chars).await?;
 
-    let mut cmd = find_char(&chars, CHAR_CMD);
-    let mut reply = find_char(&chars, CHAR_REPLY);
-    let mut event = find_char(&chars, CHAR_EVENT);
+    let mut cmd = find_lorax_char(&chars, CHAR_CMD);
+    let mut reply = find_lorax_char(&chars, CHAR_REPLY);
+    let mut event = find_lorax_char(&chars, CHAR_EVENT);
     if cmd.is_none() || reply.is_none() || event.is_none() {
         let _ = p.discover_services().await;
         chars = p.characteristics().into_iter().collect();
-        cmd = find_char(&chars, CHAR_CMD);
-        reply = find_char(&chars, CHAR_REPLY);
-        event = find_char(&chars, CHAR_EVENT);
+        cmd = find_lorax_char(&chars, CHAR_CMD);
+        reply = find_lorax_char(&chars, CHAR_REPLY);
+        event = find_lorax_char(&chars, CHAR_EVENT);
     }
     let (Some(cmd_char), Some(reply_char), Some(event_char)) = (cmd, reply, event) else {
         if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
@@ -909,65 +907,83 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
     }
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>(128);
-    let reply_uuid = crate::protocol::uuid(CHAR_REPLY);
-    let event_uuid = crate::protocol::uuid(CHAR_EVENT);
-    let (ready_tx, ready_rx) = watch::channel(true);
-    let force_reconnect = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new(tokio::sync::Notify::new());
     let supervisor = p.clone();
-    let keep_alive_bg = keep_alive.clone();
-    let stop_bg = stop.clone();
-    let force_bg = force_reconnect.clone();
-    let wake_bg = wake.clone();
-    let reply_bg = reply_char.clone();
-    let event_bg = event_char.clone();
+    let keep_alive_health = keep_alive.clone();
+    let generation_health = generation.clone();
+    let mut health_terminal = generation.terminal.subscribe();
+    // Health queries cannot block, starve, or reorder request replies.
     tokio::spawn(async move {
         let mut check = tokio::time::interval(Duration::from_millis(LINK_CHECK_MS));
+        check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         check.tick().await;
-        let mut misses = 0u32;
+        let mut health_errors = 0u32;
         let keepalive_retry = Arc::new(AtomicBool::new(false));
         loop {
+            if generation_health.ensure_live().is_err() { break; }
             tokio::select! {
-                _ = tx.closed() => break,
-                _ = wake_bg.notified() => {
-                    if stop_bg.load(Ordering::Acquire) { break; }
-                    if force_bg.swap(false, Ordering::AcqRel) {
-                        match recover_link(&supervisor,&reply_bg,&event_bg,&tx,&stop_bg,&ready_tx,&keep_alive_bg,address).await {
-                            Some(next) => { stream = next; misses = 0; }
-                            None => break,
-                        }
-                    }
-                }
+                biased;
+                _ = health_terminal.changed() => break,
                 _ = check.tick() => {
-                    if stop_bg.load(Ordering::Acquire) { break; }
-                    if matches!(supervisor.is_connected().await, Ok(true)) {
-                        misses = 0;
-                        schedule_keepalive(&keep_alive_bg, &keepalive_retry, address, &stop_bg);
-                    } else {
-                        misses += 1;
-                        if misses >= LINK_MISSES_BEFORE_RECOVERY {
-                            misses = 0;
-                            match recover_link(&supervisor,&reply_bg,&event_bg,&tx,&stop_bg,&ready_tx,&keep_alive_bg,address).await {
-                                Some(next) => { stream = next; force_bg.store(false, Ordering::Release); }
-                                None => break,
+                    let health = tokio::select! {
+                        biased;
+                        _ = health_terminal.changed() => break,
+                        result = tokio::time::timeout(LINK_HEALTH_TIMEOUT, supervisor.is_connected()) => result,
+                    };
+                    match health {
+                        Ok(Ok(true)) => {
+                            health_errors = 0;
+                            schedule_keepalive(&keep_alive_health, &keepalive_retry, address, &generation_health.retired);
+                        }
+                        Ok(Ok(false)) => {
+                            tracing::debug!("Observed Bluetooth disconnect; retiring Lorax generation");
+                            break;
+                        }
+                        _ => {
+                            health_errors += 1;
+                            if health_errors >= LINK_HEALTH_ERRORS_BEFORE_RETIRE {
+                                tracing::debug!("Bluetooth connection health could not be verified; retiring Lorax generation");
+                                break;
                             }
                         }
                     }
                 }
+            }
+        }
+        generation_health.retire();
+    });
+
+    let keep_alive_bg = keep_alive.clone();
+    let generation_bg = generation.clone();
+    let mut pump_terminal = generation.terminal.subscribe();
+    tokio::spawn(async move {
+        'pump: loop {
+            if generation_bg.ensure_live().is_err() { break; }
+            tokio::select! {
+                biased;
+                _ = pump_terminal.changed() => break,
+                _ = tx.closed() => break,
                 notification = stream.next() => {
                     let Some(n) = notification else {
-                        if stop_bg.load(Ordering::Acquire) { break; }
-                        match recover_link(&supervisor,&reply_bg,&event_bg,&tx,&stop_bg,&ready_tx,&keep_alive_bg,address).await {
-                            Some(next) => { stream = next; misses = 0; continue; }
-                            None => break,
-                        }
+                        tracing::debug!("Bluetooth notification stream closed; retiring Lorax generation");
+                        break;
                     };
-                    if n.uuid == reply_uuid || n.uuid == event_uuid {
-                        misses = 0;
-                        if tx.send(n.value).await.is_err() { break; }
+                    if is_reply_notification(&n) {
+                        if generation_bg.ensure_live().is_err() { break; }
+                        tokio::select! {
+                            biased;
+                            _ = pump_terminal.changed() => break 'pump,
+                            result = tx.send(n.value) => if result.is_err() { break 'pump; },
+                        }
                     }
+                    // Event subscription remains available for firmware that
+                    // expects it, but unsolicited payloads are never replies.
                 }
             }
+        }
+        generation_bg.retire();
+        drop(tx);
+        if let Ok(mut keep_alive) = keep_alive_bg.lock() {
+            keep_alive.take();
         }
     });
 
@@ -978,10 +994,7 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         write_without_response,
         rx: AsyncMutex::new(rx),
         keep_alive,
-        ready: ready_rx,
-        force_reconnect,
-        wake,
-        stop,
+        generation,
     };
     Ok((std::sync::Arc::new(link), Vec::new()))
 }
@@ -1001,29 +1014,47 @@ pub async fn read_version_char(id: &str) -> Result<Vec<u8>, CoreError> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_send_wait_ends_when_link_returns_times_out_or_closes() {
-        let (tx, rx) = watch::channel(false);
-        let waiting = tokio::spawn(wait_for_link_ready(rx, Duration::from_secs(1)));
-        tokio::task::yield_now().await;
-        tx.send_replace(true);
-        assert!(waiting.await.unwrap().is_ok());
-        let (_tx, rx) = watch::channel(false);
-        assert!(matches!(wait_for_link_ready(rx, Duration::from_millis(20)).await, Err(CoreError::Timeout)));
-        let (tx, rx) = watch::channel(false);
-        drop(tx);
-        assert!(matches!(wait_for_link_ready(rx, Duration::from_secs(1)).await, Err(CoreError::NotConnected)));
-        let (_tx, rx) = watch::channel(true);
-        assert!(wait_for_link_ready(rx, Duration::from_millis(1)).await.is_ok());
+    #[test]
+    fn notification_source_not_payload_determines_transaction_reply() {
+        let frame = vec![1, 0, 0, 17];
+        let service_uuid = crate::protocol::uuid(SVC_LORAX);
+        let reply = ValueNotification { uuid: crate::protocol::uuid(CHAR_REPLY), service_uuid, value: frame.clone() };
+        let event = ValueNotification { uuid: crate::protocol::uuid(CHAR_EVENT), service_uuid, value: frame.clone() };
+        let other = ValueNotification { uuid: crate::protocol::uuid(CHAR_VERSION), service_uuid, value: frame.clone() };
+        let wrong_service = ValueNotification { uuid: crate::protocol::uuid(CHAR_REPLY), service_uuid: crate::protocol::uuid(SVC_PUP), value: frame };
+        assert!(is_reply_notification(&reply));
+        assert!(!is_reply_notification(&event));
+        assert!(!is_reply_notification(&other));
+        assert!(!is_reply_notification(&wrong_service));
     }
 
     #[test]
-    fn recovery_backoff_grows_and_stays_bounded() {
-        let delays = (1..=8).map(recovery_backoff).collect::<Vec<_>>();
-        assert_eq!(delays[0], Duration::from_millis(250));
-        assert!(delays.windows(2).all(|pair| pair[1] >= pair[0]) || delays[3] == delays[4]);
-        assert_eq!(delays[4], Duration::from_millis(3000));
-        assert_eq!(delays[7], Duration::from_millis(3000));
+    fn retired_lorax_generation_cannot_resume_or_disconnect_twice() {
+        let old = LinkGeneration::default();
+        assert!(old.ensure_live().is_ok());
+        old.retire();
+        assert!(matches!(old.ensure_live(), Err(CoreError::NotConnected)));
+        assert!(old.claim_disconnect());
+        assert!(!old.claim_disconnect());
+        assert!(matches!(old.ensure_live(), Err(CoreError::NotConnected)));
+        let fresh = LinkGeneration::default();
+        assert!(fresh.ensure_live().is_ok());
+        assert!(!old.claim_disconnect());
+        assert!(fresh.ensure_live().is_ok());
+    }
+
+    #[tokio::test]
+    async fn retirement_signal_wakes_every_observer_and_retains_cut() {
+        let generation = LinkGeneration::default();
+        let mut health = generation.terminal.subscribe();
+        let mut pump = generation.terminal.subscribe();
+        generation.retire();
+        health.changed().await.unwrap();
+        pump.changed().await.unwrap();
+        assert!(*health.borrow() && *pump.borrow());
+        let later = generation.terminal.subscribe();
+        assert!(*later.borrow());
+        assert!(generation.ensure_live().is_err());
     }
 
     #[test]
@@ -1097,6 +1128,29 @@ mod tests {
         let d: ScannedDevice = serde_json::from_str(r#"{"id":"fixture","name":"Peak Pro V2","address":"","rssi":null,"is_puffco":true,"hint":"puffco","services":[]}"#).unwrap();
         assert!(d.is_compatible_candidate());
         assert_eq!(d.display_model(), "Puffco · model unknown");
+    }
+
+    #[test]
+    fn discovery_support_distinguishes_protocol_hints_from_verified_capability() {
+        let fixture = |hint: &str, is_puffco| ScannedDevice {
+            id: "fixture".into(), name: "Peak Pro V2".into(), address: String::new(),
+            rssi: None, is_puffco, hint: hint.into(), model_label: None, services: Vec::new(),
+        };
+        let lorax = fixture("lorax", true).candidate_support();
+        assert_eq!(lorax, DeviceCandidateSupport::LoraxCandidate);
+        assert!(lorax.can_attempt_connection());
+        assert!(lorax.is_puffco_candidate());
+        assert_eq!(fixture("proxy", true).candidate_support(), DeviceCandidateSupport::PuffcoCandidate);
+        let carta = fixture("carta", false).candidate_support();
+        assert_eq!(carta, DeviceCandidateSupport::CartaMonitorCandidate);
+        assert!(carta.can_attempt_connection());
+        assert!(!carta.is_puffco_candidate());
+        let legacy = fixture("legacy", true);
+        assert!(legacy.is_compatible_candidate(), "show update advice in scan");
+        assert_eq!(legacy.candidate_support(), DeviceCandidateSupport::LegacyFirmware);
+        assert!(!legacy.candidate_support().can_attempt_connection());
+        assert_eq!(fixture("ble", false).candidate_support(), DeviceCandidateSupport::Unrecognized);
+        assert!(!fixture("lorax", false).candidate_support().can_attempt_connection());
     }
 
     #[test]

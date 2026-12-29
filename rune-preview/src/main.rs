@@ -8,6 +8,7 @@ mod background;
 mod bound_pages;
 mod control_intents;
 mod core_bridge;
+mod connect_diagnostics;
 mod curve_run_confirmation;
 mod curve_run_overlay;
 mod curve_run_state;
@@ -180,6 +181,7 @@ struct State {
     )>,
     last_snapshot: std::sync::Arc<dewpoint_core::snapshot::Snapshot>,
     display_observer: display_observer::DisplayObserver,
+    connect_diagnostics: connect_diagnostics::DiagnosticsHistory,
     opacity_model: opacity_model::OpacityModel,
     hud_lifecycle: hud_native::HudLifecycle,
     /// HUD subtitle: voices heard in the last few seconds, or a short local-AI reply.
@@ -327,6 +329,7 @@ impl State {
             history_pending: None,
             last_snapshot: snapshot.clone(),
             display_observer: Default::default(),
+            connect_diagnostics: Default::default(),
             opacity_model: opacity_model::OpacityModel::new(&snapshot.settings),
             hud_lifecycle: Default::default(),
             hud_subtitle: Default::default(),
@@ -777,6 +780,7 @@ impl State {
         let service_changed = self.poll_service_receipt();
         let evidence = self.bridge.poll_evidence();
         let next = self.bridge.snapshot();
+        self.connect_diagnostics.observe(&next, self.live_launch && self.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !self.bridge.is_closed());
         let picker_was_open = self.navigation.overlay == navigation_model::Overlay::DevicePicker;
         let old_connected = self.last_snapshot.connection.status
             == dewpoint_core::snapshot::ConnStatus::Connected;
@@ -800,6 +804,7 @@ impl State {
             || old_hud != self.hud_lifecycle.phase()
             || report_hud_failure;
         for item in evidence {
+            self.connect_diagnostics.observe_command_ack(&item, &next, self.live_launch && self.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !self.bridge.is_closed());
             self.remember_flow.finish(&item, &next);
             let result = self.action_tracker.finish(
                 &item.result,

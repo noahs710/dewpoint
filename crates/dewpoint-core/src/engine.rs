@@ -122,6 +122,12 @@ pub fn friendly_error(e: &CoreError) -> String {
 pub enum Op {
     Scan,
     StartupScan,
+    /// Owner-scoped startup: never acquire a target other than the one captured
+    /// by the UI before its asynchronous request was queued.
+    StartupScanFor { expected_id: String },
+    /// Cancel automatic acquisition while it is still scanning for this saved
+    /// target. Does not interrupt an in-flight BLE connection or disconnect it.
+    CancelAutoConnect { expected_id: String },
     RememberDevice(bool),
     Connect { id: String },
     ConnectSimulator { family: Family },
@@ -726,6 +732,33 @@ struct Cmd {
     scope: Option<ScopedAdmission>,
     op: Op,
     reply: Option<oneshot::Sender<Result<(), CoreError>>>,
+    queued_at: Instant,
+}
+
+impl Cmd {
+    fn new(scope: Option<ScopedAdmission>, op: Op, reply: Option<oneshot::Sender<Result<(), CoreError>>>) -> Self {
+        Self { scope, op, reply, queued_at: Instant::now() }
+    }
+}
+
+/// Labels contain no arguments, names, identifiers or other user data. This
+/// measures host receipt/queue and service time, never physical heater onset.
+fn command_latency_kind(op: &Op) -> &'static str {
+    match op {
+        Op::Start { .. } | Op::StartTimed { .. } => "start",
+        Op::Stop => "stop",
+        Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. } | Op::QuickTemp { .. } => "session_adjust",
+        Op::SelectSlot { .. } => "select_profile",
+        Op::SaveProfile { .. } | Op::SaveProfileIfCurrent { .. } => "save_profile",
+        Op::RunCurve { .. } | Op::StopCurve => "curve",
+        Op::Connect { .. } | Op::ConnectSimulator { .. } => "connect",
+        Op::Disconnect | Op::DisconnectCarta { .. } => "disconnect",
+        Op::RefreshAll | Op::ReloadProfiles => "refresh",
+        Op::LanternSelect { .. } | Op::LanternStart { .. } | Op::LanternStartWith { .. }
+        | Op::LanternStop | Op::SetBrightness { .. } | Op::RunLedShow { .. } | Op::StopLedShow => "lights",
+        Op::Scan | Op::StartupScan | Op::StartupScanFor { .. } | Op::CancelAutoConnect { .. } => "scan",
+        _ => "other",
+    }
 }
 
 enum Internal {
@@ -759,13 +792,13 @@ impl Engine {
     }
 
     pub fn post(&self, op: Op) {
-        let _ = self.tx.send(Cmd { scope: None, op, reply: None });
+        let _ = self.tx.send(Cmd::new(None, op, None));
     }
 
     pub async fn call(&self, op: Op) -> Result<(), CoreError> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Cmd { scope: None, op, reply: Some(tx) })
+            .send(Cmd::new(None, op, Some(tx)))
             .map_err(|_| CoreError::Other("engine is not running".into()))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
@@ -778,7 +811,7 @@ impl Engine {
             return Err(CoreError::Invalid("Operation is not admitted by current physical device scope.".into()));
         }
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Cmd { scope: Some(ScopedAdmission::Device(scope)), op, reply: Some(tx) })
+        self.tx.send(Cmd::new(Some(ScopedAdmission::Device(scope)), op, Some(tx)))
             .map_err(|_| CoreError::Other("engine is not running".into()))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
@@ -787,7 +820,7 @@ impl Engine {
     pub async fn call_control_scoped(&self, scope: PhysicalControlScope, op: Op) -> Result<(), CoreError> {
         if !scope.matches_operation(&op) { return Err(control_denied("operation/guard mismatch")); }
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Cmd { scope: Some(ScopedAdmission::Control(scope)), op, reply: Some(tx) })
+        self.tx.send(Cmd::new(Some(ScopedAdmission::Control(scope)), op, Some(tx)))
             .map_err(|_| CoreError::Other("engine is not running".into()))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
@@ -828,7 +861,7 @@ impl Engine {
             return Err(history_error());
         }
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Cmd { scope: Some(ScopedAdmission::History(scope)), op, reply: Some(tx) })
+        self.tx.send(Cmd::new(Some(ScopedAdmission::History(scope)), op, Some(tx)))
             .map_err(|_| CoreError::Other("engine is not running".into()))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
@@ -859,7 +892,7 @@ impl Engine {
     pub async fn call_curve_scoped(&self,scope:CurveRunScope,op:Op)->Result<(),CoreError>{
         if !scope.matches_operation(&op)||!scope.belongs_to(&self.store){return Err(curve_scope_error("wrong operation or owner"));}
         let(tx,rx)=oneshot::channel();
-        self.tx.send(Cmd{scope:Some(ScopedAdmission::Curve(scope)),op,reply:Some(tx)})
+        self.tx.send(Cmd::new(Some(ScopedAdmission::Curve(scope)),op,Some(tx)))
             .map_err(|_|CoreError::Other("engine is not running".into()))?;
         rx.await.map_err(|_|CoreError::Other("engine dropped the request".into()))?
     }
@@ -1149,7 +1182,7 @@ struct Host {
     led_show_progress: f64,
     led_brightness_applied: Option<u8>,
     scan: ScanInfo,
-    startup_pending: bool,
+    startup_pending: Option<String>,
     activity: Vec<ActivityEntry>,
     storage_warning: Option<ActivityEntry>,
     settings: crate::store::Settings,
@@ -1226,7 +1259,7 @@ impl Host {
             led_show_progress: 0.0,
             led_brightness_applied: None,
             scan: ScanInfo::default(),
-            startup_pending: false,
+            startup_pending: None,
             activity: Vec::new(),
             storage_warning,
             api_port: settings.api_port,
@@ -1457,7 +1490,10 @@ impl Host {
             achievements,
             level,
             stats,
-            scan: self.scan.clone(),
+            scan: ScanInfo {
+                auto_connecting: self.scan.scanning && self.auto_connect_target().is_some(),
+                ..self.scan.clone()
+            },
             activity: self.storage_warning.iter().chain(self.activity.iter()).cloned().collect(),
             api: ApiInfo { running: self.api_running, port: self.api_port },
             daily,
@@ -1481,6 +1517,9 @@ impl Host {
                 cmd = rx.recv() => {
                     match cmd {
                         Some(cmd) => {
+                            let started = Instant::now();
+                            let queued_at = cmd.queued_at;
+                            let kind = command_latency_kind(&cmd.op);
                             let res = match cmd.scope {
                                 Some(ScopedAdmission::Device(scope)) => match self.admit_physical_scope(&scope, &cmd.op) {
                                     Ok(()) => match cmd.op {
@@ -1501,17 +1540,26 @@ impl Host {
                                 },
                                 None => self.handle_op(cmd.op).await,
                             };
-                            if let Some(reply) = cmd.reply {
-                                if res.is_ok() {
+                            let succeeded = res.is_ok();
+                            if cmd.reply.is_some() {
+                                if succeeded {
                                     // Publish before replying so callers observing the snapshot see the effect.
                                     self.publish();
                                 }
-                                let _ = reply.send(res);
                             } else {
-                                if let Err(e) = res {
-                                    self.activity("error", friendly_error(&e));
+                                if let Err(e) = &res {
+                                    self.activity("error", friendly_error(e));
                                 }
                                 self.publish();
+                            }
+                            let finished = Instant::now();
+                            tracing::debug!(target: "dewpoint_core::command_latency", kind, succeeded,
+                                host_queue_ms = host_duration_ms(started, queued_at),
+                                host_service_ms = host_duration_ms(finished, started),
+                                host_total_ms = host_duration_ms(finished, queued_at),
+                                "Host command completed (not physical completion)");
+                            if let Some(reply) = cmd.reply {
+                                let _ = reply.send(res);
                             }
                         }
                         None => break,
@@ -1551,12 +1599,24 @@ impl Host {
                                 }
                             }
                             if let Some((id, attempts)) = self.recovery.take() {
-                                let found = self.scan.error.is_none() && self.scan.devices.iter().any(|d| d.id == id);
-                                if self.dev.is_none() && (!found || self.op_connect(id.clone()).await.is_err()) {
+                                // The user may have forgotten, switched or opened
+                                // another device while the discovery task was running.
+                                if self.auto_target_allowed(&id) && (!self.scanned_remembered_target(&id) || self.op_connect(id.clone()).await.is_err()) {
                                     self.retry_link(id, attempts).await;
+                                } else if !self.auto_target_allowed(&id) && self.no_device_owner()
+                                    && self.connection.status == ConnStatus::Connecting {
+                                    self.set_connection(ConnStatus::Disconnected, "Automatic reconnect cancelled; select a device manually.");
                                 }
-                            } else if let Some(id) = self.startup_target() {
-                                let _ = self.op_connect(id).await;
+                            } else if self.startup_pending.is_some() {
+                                if let Some(id) = self.startup_target() {
+                                    if let Err(err) = self.op_connect(id).await {
+                                        if self.connection.status == ConnStatus::Connecting {
+                                            self.set_connection(ConnStatus::Error, friendly_error(&err));
+                                        }
+                                    }
+                                } else if self.no_device_owner() && self.connection.status == ConnStatus::Connecting {
+                                    self.set_connection(ConnStatus::Error, "Remembered device unavailable. Wake it and select it manually.");
+                                }
                             }
                             self.publish();
                         }
@@ -1632,9 +1692,9 @@ impl Host {
         self.poll_due = Instant::now();
     }
 
-    /// Give the in-place BLE link recovery time to restore a dropped transport before
-    /// tearing down the device session and falling back to a scan. Heating and curve
-    /// sessions keep a short safety grace and keep requesting a stop on every failure.
+    /// Give uncertain read failures time to clear before tearing down the
+    /// device session and falling back to a scan. Heating and curve sessions
+    /// keep a short safety grace and keep requesting a stop on every failure.
     fn poll_failure_grace_ms(&self) -> u64 {
         if self.live.heating || self.curve_run.is_some() || self.rec.is_some() || self.pending_start.is_some() {
             POLL_FAIL_HEATING_GRACE_MS
@@ -1643,9 +1703,85 @@ impl Host {
         }
     }
 
+    /// Lorax's dead bit is permanent for this client generation: a subsequent
+    /// read cannot revive it. A fresh, last-observed idle client with no
+    /// heating ownership can be retired on the first failed mandatory sample,
+    /// rather than waiting through the idle grace on an unusable transport.
+    /// Uncertain state, active ownership, and ordinary timeouts keep the
+    /// established failure policy, including its thermal Stop attempts.
+    fn retired_idle_client(&self, client_dead: bool, now: u64) -> bool {
+        client_dead && self.connection.status == ConnStatus::Connected
+            && self.live.updated_ms != 0 && control_fresh(self.live.updated_ms, now)
+            && self.live.state == OpState::Idle && !self.live.heating
+            && self.pending_start.is_none() && self.timed_plan_s.is_none()
+            && self.rec.is_none() && self.curve_run.is_none()
+    }
+
     // ---------------------------------------------------------------- commands
 
+    fn no_device_owner(&self) -> bool {
+        self.dev.is_none() && self.carta_monitor.is_none() && self.carta_identity.is_none()
+    }
+
+    fn auto_target_allowed(&self, id: &str) -> bool {
+        self.no_device_owner() && !id.trim().is_empty()
+            && self.settings.startup_device.as_ref().is_some_and(|target| target.id == id)
+    }
+
+    fn auto_connect_target(&self) -> Option<&str> {
+        self.recovery.as_ref().map(|(id, _)| id.as_str())
+            .or(self.startup_pending.as_deref())
+            .filter(|id| self.auto_target_allowed(id))
+    }
+
+    /// Only stored Puffco devices have remember consent today. A duplicate ID,
+    /// legacy protocol, CARTA or unknown advertisement is not an exact match.
+    fn scanned_remembered_target(&self, id: &str) -> bool {
+        if self.scan.error.is_some() || !self.auto_target_allowed(id) {
+            return false;
+        }
+        let mut matches = self.scan.devices.iter().filter(|d| d.id == id);
+        matches.next().is_some_and(|d| d.is_puffco && d.is_compatible_candidate()
+            && d.hint != "legacy" && d.hint != "carta") && matches.next().is_none()
+    }
+
+    /// A manual scan/switch/forget cancels the automatic intent, not the
+    /// underlying discovery task. Its results may still be useful to the user.
+    fn cancel_automatic_acquisition(&mut self) {
+        let startup = self.startup_pending.take().is_some();
+        let recovery = self.recovery.take().is_some();
+        if (startup || recovery) && self.no_device_owner() && self.connection.status == ConnStatus::Connecting {
+            self.set_connection(ConnStatus::Disconnected, "Automatic connection cancelled; select a device manually.");
+        }
+    }
+
+    async fn begin_startup_scan(&mut self, expected_id: String) -> Result<(), CoreError> {
+        if !self.auto_target_allowed(&expected_id) || self.scan.scanning
+            || self.connection.status != ConnStatus::Disconnected
+            || self.auto_connect_target().is_some() {
+            return Err(CoreError::Invalid("Remembered device changed or connection busy. Select the device manually.".into()));
+        }
+        self.startup_pending = Some(expected_id);
+        self.set_connection(ConnStatus::Connecting, "Looking for remembered device...");
+        if let Err(err) = self.op_scan().await {
+            self.startup_pending = None;
+            self.set_connection(ConnStatus::Error, friendly_error(&err));
+            self.publish();
+            return Err(err);
+        }
+        Ok(())
+    }
+
     async fn retry_link(&mut self, id: String, attempts: u8) {
+        // Reacquisition is opt-in. In-place transport recovery, while the
+        // existing connection still has an owner, is unaffected. Do not turn
+        // somebody else's already-running discovery scan into auto-connect.
+        if !self.auto_target_allowed(&id) || self.scan.scanning || self.startup_pending.is_some() {
+            if self.no_device_owner() && self.connection.status == ConnStatus::Connecting {
+                self.set_connection(ConnStatus::Disconnected, "Automatic reconnect unavailable; select a device manually.");
+            }
+            return;
+        }
         if attempts == 0 {
             self.set_connection(ConnStatus::Error, "Reconnect failed. Wake your device and scan again.");
             self.activity("error", "Could not reconnect after two attempts.");
@@ -1660,14 +1796,8 @@ impl Host {
     }
 
     fn startup_target(&mut self) -> Option<String> {
-        if !std::mem::take(&mut self.startup_pending) || self.dev.is_some() || self.carta_monitor.is_some() || self.scan.error.is_some() {
-            return None;
-        }
-        let target = self.settings.startup_device.as_ref()?;
-        let mut matches = self.scan.devices.iter().filter(|d| d.id == target.id && !d.id.is_empty());
-        let d = matches.next()?;
-        (matches.next().is_none() && d.is_compatible_candidate() && d.hint != "legacy")
-            .then(|| d.id.clone())
+        let id = self.startup_pending.take()?;
+        self.scanned_remembered_target(&id).then_some(id)
     }
 
     /// Executed only inside the serialized Host command loop. No await, no
@@ -1929,23 +2059,25 @@ impl Host {
 
 
     async fn handle_op(&mut self, op: Op) -> Result<(), CoreError> {
-        if matches!(&op, Op::Connect { .. } | Op::ConnectSimulator { .. } | Op::Disconnect) {
-            self.startup_pending = false;
-            self.recovery = None;
+        if matches!(&op, Op::Scan | Op::Connect { .. } | Op::ConnectSimulator { .. } | Op::Disconnect | Op::RememberDevice(_)) {
+            self.cancel_automatic_acquisition();
         }
         match op {
             Op::StartupScan => {
-                if self.settings.startup_device.is_some() && self.dev.is_none() && self.carta_monitor.is_none() && !self.scan.scanning {
-                    self.startup_pending = true;
-                    if let Err(e) = self.op_scan().await {
-                        self.startup_pending = false;
-                        return Err(e);
-                    }
+                if let Some(id) = self.settings.startup_device.as_ref().map(|d| d.id.clone()) {
+                    self.begin_startup_scan(id).await?;
                 }
                 Ok(())
             }
+            Op::StartupScanFor { expected_id } => self.begin_startup_scan(expected_id).await,
+            Op::CancelAutoConnect { expected_id } => {
+                if !self.scan.scanning || self.auto_connect_target() != Some(expected_id.as_str()) {
+                    return Err(CoreError::Invalid("Automatic connection changed or has already finished. No connection was changed.".into()));
+                }
+                self.cancel_automatic_acquisition();
+                Ok(())
+            }
             Op::RememberDevice(on) => {
-                self.startup_pending = false;
                 let device = if on {
                     let id = self.connection.device_id.clone().ok_or(CoreError::NotConnected)?;
                     let info = self.device_info.as_ref().ok_or(CoreError::NotConnected)?;
@@ -1999,8 +2131,7 @@ impl Host {
                 {
                     return Err(CoreError::Invalid("CARTA connection changed. Select the current device and retry.".into()));
                 }
-                self.startup_pending = false;
-                self.recovery = None;
+                self.cancel_automatic_acquisition();
                 self.disconnect_carta().await;
                 Ok(())
             }
@@ -2378,8 +2509,7 @@ impl Host {
             self.publish();
             return Err(CoreError::Ble("Bluetooth is turned off or no adapter was found.".into()));
         }
-        let target = self.recovery.as_ref().map(|(id, _)| id.clone())
-            .or_else(|| self.settings.startup_device.as_ref().filter(|_| self.startup_pending).map(|d| d.id.clone()));
+        let target = self.auto_connect_target().map(str::to_owned);
         let show_all = std::env::var("DEWPOINT_SHOW_ALL_BLE").map(|v| v != "0").unwrap_or(false);
         let mode = if show_all { ble::ScanMode::All } else { ble::ScanMode::PuffcoOnly };
         let ev_tx = self.ev_tx.clone();
@@ -4329,18 +4459,30 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             && prev.updated_ms != 0 && !prev.heating && !prev.stale
             && self.curve_run.is_none() && self.rec.is_none() && self.pending_start.is_none();
         let defer = || steady_idle && commands_waiting();
-        let heater_power = if defer() { prev.heater_power } else { dev.read_f("heater_power").await.ok().filter(|v| v.is_finite()).unwrap_or(0.0) };
-        let session_target = if dev.family == Family::Proxy {
-            // Do not substitute the separate temporary-profile target for a
-            // selected flash session, or mark a stale command as verified.
-            heater_cmd_read.unwrap_or(0.0)
-        } else if defer() {
-            prev.session_target_f
+        // While heating these independent, read-only session fields already
+        // have to complete before the next authoritative snapshot. Pair them
+        // to overlap response latency on a negotiated Lorax read window. The
+        // client retains FIFO write barriers and falls back to one in flight
+        // if grouping fails. Keep the idle path serial so queued commands can
+        // still bypass each optional read at the original safe boundary.
+        let (heater_power, session_target, elapsed, total) = if state.is_heating()
+            && dev.client.can_group_reads() {
+            Self::read_active_session_fields(dev, &prev, heater_cmd_read).await
         } else {
-            dev.read_f("session_target").await.unwrap_or(prev.session_target_f)
+            let heater_power = if defer() { prev.heater_power } else { dev.read_f("heater_power").await.ok().filter(|v| v.is_finite()).unwrap_or(0.0) };
+            let session_target = if dev.family == Family::Proxy {
+                // Do not substitute the separate temporary-profile target for a
+                // selected flash session, or mark a stale command as verified.
+                heater_cmd_read.unwrap_or(0.0)
+            } else if defer() {
+                prev.session_target_f
+            } else {
+                dev.read_f("session_target").await.unwrap_or(prev.session_target_f)
+            };
+            let elapsed = if defer() { prev.elapsed_s } else { dev.read_f("elapsed").await.unwrap_or(prev.elapsed_s) };
+            let total = if defer() { prev.total_s } else { dev.read_f("total_time").await.unwrap_or(prev.total_s) };
+            (heater_power, session_target, elapsed, total)
         };
-        let elapsed = if defer() { prev.elapsed_s } else { dev.read_f("elapsed").await.unwrap_or(prev.elapsed_s) };
-        let total = if defer() { prev.total_s } else { dev.read_f("total_time").await.unwrap_or(prev.total_s) };
         let lantern_cmd = if defer() { None } else { dev.read_value("lantern_cmd").await.ok().and_then(|v| v.as_i64()) };
         let lantern_on = match lantern_cmd {
             Some(v) => v != 0 || self.lantern_active,
@@ -4448,6 +4590,34 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             ..diagnostics
         };
         Ok(())
+    }
+
+    async fn read_active_session_fields(dev: &PuffcoDevice, prev: &LiveTelemetry, heater_cmd_read: Option<f64>) -> (f64, f64, f64, f64) {
+        let (power, target) = tokio::join!(biased;
+            dev.read_f("heater_power"),
+            async {
+                if dev.family == Family::Proxy {
+                    // Proxy's target is the separately observed heater command,
+                    // not Peak's session_target or a temporary flash field.
+                    Ok(heater_cmd_read.unwrap_or(0.0))
+                } else {
+                    dev.read_f("session_target").await
+                }
+            },
+        );
+        // If the first pair revealed a single-command peer or a grouped read
+        // failure, do not queue another pair behind the fallback client.
+        let (elapsed, total) = if dev.client.can_group_reads() {
+            tokio::join!(biased; dev.read_f("elapsed"), dev.read_f("total_time"))
+        } else {
+            (dev.read_f("elapsed").await, dev.read_f("total_time").await)
+        };
+        (
+            power.ok().filter(|v| v.is_finite()).unwrap_or(0.0),
+            target.unwrap_or(prev.session_target_f),
+            elapsed.unwrap_or(prev.elapsed_s),
+            total.unwrap_or(prev.total_s),
+        )
     }
 
     async fn read_diagnostics(dev: &PuffcoDevice, prev: &LiveTelemetry, defer: &impl Fn() -> bool) -> Option<LiveTelemetry> {
@@ -4669,8 +4839,11 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                     self.request_thermal_stop(&dev, "fresh primary thermal/state telemetry could not be verified", now).await;
                 }
                 let grace = self.poll_failure_grace_ms();
-                if poll_link_lost(self.poll_fails, Some(fail_since), Instant::now(), grace) {
-                    let reason = format!("Connection lost: {}", friendly_error(&e));
+                let retired_idle = self.retired_idle_client(dev.client.is_dead(), now);
+                if retired_idle || poll_link_lost(self.poll_fails, Some(fail_since), Instant::now(), grace) {
+                    let reason = if retired_idle {
+                        format!("Connection lost (transport retired): {}", friendly_error(&e))
+                    } else { format!("Connection lost: {}", friendly_error(&e)) };
                     self.activity("error", reason.clone());
                     let lost = self.connection.device_id.clone().filter(|_| !self.intentional_sleep);
                     self.drop_device(ConnStatus::Error, reason).await;
@@ -5988,6 +6161,41 @@ mod tests {
         assert_eq!(host.poll_failure_grace_ms(), POLL_FAIL_HEATING_GRACE_MS);
     }
 
+    #[tokio::test]
+    async fn confirmed_dead_idle_client_retires_without_waiting_or_reacquiring_unremembered_device() {
+        let store = Store::load_in_memory();
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        let dev = PuffcoDevice::open(virtual_link(Family::Peak, "Retired idle fixture")).await.unwrap();
+        host.dev = Some(dev.clone());
+        host.connection.status = ConnStatus::Connected;
+        host.connection.device_id = Some("unremembered-fixture".into());
+        let now = now_ms();
+        host.live.updated_ms = now;
+        host.live.state = OpState::Idle;
+        assert!(!host.retired_idle_client(false, now), "ordinary read errors keep grace");
+        assert!(!host.retired_idle_client(true, now + 60_000), "stale historical idle is insufficient");
+        host.live.state = OpState::Unknown;
+        assert!(!host.retired_idle_client(true, now));
+        host.live.state = OpState::Idle;
+        host.live.heating = true;
+        assert!(!host.retired_idle_client(true, now));
+        host.live.heating = false;
+        host.pending_start = Some(StartHint { slot: 0, profile_name: "fixture".into(), planned_s: 45., curve: None, at_ms: now });
+        assert!(!host.retired_idle_client(true, now));
+        host.pending_start = None;
+        assert!(host.retired_idle_client(true, now));
+        dev.client.mark_dead();
+        // The mock client is already retired. No BLE scan or command can be
+        // sent: the prior connection has no remembered-target consent.
+        host.poll_tick(&|| false).await;
+        assert!(host.dev.is_none());
+        assert_eq!(host.connection.status, ConnStatus::Error);
+        assert!(host.connection.detail.contains("transport retired"));
+        assert!(host.recovery.is_none() && !host.scan.scanning);
+        assert_eq!(host.live.state, OpState::Unknown);
+    }
+
     #[test]
     fn idle_poll_compensation_is_bounded_and_never_catches_up() {
         let idle = Duration::from_millis(POLL_IDLE_MS);
@@ -6533,28 +6741,115 @@ mod tests {
         let device = |id: &str| ScannedDevice { id: id.into(), name: "Peak".into(), address: String::new(),
             rssi: None, is_puffco: true, hint: String::new(), model_label: None, services: vec![] };
         host.scan.devices = vec![device("different")];
-        host.startup_pending = true;
+        host.startup_pending = Some("preferred".into());
         assert_eq!(host.startup_target(), None);
         host.scan.devices.push(device("preferred"));
         assert_eq!(host.startup_target(), None);
-        host.startup_pending = true;
+        host.startup_pending = Some("preferred".into());
         assert_eq!(host.startup_target().as_deref(), Some("preferred"));
         assert_eq!(host.startup_target(), None);
         host.scan.devices.push(device("preferred"));
-        host.startup_pending = true;
+        host.startup_pending = Some("preferred".into());
         assert_eq!(host.startup_target(), None, "ambiguous scan cannot auto-connect");
         host.scan.devices.pop();
-        host.startup_pending = true;
+        host.startup_pending = Some("preferred".into());
         host.recovery = Some(("preferred".into(), 1));
         host.handle_op(Op::Disconnect).await.unwrap();
         assert!(host.recovery.is_none());
         assert_eq!(host.startup_target(), None);
         host.handle_op(Op::RememberDevice(false)).await.unwrap();
         assert!(Store::load(file.clone()).data.settings.startup_device.is_none());
-        host.retry_link("preferred".into(), 0).await;
-        assert_eq!(host.connection.status, ConnStatus::Error);
+        host.retry_link("preferred".into(), 2).await;
+        assert_eq!(host.connection.status, ConnStatus::Disconnected);
         assert!(host.recovery.is_none());
+        assert!(!host.scan.scanning, "forgotten target cannot start another scan");
         let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn automatic_connect_scope_requires_exact_current_consent_and_a_unique_supported_candidate() {
+        let mut store = Store::load_in_memory();
+        store.data.settings.startup_device = Some(crate::store::StartupDevice {
+            id: "preferred".into(), name: "Remembered".into(),
+        });
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        let device = |id: &str, hint: &str, is_puffco| ScannedDevice {
+            id: id.into(), name: "Fixture".into(), address: String::new(), rssi: None,
+            is_puffco, hint: hint.into(), model_label: None, services: vec![],
+        };
+        // Stale startup ID cannot scan, even though a different saved device exists.
+        assert!(host.handle_op(Op::StartupScanFor { expected_id: "old-id".into() }).await.is_err());
+        assert!(!host.scan.scanning);
+        // Unremembered loss must not open a scan, even if it was most recently connected.
+        host.retry_link("other-id".into(), 2).await;
+        assert!(host.recovery.is_none() && !host.scan.scanning);
+        host.scan.devices = vec![device("preferred", "legacy", true)];
+        assert!(!host.scanned_remembered_target("preferred"));
+        host.scan.devices = vec![device("preferred", "carta", false)];
+        assert!(!host.scanned_remembered_target("preferred"));
+        host.scan.devices = vec![device("preferred", "lorax", true)];
+        assert!(host.scanned_remembered_target("preferred"));
+        host.scan.devices.push(device("preferred", "unknown", false));
+        assert!(!host.scanned_remembered_target("preferred"));
+        host.scan.devices.pop();
+        // If preferences changed between scan request and scan completion,
+        // neither the old nor new target may be automatically connected.
+        host.startup_pending = Some("preferred".into());
+        host.settings.startup_device.as_mut().unwrap().id = "new-id".into();
+        host.scan.devices.push(device("new-id", "lorax", true));
+        assert_eq!(host.startup_target(), None);
+        assert!(host.startup_pending.is_none());
+        // Existing user discovery must never become automatic just because a
+        // link was lost while the scan was running. No BLE operation here.
+        host.scan.scanning = true;
+        host.retry_link("new-id".into(), 2).await;
+        assert!(host.recovery.is_none());
+        assert!(host.scan.scanning);
+        assert!(host.handle_op(Op::StartupScanFor { expected_id: "new-id".into() }).await.is_err());
+        // Two exhausted attempts terminate without initiating another scan.
+        host.scan.scanning = false;
+        host.retry_link("new-id".into(), 0).await;
+        assert_eq!(host.connection.status, ConnStatus::Error);
+        assert!(host.recovery.is_none() && !host.scan.scanning);
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_target_scoped_and_converts_existing_scan_to_manual_discovery() {
+        let mut store = Store::load_in_memory();
+        store.data.settings.startup_device = Some(crate::store::StartupDevice {
+            id: "remembered".into(), name: "Fixture".into(),
+        });
+        let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+        let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+        host.startup_pending = Some("remembered".into());
+        host.scan.scanning = true;
+        host.set_connection(ConnStatus::Connecting, "fixture auto scan");
+        assert!(host.build_snapshot().scan.auto_connecting);
+        assert!(host.handle_op(Op::CancelAutoConnect { expected_id: "other".into() }).await.is_err());
+        assert!(host.build_snapshot().scan.auto_connecting);
+        host.handle_op(Op::CancelAutoConnect { expected_id: "remembered".into() }).await.unwrap();
+        assert!(!host.build_snapshot().scan.auto_connecting);
+        assert!(host.scan.scanning, "already-started discovery is not aborted");
+        assert_eq!(host.connection.status, ConnStatus::Disconnected);
+        assert_eq!(host.startup_target(), None);
+        assert!(host.handle_op(Op::CancelAutoConnect { expected_id: "remembered".into() }).await.is_err());
+        // Explicit Scan remains manual even when interrupting an automatic
+        // recovery scan. op_scan early returns so the test never accesses BLE.
+        host.recovery = Some(("remembered".into(), 1));
+        host.set_connection(ConnStatus::Connecting, "fixture reconnect scan");
+        host.handle_op(Op::Scan).await.unwrap();
+        assert!(host.recovery.is_none() && host.scan.scanning);
+        assert!(!host.build_snapshot().scan.auto_connecting);
+        // Forget clears the pending automatic intent even if scan completion
+        // will arrive later. In-memory fixture settings never touch disk.
+        host.recovery = Some(("remembered".into(), 1));
+        host.set_connection(ConnStatus::Connecting, "fixture reconnect scan");
+        host.handle_op(Op::RememberDevice(false)).await.unwrap();
+        assert!(host.settings.startup_device.is_none());
+        assert!(host.recovery.is_none());
+        assert!(!host.build_snapshot().scan.auto_connecting);
+        assert_eq!(host.connection.status, ConnStatus::Disconnected);
     }
 
     #[tokio::test]

@@ -37,6 +37,23 @@ impl DeviceIdentity {
     }
 }
 
+/// Only the two verified Lorax API families have native field and command registries.
+/// Raw chamber 0/1 is shared across Peak and Proxy, so it is not identity evidence.
+fn decode_firmware_family(raw: &[u8]) -> Result<(Family, u32), CoreError> {
+    let bytes: [u8; 4] = raw.try_into().map_err(|_| CoreError::Protocol(
+        "Device family could not be verified: invalid firmware API response length".into()
+    ))?;
+    let api = u32::from_le_bytes(bytes);
+    let family = match api >> 16 {
+        0 => Family::Peak,
+        1 => Family::Proxy,
+        series => return Err(CoreError::Unsupported(format!(
+            "Unrecognized Lorax device family (firmware API series {series}); no compatible control registry is available."
+        ))),
+    };
+    Ok((family, api))
+}
+
 const LANTERN_COLOR: &str = "/p/app/ltrn/colr";
 const PROFILE_COLOR_LIMIT: usize = 4096;
 
@@ -61,20 +78,26 @@ impl PuffcoDevice {
     pub async fn open(link: Arc<dyn Link>) -> Result<Arc<Self>, CoreError> {
         let client = LoraxClient::spawn(link);
         let limits = client.fetch_limits().await.unwrap_or_default();
-        client.unlock().await?;
+        if let Err(error) = client.unlock().await {
+            client.shutdown().await;
+            return Err(error);
+        }
 
-        let (family, fw_api) = match client.read("/p/sys/fw/api", 4).await {
-            Ok(raw) if raw.len() >= 4 => {
-                let v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                (Family::from_series(v >> 16), v)
-            }
-            _ => {
-                // No api register: fall back to the chamber type (Toad = Proxy).
-                let fam = match client.read("/p/htr/chmt", 4).await {
-                    Ok(raw) if raw.first() == Some(&4) => Family::Proxy,
-                    _ => Family::Peak,
-                };
-                (fam, 0)
+        // A family-specific chamber or write encoding cannot be selected from
+        // an ambiguous chamber byte or the Bluetooth name. Request enough bytes
+        // to distinguish an exact 32-bit firmware API field from an overlong one.
+        let detected = match client.read("/p/sys/fw/api", 8).await {
+            Ok(raw) => decode_firmware_family(&raw),
+            Err(CoreError::Lorax(code)) => Err(CoreError::Unsupported(format!(
+                "Device family could not be verified: firmware API read rejected (status {code:#04x}). Update the device with its official app before retrying."
+            ))),
+            Err(error) => Err(error),
+        };
+        let (family, fw_api) = match detected {
+            Ok(identity) => identity,
+            Err(error) => {
+                client.shutdown().await;
+                return Err(error);
             }
         };
 
@@ -874,6 +897,83 @@ fn register_decode_error(error: CoreError, register: &str) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_family_requires_exact_supported_series() {
+        assert_eq!(decode_firmware_family(&0x0000_0001u32.to_le_bytes()).unwrap(), (Family::Peak, 1));
+        assert_eq!(decode_firmware_family(&0x0001_0420u32.to_le_bytes()).unwrap(), (Family::Proxy, 0x0001_0420));
+        for api in [0x0002_0001u32, 0x0012_0000, u32::MAX] {
+            assert!(matches!(decode_firmware_family(&api.to_le_bytes()), Err(CoreError::Unsupported(_))));
+        }
+        for raw in [&[][..], &[1][..], &[1, 0, 0][..], &[1, 0, 0, 0, 1][..]] {
+            assert!(matches!(decode_firmware_family(raw), Err(CoreError::Protocol(_))));
+        }
+    }
+
+    /// Exercise the real open path against a virtual Lorax device while
+    /// overriding only its read-only firmware identity response.
+    struct FirmwareFamilyFixture {
+        inner: Arc<dyn Link>,
+        response: Vec<u8>,
+        status: u8,
+        pending: std::sync::Mutex<Option<Vec<u8>>>,
+        chamber_reads: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
+        disconnected: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Link for FirmwareFamilyFixture {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            use std::sync::atomic::Ordering::Relaxed;
+            if packet.get(2) == Some(&OP_READ_SHORT) {
+                if packet.get(7..) == Some(b"/p/sys/fw/api".as_slice()) {
+                    let mut reply = vec![packet[0], packet[1], self.status];
+                    reply.extend_from_slice(&self.response);
+                    *self.pending.lock().unwrap() = Some(reply);
+                    return Ok(());
+                }
+                if packet.get(7..) == Some(b"/p/htr/chmt".as_slice()) {
+                    self.chamber_reads.fetch_add(1, Relaxed);
+                }
+            }
+            if packet.get(2) == Some(&OP_WRITE_SHORT) {
+                self.writes.fetch_add(1, Relaxed);
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> {
+            if let Some(reply) = self.pending.lock().unwrap().take() { return Ok(reply); }
+            self.inner.recv().await
+        }
+        async fn disconnect(&self) {
+            self.disconnected.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.inner.disconnect().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_firmware_closes_connection_without_chamber_guess_or_write() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (response, status) in [(2u32.wrapping_shl(16).to_le_bytes().to_vec(), 0),
+            (vec![1, 0, 0], 0), (vec![1, 0, 0, 0, 1], 0), (Vec::new(), 2)] {
+            let fixture = Arc::new(FirmwareFamilyFixture {
+                inner: crate::virtual_dev::virtual_link(Family::Proxy, "Family fixture"),
+                response, status, pending: Default::default(), chamber_reads: Default::default(),
+                writes: Default::default(), disconnected: Default::default(),
+            });
+            assert!(PuffcoDevice::open(fixture.clone()).await.is_err());
+            assert_eq!(fixture.chamber_reads.load(Relaxed), 0);
+            assert_eq!(fixture.writes.load(Relaxed), 0);
+            assert!(fixture.disconnected.load(Relaxed));
+        }
+        for family in [Family::Peak, Family::Proxy] {
+            let dev = PuffcoDevice::open(crate::virtual_dev::virtual_link(family, "Family fixture")).await.unwrap();
+            assert_eq!(dev.family(), family);
+            assert_eq!(dev.identity.fw_api >> 16, family.series());
+            dev.client.shutdown().await;
+        }
+    }
 
     #[test]
     fn exact_proxy_sentinel_is_distinct_from_bad_thermal_data() {

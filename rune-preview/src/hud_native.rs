@@ -382,8 +382,18 @@ pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
     subtitle_space_scaled(width, subtitle, 1.0)
 }
 
+/// Keep the height stable when an interim transcription rewrites itself.
+/// Without this, a shorter partial hypothesis collapses the native window,
+/// followed immediately by another growth request for the same utterance.
+/// Monitor capacity and the native maximum remain hard bounds even when the
+/// last reserved area was larger.
+fn caption_reserve(wanted: f32, previous: Option<f32>, partial: bool, capacity: f32) -> f32 {
+    let wanted = if partial { wanted.max(previous.unwrap_or(0.)) } else { wanted };
+    wanted.min(capacity.max(0.))
+}
+
 /// Native coordinates are converted only from a valid current monitor and DPI.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct HudFrame {
     work: [i32; 4],
     pos: (i32, i32),
@@ -422,6 +432,35 @@ impl HudFrame {
             GrowthAnchor::Bottom => i64::from(base.pos.1)-i64::from(self.work[1]),
         };
         (free.max(0) as f64/self.scale).floor() as f32
+    }
+}
+
+/// A saved monitor can be unplugged or a desktop rearranged while the HUD is
+/// open. Recover a wholly invisible frame only after two identical native
+/// observations; partial visibility and ordinary dragging are left alone.
+/// Each unchanged offscreen frame gets at most one recovery request.
+#[derive(Debug, Default)]
+struct OffscreenRecovery {
+    candidate: Option<HudFrame>,
+    requested: bool,
+}
+impl OffscreenRecovery {
+    fn observe(&mut self, frame: HudFrame) -> Option<(i32,i32)> {
+        let [left,top,right,bottom] = frame.work.map(i64::from);
+        let (x,y) = (i64::from(frame.pos.0),i64::from(frame.pos.1));
+        let [w,h] = frame.extent.map(i64::from);
+        let intersects = x < right && x+w > left && y < bottom && y+h > top;
+        if intersects || right <= left || bottom <= top || w <= 0 || h <= 0 {
+            *self = Self::default();
+            return None;
+        }
+        if self.candidate != Some(frame) {
+            *self = Self { candidate: Some(frame), requested:false };
+            return None;
+        }
+        if self.requested { return None; }
+        self.requested=true;
+        Some(clamp_hud_position(frame.work,frame.extent,frame.pos))
     }
 }
 
@@ -550,6 +589,7 @@ pub struct HudLifecycle {
     geometry_settle_until: Option<Instant>,
     geometry_save_at: Option<Instant>,
     geometry_dirty: bool,
+    offscreen_recovery: OffscreenRecovery,
     queued_position: Option<QueuedPosition>,
     restore_pending: Option<RestorePlacement>,
     caption_suppressed: bool,
@@ -570,6 +610,7 @@ impl Default for HudLifecycle {
             geometry_settle_until: None,
             geometry_save_at: None,
             geometry_dirty:false,
+            offscreen_recovery: OffscreenRecovery::default(),
             queued_position:None,
             restore_pending: None,
             caption_suppressed: false,
@@ -622,6 +663,7 @@ impl HudLifecycle {
             self.expansion=None;
             self.queued_position=None;
             self.restore_pending=None;
+            self.offscreen_recovery=OffscreenRecovery::default();
             return;
         }
         if self.phase==HudPhase::Opening && handle.is_ready() {
@@ -723,6 +765,19 @@ impl HudLifecycle {
         };
         let queued=self.queued_position.take().is_some();
         let settled=self.geometry_settle_until.take().is_some();
+        // Never reposition while explicitly closing, restoring a known position,
+        // or waiting for a requested resize to be acknowledged. The valid
+        // native monitor's work area also excludes taskbars at any DPI.
+        if !force && !queued && !settled && self.expansion.is_none_or(|e|e.acknowledged) {
+            if let Some(pos)=self.offscreen_recovery.observe(frame) {
+                if let Some(handle)=self.handle.as_ref() {
+                    handle.set_position(pos);
+                    self.queued_position=Some(QueuedPosition::new(frame,pos));
+                    self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
+                    return true;
+                }
+            }
+        }
         let previous=self.geometry;
         let geometry=if let Some(expansion)=self.expansion.as_mut() {
             match expansion.observe(frame) {
@@ -800,7 +855,8 @@ impl HudLifecycle {
             let (w,h)=base.size();
             let wanted=subtitle_space_scaled(w,subtitle,scale);
             let anchor=self.expansion.map_or_else(||GrowthAnchor::choose(frame,base,wanted),|e|e.anchor);
-            let reserve=wanted.min(MAX_RESIZE_SIZE.1-h).min(frame.available(base,anchor));
+            let capacity=(MAX_RESIZE_SIZE.1-h).min(frame.available(base,anchor));
+            let reserve=caption_reserve(wanted,self.expansion.map(|e|e.reserved),subtitle.partial,capacity);
             // If the monitor cannot fit even one caption line, don't risk
             // hiding telemetry. Partial capacity uses a scrollable caption.
             if reserve<HUD_SUBTITLE_MIN_RESERVE {
@@ -908,6 +964,7 @@ impl HudLifecycle {
         self.phase = HudPhase::Opening;
         self.caption_suppressed=false;
         self.queued_position=None;
+        self.offscreen_recovery=OffscreenRecovery::default();
         self.restore_pending=Some(self.geometry.map_or(RestorePlacement::Anchor(self.placement),RestorePlacement::Saved));
         self.handle =
             Some(tx.open_shared_window(shared_hud_spec_with_geometry(view, self.native_alpha, self.geometry)));
@@ -957,6 +1014,7 @@ impl HudLifecycle {
         self.expansion = None;
         self.queued_position=None;
         self.restore_pending=None;
+        self.offscreen_recovery=OffscreenRecovery::default();
         self.caption_suppressed=false;
         if self.failure.is_none() {
             self.phase = HudPhase::Closed;
@@ -1772,6 +1830,40 @@ mod hud_geometry_observation_tests {
         assert_eq!(GrowthAnchor::choose(current,base,126.),GrowthAnchor::Bottom);
         let moved=RestorePlacement::Anchor(HudPlacement::at_anchor(HudPlacementAnchor::BottomRight));
         assert_eq!(moved.target(current),(330,512));
+    }
+    #[test]
+    fn invisible_hud_recovers_once_after_monitor_change_without_fighting_drag() {
+        let mut recovery=OffscreenRecovery::default();
+        let on_left=frame((-1700,850),[588,110],1.25);
+        assert_eq!(recovery.observe(on_left),None);
+        let surviving=HudFrame {work:[0,0,1600,860],..on_left};
+        assert_eq!(recovery.observe(surviving),None);
+        // The monitor is now observed twice at the same physical geometry.
+        assert_eq!(recovery.observe(surviving),Some((0,750)));
+        assert_eq!(recovery.observe(surviving),None);
+        // A subsequent user drag with a sliver visible must not be snapped.
+        let visible=surviving.with_position((-570,100));
+        assert_eq!(recovery.observe(visible),None);
+        assert_eq!(recovery.observe(visible),None);
+        // Coordinate extremes don't wrap and a changing observation doesn't snap.
+        assert_eq!(recovery.observe(surviving.with_position((i32::MAX,100))),None);
+        let moved=surviving.with_position((-1800,100));
+        assert_eq!(recovery.observe(moved),None);
+        assert_eq!(recovery.observe(moved),Some((0,100)));
+    }
+    #[test]
+    fn partial_caption_does_not_resize_down_except_when_monitor_capacity_requires_it() {
+        let initial=frame((-1800,850),[588,110],1.25);
+        let base=initial.without_caption(0.,GrowthAnchor::Top).unwrap();
+        let anchor=GrowthAnchor::choose(initial,base,125.);
+        assert_eq!(anchor,GrowthAnchor::Bottom);
+        let capacity=initial.available(base,anchor);
+        assert_eq!(caption_reserve(44.,Some(80.),true,capacity),80.);
+        assert_eq!(caption_reserve(98.,Some(80.),true,capacity),98.);
+        assert_eq!(caption_reserve(44.,Some(98.),false,capacity),44.);
+        // Moving between monitors or a new taskbar may shrink actual capacity.
+        assert_eq!(caption_reserve(44.,Some(98.),true,52.),52.);
+        assert_eq!(caption_reserve(44.,Some(98.),true,-1.),0.);
     }
     #[test]
     fn forced_close_flushes_throttled_observed_geometry_without_real_store() {

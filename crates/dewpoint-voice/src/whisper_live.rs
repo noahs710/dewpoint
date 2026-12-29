@@ -44,10 +44,7 @@ struct CaptionPreview {
 }
 impl CaptionPreview {
     fn update(&mut self, samples:&[i16], decoder:&std::sync::Arc<Decoder>, wake:impl FnOnce()->String)->Option<String>{
-        let mut line=None;
-        if self.job.as_ref().is_some_and(|j|j.is_finished()){
-            line=self.job.take()?.join().ok().flatten();
-        }
+        let line = self.collect_finished();
         if self.job.is_none() && samples.len()>=self.next.max(RATE*8/5){
             self.next=samples.len()+RATE*3/2;
             let pcm=samples.to_vec();
@@ -59,6 +56,11 @@ impl CaptionPreview {
             }).ok();
         }
         line
+    }
+    fn collect_finished(&mut self) -> Option<String> {
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            self.job.take()?.join().ok().flatten()
+        } else { None }
     }
 }
 impl Drop for CaptionPreview {
@@ -389,8 +391,10 @@ pub(crate) fn local_followup_intent(text: &str, prefs: &VoicePrefs) -> LocalInte
 fn frame_energy(frame: &[i16]) -> f32 {
     if frame.is_empty() { return 0.0; }
     let count = frame.len() as f64;
-    let sum = frame.iter().map(|&s| s as f64).sum::<f64>();
-    let squares = frame.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
+    let (sum, squares) = frame.iter().fold((0.0, 0.0), |(sum, squares), &sample| {
+        let sample = f64::from(sample);
+        (sum + sample, squares + sample * sample)
+    });
     ((squares / count - (sum / count).powi(2)).max(0.0).sqrt() / 32768.0) as f32
 }
 /// Display-only logarithmic level; never change VAD input or decoder PCM.
@@ -452,14 +456,24 @@ impl Segmenter {
     fn reset_with_floor(&mut self, floor: f32) {
         *self = Self { floor: floor.clamp(0.0005, 0.035), ..Self::new() };
     }
+    fn discard_until_quiet(&mut self) {
+        // Keep calibrated noise floor but never retain pre-gap audio or a
+        // partial phrase. Wait for a fresh quiet boundary before recognition.
+        self.reset_with_floor(self.floor);
+        self.suppress = true;
+    }
+    #[cfg(test)]
     fn feed(&mut self, frame: [i16; FRAME]) -> Option<Segment> {
         let energy = frame_energy(&frame);
+        self.feed_with_energy(frame, energy)
+    }
+    fn feed_with_energy(&mut self, frame: [i16; FRAME], energy: f32) -> Option<Segment> {
         let start_threshold = (self.floor * 3.0).clamp(0.003, 0.07);
         let continuation_threshold = (start_threshold * 0.62).max(0.0013);
         if self.suppress {
             if energy < continuation_threshold { self.quiet += 1; } else { self.quiet = 0; }
             if self.quiet >= END_SILENCE {
-                *self = Self::new();
+                self.reset_with_floor(self.floor);
             } else if let Some(floor) = self.stationary.feed(energy) {
                 // A stationary low/moderate noise floor is the new quiet
                 // boundary, not a decodable utterance. Preserve no pre-roll.
@@ -512,6 +526,7 @@ pub(crate) struct WhisperLive {
 #[cfg(windows)]
 impl crate::engine::Backend for WhisperLive {
     fn run(&mut self, inner: &std::sync::Arc<crate::engine::Inner>) -> crate::engine::SessionOutcome {
+        use crate::capture::RawPacket;
         use crate::engine::SessionOutcome;
         use crate::types::VoiceState;
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -533,7 +548,7 @@ impl crate::engine::Backend for WhisperLive {
             else { SessionOutcome::Ended }
         };
         if !inner.local_current(epoch) { return changed(); }
-        let mut capture = match crate::capture::Capture::open(&self.endpoint) {
+        let capture = match crate::capture::Capture::open(&self.endpoint) {
             Ok(capture) => capture,
             Err(error) => return SessionOutcome::Failed { state: VoiceState::NoMic, detail: format!("Cannot open the selected local voice microphone: {error}") },
         };
@@ -544,7 +559,7 @@ impl crate::engine::Backend for WhisperLive {
             "Wake phrase is optional. Say a command directly, for example mute, stop or open settings. Physical actions require manual review. Capture pauses during local decoding."
         };
         inner.set_listening("Local Whisper (experimental)", detail);
-        let mut capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
+        let capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
         let mut utterance_started_at = None;
         let mut segmenter = Segmenter::new();
         let mut preview=CaptionPreview::default();
@@ -556,19 +571,29 @@ impl crate::engine::Backend for WhisperLive {
         let mut meter = 0.0;
         while inner.local_current(epoch) {
             packet.clear();
-            match capture.pump_raw(&mut packet, MAX_PACKET) {
-                Ok(false) => {
+            match capture.pump_command_raw(&mut packet, MAX_PACKET) {
+                Ok(RawPacket::Empty) => {
                     if last_packet.elapsed() >= std::time::Duration::from_secs(2) {
                         return SessionOutcome::Failed { state: VoiceState::NoMic, detail: "No audio from the selected microphone for two seconds.".into() };
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 }
-                Ok(true) => { last_packet = std::time::Instant::now(); }
+                Ok(RawPacket::Samples) => { last_packet = std::time::Instant::now(); }
+                Ok(RawPacket::Discontinuity) => {
+                    last_packet = std::time::Instant::now();
+                    pending.clear();
+                    packet.clear();
+                    utterance_started_at = None;
+                    segmenter.discard_until_quiet();
+                    preview = CaptionPreview::default();
+                    inner.local_discard(epoch, "Microphone audio or timing gap; waiting for a fresh phrase.");
+                    continue;
+                }
                 Err(_) => return SessionOutcome::Failed { state: VoiceState::Error, detail: "Local microphone read failed. Check the selected input.".into() },
             }
             if packet.len() >= MAX_PACKET {
-                inner.local_notice(epoch, "Microphone packet exceeded the local utterance bound; audio discarded.");
+                inner.local_discard(epoch, "Microphone packet exceeded the local utterance bound; audio discarded.");
                 return SessionOutcome::Ended;
             }
             pending.extend_from_slice(&packet);
@@ -583,13 +608,12 @@ impl crate::engine::Backend for WhisperLive {
                 inner.on_level(meter);
                 if energy > 2.0 / 32768.0 { last_signal = std::time::Instant::now(); }
                 let was_active = !segmenter.speech.is_empty();
-                match segmenter.feed(frame) {
+                match segmenter.feed_with_energy(frame, energy) {
                     Some(Segment::Utterance(samples)) => { utterance = Some(samples); break; }
                     Some(Segment::TooLong) => {
                         utterance_started_at = None;
                         preview=CaptionPreview::default();
-                        inner.on_partial("");
-                        inner.local_notice(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
+                        inner.local_discard(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
                     }
                     None if !was_active && !segmenter.speech.is_empty() => {
                         utterance_started_at = estimate_utterance_start(last_packet,
@@ -604,22 +628,33 @@ impl crate::engine::Backend for WhisperLive {
                 last_warning = std::time::Instant::now();
             }
             let Some(samples) = utterance else {
-                if segmenter.quiet==0 { if let Some(text)=preview.update(&segmenter.speech,&self.decoder,||inner.prefs().wake_word){if inner.local_current(epoch){inner.on_partial(&text);}} }
+                // Completed previews may be shown during the quiet endpoint,
+                // but never start new speculative inference during the silence.
+                let partial = if segmenter.quiet == 0 {
+                    preview.update(&segmenter.speech, &self.decoder, || inner.prefs().wake_word)
+                } else { preview.collect_finished() };
+                if let Some(text) = partial { inner.on_local_partial(epoch, &text); }
                 continue;
             };
-            preview=CaptionPreview::default();
-            inner.on_partial("");
             // An unprovable onset is never passed as a fresh confirmation.
             let Some(started_at) = utterance_started_at.take() else {
-                inner.local_notice(epoch, "Cannot establish utterance capture timing; audio discarded.");
+                preview = CaptionPreview::default();
+                inner.local_discard(epoch, "Cannot establish utterance capture timing; audio discarded.");
                 continue;
             };
-            // Never retain a backlog that may be interpreted after the current
-            // utterance. Pause and drop capture while the synchronous decoder
-            // works; subsequent capture starts with fresh PCM and no pre-roll.
-            drop(capture);
+            // Stop and reset the stream before inference: no capture/backlog
+            // while decoding, and no costly COM endpoint reactivation afterward.
+            // Failure is fail-closed rather than recognizing across a gap.
+            if capture.pause_and_discard().is_err() {
+                inner.local_discard(epoch, "Could not clear microphone audio; phrase discarded.");
+                return SessionOutcome::Failed { state: VoiceState::Error, detail: "Could not pause the selected microphone.".into() };
+            }
             pending.clear();
             packet.clear();
+            // Cancel any unfinished display-only caption after capture stops,
+            // so no audio accumulates while waiting for its worker to exit.
+            preview = CaptionPreview::default();
+            inner.on_local_partial(epoch, "");
             inner.on_level(0.0);
             inner.local_notice(epoch, "Transcribing the bounded utterance locally...");
             let cancel = || !inner.local_current(epoch);
@@ -640,12 +675,10 @@ impl crate::engine::Backend for WhisperLive {
                 }
             }
             if !inner.local_current(epoch) { return changed(); }
-            capture = match crate::capture::Capture::open(&self.endpoint) {
-                Ok(capture) => capture,
-                Err(error) => return SessionOutcome::Failed { state: VoiceState::NoMic,
-                    detail: format!("Cannot reopen the selected local microphone: {error}") },
-            };
-            capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
+            if let Err(error) = capture.resume_empty() {
+                return SessionOutcome::Failed { state: VoiceState::NoMic,
+                    detail: format!("Cannot resume the selected local microphone: {error}") };
+            }
             // Segmenter was already reset after the finished utterance; retain
             // its calibrated floor for the same selected endpoint and epoch.
             last_packet = std::time::Instant::now();
@@ -975,6 +1008,26 @@ mod tests {
             second |= matches!(vad.feed(noise(n)), Some(Segment::Utterance(_)));
         }
         assert!(second);
+    }
+
+    #[test]
+    fn capture_gap_discards_partial_phrase_and_its_tail_until_fresh_quiet() {
+        let mut vad = Segmenter::new();
+        vad.floor = 0.01;
+        for _ in 0..30 { assert!(vad.feed(active()).is_none()); }
+        assert!(!vad.speech.is_empty());
+        vad.discard_until_quiet();
+        assert!(vad.speech.is_empty() && vad.lead.is_empty() && vad.suppress);
+        for _ in 0..40 { assert!(vad.feed(active()).is_none()); }
+        for _ in 0..END_SILENCE { assert!(vad.feed([0; FRAME]).is_none()); }
+        assert!(!vad.suppress);
+        assert_eq!(vad.floor, 0.01);
+        for _ in 0..20 { assert!(vad.feed(active()).is_none()); }
+        let mut complete = None;
+        for _ in 0..MAX_END_SILENCE {
+            if let Some(Segment::Utterance(samples)) = vad.feed([0; FRAME]) { complete = Some(samples); }
+        }
+        assert_eq!(complete.unwrap().len(), (20 + end_silence_frames(20, 0.01)) * FRAME);
     }
 
     #[test]

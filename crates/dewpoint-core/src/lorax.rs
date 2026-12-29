@@ -32,6 +32,7 @@ pub struct LoraxClient {
     tx: mpsc::Sender<Request>,
     limits: Arc<RwLock<Limits>>,
     dead: Arc<AtomicBool>,
+    grouping: Arc<AtomicBool>,
     link: Arc<dyn Link>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     request_timeout: Duration,
@@ -55,8 +56,13 @@ impl LoraxClient {
         let (tx, mut rx) = mpsc::channel::<Request>(64);
         let limits = Arc::new(RwLock::new(Limits::default()));
         let dead = Arc::new(AtomicBool::new(false));
+        // Default limits describe the legacy fallback, not a negotiated
+        // ability to handle simultaneous reads. Publish only confirmed
+        // negotiation and disable after an actor-side grouping failure.
+        let grouping = Arc::new(AtomicBool::new(false));
         let limits_bg = limits.clone();
         let dead_bg = dead.clone();
+        let grouping_bg = grouping.clone();
         let link_bg = link.clone();
         let worker = tokio::spawn(async move {
             let mut seq: u16 = 0;
@@ -76,16 +82,19 @@ impl LoraxClient {
                 // The caller's absolute deadline includes time spent queued.
                 // Never start transmitting an expired request even if its
                 // receiver has not yet been polled to observe the timeout.
-                if tokio::time::Instant::now() >= req.deadline {
+                let now = tokio::time::Instant::now();
+                if now >= req.deadline {
                     let _ = req.reply.send(Err(CoreError::Timeout));
                     continue;
                 }
                 seq = next_client_seq(seq);
                 let frame = build_command(seq, req.opcode, &req.payload);
-                let send_res = match tokio::time::timeout(send_timeout, link_bg.send(frame)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(CoreError::Timeout),
-                };
+                // Bound both transport readiness (including reconnection) and
+                // the wire send by the caller's remaining absolute budget.
+                // Timeout may still mean a write was submitted to the OS; it
+                // is never retried automatically or treated as unexecuted.
+                let send_deadline = req.deadline.min(now + send_timeout);
+                let send_res = send_before_deadline(link_bg.as_ref(), frame, send_deadline).await;
                 if let Err(e) = send_res {
                     failures += 1;
                     if matches!(e, CoreError::NotConnected) || failures >= SEND_FAILURES_BEFORE_DEAD {
@@ -114,11 +123,13 @@ impl LoraxClient {
                     // A queued write (or only canceled reads) is not a batch.
                     // Preserve the ordinary reply-timeout policy in that case.
                     if !group.is_empty() {
+                        let batch_deadline = req.deadline.min(tokio::time::Instant::now() + reply_timeout);
                         group.insert(0, (first_seq, req));
                         let result = complete_reads(link_bg.as_ref(), &mut group, send_timeout,
-                            tokio::time::Instant::now() + reply_timeout, dead_bg.as_ref()).await;
+                            batch_deadline, dead_bg.as_ref()).await;
                         if let Err(failure) = result {
                             read_window = 1;
+                            grouping_bg.store(false, Ordering::Release);
                             let (error, send_failure) = match failure {
                                 BatchFailure::Send(error) => (error, true),
                                 BatchFailure::Reply(error) => (error, false),
@@ -139,7 +150,8 @@ impl LoraxClient {
                         continue;
                     }
                 }
-                let res = wait_reply(link_bg.as_ref(), seq, reply_timeout).await;
+                let reply_deadline = req.deadline.min(tokio::time::Instant::now() + reply_timeout);
+                let res = wait_reply(link_bg.as_ref(), seq, reply_deadline).await;
                 match &res {
                     Ok(_) => failures = 0,
                     Err(CoreError::Timeout) => {
@@ -156,6 +168,7 @@ impl LoraxClient {
                         if let Ok(mut l) = limits_bg.write() {
                             *l = parse_limits(data);
                             read_window = if data.len() >= 6 { usize::from(l.max_commands).clamp(1, 4) } else { 1 };
+                            grouping_bg.store(read_window > 1, Ordering::Release);
                         }
                     }
                 }
@@ -166,6 +179,7 @@ impl LoraxClient {
             tx,
             limits,
             dead,
+            grouping,
             link,
             worker: Mutex::new(Some(worker)),
             request_timeout: send_timeout + reply_timeout + REQUEST_GRACE,
@@ -183,6 +197,12 @@ impl LoraxClient {
 
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
+    }
+
+    /// A negotiated read window is currently usable. Advisory only: the
+    /// actor still serializes whenever the window narrows after this check.
+    pub(crate) fn can_group_reads(&self) -> bool {
+        self.grouping.load(Ordering::Acquire) && !self.is_dead()
     }
 
     pub fn mark_dead(&self) {
@@ -333,11 +353,36 @@ impl LoraxClient {
     }
 }
 
+/// Prioritize expiry when the transport becomes ready on the same wake as its
+/// deadline. The transport future can be dropped while waiting for readiness;
+/// a send submitted to the OS before expiry is still potentially executed.
+async fn send_before_deadline(link: &dyn Link, frame: Vec<u8>, deadline: tokio::time::Instant) -> Result<(), CoreError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(CoreError::Timeout);
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err(CoreError::Timeout),
+        result = link.send(frame) => result,
+    }
+}
+
+async fn recv_before_deadline(link: &dyn Link, deadline: tokio::time::Instant) -> Result<Vec<u8>, CoreError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(CoreError::Timeout);
+    }
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => Err(CoreError::Timeout),
+        result = link.recv() => result,
+    }
+}
+
 async fn complete_reads(
     link: &dyn Link,
     group: &mut Vec<(u16, Request)>,
     send_timeout: Duration,
-    deadline: tokio::time::Instant,
+    mut deadline: tokio::time::Instant,
     dead: &AtomicBool,
 ) -> Result<(), BatchFailure> {
     // The first request is already sent; retain its sequence until its reply is
@@ -357,10 +402,12 @@ async fn complete_reads(
         if now >= deadline {
             return Err(BatchFailure::Send(CoreError::Timeout));
         }
-        let send_deadline = deadline.min(now + send_timeout);
-        tokio::time::timeout_at(send_deadline, link.send(build_command(*seq, OP_READ_SHORT, &read.payload)))
-            .await.map_err(|_| BatchFailure::Send(CoreError::Timeout))?
-            .map_err(BatchFailure::Send)?;
+        let send_deadline = deadline.min(read.deadline).min(now + send_timeout);
+        send_before_deadline(link, build_command(*seq, OP_READ_SHORT, &read.payload), send_deadline)
+            .await.map_err(BatchFailure::Send)?;
+        // A transmitted read remains in the window until a matching reply
+        // arrives or the bounded window expires; no later write can overtake it.
+        deadline = deadline.min(read.deadline);
         index += 1;
     }
     while !group.is_empty() {
@@ -370,9 +417,7 @@ async fn complete_reads(
         if tokio::time::Instant::now() >= deadline {
             return Err(BatchFailure::Reply(CoreError::Timeout));
         }
-        let frame = tokio::time::timeout_at(deadline, link.recv()).await
-            .map_err(|_| BatchFailure::Reply(CoreError::Timeout))?
-            .map_err(BatchFailure::Reply)?;
+        let frame = recv_before_deadline(link, deadline).await.map_err(BatchFailure::Reply)?;
         let Some(reply) = parse_reply(&frame) else { continue };
         if let Some(index) = group.iter().position(|(seq, _)| *seq == reply.seq) {
             let (_, read) = group.swap_remove(index);
@@ -383,22 +428,12 @@ async fn complete_reads(
     Ok(())
 }
 
-async fn wait_reply(link: &dyn Link, seq: u16, timeout: Duration) -> Result<Vec<u8>, CoreError> {
-    let deadline = tokio::time::Instant::now() + timeout;
+async fn wait_reply(link: &dyn Link, seq: u16, deadline: tokio::time::Instant) -> Result<Vec<u8>, CoreError> {
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(CoreError::Timeout);
-        }
-        match tokio::time::timeout(remaining, link.recv()).await {
-            Err(_) => return Err(CoreError::Timeout),
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(frame)) => {
-                if let Some(r) = parse_reply(&frame) {
-                    if r.seq == seq {
-                        return if r.status == 0 { Ok(r.data) } else { Err(CoreError::Lorax(r.status)) };
-                    }
-                }
+        let frame = recv_before_deadline(link, deadline).await?;
+        if let Some(r) = parse_reply(&frame) {
+            if r.seq == seq {
+                return if r.status == 0 { Ok(r.data) } else { Err(CoreError::Lorax(r.status)) };
             }
         }
     }
@@ -541,7 +576,9 @@ mod tests {
             _ => vec![reply(frame,0,&[])],
         }).await;
         let client = LoraxClient::spawn_timed(link.clone(), Duration::from_secs(1), Duration::from_millis(100));
+        assert!(!client.can_group_reads(), "default limits are not negotiation");
         client.fetch_limits().await.unwrap();
+        assert!(client.can_group_reads());
         let (a,b,c) = tokio::join!(biased; client.read("/a",4), client.read("/b",4), client.write("/c",&[3],WRITE_FLAG_TRUNCATE));
         assert_eq!(a.unwrap(), [11]);
         assert_eq!(b.unwrap(), [22]);
@@ -562,11 +599,33 @@ mod tests {
         }).await;
         let client = LoraxClient::spawn_timed(link.clone(), Duration::from_secs(1), Duration::from_millis(80));
         client.fetch_limits().await.unwrap();
+        assert!(client.can_group_reads());
         let (a,b) = tokio::join!(biased; client.read("/a",4), client.read("/b",4));
         assert!(matches!(a,Err(CoreError::Timeout)));
         assert_eq!(b.unwrap(),[3]);
+        assert!(!client.can_group_reads(), "caller can avoid queuing more pairs after serial fallback");
         assert_eq!(client.read("/c",4).await.unwrap(),[4]);
         assert_eq!(link.sent().await.len(),4);
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_single_command_limits_never_admit_grouping() {
+        for limits in [vec![], vec![241, 0, 36, 0, 1, 0]] {
+            let link = MockLink::new();
+            link.set_auto(move |f| if f[2] == OP_GET_LIMITS {
+                vec![reply(f, 0, &limits)]
+            } else {
+                vec![reply(f, 0, &[f[0]])]
+            }).await;
+            let client = LoraxClient::spawn_timed(link.clone(), Duration::from_secs(1), Duration::from_millis(80));
+            client.fetch_limits().await.unwrap();
+            assert!(!client.can_group_reads());
+            let (a,b) = tokio::join!(biased; client.read("/a",4), client.read("/b",4));
+            assert_eq!(a.unwrap(), [2]);
+            assert_eq!(b.unwrap(), [3]);
+            assert_eq!(link.inner.lock().await.queued_before_send, [0, 0, 0]);
+            client.shutdown().await;
+        }
     }
 
     #[tokio::test]
@@ -630,6 +689,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_extra_send_respects_shorter_absolute_request_deadline() {
+        let link = MockLink::new();
+        link.set_send_hang(true).await;
+        let (first_tx, _first_rx) = oneshot::channel();
+        let (second_tx, _second_rx) = oneshot::channel();
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_secs(2);
+        let mut group = vec![
+            (1, Request { opcode: OP_READ_SHORT, payload: vec![], reply: first_tx, deadline }),
+            (2, Request { opcode: OP_READ_SHORT, payload: vec![], reply: second_tx, deadline: now + Duration::from_millis(100) }),
+        ];
+        // The long batch/phase budget cannot extend the second caller's short one.
+        let result = tokio::time::timeout(Duration::from_millis(500), complete_reads(
+            link.as_ref(), &mut group, Duration::from_secs(2), deadline, &AtomicBool::new(false),
+        )).await.unwrap();
+        assert!(matches!(result, Err(BatchFailure::Send(CoreError::Timeout))));
+        assert!(link.sent().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn batch_reply_timeout_does_not_use_send_failure_threshold() {
         let link = MockLink::new();
         link.set_auto(|f| match f[2] {
@@ -689,7 +768,7 @@ mod tests {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1) }).await.ok().unwrap();
         let client = LoraxClient {
             tx, limits: Arc::new(RwLock::new(Limits::default())),
-            dead: Arc::new(AtomicBool::new(false)), link,
+            dead: Arc::new(AtomicBool::new(false)), grouping: Arc::new(AtomicBool::new(false)), link,
             worker: Mutex::new(None), request_timeout: Duration::from_millis(20),
         };
         let result = tokio::time::timeout(Duration::from_millis(500), client.write("/b", &[1], WRITE_FLAG_TRUNCATE))
@@ -709,6 +788,62 @@ mod tests {
         assert!(matches!(answer.await.unwrap(), Err(CoreError::Timeout)));
         assert_eq!(client.read("/a", 4).await.unwrap(), [7]);
         assert_eq!(link.sent().await.iter().map(|f| f[2]).collect::<Vec<_>>(), [OP_READ_SHORT]);
+        client.shutdown().await;
+    }
+
+    struct DelayedWriteLink {
+        inner: Arc<MockLink>,
+        entered: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Link for DelayedWriteLink {
+        async fn send(&self, frame: Vec<u8>) -> Result<(), CoreError> {
+            if frame.get(2) == Some(&OP_WRITE_SHORT) {
+                // Simulate transport readiness taking longer than this request.
+                self.entered.store(true, Ordering::Release);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            self.inner.send(frame).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
+        async fn disconnect(&self) { self.inner.disconnect().await }
+    }
+
+    #[tokio::test]
+    async fn serial_write_waiting_for_transport_readiness_is_not_sent_after_deadline() {
+        let link = MockLink::new();
+        link.set_auto(ok_echo(vec![7])).await;
+        let delayed = Arc::new(DelayedWriteLink { inner: link.clone(), entered: AtomicBool::new(false) });
+        let client = LoraxClient::spawn_timed(delayed.clone(),
+            Duration::from_secs(2), Duration::from_secs(2));
+        let (reply, answer) = oneshot::channel();
+        client.tx.send(Request { opcode: OP_WRITE_SHORT, payload: vec![1], reply,
+            deadline: tokio::time::Instant::now() + Duration::from_millis(100) }).await.ok().unwrap();
+        // Receive the actor's result directly, rather than masking an
+        // overlong actor-side wait with request()'s caller timeout.
+        let actual = tokio::time::timeout(Duration::from_millis(500), answer).await.unwrap().unwrap();
+        assert!(matches!(actual, Err(CoreError::Timeout)));
+        assert!(delayed.entered.load(Ordering::Acquire), "write entered transport readiness rather than expiring in the queue");
+        assert_eq!(client.read("/a", 4).await.unwrap(), [7]);
+        assert_eq!(link.sent().await.iter().map(|f| f[2]).collect::<Vec<_>>(), [OP_READ_SHORT]);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn serial_write_reply_wait_does_not_extend_absolute_deadline_or_replay() {
+        let link = MockLink::new();
+        link.set_auto(|f| if f[2] == OP_WRITE_SHORT { Vec::new() } else { vec![reply(f, 0, &[7])] }).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_secs(2), Duration::from_secs(2));
+        let (reply, answer) = oneshot::channel();
+        client.tx.send(Request { opcode: OP_WRITE_SHORT, payload: vec![1], reply,
+            deadline: tokio::time::Instant::now() + Duration::from_millis(100) }).await.ok().unwrap();
+        let actual = tokio::time::timeout(Duration::from_millis(500), answer).await.unwrap().unwrap();
+        assert!(matches!(actual, Err(CoreError::Timeout)));
+        // Once submitted, a timed-out write can have executed. A new, explicit
+        // read remains reachable but the previous write is never replayed.
+        assert_eq!(client.read("/a", 4).await.unwrap(), [7]);
+        assert_eq!(link.sent().await.iter().map(|f| f[2]).collect::<Vec<_>>(), [OP_WRITE_SHORT, OP_READ_SHORT]);
         client.shutdown().await;
     }
 
