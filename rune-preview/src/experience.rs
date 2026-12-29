@@ -494,7 +494,7 @@ pub fn speech_preferences(p: Palette, s: &State) -> El {
     let mut body=col().w_full().gap(8.)
         .child(label("LOCAL VOICE OUTPUT",12.,700.,p.primary))
         .child(line("Local neural speech is separate from Whisper microphone recognition. Pocket is the recommended fast voice. No Microsoft synthesizer or cloud voice fallback."))
-        .child(line("Voice acceleration: CPU in this build. GPU residency requires a verified compatible runtime; no silent GPU claim or fallback."))
+        .child(line("Pocket and Kokoro speech output use CPU. Choose Auto, CPU or verified GPU for Whisper recognition in Local AI. GPU placement is confirmed before listening."))
         .child(row().gap(6.).flex_wrap()
             .child(chip(p,if provider==Provider::Pocket{"Pocket (selected)"}else{"Use Pocket"}).key("tts-provider-pocket").on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
             .child(chip(p,if provider==Provider::Kokoro{"Kokoro (selected)"}else{"Use Kokoro"}).key("tts-provider-kokoro").on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))

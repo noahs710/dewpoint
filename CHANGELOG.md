@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add automatic exact input selection, fresh-setup Base Balanced, bounded Tiny search-width improvement and optional pinned offline Kokoro voice with voice-specific English pronunciation. No model bundled; real human recognition and voice quality remain separate acceptance gates.
 - Add owner-auditioned Pocket TTS 18M offline voice as the recommended new output provider, with explicit install and a separate legacy Kokoro selection. Natural spoken battery and temperature sentences, cancellation and lifecycle-scoped installed-file preverification; both shipped voice runtimes remain CPU-only. No silent model download or fallback.
 - Preserve 200 ms more buffered speech onset and expose uncalibrated Whisper token diagnostics from the same inference. Confidence is descriptive, not physical-action authorization; ambiguous requests do not gain a heating route.
+- Keep the verified Pocket TTS voice resident while hands-free voice is enabled and unmuted, release on mute, and stream bounded PCM for faster first audio. Separate local-candidate helper and complete notices; no model bundled.
+- Add Auto/CPU/GPU Whisper preference for a separately pinned, locally qualified Vulkan Tiny/Base runtime; verify physical adapter, dedicated budget, actual model placement and discarded synthetic prewarm before opening the microphone. Explicit GPU reports unavailable rather than substituting CPU. This is a local development qualification, not a supported broadly distributed GPU runtime yet.
 - Local-only development candidate; physical-device, microphone and installed-update acceptance tracked separately.
 
 ## [1.4.1] - 2026-12-29

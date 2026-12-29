@@ -326,6 +326,7 @@ name = "dewpoint-ai"
 version = "0.3.0"
 dependencies = [
  "rune-update",
+ "serde",
  "serde_json",
 ]
 

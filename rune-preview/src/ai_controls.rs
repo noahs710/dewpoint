@@ -3,7 +3,7 @@
 //! requested for text only; proposals do not dispatch physical actions.
 use crate::{DIM, MUTED, State, TEXT, ca, interactive_feedback, label};
 use dewpoint_ai::{InstallError, InstallProgress, InstallState, Status};
-use dewpoint_ai::store::Feature;
+use dewpoint_ai::store::{Feature, SpeechAcceleration};
 use dewpoint_ai::catalog::{SpeechModel, VisionModel, VisionBackend};
 use rune::{El, TextEdit, TextStyle, Tx, col, el, row};
 use std::{
@@ -20,6 +20,7 @@ enum JobKind {
     VoiceAutoSetup { ticket: u64, model: SpeechModel },
     InstallSpeechModel(SpeechModel),
     SelectSpeechModel(SpeechModel),
+    SelectSpeechAcceleration(SpeechAcceleration),
     InstallVisionModel(VisionModel),
     SelectVisionModel(VisionModel),
     InstallVisionBackend(VisionBackend),
@@ -46,6 +47,7 @@ impl JobKind {
             Self::InstallFeature(Feature::Vision) => "Preparing AI vision components.",
             Self::InstallSpeechModel(_) => "Preparing selected speech quality tier.",
             Self::SelectSpeechModel(_) => "Saving selected speech model.",
+            Self::SelectSpeechAcceleration(_) => "Saving speech hardware preference.",
             Self::InstallVisionModel(_) => "Preparing selected vision model and matching projector.",
             Self::SelectVisionModel(_) => "Saving selected vision model.",
             Self::InstallVisionBackend(_) => "Installing or verifying selected vision runtime.",
@@ -516,6 +518,11 @@ impl AiService {
     fn request_install_speech_model(&mut self, model: SpeechModel) {
         if !self.status.speech_model_ready(model) { self.start_job(JobKind::InstallSpeechModel(model)); }
     }
+    fn request_speech_acceleration(&mut self, preference: SpeechAcceleration) {
+        if self.status.speech_acceleration != preference {
+            self.start_job(JobKind::SelectSpeechAcceleration(preference));
+        }
+    }
     fn request_select_speech_model(&mut self, model: SpeechModel) {
         if model != self.status.speech_model && self.status.speech_model_ready(model) { self.start_job(JobKind::SelectSpeechModel(model)); }
     }
@@ -652,6 +659,10 @@ impl AiService {
                 JobKind::VoiceAutoSetup { .. } => Notice::failure("Voice setup requires an explicit Enable voice request."),
                 JobKind::InstallFeature(feature) => install(&dir, Some(feature), None, None, None, updates, cancel, waker),
                 JobKind::InstallSpeechModel(model) => install(&dir, Some(Feature::Speech), Some(model), None, None, updates, cancel, waker),
+                JobKind::SelectSpeechAcceleration(preference) => match dewpoint_ai::store::set_speech_acceleration_in(&dir, preference) {
+                    Ok(_) => Notice::success(format!("{} saved. The backend is checked on the next explicit Enable voice request; no microphone was opened.", preference.label())),
+                    Err(err) => Notice::failure(err),
+                },
                 JobKind::SelectSpeechModel(model) => match dewpoint_ai::store::set_speech_model_in(&dir, model) {
                     Ok(_) => Notice::success(format!("{} selected for future explicit speech requests.", model.label())),
                     Err(err) => Notice::failure(err),
@@ -1138,7 +1149,19 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             card = card.child(button(p, toggle_key, if requested { "Turn off" } else { "Enable for local requests" }, eligible).checked(requested)
                 .on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_feature_enabled(feature); }));
             if feature == Feature::Speech {
-                card = card.child(copy("SPEECH QUALITY TIERS (CPU)", 11., 600., MUTED));
+                card = card.child(copy("VOICE HARDWARE", 11., 600., MUTED));
+                for preference in SpeechAcceleration::ALL {
+                    let key = match preference {
+                        SpeechAcceleration::Auto => "ai-speech-hardware-auto",
+                        SpeechAcceleration::Cpu => "ai-speech-hardware-cpu",
+                        SpeechAcceleration::Gpu => "ai-speech-hardware-gpu",
+                    };
+                    let selected = status.speech_acceleration == preference;
+                    card = card.child(button(p, key, preference.label(), !selected).checked(selected)
+                        .on_press(move |s: &mut State| if let Some(ai)=s.ai_service() { ai.request_speech_acceleration(preference); }));
+                }
+                card = card.child(copy("Applies to hands-free Whisper. Auto uses the qualified Vulkan GPU only when its measured footprint is small and current memory and prewarm checks pass; otherwise CPU. GPU explicitly requires those checks and reports failure. Small Accuracy, file transcription and Pocket TTS currently use CPU.", 11., 400., MUTED));
+                card = card.child(copy("SPEECH QUALITY TIERS", 11., 600., MUTED));
                 for tier in SpeechModel::ALL {
                     let (install_key, select_key) = match tier {
                         SpeechModel::TinyFast => ("ai-tier-install-tiny", "ai-tier-select-tiny"),
@@ -1309,6 +1332,7 @@ mod tests {
             speech_enabled: state == InstallState::Installed,
             vision_enabled: state == InstallState::Installed,
             speech_model: SpeechModel::TinyFast,
+            speech_acceleration: SpeechAcceleration::Auto,
             vision_model: VisionModel::CompactExperimental,
             vision_backend: VisionBackend::Cpu,
             components: dewpoint_ai::catalog::COMPONENTS.iter().map(|c| dewpoint_ai::store::ComponentStatus { id:c.id, label:c.label, ok:state == InstallState::Installed, detail:"fixture".into(), download_bytes:c.size }).collect(),

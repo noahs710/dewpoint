@@ -2,6 +2,7 @@
 //! install status, uninstall, and the persisted enable flag.
 
 use crate::catalog::{self, Component, ComponentKind, SpeechModel, VisionModel, VisionBackend};
+pub use crate::speech_acceleration::SpeechAcceleration;
 use rune_update::model::Checksum;
 use rune_update::transport::{HttpRequest, Transport, UreqTransport, copy_verified};
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ pub struct Config {
     pub speech_enabled: bool,
     pub vision_enabled: bool,
     pub speech_model: SpeechModel,
+    pub speech_acceleration: SpeechAcceleration,
     pub vision_model: VisionModel,
     pub vision_backend: VisionBackend,
 }
@@ -93,6 +95,7 @@ pub fn load_config_in(dir: &Path) -> Config {
     Config { enabled: value.get("enabled").and_then(Value::as_bool).unwrap_or(false), speech_enabled,
         vision_enabled: speech_enabled && backend.is_some() && value.get("vision_enabled").and_then(Value::as_bool).unwrap_or(false),
         speech_model: value.get("speech_model").and_then(Value::as_str).and_then(SpeechModel::from_id).unwrap_or_default(),
+        speech_acceleration: SpeechAcceleration::from_saved(value.get("speech_acceleration")),
         vision_model: value.get("vision_model").and_then(Value::as_str).and_then(VisionModel::from_id).unwrap_or_default(), vision_backend: backend.unwrap_or_default() }
 }
 
@@ -102,7 +105,7 @@ pub fn save_config_in(dir: &Path, config: &Config) -> Result<(), String> {
 }
 
 fn config_json(config: &Config) -> String {
-    json!({ "enabled": config.enabled, "speech_enabled": config.speech_enabled, "vision_enabled": config.speech_enabled && config.vision_enabled, "speech_model": config.speech_model.id(), "vision_model": config.vision_model.id(), "vision_backend": config.vision_backend.id() }).to_string()
+    json!({ "enabled": config.enabled, "speech_enabled": config.speech_enabled, "vision_enabled": config.speech_enabled && config.vision_enabled, "speech_model": config.speech_model.id(), "speech_acceleration": config.speech_acceleration.id(), "vision_model": config.vision_model.id(), "vision_backend": config.vision_backend.id() }).to_string()
 }
 
 // An explicit installer may create model/runtime files before enabling speech.
@@ -149,6 +152,13 @@ pub fn set_speech_model_in(dir: &Path, model: SpeechModel) -> Result<Config, Str
     Ok(config)
 }
 
+/// Save a future explicit voice-start preference without opening any service.
+pub fn set_speech_acceleration_in(dir: &Path, acceleration: SpeechAcceleration) -> Result<Config, String> {
+    let mut config = load_config_in(dir);
+    config.speech_acceleration = acceleration;
+    save_config_in(dir, &config)?;
+    Ok(config)
+}
 /// Explicit requests use the selected local model path; never substitute Tiny
 /// when the chosen model is missing or corrupt.
 pub fn selected_speech_model_path(dir: &Path) -> PathBuf {
@@ -223,6 +233,7 @@ pub struct Status {
     pub speech_enabled: bool,
     pub vision_enabled: bool,
     pub speech_model: SpeechModel,
+    pub speech_acceleration: SpeechAcceleration,
     pub vision_model: VisionModel,
     pub vision_backend: VisionBackend,
     pub components: Vec<ComponentStatus>,
@@ -304,6 +315,7 @@ pub fn status_in(dir: &Path) -> Status {
         speech_enabled: config.speech_enabled,
         vision_enabled: config.vision_enabled,
         speech_model: config.speech_model,
+        speech_acceleration: config.speech_acceleration,
         vision_model: config.vision_model,
         vision_backend: config.vision_backend,
         components,
@@ -426,6 +438,52 @@ pub fn verify_whisper_runtime_and_model(dir: &Path, model: SpeechModel, cancel: 
         files.push(verified_whisper_file(&base.join(member.installed_name), member.installed_size, hash, cancel)?);
     }
     files.push(verified_whisper_file(&dir.join(model.dest), model.size, model.sha256, cancel)?);
+    Ok(VerifiedWhisperFiles { _files: files })
+}
+
+/// Optional, separately built b5907 Vulkan runtime. The distribution must be
+/// explicitly supplied/installed as a complete bundle; no downloads or fallback.
+pub fn whisper_vulkan_runtime_dir(dir: &Path) -> PathBuf { dir.join("bin").join("whisper-vulkan") }
+
+const WHISPER_VULKAN_PINS: &[(&str, u64, &str)] = &[
+    ("dewpoint-whisper-vk-witness.dll", 14848, "2cfd82f738577d18de6542cd9ad79299f5c70fa83c0fef6cf0731541e46ab59f"),
+    ("ggml-base.dll", 731136, "2e7f0bdbcb498b3f793e04e7ee56261f628ce20dd23557e4a31c4411459edf6e"),
+    ("ggml-cpu-alderlake.dll", 1021440, "5d1c896c63a52784c8a90a11f70029e0cd23188d93248f939a23308b89920726"),
+    ("ggml-cpu-cannonlake.dll", 1064960, "428407a1c4b8fee3d1e8cd08116a6b637c6cab14c54202e913bb0a284e7f26ac"),
+    ("ggml-cpu-cascadelake.dll", 1069568, "1a714e792f2dd75bbb4cb49cc3db6d5736423540294a2543e39c627439618a62"),
+    ("ggml-cpu-haswell.dll", 1022464, "4c9b8e2ca5cf1e2e4c8d95519a4cb43147cedaa57903d57d38433dc26eed5977"),
+    ("ggml-cpu-icelake.dll", 1069568, "86ccafc096574d1a61d40a171637eae5664bfd56f175275a820151545e4c6e98"),
+    ("ggml-cpu-sandybridge.dll", 1051648, "3a979658374c053e22a3dd5ee150c1f17d2c7d5633aeee8bd251751cf587be2b"),
+    ("ggml-cpu-skylakex.dll", 1064960, "d28cf96f68527d89431149a9c0f8812bc8d43dbe423293e869e1f75c0366fceb"),
+    ("ggml-cpu-sse42.dll", 854528, "53b0747864a7944fab2624a8bb16cbaa6258c55b623bc2e1b36b99bd69959b3e"),
+    ("ggml-cpu-x64.dll", 859648, "a7a10f74d0c053a1f35fb161d37d334822a46a86f1e69bd2d939739027063d38"),
+    ("ggml-vulkan.dll", 42118144, "cbcbf3172bac93e648976feb9568eeb0633f0665efe2f1ed9141a3240ce0ec5b"),
+    ("ggml.dll", 62464, "348ad16487803ea747c6bea6e771e570255011edf129602b08409b9823cbf40f"),
+    ("LICENSE.txt", 1099, "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285"),
+    ("prewarm.pcm16", 62240, "728f4517a1a71f8a615b62774b94b0e2b52cd65c27c8f83e82c3cc30e20ef1eb"),
+    ("whisper-cli.exe", 500736, "0386bdd636e0a9134381cde977cebe1851619071dafde856c9509414c6a553c2"),
+    ("whisper.dll", 1315840, "58d60393ffaa3e973646925b268ff9f3cd7119a39b0bc13c84b01ec9ac12b9d6"),
+];
+
+/// Hold file locks across worker lifetime exactly as for the CPU runtime.
+pub fn verify_whisper_vulkan_runtime_and_model(dir: &Path, model: SpeechModel, cancel: &dyn Fn() -> bool) -> Result<VerifiedWhisperFiles, String> {
+    if model == SpeechModel::SmallAccuracy { return Err("Only qualified Whisper Tiny and Base currently support experimental Vulkan.".into()); }
+    let component = catalog::component(model.model_id()).ok_or("Whisper model pin missing.")?;
+    let base = whisper_vulkan_runtime_dir(dir);
+    if !plain_whisper_metadata(&base)?.is_dir() { return Err("Vulkan speech runtime is not a regular directory.".into()); }
+    let mut seen = 0;
+    for entry in fs::read_dir(&base).map_err(|_| "Cannot list Vulkan speech runtime.")? {
+        if cancel() { return Err("Local AI request cancelled.".into()); }
+        let entry = entry.map_err(|_| "Cannot inspect Vulkan speech runtime.")?;
+        if !WHISPER_VULKAN_PINS.iter().any(|(name, _, _)| entry.file_name() == std::ffi::OsStr::new(name)) || !plain_whisper_metadata(&entry.path())?.is_file() {
+            return Err("Unexpected Vulkan speech runtime file.".into());
+        }
+        seen += 1;
+    }
+    if seen != WHISPER_VULKAN_PINS.len() { return Err("Vulkan speech runtime incomplete.".into()); }
+    let mut files = Vec::with_capacity(seen + 1);
+    for (name, size, sha) in WHISPER_VULKAN_PINS { files.push(verified_whisper_file(&base.join(name), *size, sha, cancel)?); }
+    files.push(verified_whisper_file(&dir.join(component.dest), component.size, component.sha256, cancel)?);
     Ok(VerifiedWhisperFiles { _files: files })
 }
 
@@ -1095,6 +1153,25 @@ mod tests {
         fs::write(dir.join(CONFIG_FILE), "not json").unwrap();
         assert!(!load_config_in(&dir).enabled);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speech_acceleration_preference_survives_config_updates_and_defaults_auto() {
+        let dir = scratch("speech-acceleration");
+        assert_eq!(load_config_in(&dir).speech_acceleration, SpeechAcceleration::Auto);
+        assert!(!dir.join(CONFIG_FILE).exists());
+        for preference in SpeechAcceleration::ALL {
+            let stored = set_speech_acceleration_in(&dir, preference).unwrap();
+            assert_eq!(stored.speech_acceleration, preference);
+            assert_eq!(status_in(&dir).speech_acceleration, preference);
+            assert_eq!(set_enabled_in(&dir, true).unwrap().speech_acceleration, preference);
+            assert_eq!(load_config_in(&dir).speech_acceleration, preference);
+        }
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_enabled":true}"#).unwrap();
+        assert_eq!(load_config_in(&dir).speech_acceleration, SpeechAcceleration::Auto);
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_acceleration":"unknown"}"#).unwrap();
+        assert_eq!(load_config_in(&dir).speech_acceleration, SpeechAcceleration::Cpu);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
