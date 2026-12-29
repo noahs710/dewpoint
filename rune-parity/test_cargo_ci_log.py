@@ -40,6 +40,18 @@ class Tests(unittest.TestCase):
             self.assertIn('1 compacted (not fixed)',console.getvalue())
             self.assertNotIn('vendor warning',console.getvalue())
 
+    def test_rustc_invocation_forwards_compiler_arguments(self):
+        with TemporaryDirectory() as t:
+            root=Path(t).resolve(); vendor=root/'sdk'; vendor.mkdir()
+            class Process:
+                stdout=[]
+                def wait(self): return 0
+            console=StringIO()
+            args=['wrapper','--log',str(root/'raw.log'),'--vendor-root',str(vendor),'--','rustc','--locked','--bin','app','--','-C','codegen-units=16']
+            with patch('sys.argv',args), patch.object(log.subprocess,'Popen',return_value=Process()) as spawn, patch('sys.stdout',console):
+                self.assertEqual(log.main(),0)
+                self.assertEqual(spawn.call_args.args[0],['cargo','rustc','--message-format=json','--locked','--bin','app','--','-C','codegen-units=16'])
+
 if __name__=='__main__': unittest.main()
 
 

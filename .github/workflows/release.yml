@@ -15,6 +15,11 @@ on:
         description: "Optional: must equal the version in rune-preview/Cargo.toml and installer/Cargo.toml"
         required: false
         default: ""
+      dry_run:
+        description: "Build, test and package on this ref without publishing a GitHub Release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -50,10 +55,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          if ($env:GITHUB_REF -ne 'refs/heads/main') { throw "Release automation accepts only the main branch." }
+          $dry = $env:DRY_RUN -eq 'true'
+          if ($env:GITHUB_REF -ne 'refs/heads/main' -and -not $dry) { throw "Release automation accepts only the main branch." }
           $version = (python rune-parity/release_updater.py --print-version).Trim()
           if ($LASTEXITCODE -ne 0 -or -not $version) { throw "Could not read the source version (rune-preview/Cargo.toml and installer/Cargo.toml must match)." }
           if ($env:INPUT_VERSION -and $env:INPUT_VERSION.Trim() -ne $version) {
@@ -73,13 +80,16 @@ jobs:
             if ($rel.tagName -ne $tag -or $rel.isDraft -or $rel.isPrerelease -or $missing.Count -gt 0) {
               throw "Release $tag already exists but is not a complete stable release (draft=$($rel.isDraft); prerelease=$($rel.isPrerelease); missing: $($missing -join ', ')). Inspect and recover it explicitly."
             }
-            "should_release=false" >> $env:GITHUB_OUTPUT
-            Write-Host "Release $tag is already published with all assets; skipping build."
-            exit 0
+            if (-not $dry) {
+              "should_release=false" >> $env:GITHUB_OUTPUT
+              Write-Host "Release $tag is already published with all assets; skipping build."
+              exit 0
+            }
+            Write-Host "Dry run: release $tag already exists; continuing without publishing."
           }
 
           git ls-remote --exit-code --tags origin "refs/tags/$tag" *> $null
-          if ($LASTEXITCODE -eq 0) {
+          if ($LASTEXITCODE -eq 0 -and -not $dry) {
             throw "Tag $tag exists without a complete stable GitHub Release; refusing to silently skip a version. Inspect and recover it explicitly."
           }
           if ($LASTEXITCODE -ne 2) { throw "Could not verify whether remote tag $tag exists." }
@@ -185,7 +195,7 @@ jobs:
             target/release/build
           key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v3-release-${{ steps.cache-keys.outputs.sdk }}
+            dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -218,7 +228,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $runeBuildTimer = [System.Diagnostics.Stopwatch]::StartNew()
-          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-release.log -- build --release --locked --manifest-path rune-preview/Cargo.toml -p dewpoint-rune-preview --target-dir target --timings
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-release.log -- rustc --release --locked --manifest-path rune-preview/Cargo.toml --bin dewpoint-rune-preview --target-dir target --timings -- -C codegen-units=16
           $runeBuildExit = $LASTEXITCODE
           $runeBuildTimer.Stop()
           "- Rune optimized executable build: $($runeBuildTimer.Elapsed.TotalSeconds.ToString('F1')) seconds (exit $runeBuildExit)." >> $env:GITHUB_STEP_SUMMARY
@@ -233,6 +243,142 @@ jobs:
           $rebuilt = @($vendorArtifacts | Where-Object { $_ -match '"fresh"\s*:\s*false' }).Count
           "- Rune SDK dependency artifact records: $fresh fresh, $rebuilt rebuilt (of $($vendorArtifacts.Count))." >> $env:GITHUB_STEP_SUMMARY
           Write-Host "Rune SDK dependency artifact records: $fresh fresh, $rebuilt rebuilt (of $($vendorArtifacts.Count))."
+
+      - name: Verify built executable version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = ( & target/release/dewpoint-rune-preview.exe --version | Out-String ).Trim()
+          if ($LASTEXITCODE -ne 0 -or $app -ne "Dewpoint $env:VERSION (stable)") { throw "Unexpected application version: $app" }
+      - name: Archive Cargo compiler diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-diagnostics-${{ needs.version.outputs.version }}
+          path: work/ci-diagnostics/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload release executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: dewpoint-app-${{ needs.version.outputs.version }}
+          path: target/release/dewpoint-rune-preview.exe
+          retention-days: 3
+
+      - name: Measure Cargo cache admission budget
+        id: cache-budget
+        if: success()
+        continue-on-error: true
+        shell: pwsh
+        run: python rune-parity/cache_budget.py
+
+      - name: Save bounded release and dependency cache
+        if: success() && steps.cache-budget.outputs.release == 'true' && steps.release-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/.fingerprint
+            target/release/deps
+            target/release/build
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
+
+
+  tools:
+    name: Build installer and update tools
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: never
+      PYTHONIOENCODING: utf-8
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Remove nested SDK git metadata
+        shell: pwsh
+        run: Remove-Item -Recurse -Force rune-preview/sdk/.git -ErrorAction SilentlyContinue
+
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup default 1.98.1
+          rustc --version
+          cargo --version
+
+      - name: Derive stable Cargo cache key
+        id: cache-keys
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = (git rev-parse HEAD:rune-preview/sdk).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^[a-f0-9]{40}$') { throw 'Could not derive SDK cache key.' }
+          "sdk=$sdk" >> $env:GITHUB_OUTPUT
+          $files = @('Cargo.lock','rune-preview/Cargo.lock','crates/dewpoint-ai/Cargo.lock','installer/Cargo.lock','Cargo.toml','rune-preview/Cargo.toml','crates/dewpoint-ai/Cargo.toml','installer/Cargo.toml')
+          $builder = New-Object System.Text.StringBuilder
+          foreach ($f in $files) {
+            $text = Get-Content $f -Raw
+            # Ignore only package version bumps; dependency and feature changes still invalidate.
+            $text = $text -replace '(?m)^version\s*=\s*"[^"]+"\s*$','version = "x"'
+            [void]$builder.Append($f).Append("`n").Append($text)
+          }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $deps = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString())))).Replace('-','').ToLowerInvariant()
+          "deps=$deps" >> $env:GITHUB_OUTPUT
+
+      - name: Restore release and dependency cache
+        id: release-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/.fingerprint
+            target/release/deps
+            target/release/build
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
+          restore-keys: |
+            dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}
+
+      - name: Ensure vendored SDK build compatibility
+        shell: pwsh
+        working-directory: rune-preview/sdk
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python ../sdk-compat.py
+
+      - name: Refresh restored build timestamps
+        if: steps.release-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $now = Get-Date
+          foreach ($dir in @('target/release/.fingerprint', 'target/release/deps', 'target/release/build')) {
+            if (Test-Path $dir) { Get-ChildItem $dir -Recurse -File | ForEach-Object { $_.LastWriteTime = $now } }
+          }
+          # Local crates change between releases; rebuild them and reuse the exact-SDK cached dependencies.
+          Get-ChildItem target/release/.fingerprint -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'dewpoint-*' } | Remove-Item -Recurse -Force
+          Get-ChildItem target/release/deps -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(lib)?dewpoint[-_]' } | Remove-Item -Force
 
       - name: Build Dewpoint Setup installer
         shell: pwsh
@@ -256,15 +402,12 @@ jobs:
           python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/signer-release.log -- build --locked --release --manifest-path rune-preview/sdk/Cargo.toml -p rune-update --features manifest-sign --bin rune-update-sign
           if ($LASTEXITCODE -ne 0) { throw "Manifest signer build failed" }
 
-      - name: Verify built executable versions
+      - name: Verify built installer version
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $app = ( & target/release/dewpoint-rune-preview.exe --version | Out-String ).Trim()
-          if ($LASTEXITCODE -ne 0 -or $app -ne "Dewpoint $env:VERSION (stable)") { throw "Unexpected application version: $app" }
           $setup = ( & target/release/dewpoint-setup.exe --version | Out-String ).Trim()
           if ($LASTEXITCODE -ne 0 -or $setup -ne "Dewpoint Setup $env:VERSION") { throw "Unexpected installer version: $setup" }
-
       - name: Collect dependency notices
         shell: pwsh
         run: |
@@ -274,22 +417,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
           python rune-parity/collect_dependency_notices.py work/metadata.json . work/notices
           if ($LASTEXITCODE -ne 0) { throw "collect_dependency_notices.py failed" }
-
-      - name: Archive Cargo compiler diagnostics
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: cargo-diagnostics-${{ needs.version.outputs.version }}
-          path: work/ci-diagnostics/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Upload release executable
-        uses: actions/upload-artifact@v7
-        with:
-          name: dewpoint-app-${{ needs.version.outputs.version }}
-          path: target/release/dewpoint-rune-preview.exe
-          retention-days: 3
 
       - name: Upload release installer
         uses: actions/upload-artifact@v7
@@ -320,29 +447,9 @@ jobs:
           path: work/notices
           retention-days: 3
 
-      - name: Measure Cargo cache admission budget
-        id: cache-budget
-        if: success()
-        continue-on-error: true
-        shell: pwsh
-        run: python rune-parity/cache_budget.py
 
-      - name: Save bounded release and dependency cache
-        if: success() && steps.cache-budget.outputs.release == 'true' && steps.release-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/.fingerprint
-            target/release/deps
-            target/release/build
-          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-release-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
-
-  test:
-    name: Device-free regression tests
+  test-core:
+    name: Core, voice, AI and installer tests
     needs: version
     if: needs.version.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -410,7 +517,7 @@ jobs:
             target/debug/build
           key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-debug-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
           restore-keys: |
-            dewpoint-rust-${{ runner.os }}-1.98.1-v3-debug-${{ steps.cache-keys.outputs.sdk }}
+            dewpoint-rust-${{ runner.os }}-1.98.1-v4-debug-${{ steps.cache-keys.outputs.sdk }}
 
       - name: Ensure vendored SDK build compatibility
         shell: pwsh
@@ -441,7 +548,7 @@ jobs:
           python -m unittest discover -s rune-parity -p test_cache_budget.py
           if ($LASTEXITCODE -ne 0) { throw "Cache admission regression tests failed" }
 
-      - name: Verify release source, then run device-free regression tests
+      - name: Verify release source, then run core, AI and installer tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -455,23 +562,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Core, voice or API regression tests failed" }
           python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/ai-tests.log -- test --locked --manifest-path crates/dewpoint-ai/Cargo.toml -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { throw "Local AI regression tests failed" }
-          $runeTestsTimer = [System.Diagnostics.Stopwatch]::StartNew()
-          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-tests.log -- test --locked --manifest-path rune-preview/Cargo.toml --lib --bin dewpoint-rune-preview --target-dir target --timings -- --test-threads=4
-          $runeTestsExit = $LASTEXITCODE
-          $runeTestsTimer.Stop()
-          "- Rune regression gate: $($runeTestsTimer.Elapsed.TotalSeconds.ToString('F1')) seconds (exit $runeTestsExit)." >> $env:GITHUB_STEP_SUMMARY
-          if ($runeTestsExit -eq 0 -and (Test-Path target/cargo-timings/cargo-timing.html)) {
-            Copy-Item target/cargo-timings/cargo-timing.html work/ci-diagnostics/rune-tests-timing.html
-          }
-          if ($runeTestsExit -ne 0) { throw "Rune frontend regression tests failed" }
           python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/installer-tests.log -- test --locked --manifest-path installer/Cargo.toml -- --test-threads=4
           if ($LASTEXITCODE -ne 0) { throw "Installer regression tests failed" }
-
       - name: Archive test diagnostics
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: test-diagnostics-${{ needs.version.outputs.version }}
+          name: test-core-diagnostics-${{ needs.version.outputs.version }}
           path: work/ci-diagnostics/
           retention-days: 7
           if-no-files-found: ignore
@@ -494,9 +591,124 @@ jobs:
             target/debug/build
           key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-debug-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
 
+
+  test-rune:
+    name: Rune frontend regression tests
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: never
+      PYTHONIOENCODING: utf-8
+      VERSION: ${{ needs.version.outputs.version }}
+      TAG: ${{ needs.version.outputs.tag }}
+      DEWPOINT_ENABLE_SIMULATOR: "1"
+      DEWPOINT_NO_VOICE: "1"
+      DEWPOINT_BUILD_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Remove nested SDK git metadata
+        shell: pwsh
+        run: Remove-Item -Recurse -Force rune-preview/sdk/.git -ErrorAction SilentlyContinue
+
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustup default 1.98.1
+          rustc --version
+          cargo --version
+
+      - name: Derive stable Cargo cache key
+        id: cache-keys
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = (git rev-parse HEAD:rune-preview/sdk).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sdk -notmatch '^[a-f0-9]{40}$') { throw 'Could not derive SDK cache key.' }
+          "sdk=$sdk" >> $env:GITHUB_OUTPUT
+          $files = @('Cargo.lock','rune-preview/Cargo.lock','crates/dewpoint-ai/Cargo.lock','installer/Cargo.lock','Cargo.toml','rune-preview/Cargo.toml','crates/dewpoint-ai/Cargo.toml','installer/Cargo.toml')
+          $builder = New-Object System.Text.StringBuilder
+          foreach ($f in $files) {
+            $text = Get-Content $f -Raw
+            # Ignore only package version bumps; dependency and feature changes still invalidate.
+            $text = $text -replace '(?m)^version\s*=\s*"[^"]+"\s*$','version = "x"'
+            [void]$builder.Append($f).Append("`n").Append($text)
+          }
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $deps = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($builder.ToString())))).Replace('-','').ToLowerInvariant()
+          "deps=$deps" >> $env:GITHUB_OUTPUT
+
+      - name: Restore debug test dependency cache
+        id: debug-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            target/debug/.fingerprint
+            target/debug/deps
+            target/debug/build
+          key: dewpoint-rust-${{ runner.os }}-1.98.1-v4-debug-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.deps }}
+          restore-keys: |
+            dewpoint-rust-${{ runner.os }}-1.98.1-v4-debug-${{ steps.cache-keys.outputs.sdk }}
+
+      - name: Ensure vendored SDK build compatibility
+        shell: pwsh
+        working-directory: rune-preview/sdk
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python ../sdk-compat.py
+
+      - name: Refresh restored debug build timestamps
+        if: steps.debug-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $now = Get-Date
+          foreach ($dir in @('target/debug/.fingerprint', 'target/debug/deps', 'target/debug/build')) {
+            if (Test-Path $dir) { Get-ChildItem $dir -Recurse -File | ForEach-Object { $_.LastWriteTime = $now } }
+          }
+          Get-ChildItem target/debug/.fingerprint -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'dewpoint-*' } | Remove-Item -Recurse -Force
+          Get-ChildItem target/debug/deps -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(lib)?dewpoint[-_]' } | Remove-Item -Force
+
+      - name: Run Rune frontend regression tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runeTestsTimer = [System.Diagnostics.Stopwatch]::StartNew()
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/rune-tests.log -- test --locked --manifest-path rune-preview/Cargo.toml --lib --bin dewpoint-rune-preview --target-dir target --timings -- --test-threads=4
+          $runeTestsExit = $LASTEXITCODE
+          $runeTestsTimer.Stop()
+          "- Rune regression gate: $($runeTestsTimer.Elapsed.TotalSeconds.ToString('F1')) seconds (exit $runeTestsExit)." >> $env:GITHUB_STEP_SUMMARY
+          if ($runeTestsExit -eq 0 -and (Test-Path target/cargo-timings/cargo-timing.html)) {
+            Copy-Item target/cargo-timings/cargo-timing.html work/ci-diagnostics/rune-tests-timing.html
+          }
+          if ($runeTestsExit -ne 0) { throw "Rune frontend regression tests failed" }
+      - name: Archive test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-rune-diagnostics-${{ needs.version.outputs.version }}
+          path: work/ci-diagnostics/
+          retention-days: 7
+          if-no-files-found: ignore
+
   publish:
     name: Package, sign and publish
-    needs: [version, build, test]
+    needs: [version, build, tools, test-core, test-rune]
     if: needs.version.outputs.should_release == 'true'
     runs-on: windows-latest
     permissions:
@@ -592,6 +804,7 @@ jobs:
           Get-Content work/release/SHA256SUMS
 
       - name: Publish GitHub Release
+        if: ${{ !inputs.dry_run }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -619,6 +832,7 @@ jobs:
           Write-Host "Published $($published.url) from verified source commit $target."
 
       - name: Verify published release assets
+        if: ${{ !inputs.dry_run }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

@@ -8,6 +8,9 @@ fn main() -> Result<(), String> {
         .try_into()
         .map_err(|_| "expected old new patch check from_hash to_hash")?;
     let opts = DiffOptions {
+        // Release packaging only needs a compact patch; max-level zstd made
+        // the publish job spend minutes in single-file compression.
+        zstd_level: 3,
         from_sha256: Some(from.clone()),
         to_sha256: Some(to.clone()),
         ..Default::default()
