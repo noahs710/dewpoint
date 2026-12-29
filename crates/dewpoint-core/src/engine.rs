@@ -1788,7 +1788,13 @@ impl Host {
 
     async fn admit_control_scope(&self, scope:&PhysicalControlScope, op:&Op)->Result<(),CoreError>{
         self.admit_physical_identity(&scope.device)?;
-        check_control_observation(scope,op,self.control_observation(),now_ms())?;
+        // Freshness belongs to the observation the user acted on. The Host is
+        // single-threaded, so its cached live sample cannot advance while the
+        // read-only wire verification below is awaited; using wall time again
+        // after that work would reject a fresh click solely because verification
+        // took longer than the telemetry age limit.
+        let admitted_at = now_ms();
+        check_control_observation(scope,op,self.control_observation(),admitted_at)?;
         // Same-identity Stop does not wait for idle, fresh telemetry or any
         // wire admission reads. Existing handler owns its abort/restore path.
         if matches!(&scope.guard,PhysicalControlGuard::EmergencyStop){return Ok(());}
@@ -1797,22 +1803,23 @@ impl Host {
         tokio::time::timeout(ADMISSION_READ_TIMEOUT,self.read_control_wire(scope,op)).await
             .map_err(|_|control_denied("device verification timed out"))??;
         self.admit_physical_identity(&scope.device)?;
-        check_control_observation(scope,op,self.control_observation(),now_ms())
+        check_control_observation(scope,op,self.control_observation(),admitted_at)
     }
 
     async fn admit_curve_scope(&self,scope:&CurveRunScope,op:&Op)->Result<(u8,Vec<(String,Vec<u8>)>),CoreError>{
-        self.check_curve_scope_local(scope,op)?;
+        let admitted_at = now_ms();
+        self.check_curve_scope_local(scope,op,admitted_at)?;
         // Retain the validated image instead of making the legacy handler
         // reread an unvalidated backup after admission.
         let backup=tokio::time::timeout(ADMISSION_READ_TIMEOUT, self.read_curve_scope_wire(scope)).await
             .map_err(|_|curve_scope_error("device verification timed out"))??;
-        self.check_curve_scope_local(scope,op)?;
+        self.check_curve_scope_local(scope,op,admitted_at)?;
         Ok((scope.active.slot,backup))
     }
-    fn check_curve_scope_local(&self,scope:&CurveRunScope,op:&Op)->Result<(),CoreError>{
+    fn check_curve_scope_local(&self,scope:&CurveRunScope,op:&Op,at_ms:u64)->Result<(),CoreError>{
         if !scope.belongs_to(&self.store){return Err(curve_scope_error("wrong store owner"));}
         self.admit_physical_identity(&scope.device)?;
-        check_curve_scope(scope,op,self.control_observation(),now_ms())?;
+        check_curve_scope(scope,op,self.control_observation(),at_ms)?;
         let guard=self.store.lock().unwrap_or_else(|p|p.into_inner());
         canonical_curve(&guard.data,&scope.curve)
     }
@@ -5282,7 +5289,7 @@ mod physical_control_scope_tests {
 
     #[tokio::test]
     async fn slow_but_working_ble_start_admission_uses_realistic_budget() {
-        let link = Arc::new(SlowLink { inner: virtual_link(Family::Peak, "Slow BLE admission"), delay: Duration::from_millis(170) });
+        let link = Arc::new(SlowLink { inner: virtual_link(Family::Peak, "Slow BLE admission"), delay: Duration::from_millis(280) });
         let dev = PuffcoDevice::open(link).await.unwrap();
         let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
         let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())), snap_tx, mpsc::unbounded_channel().0);
