@@ -689,6 +689,13 @@ mod tests {
         assert_eq!(local_intent("Puffco, stop session.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
         assert_eq!(local_intent("Puffco, start session.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession));
         assert_eq!(local_intent("Puffco, start session or boost.", &prefs), LocalIntent::Unsupported);
+        for phrase in ["Puffco, fire it up.", "Puffco, let's get started.", "Puffco, get the session going."] {
+            assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
+            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{phrase}");
+        }
+        assert_eq!(local_intent("Puffco, open prefs.", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("settings".into())));
+        assert_eq!(local_intent("Puffco, what's my charge left?", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Battery)));
+        assert_eq!(local_intent("Puffco, don't fire it up.", &prefs), LocalIntent::Unsupported);
         for phrase in ["Okay, hey Puffco, um start sesh please.", "Puffco, start dab start sesh thanks.", "Puffco, could you start a session thank you."] {
             assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
         }

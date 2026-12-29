@@ -1,0 +1,3422 @@
+# AI-expanded natural phrase variants. Format: code<TAB>phrase.
+# Every entry is normalized and checked against the parser and safety gates by tests.
+
+start	Start the dab
+start	Begin the dab
+start	Start a session
+start	Begin a session
+start	Start heating
+start	Begin heating
+start	Start it up
+start	Begin now
+start	Start now
+start	Kick off the session
+start	Get the session going
+start	Fire it up
+start	Let's get started
+start	Let's begin
+start	Start the heat
+start	Begin the heat
+start	Heat it up
+start	Start the session
+start	Begin the session
+start	Get it heating
+start	Get it going
+start	Let's heat it up
+start	Start the session please
+start	Please start the session
+start	Begin the session please
+start	Please begin the session
+start	Start the dab please
+start	Please start the dab
+start	Start heating please
+start	Please start heating
+start	Could you start the session
+start	Could you begin the session
+start	Would you start the session
+start	Would you begin the session
+start	Can you start it
+start	Can you begin now
+start	Go on start the session
+start	Okay start it
+start	Alright start the session
+start	Right start the session
+start	Righto start the session
+start	Let's kick it off
+start	Let's get it going
+start	Let's start heating
+start	Let's start the dab
+start	Start her up
+start	Fire up the session
+start	Get the heat on
+start	Start the heater
+start	Begin the heating session
+start	Start the heating session
+start	Commence the session
+start	Commence heating
+start	Initiate the session
+start	Initiate heating
+start	Get started
+start	Get going
+start	Start it off
+start	Kick it off
+start	Start the dab session
+start	Start that session
+start	Begin that session
+start	Heating on
+start	Session start
+start	Get the dab going
+start	Get the session started
+start	Get the heating started
+start	Start the dab now
+start	Begin the session now
+start	Start heating now
+start	Fire it up now
+start	Let's get this started
+start	Let's get this going
+start	Start us off
+start	Start me up
+start	Please begin
+start	Please start
+start	Start please
+start	Begin please
+start	Let's begin the dab
+start	Let's begin heating
+start	Let's fire it up
+start	Let's kick off
+start	Let's start it up
+start	Start the session for me
+start	Start the dab for me
+start	Begin the dab for me
+start	Can you kick it off
+start	Can you fire it up
+start	Get cracking
+start	Let's get cracking
+start	Start it now please
+start	Begin it now please
+start	Go on start it
+start	Start the session now
+start	Hit start
+start	Kindly start the session
+start	Please do start the session
+start	Let's go start the dab
+start	Start it up already
+start	Aye start it up
+start	Y'all start the session
+start	Let's start it now
+start	Start the session right now
+stop	Stop
+stop	Stop it
+stop	Stop now
+stop	Stop right now
+stop	Stop immediately
+stop	Stop it please
+stop	Please stop
+stop	Please stop now
+stop	Please stop immediately
+stop	Stop the session
+stop	Stop the dab
+stop	Stop heating
+stop	Stop the heat
+stop	Stop the heater
+stop	Stop the heating session
+stop	Stop the dab session
+stop	Stop the active session
+stop	Stop the active dab
+stop	Stop the active dab session
+stop	Stop the active heating session
+stop	Halt
+stop	Halt it
+stop	Halt now
+stop	Halt immediately
+stop	Halt the session
+stop	Halt the dab
+stop	Halt heating
+stop	Halt the active session
+stop	Halt the active dab
+stop	Halt it at once
+stop	Halt the session right now
+stop	Halt it now please
+stop	End the session
+stop	End the dab
+stop	End heating
+stop	End it
+stop	End it now
+stop	End it immediately
+stop	End this session
+stop	End this dab
+stop	End the active session
+stop	End the active dab
+stop	End it straight away
+stop	End it now please
+stop	Cease heating
+stop	Cease the session
+stop	Cease the dab
+stop	Cease now
+stop	Cease all heating
+stop	Cease everything
+stop	Abort
+stop	Abort now
+stop	Abort immediately
+stop	Abort the session
+stop	Abort the dab
+stop	Abort heating
+stop	Abort the active session
+stop	Abort the active dab
+stop	Abort this session
+stop	Abort this dab
+stop	Cancel
+stop	Cancel now
+stop	Cancel immediately
+stop	Cancel the session
+stop	Cancel the dab
+stop	Cancel heating
+stop	Cancel the active session
+stop	Cancel the active dab
+stop	Cancel this session
+stop	Cancel this dab
+stop	Shut down heating
+stop	Shut the heater down
+stop	Shut the heating down
+stop	Shut the session down
+stop	Shut the active session down
+stop	Shut the active dab down
+stop	Turn off heating
+stop	Turn off the heater
+stop	Turn off the heat
+stop	Turn the heater off
+stop	Turn the heating off
+stop	Turn the active session off
+stop	Turn the active dab off
+stop	Stop it straight away
+stop	Stop it right away
+stop	Stop it at once
+stop	Stop it this instant
+stop	Stop it already
+stop	Stop it now already
+stop	Stop it now y'all
+stop	Kindly stop the session
+stop	Please do stop the session
+stop	Kindly halt the session
+stop	Please halt the session
+stop	Please end the session
+stop	Please abort the session
+stop	Please cancel the session
+stop	Please stop heating
+stop	Please stop the dab
+stop	Could you stop it
+stop	Can you stop it
+stop	Would you stop the session
+stop	Could you halt the session
+stop	Would you end the session
+stop	Can you cut the heat
+stop	Stop it for me
+stop	End it for me
+stop	Kill it for me
+stop	Righto stop the session
+stop	Right stop the session
+stop	Aye stop it now
+stop	Stop it there now
+stop	End it already
+stop	Cut it off
+boost	boost it
+boost	boost the heater
+boost	boost the heater now
+boost	boost it please
+boost	boost mode please
+boost	activate boost mode
+boost	turn on boost
+boost	switch boost on
+boost	put it in boost
+boost	hit boost mode
+boost	engage boost
+boost	kick it into boost
+boost	give it a boost
+boost	give it max heat
+boost	give it max power
+boost	give it maximum power
+boost	give it full power
+boost	give it full heat
+boost	give it everything
+boost	give it full beans
+boost	give it some welly
+boost	give it full whack
+boost	give it heaps
+boost	max out the heater
+boost	max out the heat
+boost	max out the power
+boost	max out please
+boost	max heat please
+boost	max power please
+boost	max power now
+boost	max it out
+boost	max it out please
+boost	max the heater
+boost	crank it to max
+boost	crank the heat to max
+boost	crank it all the way up
+boost	dial it to max
+boost	dial in max power
+boost	set it to max
+boost	set heat to max
+boost	set power to max
+boost	take it to max
+boost	push it to max
+boost	push the heater to max
+boost	raise heat to max
+boost	bring the heat to max
+boost	run it at max
+boost	run max power
+boost	run it wide open
+boost	put the hammer down
+boost	let it rip
+boost	let it cook
+boost	full send
+boost	full send please
+boost	full power now
+boost	full heat mode
+boost	full throttle now
+boost	full blast heat
+boost	full boost
+boost	go full power
+boost	go full heat
+boost	go full throttle
+boost	go max power
+boost	go turbo
+boost	turbo mode on
+boost	go to boost mode
+boost	switch to turbo
+boost	kindly boost to maximum
+boost	give it a right good boost
+boost	boost it the now
+boost	give it a proper boost
+boost	run it flat out
+boost	please boost it
+boost	could you boost it
+boost	could you max it out
+boost	please put it on maximum
+boost	boost it fully please
+stop_curve	Stop curve
+stop_curve	Stop the curve
+stop_curve	Stop heat curve
+stop_curve	Stop the heat curve
+stop_curve	Stop current heat curve
+stop_curve	Stop the current heat curve
+stop_curve	Stop active heat curve
+stop_curve	Stop the active heat curve
+stop_curve	Stop running heat curve
+stop_curve	Stop the running heat curve
+stop_curve	Cancel curve
+stop_curve	Cancel the curve
+stop_curve	Cancel heat curve
+stop_curve	Cancel the heat curve
+stop_curve	Cancel current heat curve
+stop_curve	Cancel the current heat curve
+stop_curve	Cancel active heat curve
+stop_curve	Cancel the active heat curve
+stop_curve	Cancel running heat curve
+stop_curve	Cancel the running heat curve
+stop_curve	Halt curve
+stop_curve	Halt the curve
+stop_curve	Halt the heat curve
+stop_curve	Halt current heat curve
+stop_curve	Halt active heat curve
+stop_curve	Abort curve
+stop_curve	Abort the curve
+stop_curve	Abort heat curve
+stop_curve	Abort the heat curve
+stop_curve	Abort current heat curve
+stop_curve	Abort active heat curve
+stop_curve	End curve
+stop_curve	End the curve
+stop_curve	End heat curve
+stop_curve	End the heat curve
+stop_curve	End current heat curve
+stop_curve	End active heat curve
+stop_curve	Terminate the heat curve
+stop_curve	Stop the curve now
+stop_curve	Cancel this heat curve
+stop_curve	Kindly stop the curve
+stop_curve	Stop the curve already
+stop_curve	Stop that curve
+stop_curve	Abort the current heat curve
+stop_curve	Please stop the heat curve
+stop_curve	Abort the running heat curve please
+run_curve	Run curve
+run_curve	Run the curve
+run_curve	Run heat curve
+run_curve	Run the heat curve
+run_curve	Run current heat curve
+run_curve	Run the current heat curve
+run_curve	Run active heat curve
+run_curve	Run the active heat curve
+run_curve	Start curve
+run_curve	Start the curve
+run_curve	Start heat curve
+run_curve	Start the heat curve
+run_curve	Start current heat curve
+run_curve	Start the current heat curve
+run_curve	Start active heat curve
+run_curve	Start the active heat curve
+run_curve	Begin curve
+run_curve	Begin the curve
+run_curve	Begin heat curve
+run_curve	Begin the heat curve
+run_curve	Begin current heat curve
+run_curve	Begin the current heat curve
+run_curve	Begin active heat curve
+run_curve	Begin the active heat curve
+run_curve	Launch curve
+run_curve	Launch the curve
+run_curve	Launch heat curve
+run_curve	Launch the heat curve
+run_curve	Launch current heat curve
+run_curve	Launch the current heat curve
+run_curve	Launch active heat curve
+run_curve	Launch the active heat curve
+run_curve	Play curve
+run_curve	Play the curve
+run_curve	Play heat curve
+run_curve	Play the heat curve
+run_curve	Play current heat curve
+run_curve	Play the current heat curve
+run_curve	Activate curve
+run_curve	Activate the curve
+run_curve	Activate heat curve
+run_curve	Activate the heat curve
+run_curve	Activate current heat curve
+run_curve	Activate the current heat curve
+run_curve	Kick off the curve
+run_curve	Fire up the curve
+run_curve	Kindly start the heat curve
+run_curve	Start the curve already
+run_curve	Get the current heat curve going
+run_curve	Run the curve now please
+run_curve	Please run the current curve
+run_curve	Get the curve going
+run_curve	Launch the active heat curve please
+run_curve	Set the heat curve running
+run_curve	Fire up current heat curve
+run_curve	Kick off current heat curve
+lantern_on	turn on the lantern
+lantern_on	turn the lantern on
+lantern_on	switch on the lantern
+lantern_on	switch the lantern on
+lantern_on	lantern on
+lantern_on	lantern lights on
+lantern_on	turn on the lantern lights
+lantern_on	turn the lantern lights on
+lantern_on	switch on the lantern lights
+lantern_on	switch the lantern lights on
+lantern_on	turn on the mood lights
+lantern_on	turn the mood lights on
+lantern_on	switch on the mood lights
+lantern_on	switch the mood lights on
+lantern_on	mood lights on
+lantern_on	mood lights please
+lantern_on	mood lighting on
+lantern_on	turn on mood lighting
+lantern_on	switch on mood lighting
+lantern_on	mood lighting please
+lantern_on	turn on the LED lantern
+lantern_on	turn the LED lantern on
+lantern_on	switch the LED lantern on
+lantern_on	LED lantern on
+lantern_on	turn on the LEDs
+lantern_on	turn the LEDs on
+lantern_on	switch the LEDs on
+lantern_on	LEDs on
+lantern_on	LED lights on
+lantern_on	turn on the LED lights
+lantern_on	switch on the LED lights
+lantern_on	start the lantern
+lantern_on	start mood lights
+lantern_on	activate mood lights
+lantern_on	enable mood lights
+lantern_on	power on the lantern
+lantern_on	power on the mood lights
+lantern_on	fire up the lantern
+lantern_on	fire up the mood lights
+lantern_on	light up the lantern
+lantern_on	light up the mood lights
+lantern_on	kick on the lantern
+lantern_on	kick on the mood lights
+lantern_on	engage the lantern
+lantern_on	put the lantern on
+lantern_on	get the lantern on
+lantern_on	lantern glow on
+lantern_on	turn the lantern glow on
+lantern_on	ambient lights on
+lantern_on	turn on ambient lights
+lantern_on	lantern on please
+lantern_on	please turn on the lantern
+lantern_on	could you turn on the lantern
+lantern_on	kindly switch on mood lights
+lantern_on	cut on the lantern
+lantern_on	throw on the lantern
+lantern_on	wake up the mood lights
+lantern_on	make the lantern glow
+lantern_on	boot up the lantern
+lantern_on	lights on
+lantern_on	lantern on now
+lantern_on	mood lights on now
+lantern_off	turn off the lantern
+lantern_off	turn the lantern off
+lantern_off	switch off the lantern
+lantern_off	switch the lantern off
+lantern_off	lantern off
+lantern_off	lantern lights off
+lantern_off	turn off the lantern lights
+lantern_off	turn the lantern lights off
+lantern_off	switch off the lantern lights
+lantern_off	switch the lantern lights off
+lantern_off	turn off the mood lights
+lantern_off	turn the mood lights off
+lantern_off	switch off the mood lights
+lantern_off	switch the mood lights off
+lantern_off	mood lights off
+lantern_off	mood lights off please
+lantern_off	mood lighting off
+lantern_off	turn off mood lighting
+lantern_off	switch off mood lighting
+lantern_off	mood lighting off please
+lantern_off	turn off the LED lantern
+lantern_off	turn the LED lantern off
+lantern_off	switch off the LED lantern
+lantern_off	LED lantern off
+lantern_off	turn off the LEDs
+lantern_off	turn the LEDs off
+lantern_off	switch off the LEDs
+lantern_off	LEDs off
+lantern_off	LED lights off
+lantern_off	turn off the LED lights
+lantern_off	switch off the LED lights
+lantern_off	shut off the lantern
+lantern_off	shut the lantern off
+lantern_off	shut down the lantern
+lantern_off	shut the lantern down
+lantern_off	shut off the mood lights
+lantern_off	shut the mood lights off
+lantern_off	shut down the mood lights
+lantern_off	shut off the LEDs
+lantern_off	shut the LEDs off
+lantern_off	kill the lantern
+lantern_off	kill the lantern lights
+lantern_off	kill the mood lights
+lantern_off	kill the LEDs
+lantern_off	kill the glow
+lantern_off	kill the lantern glow
+lantern_off	cut the lantern off
+lantern_off	cut the lantern lights off
+lantern_off	cut the mood lights
+lantern_off	cut the LEDs
+lantern_off	cut the glow
+lantern_off	power down the lantern
+lantern_off	power off the lantern
+lantern_off	deactivate the lantern
+lantern_off	extinguish the lantern
+lantern_off	douse the lantern
+lantern_off	blackout the lantern
+lantern_off	please turn off the lantern
+lantern_off	would you turn off the mood lights
+lantern_off	kindly switch off mood lights
+lantern_off	lights off
+lantern_off	lantern off now
+lantern_off	mood lights off now
+lantern_off	shut the lantern down now
+lantern_off	go dark on the lantern
+lantern_off	lights out
+lantern_off	all lights off
+lantern_off	mood lights out
+lantern_off	LEDs out
+lantern_off	ambient lights off
+brightness_up	Make the lights brighter
+brightness_up	Brighten the mood lights
+brightness_up	Turn the lights up
+brightness_up	Crank the LEDs up
+brightness_up	Can you brighten the lights
+brightness_up	Please make the LEDs brighter
+brightness_up	Lights up
+brightness_up	Brighter lights please
+brightness_up	Bump up the brightness
+brightness_up	Increase the light brightness
+brightness_up	Gimme more light
+brightness_up	Brighten it up
+brightness_up	Make it brighter
+brightness_up	A bit more brightness
+brightness_up	Crank up the brightness
+brightness_up	Raise the LED brightness
+brightness_up	Turn up the mood lighting
+brightness_up	Could you make the lights brighter
+brightness_up	Let's brighten the mood lights
+brightness_up	Make the mood lights glow more
+brightness_up	Push the brightness up
+brightness_up	Boost the LED brightness
+brightness_up	Give me more light
+brightness_up	Dial up the brightness
+brightness_up	Brighten up the LEDs
+brightness_up	More brightness on the lights
+brightness_up	Get the lights brighter
+brightness_up	Up the brightness a notch
+brightness_up	Make those mood lights brighter
+brightness_up	Turn the LEDs brighter
+brightness_up	Amp up the brightness
+brightness_up	Brighten the mood lighting
+brightness_up	Make the LEDs shine brighter
+brightness_up	Raise the light level
+brightness_up	Increase the LED intensity
+brightness_up	Step up the brightness
+brightness_up	Give the lights more juice
+brightness_up	Make the LEDs pop more
+brightness_up	Pump up the brightness
+brightness_up	Bring the brightness up
+brightness_up	Turn the mood lights up
+brightness_up	Need more brightness here
+brightness_up	Wind the brightness up
+brightness_up	A wee bit brighter please
+brightness_up	Any chance you could brighten the lights
+brightness_up	Make it a tad brighter
+brightness_up	Knock the lights up a bit
+brightness_up	Get the LEDs glowing brighter
+brightness_down	Make the lights dimmer
+brightness_down	Dim the mood lights
+brightness_down	Turn the lights down
+brightness_down	Lower the LED brightness
+brightness_down	Can you dim the lights
+brightness_down	Please make the LEDs dimmer
+brightness_down	Lights down
+brightness_down	Dimmer lights please
+brightness_down	Bring the brightness down
+brightness_down	Decrease the light brightness
+brightness_down	Gimme less light
+brightness_down	Tone it down
+brightness_down	Make it dimmer
+brightness_down	A bit less brightness
+brightness_down	Turn down the brightness
+brightness_down	Lower the mood lighting
+brightness_down	Could you dim the mood lights
+brightness_down	Let's dim the lights
+brightness_down	Make the mood lights softer
+brightness_down	Push the brightness down
+brightness_down	Reduce the LED brightness
+brightness_down	Give me less light
+brightness_down	Dial down the brightness
+brightness_down	Dim down the LEDs
+brightness_down	Soften the mood lights
+brightness_down	Less brightness on the lights
+brightness_down	Get the lights dimmer
+brightness_down	Drop the brightness a notch
+brightness_down	Make those mood lights dimmer
+brightness_down	Turn the LEDs dimmer
+brightness_down	Take the brightness down
+brightness_down	Dim the mood lighting
+brightness_down	Make the LEDs softer
+brightness_down	Amp down the brightness
+brightness_down	Lower the mood lights a touch
+brightness_down	Drop the light level
+brightness_down	Reduce the LED intensity
+brightness_down	Step down the brightness
+brightness_down	Tone the mood lighting down
+brightness_down	Take the glare down a bit
+brightness_down	Make the LEDs less intense
+brightness_down	Pull the brightness back
+brightness_down	Bring the brightness down a notch
+brightness_down	Turn the mood lights down
+brightness_down	Need less brightness here
+brightness_down	Calm the lights down
+brightness_down	A wee bit dimmer please
+brightness_down	Dial the brightness back
+speed_up	Make the lights faster
+speed_up	Speed up the animation
+speed_up	Speed up the lights
+speed_up	Make the animation faster
+speed_up	Run the animation faster
+speed_up	Can you speed up the lights
+speed_up	Please make the LEDs faster
+speed_up	Faster animation please
+speed_up	Increase the animation speed
+speed_up	Bump up the light speed
+speed_up	Make the LEDs run faster
+speed_up	Quicker lights please
+speed_up	Speed the animation up
+speed_up	Crank up the animation speed
+speed_up	Make the light show faster
+speed_up	Could you make the animation quicker
+speed_up	Let's speed up the LED animation
+speed_up	Make the lights move faster
+speed_up	Raise the light animation speed
+speed_up	Push the animation speed up
+speed_up	Boost the LED animation speed
+speed_up	Get the animation going faster
+speed_up	Turn up the animation speed
+speed_up	Make it faster
+speed_up	Dial up the light speed
+speed_up	Speed up the mood lights
+speed_up	Make the colors move faster
+speed_up	Increase the LED animation speed
+speed_up	Faster lights
+speed_up	Make the animation run quicker
+speed_up	Crank the light animation up
+speed_up	Get the LEDs moving faster
+speed_up	Amp up the animation speed
+speed_up	Make the light patterns faster
+speed_up	Turn the animation speed up
+speed_up	Speed the lights up
+speed_up	Make the LEDs animate faster
+speed_up	Bring the animation speed up
+speed_up	Make the light effects faster
+speed_up	Ramp up the animation speed
+speed_up	Get the lights animating faster
+speed_up	Make the mood lights dance faster
+speed_up	Push the light speed higher
+speed_up	Speed the mood lights up
+speed_up	Make the animation quicker
+speed_up	Run the light animation faster
+speed_up	Hurry the animation up
+speed_up	Make the animation zip faster
+speed_down	Make the lights slower
+speed_down	Slow down the animation
+speed_down	Slow down the lights
+speed_down	Make the animation slower
+speed_down	Run the animation slower
+speed_down	Can you slow down the lights
+speed_down	Please make the LEDs slower
+speed_down	Slower animation please
+speed_down	Decrease the animation speed
+speed_down	Bring down the light speed
+speed_down	Make the LEDs run slower
+speed_down	Slower lights please
+speed_down	Slow the animation down
+speed_down	Lower the animation speed
+speed_down	Make the light show slower
+speed_down	Could you make the animation slower
+speed_down	Let's slow down the LED animation
+speed_down	Make the lights move slower
+speed_down	Reduce the light animation speed
+speed_down	Dial down the animation speed
+speed_down	Ease off the animation speed
+speed_down	Get the animation going slower
+speed_down	Turn down the animation speed
+speed_down	Make it slower
+speed_down	Tone down the light speed
+speed_down	Slow the mood lights down
+speed_down	Make the colors move slower
+speed_down	Decrease the LED animation speed
+speed_down	Slower lights
+speed_down	Make the animation pace slower
+speed_down	Crank the light animation down
+speed_down	Get the LEDs moving slower
+speed_down	Dial back the animation speed
+speed_down	Make the light patterns slower
+speed_down	Turn the animation speed down
+speed_down	Slow the animation pace
+speed_down	Make the LEDs animate slower
+speed_down	Bring the animation speed down
+speed_down	Make the light effects slower
+speed_down	Ramp down the animation speed
+speed_down	Get the lights animating slower
+speed_down	Make the mood lights dance slower
+speed_down	Pull the light speed down
+speed_down	Make the animation more relaxed
+speed_down	Slow the mood lights down a bit
+speed_down	Make the animation gentler
+speed_down	Run the light animation slower
+speed_down	Slow the light show down
+show_run	Start the light show
+show_run	Play the light show
+show_run	Run the light show
+show_run	Begin the LED show
+show_run	Start the current light show
+show_run	Play the active light show
+show_run	Run the current LED show
+show_run	Kick off the light show
+show_run	Fire up the light show
+show_run	Launch the light show
+show_run	Start the show please
+show_run	Could you start the light show
+show_run	Please play the active light show
+show_run	Switch on the light show
+show_run	Turn on the light show
+show_run	Get the light show going
+show_run	Let the light show play
+show_run	Start playing the LED show
+show_run	Begin playing the current show
+show_run	Roll the light show
+show_run	Start the active LED show
+show_run	Play the current light show now
+show_run	Run the active light show please
+show_run	Can you play the light show
+show_run	Would you start the light show
+show_run	Kindly begin the light show
+show_run	G'wan start the light show
+show_run	Y'all start the light show
+show_run	Bruh start the light show
+show_run	Start the light show mate
+show_run	Cue the light show
+show_run	Activate the LED light show
+show_run	Engage the light show
+show_run	Start the active show
+show_run	Play the LED show
+show_run	Set the light show rolling
+show_run	Put the light show on
+show_run	Start up the LED show
+show_run	Let the LED show run
+show_stop	Stop the light show
+show_stop	End the light show
+show_stop	Halt the light show
+show_stop	Kill the light show
+show_stop	Turn off the light show
+show_stop	Stop the LED show
+show_stop	End the current light show
+show_stop	Stop playing the light show
+show_stop	Stop the active light show
+show_stop	Shut off the light show
+show_stop	Cut the light show
+show_stop	Stop the show please
+show_stop	Could you stop the light show
+show_stop	Please end the active light show
+show_stop	Switch off the light show
+show_stop	Shut down the light show
+show_stop	Stop the light show now
+show_stop	Cancel the light show
+show_stop	Stop the current LED show
+show_stop	Stop the running light show
+show_stop	Quit the light show
+show_stop	Stop the light show right now
+show_stop	End the LED show please
+show_stop	Can you stop the light show
+show_stop	Would you end the light show
+show_stop	Kindly halt the light show
+show_stop	G'wan stop the light show
+show_stop	Y'all stop the light show
+show_stop	Bruh stop the light show
+show_stop	Stop the light show mate
+show_stop	Cease the light show
+show_stop	Abort the light show
+show_stop	Terminate the light show
+show_stop	Stop the active show
+show_stop	Cease the LED show
+show_stop	Drop the light show
+show_stop	Cut the LED show
+show_stop	Stop that light show
+show_stop	Halt the LED show
+glow_on	Turn on session glow
+glow_on	Enable session glow
+glow_on	Switch on session glow
+glow_on	Activate automatic session glow
+glow_on	Session glow on
+glow_on	Put session glow on
+glow_on	Turn session glow on please
+glow_on	Could you turn on session glow
+glow_on	Please enable automatic session glow
+glow_on	Fire up session glow
+glow_on	Kick on the session glow
+glow_on	Start session glow
+glow_on	Make the lights follow sessions
+glow_on	Have the lights follow dabs
+glow_on	Set glow to follow sessions
+glow_on	Enable glow for sessions
+glow_on	Turn on mood lights for sessions
+glow_on	Get session glow going
+glow_on	I want session glow enabled
+glow_on	Can you switch on session glow
+glow_on	Would you enable session glow
+glow_on	Kindly activate session glow
+glow_on	Turn on auto session glow
+glow_on	Auto session glow on
+glow_on	Enable the session lighting
+glow_on	Turn on dab session glow
+glow_on	Lights should follow my dabs
+glow_on	Give me session glow
+glow_on	Session glow on now
+glow_on	G'wan turn on session glow
+glow_on	Y'all turn on session glow
+glow_on	Bruh turn the session glow on
+glow_on	Enable session glow mate
+glow_on	Turn on the session mood glow
+glow_on	Activate session auto glow
+glow_on	Let the glow follow my dabs
+glow_on	Switch the auto glow on
+glow_off	Turn off session glow
+glow_off	Disable session glow
+glow_off	Switch off session glow
+glow_off	Deactivate automatic session glow
+glow_off	Session glow off
+glow_off	Shut off session glow
+glow_off	Turn session glow off please
+glow_off	Could you turn off session glow
+glow_off	Please disable automatic session glow
+glow_off	Shut down session glow
+glow_off	Kill the session glow
+glow_off	Stop session glow
+glow_off	Session glow off please
+glow_off	Make the lights stop following sessions
+glow_off	Have the lights stop following dabs
+glow_off	Set glow to stop following sessions
+glow_off	Disable glow for sessions
+glow_off	Turn off mood lights for sessions
+glow_off	Get session glow off
+glow_off	I want session glow disabled
+glow_off	Can you switch off session glow
+glow_off	Would you disable session glow
+glow_off	Kindly deactivate session glow
+glow_off	Turn off auto session glow
+glow_off	Auto session glow off
+glow_off	Disable the session lighting
+glow_off	Turn off dab session glow
+glow_off	Lights should stop following my dabs
+glow_off	Cut the session glow
+glow_off	Session glow off now
+glow_off	G'wan turn off session glow
+glow_off	Y'all turn off session glow
+glow_off	Bruh turn the session glow off
+glow_off	Disable session glow mate
+glow_off	Turn off the session mood glow
+glow_off	Deactivate session auto glow
+glow_off	Let the glow stop following dabs
+glow_off	Switch the auto glow off
+scan	scan for nearby dab devices
+scan	look for nearby dab devices
+scan	search for nearby dab devices
+scan	find nearby dab devices
+scan	discover nearby dab devices
+scan	locate nearby dab devices
+scan	detect nearby dab devices
+scan	check for nearby dab devices
+scan	hunt for nearby dab devices
+scan	scan Bluetooth for dab devices
+scan	search Bluetooth for dab devices
+scan	check Bluetooth for nearby dab devices
+scan	discover dab devices over Bluetooth
+scan	find dab devices over Bluetooth
+scan	scan for dab devices over Bluetooth
+scan	scan for dab devices on Bluetooth
+scan	scan for nearby Bluetooth dab devices
+scan	scan for nearby rigs
+scan	look for nearby rigs
+scan	find nearby dabbing devices
+scan	scan for dabbing devices
+scan	look for dabbing devices nearby
+scan	check for dabbing devices nearby
+scan	discover nearby dabbing devices
+scan	locate nearby dabbing devices
+scan	please scan for nearby dab devices
+scan	could you scan for nearby dab devices
+scan	can you look for nearby dab devices
+scan	have a scan for nearby dab devices
+scan	have a squiz for nearby dab devices
+scan	suss out nearby dab devices
+scan	hae a wee scan for dab devices
+scan	look aboot for nearby dab devices
+scan	look about for nearby dab devices
+scan	give it a scan for dab devices
+scan	hunt around for nearby dab devices
+scan	find me some nearby dab devices
+scan	run a scan for nearby dab devices
+scan	kindly scan for nearby dab devices
+scan	please do a scan for nearby dab devices
+scan	find nearby dab devices now
+scan	go find nearby dab devices
+scan	scan for dab devices right now
+scan	scan for nearby dab gear
+scan	search for nearby dab gear
+disconnect	disconnect Bluetooth
+disconnect	disconnect the Bluetooth
+disconnect	disconnect the device
+disconnect	disconnect my device
+disconnect	disconnect the dab device
+disconnect	disconnect my dab device
+disconnect	disconnect from the device
+disconnect	disconnect from Bluetooth
+disconnect	disconnect the Bluetooth connection
+disconnect	unpair the device
+disconnect	unpair my device
+disconnect	unpair my dab device
+disconnect	unpair the Bluetooth device
+disconnect	unpair from the device
+disconnect	cut the Bluetooth connection
+disconnect	cut the connection
+disconnect	sever the Bluetooth link
+disconnect	sever the connection
+disconnect	drop the Bluetooth connection
+disconnect	drop the device connection
+disconnect	break the Bluetooth connection
+disconnect	break the pairing
+disconnect	end the Bluetooth connection
+disconnect	end the pairing
+disconnect	close the Bluetooth connection
+disconnect	kill the Bluetooth link
+disconnect	kill the connection
+disconnect	disconnect the dab gadget
+disconnect	detach from the device
+disconnect	unlink the device
+disconnect	forget the paired device
+disconnect	please disconnect the device
+disconnect	can you unpair the device
+disconnect	kindly disconnect Bluetooth
+disconnect	cut the Bluetooth link please
+disconnect	drop the Bluetooth link
+disconnect	disconnect Bluetooth right now
+disconnect	disconnect the dab rig
+disconnect	unpair the dab rig
+disconnect	kill the pairing right now
+power_off	power off the device
+power_off	power the device off
+power_off	turn off the device
+power_off	turn the device off
+power_off	shut down the device
+power_off	shut the device down
+power_off	switch off the device
+power_off	switch the device off
+power_off	power down the device
+power_off	power the device down
+power_off	shut off the device
+power_off	shut down completely
+power_off	full power off
+power_off	complete power off
+power_off	power off completely
+power_off	turn it off completely
+power_off	shut it down completely
+power_off	switch it off completely
+power_off	power it down completely
+power_off	kill the power
+power_off	cut the power
+power_off	power off now
+power_off	power off please
+power_off	please power off the device
+power_off	can you power off the device
+power_off	could you shut down the device
+power_off	would you turn off the device
+power_off	kindly switch off the device
+power_off	fully power off the device
+power_off	power the device off fully
+power_off	shut the device down fully
+power_off	turn the device completely off
+power_off	switch the device completely off
+power_off	power off the device completely
+power_off	shut the device off completely
+power_off	turn the device off completely
+power_off	switch the device off completely
+power_off	power the device down completely
+power_off	power off the dab device
+power_off	power off the dab rig
+power_off	power off the gadget
+power_off	power off right now
+power_off	complete shutdown
+power_off	full power down
+power_off	power it off fully
+sleep	put the device to sleep
+sleep	put it to sleep
+sleep	send the device to sleep
+sleep	send it to sleep
+sleep	make the device sleep
+sleep	let the device sleep
+sleep	set the device to sleep
+sleep	sleep the device
+sleep	device sleep
+sleep	sleep mode
+sleep	enter sleep mode
+sleep	activate sleep mode
+sleep	engage sleep mode
+sleep	switch to sleep mode
+sleep	go into sleep mode
+sleep	drop into sleep mode
+sleep	hit sleep mode
+sleep	sleep mode now
+sleep	sleep now
+sleep	go to sleep
+sleep	go to bed
+sleep	time for bed
+sleep	time to sleep
+sleep	bedtime
+sleep	device bedtime
+sleep	put the device to bed
+sleep	put it to bed
+sleep	send the device to bed
+sleep	send it to bed
+sleep	bedtime for the device
+sleep	device go to sleep
+sleep	device sleep mode
+sleep	rest mode
+sleep	put the device in rest mode
+sleep	switch the device to sleep
+sleep	set the device to sleep mode
+sleep	put it in sleep mode
+sleep	put the dab device to sleep
+sleep	send the dab device to sleep
+sleep	dab device sleep mode
+sleep	sleep mode please
+sleep	please put the device to sleep
+sleep	can you put the device to sleep
+sleep	kindly enter sleep mode
+sleep	turn on sleep mode
+sleep	sleep mode right now
+sleep	put the dab rig to sleep
+sleep	dab rig sleep mode
+sleep	put the gadget to bed
+sleep	tuck the device in
+mute	mute the microphone
+mute	mute microphone
+mute	mute my mic
+mute	mute the mic
+mute	mute voice listening
+mute	mute voice control
+mute	mute listening
+mute	silence the microphone
+mute	silence my mic
+mute	silence voice listening
+mute	silence voice control
+mute	hush the microphone
+mute	hush my mic
+mute	quiet the microphone
+mute	quiet my mic
+mute	quiet voice listening
+mute	stop listening
+mute	stop voice listening
+mute	stop listening to me
+mute	stop voice control
+mute	cut the microphone
+mute	cut my mic
+mute	kill the microphone
+mute	kill my mic
+mute	switch the microphone to mute
+mute	switch my mic to mute
+mute	set the microphone to mute
+mute	set the mic to mute
+mute	put the microphone on mute
+mute	put my mic on mute
+mute	put voice listening on mute
+mute	disable the microphone
+mute	disable voice listening
+mute	deactivate listening
+mute	deactivate the mic
+mute	shut down voice listening
+mute	mic mute
+mute	mute the mic input
+mute	mute the voice input
+mute	silence the voice input
+mute	please mute the mic
+mute	can you mute the microphone
+mute	could you mute my microphone
+mute	mute the mic please
+mute	mute the microphone for me
+mute	mute that mic
+mute	give the mic a mute
+mute	stick the mic on mute
+mute	stop listening there
+mute	mic to mute
+mute	quiet down the microphone
+mute	shut the mic down
+mute	stop the mic
+mute	mute the mic now
+mute	voice listening to mute
+unmute	unmute the microphone
+unmute	unmute microphone
+unmute	unmute my mic
+unmute	unmute the mic
+unmute	unmute voice listening
+unmute	unmute voice control
+unmute	unmute listening
+unmute	unmute voice
+unmute	resume listening
+unmute	resume voice listening
+unmute	resume voice control
+unmute	resume the microphone
+unmute	resume my mic
+unmute	resume listening mode
+unmute	reactivate the microphone
+unmute	reactivate voice listening
+unmute	reactivate listening
+unmute	enable the microphone
+unmute	enable voice listening
+unmute	enable listening
+unmute	turn the microphone back on
+unmute	turn my mic back on
+unmute	turn voice listening back on
+unmute	turn listening back on
+unmute	switch the microphone back on
+unmute	switch voice listening back on
+unmute	bring the microphone back
+unmute	bring listening back
+unmute	bring voice listening back
+unmute	restore the microphone
+unmute	restore voice listening
+unmute	restore listening
+unmute	mic unmute
+unmute	start listening
+unmute	start voice listening
+unmute	start listening again
+unmute	start the microphone again
+unmute	mic on
+unmute	microphone on
+unmute	voice listening on
+unmute	turn the mic on
+unmute	turn the microphone on
+unmute	switch the mic on
+unmute	switch the microphone on
+unmute	turn voice listening on
+unmute	switch voice listening on
+unmute	enable the mic
+unmute	activate the microphone
+unmute	activate voice listening
+unmute	activate listening
+unmute	reenable the microphone
+unmute	reenable listening
+unmute	restore the mic
+unmute	put the mic back on
+unmute	put voice listening back on
+unmute	put the microphone back on
+unmute	get the microphone going again
+unmute	get listening going again
+unmute	start the mic up again
+unmute	start the microphone back up
+unmute	unmute the voice input
+unmute	enable voice input
+unmute	resume voice input
+unmute	bring voice control back
+unmute	wake up the microphone
+unmute	wake the mic up
+unmute	wake up listening
+unmute	please unmute the mic
+unmute	can you unmute the microphone
+unmute	could you unmute my microphone
+unmute	unmute the mic please
+unmute	unmute the microphone for me
+unmute	unmute that mic
+unmute	get the mic back on
+unmute	resume the mic there
+unmute	give us voice listening back
+unmute	mic on please
+unmute	bring back listening
+hud_open	show the HUD
+hud_open	show HUD
+hud_open	open the HUD
+hud_open	open HUD
+hud_open	bring up the HUD
+hud_open	bring up HUD
+hud_open	display the HUD
+hud_open	display HUD
+hud_open	pop up the HUD
+hud_open	pop the HUD up
+hud_open	show the overlay
+hud_open	show overlay
+hud_open	open the overlay
+hud_open	open overlay
+hud_open	bring up the overlay
+hud_open	display the overlay
+hud_open	pop up the overlay
+hud_open	pop the overlay up
+hud_open	show the floating HUD
+hud_open	open the floating HUD
+hud_open	bring up the floating HUD
+hud_open	display the floating HUD
+hud_open	show the floating overlay
+hud_open	open the floating overlay
+hud_open	bring up the floating overlay
+hud_open	display the floating overlay
+hud_open	show the heads up display
+hud_open	open the heads up display
+hud_open	bring up the heads up display
+hud_open	display the heads up display
+hud_open	show the on screen HUD
+hud_open	open the on screen HUD
+hud_open	bring up the on screen HUD
+hud_open	show the screen overlay
+hud_open	open the screen overlay
+hud_open	bring up the screen overlay
+hud_open	display the screen overlay
+hud_open	show my HUD
+hud_open	open my HUD
+hud_open	bring up my HUD
+hud_open	show me the HUD
+hud_open	show me HUD
+hud_open	show me the overlay
+hud_open	show me the floating HUD
+hud_open	show me the heads up display
+hud_open	can you show the HUD
+hud_open	could you open the HUD
+hud_open	please show the HUD
+hud_open	please open the HUD
+hud_open	bring the HUD up
+hud_open	bring the overlay up
+hud_open	bring the floating HUD up
+hud_open	put the HUD on screen
+hud_open	put the overlay on screen
+hud_open	put the floating HUD on screen
+hud_open	get the HUD up
+hud_open	get the overlay up
+hud_open	get the floating HUD up
+hud_open	get the heads up display up
+hud_open	reveal the HUD
+hud_open	reveal the overlay
+hud_open	show the HUD overlay
+hud_open	open the HUD overlay
+hud_open	bring up the HUD overlay
+hud_open	display the HUD overlay
+hud_open	show the floating panel
+hud_open	open the floating panel
+hud_open	bring up the floating panel
+hud_open	display the floating panel
+hud_open	show the mini HUD
+hud_open	open the mini HUD
+hud_open	bring up the mini HUD
+hud_open	show the mini overlay
+hud_open	open the mini overlay
+hud_open	HUD open
+hud_open	overlay open
+hud_open	floating HUD open
+hud_open	floating overlay open
+hud_open	heads up display open
+hud_open	HUD on screen
+hud_open	overlay on screen
+hud_open	show HUD now
+hud_open	open HUD now
+hud_open	make the HUD visible
+hud_open	make the overlay visible
+hud_open	make the HUD appear
+hud_open	make the overlay appear
+hud_open	pull up the HUD
+hud_open	pull up the overlay
+hud_open	pull up the floating HUD
+hud_open	pull up the heads up display
+hud_open	pull up HUD
+hud_open	pull up the HUD overlay
+hud_open	show me the mini HUD
+hud_open	show me the floating overlay
+hud_open	open the HUD for me
+hud_open	show the HUD for me
+hud_open	bring up the HUD for me
+hud_open	display the HUD for me
+hud_open	pop the HUD up for me
+hud_open	show the overlay for me
+hud_open	show us the HUD
+hud_open	show us the overlay
+hud_open	show us the floating HUD
+hud_open	give us a look at the HUD
+hud_open	give us a look at the overlay
+hud_open	bring the HUD up there
+hud_open	show me that HUD
+hud_open	show me that overlay
+hud_open	pop that HUD up
+hud_open	get that HUD up
+hud_open	can we get the HUD up
+hud_open	HUD up please
+hud_open	overlay up please
+hud_open	show the HUD there
+hud_open	open the HUD there
+hud_open	get the HUD showing
+hud_open	get the overlay showing
+hud_open	I need the HUD up
+hud_open	can we see the HUD
+hud_open	show us the mini HUD
+hud_open	open that overlay
+hud_open	bring that HUD up
+hud_open	give us a look at the floating HUD
+hud_open	show us the mini overlay
+hud_close	hide the HUD
+hud_close	close the HUD
+hud_close	dismiss the HUD
+hud_close	minimize the HUD
+hud_close	hide the overlay
+hud_close	close the overlay
+hud_close	dismiss the overlay
+hud_close	minimize the overlay
+hud_close	hide the floating HUD
+hud_close	close the floating HUD
+hud_close	dismiss the floating HUD
+hud_close	minimize the floating HUD
+hud_close	hide the floating overlay
+hud_close	close the floating overlay
+hud_close	dismiss the floating overlay
+hud_close	minimize the floating overlay
+hud_close	hide the heads up display
+hud_close	close the heads up display
+hud_close	dismiss the heads up display
+hud_close	minimize the heads up display
+hud_close	hide the on screen HUD
+hud_close	close the on screen HUD
+hud_close	dismiss the on screen HUD
+hud_close	minimize the on screen HUD
+hud_close	hide the screen overlay
+hud_close	close the screen overlay
+hud_close	dismiss the screen overlay
+hud_close	minimize the screen overlay
+hud_close	hide my HUD
+hud_close	close my HUD
+hud_close	dismiss my HUD
+hud_close	minimize my HUD
+hud_close	hide the HUD overlay
+hud_close	close the HUD overlay
+hud_close	dismiss the HUD overlay
+hud_close	minimize the HUD overlay
+hud_close	hide the mini HUD
+hud_close	close the mini HUD
+hud_close	dismiss the mini HUD
+hud_close	minimize the mini HUD
+hud_close	hide the mini overlay
+hud_close	close the mini overlay
+hud_close	dismiss the mini overlay
+hud_close	minimize the mini overlay
+hud_close	hide the floating panel
+hud_close	close the floating panel
+hud_close	dismiss the floating panel
+hud_close	minimize the floating panel
+hud_close	HUD hide
+hud_close	HUD close
+hud_close	overlay hide
+hud_close	overlay close
+hud_close	take the HUD away
+hud_close	take the overlay away
+hud_close	take the floating HUD away
+hud_close	put the HUD away
+hud_close	put the overlay away
+hud_close	put the floating HUD away
+hud_close	put the heads up display away
+hud_close	clear the HUD
+hud_close	clear the overlay
+hud_close	remove the HUD
+hud_close	remove the overlay
+hud_close	remove the floating HUD
+hud_close	get rid of the HUD
+hud_close	get rid of the overlay
+hud_close	get the HUD out of the way
+hud_close	get the overlay out of the way
+hud_close	hide the HUD for me
+hud_close	close the HUD for me
+hud_close	dismiss the overlay for me
+hud_close	minimize the HUD for me
+hud_close	please hide the HUD
+hud_close	please close the HUD
+hud_close	can you hide the HUD
+hud_close	could you close the overlay
+hud_close	make the HUD disappear
+hud_close	make the overlay disappear
+hud_close	make the floating HUD disappear
+hud_close	kill the HUD
+hud_close	kill the overlay
+hud_close	shut the HUD down
+hud_close	shut down the HUD
+hud_close	shut the overlay down
+hud_close	shut down the overlay
+hud_close	collapse the HUD
+hud_close	collapse the overlay
+hud_close	tuck the HUD away
+hud_close	tuck the overlay away
+hud_close	banish the HUD
+hud_close	banish the overlay
+hud_close	close HUD now
+hud_close	hide HUD now
+hud_close	close the HUD please
+hud_close	hide the HUD please
+hud_close	hide that HUD
+hud_close	close that overlay
+hud_close	take that HUD away
+hud_close	get that HUD out of here
+hud_close	get that overlay out of here
+hud_close	put that HUD away
+hud_close	hide the HUD there
+hud_close	close the HUD there
+hud_close	close the HUD now
+hud_close	hide the overlay now
+hud_close	dismiss that HUD
+hud_close	minimize that overlay
+hud_close	HUD away please
+hud_close	overlay away please
+hud_close	make that HUD go away
+hud_close	make that overlay go away
+hud_close	get the HUD gone
+hud_close	get the overlay gone
+hud_close	remove that HUD
+hud_close	clear that HUD
+hud_close	banish that HUD
+hud_close	HUD be gone
+hud_close	overlay be gone
+hud_reset	Reset the HUD to default
+hud_reset	Reset the overlay to default
+hud_reset	Reset HUD position to default
+hud_reset	Reset overlay position to default
+hud_reset	Reset the HUD position
+hud_reset	Reset the overlay position
+hud_reset	Reset HUD layout
+hud_reset	Reset overlay layout
+hud_reset	Reset HUD placement
+hud_reset	Reset overlay placement
+hud_reset	Reset the heads up display
+hud_reset	Reset heads up display position
+hud_reset	Recenter the HUD
+hud_reset	Recenter the overlay
+hud_reset	Recentre the HUD
+hud_reset	Recentre the overlay
+hud_reset	Recenter heads up display
+hud_reset	Recentre heads up display
+hud_reset	Put the HUD back to default
+hud_reset	Put the overlay back to default
+hud_reset	Put the HUD back in default position
+hud_reset	Put the overlay back in default position
+hud_reset	Bring the HUD back to default
+hud_reset	Bring the overlay back to default
+hud_reset	Bring the HUD to default position
+hud_reset	Bring the overlay to default position
+hud_reset	Send the HUD back to default
+hud_reset	Send the overlay back to default
+hud_reset	Return the HUD to default
+hud_reset	Return the overlay to default
+hud_reset	Return the HUD to default position
+hud_reset	Return the overlay to default position
+hud_reset	Restore the HUD to default
+hud_reset	Restore the overlay to default
+hud_reset	Restore the HUD to default position
+hud_reset	Restore the overlay to default position
+hud_reset	HUD back to default please
+hud_reset	Kindly reset the HUD
+hud_reset	Reset the HUD already
+hud_reset	Put the HUD back where it belongs
+scores	Show scores
+scores	Show my scores
+scores	Show live scores
+scores	Show session scores
+scores	Show live session scores
+scores	Show me the scores
+scores	Show me my scores
+scores	Show me live scores
+scores	Show me live session scores
+scores	Show the score panel
+scores	Show my score panel
+scores	Open scores
+scores	Open live scores
+scores	Open session scores
+scores	Open live session scores
+scores	Open the score panel
+scores	Open the live score panel
+scores	Display scores
+scores	Display live scores
+scores	Display session scores
+scores	Display live session scores
+scores	Display the score panel
+scores	Bring up scores
+scores	Bring up my scores
+scores	Bring up live scores
+scores	Bring up live session scores
+scores	Bring up the score panel
+scores	Pull up scores
+scores	Pull up live scores
+scores	Pull up session scores
+scores	Pull up live session scores
+scores	Pull up the score panel
+scores	View scores
+scores	View my scores
+scores	View live scores
+scores	View the score panel
+scores	Scores please
+scores	Live session scores please
+scores	Score panel please
+scores	Let me see scores
+scores	Can I see my scores
+scores	Give us the scores
+scores	Show scores on screen
+scores	Kindly show the scores
+scores	Show scores already
+scores	Show current session scores
+scores	Open current session scores
+scores	Show me them scores
+scores	Scores now please
+scores	Could you show my scores
+scores	May I see my scores
+scores	Can you show live scores
+effect:aurora	Set the mood lights to aurora
+effect:aurora	Switch my lantern to aurora mode
+effect:aurora	Can you make the lights aurora please
+effect:aurora	Aurora northern lights please
+effect:aurora	Put the lantern in aurora mode
+effect:aurora	Give me aurora northern lights
+effect:aurora	Throw the mood lights on aurora
+effect:aurora	Light the lantern up aurora style
+effect:aurora	Chuck the lantern on aurora mode
+effect:aurora	Kindly set my mood lights to aurora
+effect:aurora	Lemme get aurora on the lantern
+effect:aurora	Y'all set the lantern to aurora
+effect:aurora	Lowkey set the lights to aurora
+effect:aurora	Gonnae set the lantern to aurora
+effect:aurora	Cue the aurora mood lights
+effect:aurora	Dial the lantern over to aurora
+effect:aurora	Bang the mood lights on aurora
+effect:aurora	Show me the aurora northern lights
+effect:aurora	Make the lantern glow like aurora
+effect:aurora	Switch the mood lights to aurora
+effect:aurora	Run northern lights effect on the lantern
+effect:aurora	Give the lantern aurora borealis colours
+effect:aurora	Set the mood light to aurora glow
+effect:aurora	Turn on the aurora light effect
+effect:aurora	Get the lantern lit with northern lights
+effect:aurora	Get the aurora glow happening
+effect:aurora	Put aurora northern lights on the lamp
+effect:aurora	Deck the lantern in aurora shades
+effect:aurora	Bung the lantern on aurora mode
+effect:aurora	Throw aurora colours across the lantern
+effect:aurora	Make mood lights glow aurora style
+effect:aurora	Flip the lantern to northern lights
+effect:aurora	Crank the lantern to aurora effect
+effect:aurora	Paint the lantern with aurora lights
+effect:aurora	Y'all put northern lights on lantern
+effect:aurora	Aye show aurora on the mood lights
+effect:aurora	Sort the lantern out aurora style
+effect:aurora	Fire up aurora lights on lantern
+effect:breathing	Set the mood lights to breathing
+effect:breathing	Put the lantern on breathing mode
+effect:breathing	Switch the mood lights to breathing
+effect:breathing	Breathing glow please
+effect:breathing	Give me the breathing light effect
+effect:breathing	Turn the lantern to slow breathing
+effect:breathing	Make the mood lights breathe slowly
+effect:breathing	I want the breathing glow effect
+effect:breathing	Could you set the lantern to breathing
+effect:breathing	Breathing mode for the lantern please
+effect:breathing	Change the mood lights to breathing
+effect:breathing	Let's do the breathing light effect
+effect:breathing	Slow breathing on the mood lights
+effect:breathing	Lantern to breathing thanks
+effect:breathing	Pop the lantern on breathing mate
+effect:breathing	Kindly switch the lantern to breathing
+effect:breathing	Mood lights breathing please
+effect:breathing	Aye put the lantern on breathing
+effect:breathing	Switch the lantern to breathing glow
+effect:breathing	Set mood lights to slow breathing mode
+effect:breathing	Put the lantern on breathing effect
+effect:breathing	Change mood lights to breathing light
+effect:breathing	Dial the lantern to slow breathing glow
+effect:breathing	Flip mood lights to breathing mode
+effect:breathing	Activate breathing glow on the lantern
+effect:breathing	Give the lantern a breathing glow
+effect:breathing	Mood lights slow breathing mode
+effect:breathing	Lantern breathing glow setting
+effect:breathing	Whack mood lights to breathing glow
+effect:breathing	Chuck the lantern on breathing mode
+effect:breathing	Slow breathing glow on the lantern
+effect:breathing	Mood lights to breathing
+effect:breathing	Lantern into slow breathing mode
+effect:breathing	Make the lantern breathe with slow glow
+effect:breathing	Get mood lights on breathing mode
+effect:breathing	Tune lantern to breathing effect
+effect:campfire	Set the mood lights to campfire
+effect:campfire	Put the lantern on campfire mode
+effect:campfire	Switch the mood lights to campfire
+effect:campfire	Cozy campfire effect please
+effect:campfire	Give me the campfire glow
+effect:campfire	Turn the lantern to campfire
+effect:campfire	Make the mood lights a cozy campfire
+effect:campfire	I want the cozy campfire effect
+effect:campfire	Could you set the lantern to campfire
+effect:campfire	Campfire mode for the lantern please
+effect:campfire	Change the mood lights to campfire
+effect:campfire	Let's do the campfire effect
+effect:campfire	Campfire glow on the mood lights
+effect:campfire	Lantern to campfire thanks
+effect:campfire	Pop the lantern on campfire mate
+effect:campfire	Kindly switch the lantern to campfire
+effect:campfire	Mood lights campfire please
+effect:campfire	Aye put the lantern on campfire
+effect:campfire	Switch lantern to campfire mode
+effect:campfire	Set mood lights to cozy campfire
+effect:campfire	Put the lantern on campfire effect
+effect:campfire	Change mood lights to bonfire glow
+effect:campfire	Dial lantern to campfire glow
+effect:campfire	Flip mood lights to campfire mode
+effect:campfire	Activate campfire glow on the lantern
+effect:campfire	Give the lantern a cozy campfire
+effect:campfire	Mood lights cozy campfire mode
+effect:campfire	Lantern campfire glow setting
+effect:campfire	Whack mood lights to campfire
+effect:campfire	Chuck lantern onto campfire glow
+effect:campfire	Cozy bonfire glow on the lantern
+effect:campfire	Mood lights to campfire
+effect:campfire	Lantern into cozy campfire mode
+effect:campfire	Make the lantern glow like a campfire
+effect:campfire	Get mood lights on campfire mode
+effect:campfire	Tune lantern to bonfire effect
+effect:disco	Set the mood lights to disco
+effect:disco	Switch my lantern to disco mode
+effect:disco	Can you make the lights disco please
+effect:disco	Disco party lights please
+effect:disco	Put the lantern in disco mode
+effect:disco	Give me disco party lights
+effect:disco	Throw the mood lights on disco
+effect:disco	Light the lantern up disco style
+effect:disco	Chuck the lantern on disco mode
+effect:disco	Kindly set my mood lights to disco
+effect:disco	Lemme get disco on the lantern
+effect:disco	Y'all set the lantern to disco
+effect:disco	Lowkey set the lights to disco
+effect:disco	Gonnae set the lantern to disco
+effect:disco	Cue the disco party lights
+effect:disco	Dial the lantern over to disco
+effect:disco	Bang the mood lights on disco
+effect:disco	Kick the disco lights on
+effect:disco	Throw a disco party on the lantern
+effect:disco	Switch mood lights to disco mode
+effect:disco	Get the lantern spinning disco lights
+effect:disco	Turn up disco party lights
+effect:disco	Make the lantern go full disco
+effect:disco	Deck the lantern with disco lights
+effect:disco	Put disco ball vibes on the mood light
+effect:disco	Set the lantern to party disco
+effect:disco	Flick on the disco light effect
+effect:disco	Give the lantern a disco party glow
+effect:disco	Bung the lantern into disco mode
+effect:disco	Give mood lights the disco treatment
+effect:disco	Fire up disco lights on lantern
+effect:disco	Throw disco lights across the lantern
+effect:disco	Turn the lantern into a disco party
+effect:disco	Crank the lantern into disco colours
+effect:disco	Y'all set lantern to disco lights
+effect:disco	Aye get the disco lights going
+effect:disco	Sort the lantern with disco party lights
+effect:disco	Flip mood lights to disco party
+effect:fireworks	Set the lantern to fireworks
+effect:fireworks	Switch mood lights to fireworks mode
+effect:fireworks	Put lantern on fireworks effect
+effect:fireworks	Give me the fireworks burst effect
+effect:fireworks	Lantern to fireworks please
+effect:fireworks	Make mood lights burst like fireworks
+effect:fireworks	Turn lantern to fireworks mode
+effect:fireworks	Fireworks bursts on the mood lights
+effect:fireworks	Please set lantern to fireworks
+effect:fireworks	Change lantern to fireworks effect
+effect:fireworks	Mood lights fireworks please
+effect:fireworks	Apply the fireworks bursts effect
+effect:fireworks	Can you set lantern to fireworks
+effect:fireworks	Get lantern fireworks going
+effect:fireworks	Put mood lights in fireworks mode
+effect:fireworks	Set lantern to fireworks bursts
+effect:fireworks	Fireworks on the lantern
+effect:fireworks	Lantern fireworks mode
+effect:fireworks	Give me fireworks bursts
+effect:fireworks	Switch lantern to fireworks
+effect:fireworks	Set mood lights to fireworks
+effect:fireworks	Make lantern burst fireworks
+effect:fireworks	Firework bursts on lantern
+effect:fireworks	Pop lantern into fireworks
+effect:fireworks	Lantern lights fireworks show
+effect:fireworks	Hit fireworks effect
+effect:fireworks	Dial lantern to fireworks
+effect:fireworks	Fireworks bursts mood lights
+effect:fireworks	Lantern fireworks explosion effect
+effect:fireworks	Kick on firework bursts
+effect:fireworks	Chuck lantern into fireworks
+effect:fireworks	Aye fireworks the lantern
+effect:fireworks	Finna fireworks the lantern
+effect:fireworks	You all fireworks the lantern
+effect:fireworks	Bang lantern into fireworks
+effect:fireworks	Fireworks the lantern yaar
+effect:flicker	Set the mood lights to flicker
+effect:flicker	Put the lantern on flicker mode
+effect:flicker	Switch the mood lights to flicker
+effect:flicker	Flickering flame effect please
+effect:flicker	Give me the candle flicker glow
+effect:flicker	Turn the lantern to flicker
+effect:flicker	Make the mood lights flicker like candles
+effect:flicker	I want the flickering flame effect
+effect:flicker	Could you set the lantern to flicker
+effect:flicker	Flicker mode for the lantern please
+effect:flicker	Change the mood lights to flicker
+effect:flicker	Let's do the candle flicker effect
+effect:flicker	Candle flicker on the mood lights
+effect:flicker	Lantern to flicker thanks
+effect:flicker	Pop the lantern on flicker mate
+effect:flicker	Kindly switch the lantern to flicker
+effect:flicker	Mood lights flickering please
+effect:flicker	Aye put the lantern on flicker
+effect:flicker	Switch lantern to flickering flame mode
+effect:flicker	Set mood lights to candle flicker
+effect:flicker	Put the lantern on flicker effect
+effect:flicker	Change mood lights to flickering flame
+effect:flicker	Dial lantern to candle flame flicker
+effect:flicker	Flip mood lights to flame flicker
+effect:flicker	Activate candle flicker on the lantern
+effect:flicker	Give the lantern a candle flame flicker
+effect:flicker	Mood lights candle flicker mode
+effect:flicker	Lantern flickering flame setting
+effect:flicker	Whack mood lights to flame flicker
+effect:flicker	Chuck lantern onto flicker effect
+effect:flicker	Candle flame flicker on the lantern
+effect:flicker	Mood lights to flicker
+effect:flicker	Lantern into candle flicker mode
+effect:flicker	Make the lantern flicker like a candle
+effect:flicker	Get mood lights on flicker
+effect:flicker	Tune lantern to flickering flame
+effect:glitter	Set lantern to glitter
+effect:glitter	Switch mood lights to glitter mode
+effect:glitter	Put lantern on glitter effect
+effect:glitter	Give me the sparkle glitter effect
+effect:glitter	Lantern to glitter please
+effect:glitter	Make mood lights sparkle like glitter
+effect:glitter	Turn lantern to twinkle mode
+effect:glitter	Put glitter sparkles on the mood lights
+effect:glitter	Please set lantern to glitter
+effect:glitter	Change lantern to glitter effect
+effect:glitter	Mood lights glitter please
+effect:glitter	Apply the sparkle glitter effect
+effect:glitter	Can you set lantern to glitter
+effect:glitter	Get lantern glitter effect going
+effect:glitter	Put mood lights in glitter mode
+effect:glitter	Set lantern to twinkle glitter
+effect:glitter	Glitter on the lantern
+effect:glitter	Lantern glitter mode
+effect:glitter	Sparkle glitter twinkle effect
+effect:glitter	Give me glitter sparkles
+effect:glitter	Switch lantern to glitter
+effect:glitter	Set lantern sparkling
+effect:glitter	Make lantern sparkle twinkle
+effect:glitter	Glitter twinkle on lantern
+effect:glitter	Mood lights glitter mode
+effect:glitter	Dial in glitter effect
+effect:glitter	Sparkle lights on lantern
+effect:glitter	Lantern glitter twinkle mode
+effect:glitter	Kick glitter lights on
+effect:glitter	Crank lantern to glitter
+effect:glitter	Chuck lantern on glitter
+effect:glitter	Aye glitter the lantern
+effect:glitter	Finna glitter the lantern
+effect:glitter	You all glitter the lantern
+effect:glitter	Bang lantern into glitter
+effect:glitter	Glitter the lantern yaar
+effect:meteor	Set lantern to meteor
+effect:meteor	Switch mood lights to meteor mode
+effect:meteor	Put lantern on meteor effect
+effect:meteor	Give me the meteor shooting star effect
+effect:meteor	Lantern to meteor please
+effect:meteor	Make mood lights flash like meteors
+effect:meteor	Turn lantern to shooting star mode
+effect:meteor	Meteor effect on the mood lights
+effect:meteor	Please set lantern to meteor
+effect:meteor	Change lantern to meteor effect
+effect:meteor	Mood lights meteor please
+effect:meteor	Apply the meteor shooting star effect
+effect:meteor	Can you set lantern to meteor
+effect:meteor	Get lantern meteor effect going
+effect:meteor	Put mood lights in meteor mode
+effect:meteor	Set lantern to shooting star
+effect:meteor	Meteor on the lantern
+effect:meteor	Lantern meteor mode
+effect:meteor	Shooting star meteor effect
+effect:meteor	Give me meteor lights
+effect:meteor	Switch lantern to meteor
+effect:meteor	Set lantern shooting stars
+effect:meteor	Meteor shower on lantern
+effect:meteor	Make lantern meteor streak
+effect:meteor	Meteors across the lantern
+effect:meteor	Mood lights meteor mode
+effect:meteor	Dial in meteor effect
+effect:meteor	Shooting star lantern lights
+effect:meteor	Lantern shooting star mode
+effect:meteor	Kick meteor lights on
+effect:meteor	Chuck lantern into meteor
+effect:meteor	Aye meteor the lantern
+effect:meteor	Finna meteor the lantern
+effect:meteor	You all meteor the lantern
+effect:meteor	Bang lantern into meteor
+effect:meteor	Meteor the lantern yaar
+effect:night_light	Set the mood lights to night light
+effect:night_light	Put the lantern on night light mode
+effect:night_light	Switch the mood lights to night light
+effect:night_light	Soft night light please
+effect:night_light	Give me the night light effect
+effect:night_light	Turn the lantern to night light
+effect:night_light	Make the mood lights a night light
+effect:night_light	I want the soft night light effect
+effect:night_light	Could you set the lantern to night light
+effect:night_light	Night light mode for the lantern please
+effect:night_light	Change the mood lights to night light
+effect:night_light	Let's do the night light glow
+effect:night_light	Night light glow on the mood lights
+effect:night_light	Lantern to night light thanks
+effect:night_light	Pop the lantern on night light mate
+effect:night_light	Kindly switch the lantern to night light
+effect:night_light	Mood lights night light please
+effect:night_light	Aye put the lantern on night light
+effect:night_light	Switch lantern to night light mode
+effect:night_light	Set mood lights to soft night light
+effect:night_light	Put the lantern on night light effect
+effect:night_light	Change mood lights to night light glow
+effect:night_light	Dial lantern to night light
+effect:night_light	Flip mood lights to night light mode
+effect:night_light	Activate night light on the lantern
+effect:night_light	Give the lantern a soft night light
+effect:night_light	Mood lights soft night light mode
+effect:night_light	Lantern night light setting
+effect:night_light	Whack mood lights to night light
+effect:night_light	Chuck lantern onto night light
+effect:night_light	Soft night light on the lantern
+effect:night_light	Mood lights to night light
+effect:night_light	Lantern into soft night light mode
+effect:night_light	Make the lantern glow as a night light
+effect:night_light	Get mood lights on night light mode
+effect:night_light	Tune lantern to night light effect
+effect:pulse	Set the mood lights to pulse
+effect:pulse	Switch my lantern to pulse mode
+effect:pulse	Can you make the lights pulse please
+effect:pulse	Heartbeat pulse lights please
+effect:pulse	Put the lantern in pulse mode
+effect:pulse	Give me heartbeat pulse lights
+effect:pulse	Throw the mood lights on pulse
+effect:pulse	Light the lantern up pulse style
+effect:pulse	Chuck the lantern on pulse mode
+effect:pulse	Kindly set my mood lights to pulse
+effect:pulse	Lemme get pulse on the lantern
+effect:pulse	Y'all set the lantern to pulse
+effect:pulse	Lowkey set the lights to pulse
+effect:pulse	Gonnae set the lantern to pulse
+effect:pulse	Cue the heartbeat pulse lights
+effect:pulse	Dial the lantern over to pulse
+effect:pulse	Bang the mood lights on pulse
+effect:pulse	Set the lantern to heartbeat pulse
+effect:pulse	Make the lantern pulse like a heartbeat
+effect:pulse	Switch mood lights to heartbeat pulse
+effect:pulse	Get the lantern pulsing heartbeat style
+effect:pulse	Set the lantern to pulse mode
+effect:pulse	Run heartbeat pulse effect on the lantern
+effect:pulse	Turn on the pulsing mood lights
+effect:pulse	Make the lantern throb with heartbeat
+effect:pulse	Make the lantern beat like a pulse
+effect:pulse	Put a heartbeat pulse on the lamp
+effect:pulse	Fire up pulse lights on lantern
+effect:pulse	Flip the mood lights into pulse
+effect:pulse	Set mood lantern pulsing to a heartbeat
+effect:pulse	Give the lantern a heartbeat glow
+effect:pulse	Bung the lantern on pulse effect
+effect:pulse	Crank the lantern pulse lighting
+effect:pulse	Throb the mood lights like heartbeat
+effect:pulse	Y'all set lantern to heartbeat pulse
+effect:pulse	Aye get the lantern pulsing heartbeat
+effect:pulse	Sort the lantern with pulse lights
+effect:pulse	Start heartbeat pulse on the lantern
+effect:rainbow	Set the mood lights to rainbow
+effect:rainbow	Switch my lantern to rainbow colors
+effect:rainbow	Can you make the lights rainbow please
+effect:rainbow	Rainbow mood lights please
+effect:rainbow	Put the lantern in rainbow mode
+effect:rainbow	Give me rainbow lantern colors
+effect:rainbow	Throw the mood lights on rainbow
+effect:rainbow	Light the lantern in rainbow colors
+effect:rainbow	Chuck the lantern on rainbow mode
+effect:rainbow	Kindly set my mood lights to rainbow
+effect:rainbow	Lemme get rainbow on the lantern
+effect:rainbow	Y'all set the lantern to rainbow
+effect:rainbow	Lowkey set the lights to rainbow
+effect:rainbow	Gonnae set the lantern to rainbow
+effect:rainbow	Cue the rainbow mood lights
+effect:rainbow	Dial the lantern over to rainbow
+effect:rainbow	Bang the mood lights on rainbow
+effect:rainbow	Throw the lantern into rainbow mode
+effect:rainbow	Switch my mood lights to rainbow
+effect:rainbow	Deck the lantern out in rainbow hues
+effect:rainbow	Throw rainbow colours across the lantern
+effect:rainbow	Give the mood light a rainbow wash
+effect:rainbow	Paint the lantern rainbow
+effect:rainbow	Bung the lantern on rainbow
+effect:rainbow	Chuck the mood lights to rainbow
+effect:rainbow	Make the lantern go full rainbow
+effect:rainbow	Set lantern colours to a rainbow
+effect:rainbow	Turn on the rainbow light show
+effect:rainbow	Crank the lantern to rainbow colours
+effect:rainbow	Cycle the mood lights through rainbows
+effect:rainbow	Show a rainbow on the lantern
+effect:rainbow	Give that mood light rainbow energy
+effect:rainbow	Get the lantern glowing rainbow
+effect:rainbow	Fire up the rainbow lantern effect
+effect:rainbow	Y'all set the lantern rainbow
+effect:rainbow	Aye pit rainbow on the lantern
+effect:rainbow	Yaar set lantern to rainbow
+effect:static	Set the mood lights to static
+effect:static	Put the lantern on static
+effect:static	Switch the mood lights to static
+effect:static	Static light effect please
+effect:static	Give me the static mood light
+effect:static	Turn the lantern to steady static
+effect:static	Make the mood lights solid static
+effect:static	I want the static light effect
+effect:static	Could you set the lantern to static
+effect:static	Static mode for the lantern please
+effect:static	Change the mood lights to static
+effect:static	Let's go with static lights
+effect:static	Steady static on the mood lights
+effect:static	Lantern to static thanks
+effect:static	Pop the lantern on static mate
+effect:static	Kindly switch the lantern to static
+effect:static	Mood lights static please
+effect:static	Aye put the lantern on static
+effect:static	Switch the lantern to static mode
+effect:static	Set mood lights to steady solid glow
+effect:static	Put the lantern on solid static light
+effect:static	Change mood lights to static effect
+effect:static	Dial the lantern to steady static
+effect:static	Flip mood lights to solid static
+effect:static	Activate static light on the lantern
+effect:static	Give the lantern a steady solid glow
+effect:static	Mood lights steady static mode
+effect:static	Lantern solid static setting
+effect:static	Whack mood lights to static
+effect:static	Chuck the lantern on static mode
+effect:static	Solid static on the lantern
+effect:static	Steady static glow for mood lights
+effect:static	Mood lights to static
+effect:static	Lantern into solid static mode
+effect:static	Make the lantern a steady static glow
+effect:static	Get mood lights on static mode
+effect:strobe	Set the lantern to fast strobe
+effect:strobe	Switch mood lights to strobe mode
+effect:strobe	Put the lantern on fast strobe
+effect:strobe	Give me the fast strobe effect
+effect:strobe	Lantern to strobe please
+effect:strobe	Make the mood lights strobe fast
+effect:strobe	Turn lantern to strobe flashing
+effect:strobe	Fast strobe on the mood lights
+effect:strobe	Please set lantern to strobe
+effect:strobe	Change lantern to fast strobe mode
+effect:strobe	Mood lights fast strobe please
+effect:strobe	Apply the fast strobe effect
+effect:strobe	Can you set lantern to strobe
+effect:strobe	Get the lantern strobe effect going
+effect:strobe	Put mood lights in strobe mode
+effect:strobe	Strobe the lantern fast please
+effect:strobe	Strobe the lantern
+effect:strobe	Lantern strobe mode
+effect:strobe	Give me strobe lights
+effect:strobe	Switch lantern to strobe
+effect:strobe	Fire up strobe flashing
+effect:strobe	Put lantern in strobe
+effect:strobe	Set mood lights strobing
+effect:strobe	Make the lantern strobe
+effect:strobe	Kick strobe flashing on
+effect:strobe	Go strobe on the lantern
+effect:strobe	Lantern lights flashing fast
+effect:strobe	Put lantern into strobe mode
+effect:strobe	Crank lantern to strobe
+effect:strobe	Engage lantern strobe
+effect:strobe	Chuck lantern on strobe
+effect:strobe	Aye strobe the lantern
+effect:strobe	Finna strobe the lantern
+effect:strobe	You all strobe the lantern
+effect:strobe	Bang lantern into strobe
+effect:strobe	Strobe the lantern yaar
+effect:tide	Set lantern to tide
+effect:tide	Switch mood lights to tide mode
+effect:tide	Put lantern on tide effect
+effect:tide	Give me the ocean waves effect
+effect:tide	Lantern to tide please
+effect:tide	Make mood lights move like ocean waves
+effect:tide	Turn lantern to tide mode
+effect:tide	Ocean waves on the mood lights
+effect:tide	Please set lantern to tide
+effect:tide	Change lantern to tide effect
+effect:tide	Mood lights tide please
+effect:tide	Apply the ocean waves effect
+effect:tide	Can you set lantern to tide
+effect:tide	Get lantern tide effect going
+effect:tide	Put mood lights in tide mode
+effect:tide	Set lantern to ocean waves
+effect:tide	Tide on the lantern
+effect:tide	Lantern tide mode
+effect:tide	Ocean waves tide effect
+effect:tide	Give me tide waves
+effect:tide	Switch lantern to tide
+effect:tide	Make lantern wave like tide
+effect:tide	Tide effect on lantern
+effect:tide	Mood lights ocean waves
+effect:tide	Dial in tide effect
+effect:tide	Waves rolling on lantern
+effect:tide	Lantern ocean wave mode
+effect:tide	Kick tide lights on
+effect:tide	Crank lantern to tide
+effect:tide	Chuck lantern on tide
+effect:tide	Aye tide the lantern
+effect:tide	Finna tide the lantern
+effect:tide	You all tide the lantern
+effect:tide	Bang lantern into tide
+effect:tide	Tide the lantern yaar
+effect:waterfall	Set the mood lights to waterfall
+effect:waterfall	Switch my lantern to waterfall mode
+effect:waterfall	Can you make the lights waterfall please
+effect:waterfall	Waterfall mood lights please
+effect:waterfall	Put the lantern in waterfall mode
+effect:waterfall	Give me waterfall lantern lights
+effect:waterfall	Throw the mood lights on waterfall
+effect:waterfall	Light the lantern with waterfall flow
+effect:waterfall	Chuck the lantern on waterfall mode
+effect:waterfall	Kindly set my mood lights to waterfall
+effect:waterfall	Lemme get waterfall on the lantern
+effect:waterfall	Y'all set the lantern to waterfall
+effect:waterfall	Lowkey set the lights to waterfall
+effect:waterfall	Gonnae set the lantern to waterfall
+effect:waterfall	Cue the waterfall mood lights
+effect:waterfall	Dial the lantern over to waterfall
+effect:waterfall	Bang the mood lights on waterfall
+effect:waterfall	Make the lantern flow like a waterfall
+effect:waterfall	Switch the mood lights to waterfall
+effect:waterfall	Cascade the lantern lights
+effect:waterfall	Run the waterfall effect on the lamp
+effect:waterfall	Get the lantern flowing waterfall style
+effect:waterfall	Turn my mood light into a waterfall
+effect:waterfall	Make the lantern cascade like falling water
+effect:waterfall	Throw on the waterfall light mode
+effect:waterfall	Set the lantern to flowing waterfall
+effect:waterfall	Put waterfall vibes on the mood lights
+effect:waterfall	Give the lantern a waterfall flow
+effect:waterfall	Drop the lantern into waterfall mode
+effect:waterfall	Make mood lights do waterfall motion
+effect:waterfall	Bring the waterfall effect to the lantern
+effect:waterfall	Make lantern lights flow down like water
+effect:waterfall	Engage waterfall flow on the lantern
+effect:waterfall	Bung the mood lights on waterfall
+effect:waterfall	Y'all run that waterfall light effect
+effect:waterfall	Aye show waterfalls on the lantern
+hud:bottom_center	put the hud at the bottom center
+hud:bottom_center	move the overlay to bottom center
+hud:bottom_center	hud bottom center
+hud:bottom_center	center the hud at the bottom
+hud:bottom_center	send the hud down to the bottom middle
+hud:bottom_center	stick the overlay bottom middle please
+hud:bottom_center	park the overlay at the bottom middle
+hud:bottom_center	pop the hud to bottom center
+hud:bottom_center	place the hud bottom middle
+hud:bottom_center	slide the hud down bottom center
+hud:bottom_center	put floating HUD bottom center
+hud:bottom_center	park overlay at bottom center
+hud:bottom_center	shift HUD overlay to bottom center
+hud:bottom_center	slide floating HUD bottom center
+hud:bottom_center	position floating overlay bottom center
+hud:bottom_center	dock HUD at bottom center
+hud:bottom_center	stick floating HUD bottom center
+hud:bottom_center	place overlay at bottom center
+hud:bottom_center	chuck floating HUD bottom center
+hud:bottom_center	whack HUD overlay bottom center
+hud:bottom_center	plonk floating HUD bottom center
+hud:bottom_center	sling overlay bottom center
+hud:bottom_center	pit HUD at bottom center
+hud:bottom_center	yeet HUD overlay bottom center
+hud:bottom_center	move that floating HUD bottom center
+hud:bottom_center	can you park the overlay bottom center
+hud:bottom_center	HUD overlay to bottom center
+hud:bottom_center	floating HUD goes bottom center
+hud:bottom_center	bung floating HUD at bottom middle
+hud:bottom_center	tote that HUD to bottom center
+hud:bottom_left	put the hud in the bottom left
+hud:bottom_left	move the hud to the bottom left corner
+hud:bottom_left	hud bottom left
+hud:bottom_left	overlay bottom left corner
+hud:bottom_left	chuck the overlay down to bottom left
+hud:bottom_left	bung the hud in the bottom left
+hud:bottom_left	slide the hud to the bottom left please
+hud:bottom_left	park the overlay bottom left
+hud:bottom_left	whack the hud down bottom left corner
+hud:bottom_left	drop the hud in the bottom left
+hud:bottom_left	put floating HUD bottom left corner
+hud:bottom_left	park overlay in bottom left corner
+hud:bottom_left	shift HUD overlay to bottom left
+hud:bottom_left	slide floating HUD bottom left corner
+hud:bottom_left	position floating overlay bottom left
+hud:bottom_left	dock HUD in bottom left corner
+hud:bottom_left	stick floating HUD bottom left
+hud:bottom_left	place overlay in bottom left corner
+hud:bottom_left	chuck floating HUD bottom left corner
+hud:bottom_left	whack HUD overlay bottom left
+hud:bottom_left	plonk floating HUD bottom left corner
+hud:bottom_left	sling overlay bottom left
+hud:bottom_left	pit HUD in bottom left corner
+hud:bottom_left	yeet HUD overlay bottom left
+hud:bottom_left	move that floating HUD bottom left corner
+hud:bottom_left	can you park the overlay bottom left corner
+hud:bottom_left	HUD overlay to bottom left corner
+hud:bottom_left	floating HUD goes bottom left corner
+hud:bottom_left	bung floating HUD lower left corner
+hud:bottom_left	tote that HUD to bottom left corner
+hud:bottom_right	put the hud in the bottom right
+hud:bottom_right	move the hud to the bottom right corner
+hud:bottom_right	hud bottom right
+hud:bottom_right	overlay bottom right corner
+hud:bottom_right	chuck the overlay down to bottom right
+hud:bottom_right	bung the hud in the bottom right
+hud:bottom_right	slide the hud to the bottom right please
+hud:bottom_right	park the overlay bottom right
+hud:bottom_right	whack the hud down bottom right corner
+hud:bottom_right	drop the hud in the bottom right
+hud:bottom_right	put floating HUD bottom right corner
+hud:bottom_right	park overlay in bottom right corner
+hud:bottom_right	shift HUD overlay to bottom right
+hud:bottom_right	slide floating HUD bottom right corner
+hud:bottom_right	position floating overlay bottom right
+hud:bottom_right	dock HUD in bottom right corner
+hud:bottom_right	stick floating HUD bottom right
+hud:bottom_right	place overlay in bottom right corner
+hud:bottom_right	chuck floating HUD bottom right corner
+hud:bottom_right	whack HUD overlay bottom right
+hud:bottom_right	plonk floating HUD bottom right corner
+hud:bottom_right	sling overlay bottom right
+hud:bottom_right	pit HUD in bottom right corner
+hud:bottom_right	yeet HUD overlay bottom right
+hud:bottom_right	move that floating HUD bottom right corner
+hud:bottom_right	can you park the overlay bottom right corner
+hud:bottom_right	HUD overlay to bottom right corner
+hud:bottom_right	floating HUD goes bottom right corner
+hud:bottom_right	bung floating HUD lower right corner
+hud:bottom_right	tote that HUD to bottom right corner
+hud:center	put the hud in the center
+hud:center	center the hud
+hud:center	move the overlay into the screen middle
+hud:center	hud dead center
+hud:center	park the overlay right in the middle
+hud:center	stick the hud in the center please
+hud:center	bung the overlay in the middle
+hud:center	put the overlay smack in the center
+hud:center	center the overlay on screen
+hud:center	slide the hud to the middle
+hud:center	Park the HUD in the screen center
+hud:center	Move the floating overlay to the screen center
+hud:center	Put the HUD dead center on screen
+hud:center	Set that HUD in the screen center
+hud:center	Stick the overlay in the screen center
+hud:center	Dock the HUD at the screen center
+hud:center	Slide the floating HUD to the screen center
+hud:center	Anchor the HUD at the screen center
+hud:center	Place the overlay at the screen center
+hud:center	Position the HUD mid screen
+hud:center	Snap the HUD to the screen center
+hud:center	Bang the overlay dead center on screen
+hud:center	Pit the HUD in the screen center
+hud:center	Chuck the HUD to the screen center
+hud:center	Whack the HUD to the screen center
+hud:center	Could you park the HUD mid screen
+hud:center	Centre the overlay on screen
+hud:center	Bung the floating HUD mid screen
+hud:center	Plonk the overlay dead center on display
+hud:center	Recentre the HUD on screen
+hud:middle_left	put the hud on the middle left
+hud:middle_left	move the overlay to the middle left side
+hud:middle_left	hud middle left
+hud:middle_left	overlay on the left middle
+hud:middle_left	bung the hud over to middle left
+hud:middle_left	slide the overlay to the middle left
+hud:middle_left	park the hud halfway down on the left
+hud:middle_left	stick the hud middle left please
+hud:middle_left	whack the overlay on the middle left
+hud:middle_left	set the hud to middle left
+hud:middle_left	Park the HUD on the middle left side
+hud:middle_left	Move the floating overlay to the middle left
+hud:middle_left	Put the HUD at the middle left
+hud:middle_left	Set that HUD on the left middle edge
+hud:middle_left	Stick the overlay mid left
+hud:middle_left	Dock the HUD along the middle left side
+hud:middle_left	Slide the floating HUD to the middle left
+hud:middle_left	Anchor the HUD on the middle left
+hud:middle_left	Place the overlay at the left midpoint
+hud:middle_left	Position the HUD on the middle left side
+hud:middle_left	Snap the HUD to the middle left edge
+hud:middle_left	Bang the overlay mid left side
+hud:middle_left	Pit the HUD on the middle left
+hud:middle_left	Chuck the HUD to the middle left
+hud:middle_left	Whack the HUD on the left middle
+hud:middle_left	Could you park the HUD middle left
+hud:middle_left	Bung the floating HUD mid left
+hud:middle_left	Plonk the overlay on the middle left
+hud:middle_right	put the hud on the middle right
+hud:middle_right	move the overlay to the middle right side
+hud:middle_right	hud middle right
+hud:middle_right	overlay on the right middle
+hud:middle_right	bung the hud over to middle right
+hud:middle_right	slide the overlay to the middle right
+hud:middle_right	park the hud halfway down on the right
+hud:middle_right	stick the hud middle right please
+hud:middle_right	whack the overlay on the middle right
+hud:middle_right	set the hud to middle right
+hud:middle_right	put floating HUD middle right
+hud:middle_right	park overlay on middle right side
+hud:middle_right	shift HUD overlay to middle right
+hud:middle_right	slide floating HUD middle right
+hud:middle_right	position floating overlay middle right
+hud:middle_right	dock HUD on middle right
+hud:middle_right	stick floating HUD middle right
+hud:middle_right	chuck floating HUD middle right
+hud:middle_right	whack HUD overlay middle right
+hud:middle_right	plonk floating HUD middle right
+hud:middle_right	sling overlay middle right
+hud:middle_right	pit floating HUD middle right
+hud:middle_right	yeet HUD overlay middle right
+hud:middle_right	move that floating HUD middle right
+hud:middle_right	can you park the overlay middle right
+hud:middle_right	HUD overlay to middle right side
+hud:middle_right	floating HUD goes middle right side
+hud:middle_right	shift the HUD to the middle right side
+hud:middle_right	bung floating HUD middle right
+hud:middle_right	tote that HUD to middle right
+hud:top_center	put the hud at the top center
+hud:top_center	move the overlay to top center
+hud:top_center	hud top center
+hud:top_center	overlay top middle of screen
+hud:top_center	center the hud along the top
+hud:top_center	send the hud up top center please
+hud:top_center	stick the overlay top middle
+hud:top_center	pop the hud up to the top middle
+hud:top_center	place the hud at the top middle
+hud:top_center	slide the hud top center
+hud:top_center	Park the HUD at the top center
+hud:top_center	Move the floating overlay to the top center
+hud:top_center	Put the HUD up in the top center
+hud:top_center	Set that HUD in the upper middle
+hud:top_center	Stick the overlay centered at the top
+hud:top_center	Dock the HUD at top edge center
+hud:top_center	Slide the floating HUD to top center
+hud:top_center	Anchor the HUD at the top center
+hud:top_center	Place the overlay at the top center
+hud:top_center	Position the HUD in the top middle
+hud:top_center	Snap the HUD to the top center
+hud:top_center	Bang the overlay at the top center
+hud:top_center	Pit the HUD at the top center
+hud:top_center	Chuck the HUD to the top center
+hud:top_center	Whack the overlay at the top center
+hud:top_center	Could you park the HUD top center
+hud:top_center	Bung the floating HUD at the top center
+hud:top_center	Plonk the overlay at the top center
+hud:top_left	put the hud in the top left
+hud:top_left	move the hud to the top left corner
+hud:top_left	hud top left
+hud:top_left	overlay top left corner
+hud:top_left	chuck the hud up in the top left
+hud:top_left	bung the overlay in the top left
+hud:top_left	slide the hud over to top left
+hud:top_left	park the hud top left please
+hud:top_left	whack the hud in the top left corner
+hud:top_left	set the overlay to the top left
+hud:top_left	Park the HUD in the top left corner
+hud:top_left	Move the floating overlay to top left
+hud:top_left	Put the HUD up in the top left
+hud:top_left	Set that HUD in the top left corner
+hud:top_left	Stick the overlay in the top left corner
+hud:top_left	Dock the HUD at the top left corner
+hud:top_left	Slide the floating HUD top left
+hud:top_left	Anchor the HUD to the top left corner
+hud:top_left	Place the overlay at top left
+hud:top_left	Position the HUD in the top left corner
+hud:top_left	Snap the HUD over to the top left
+hud:top_left	Bang the overlay into the top left corner
+hud:top_left	Pit the HUD in the top left
+hud:top_left	Chuck the HUD in the top left corner
+hud:top_left	Whack the HUD to the top left
+hud:top_left	Could you park the HUD top left
+hud:top_left	Bung the floating HUD in the top left
+hud:top_left	Plonk the overlay in the top left corner
+hud:top_right	put the hud in the top right
+hud:top_right	move the hud to the top right corner
+hud:top_right	hud top right
+hud:top_right	chuck the overlay top right corner
+hud:top_right	bung the hud up to the top right
+hud:top_right	slide the overlay to top right please
+hud:top_right	park the hud in the top right
+hud:top_right	whack the overlay in the top right corner
+hud:top_right	set the hud top right
+hud:top_right	shove the hud up top right
+hud:top_right	Park the HUD in the top right corner
+hud:top_right	Move the floating overlay to top right
+hud:top_right	Put the HUD up in the top right
+hud:top_right	Set that HUD in the top right corner
+hud:top_right	Stick the overlay in the top right corner
+hud:top_right	Dock the HUD at the top right corner
+hud:top_right	Slide the floating HUD top right
+hud:top_right	Anchor the HUD to the top right corner
+hud:top_right	Place the overlay at top right
+hud:top_right	Position the HUD in the top right corner
+hud:top_right	Snap the HUD over to the top right
+hud:top_right	Bang the overlay into the top right corner
+hud:top_right	Pit the HUD in the top right
+hud:top_right	Chuck the HUD in the top right corner
+hud:top_right	Whack the HUD to the top right
+hud:top_right	Could you park the HUD top right
+hud:top_right	Bung the floating HUD in the top right
+hud:top_right	Plonk the overlay in the top right corner
+palette:fire	Set the mood lights to fire
+palette:fire	Switch the mood lights to fire palette
+palette:fire	Fire palette please
+palette:fire	Change the mood lights to fire
+palette:fire	Put the mood lights on the fire palette
+palette:fire	Mood lights to fire palette
+palette:fire	Give me the fire palette
+palette:fire	Could you set the mood lights to fire
+palette:fire	Make the mood lights fire please
+palette:fire	Aye set the lights to fire
+palette:fire	Y'all switch the mood lights to fire
+palette:fire	Chuck on the fire palette mate
+palette:fire	Kindly set mood lights to fire palette
+palette:fire	Yo set the mood lights to fire
+palette:fire	Set mood lights to fire palette
+palette:fire	Switch mood lighting into fire colors
+palette:fire	Turn the mood lights fire
+palette:fire	Dial mood lights to fire
+palette:fire	Flip mood lights into fire mode
+palette:fire	Bang mood lights over to fire
+palette:fire	Mood lights in fire colors
+palette:fire	Give mood lights the fire palette
+palette:fire	Mood lights tae fire palette
+palette:fire	Cue fire mood lighting
+palette:fire	Load fire palette into mood lights
+palette:fire	Paint mood lights fire hues
+palette:fire	Mood lights get fire vibes
+palette:fire	Chuck mood lights into fire mode
+palette:fire	Set them mood lights to fire
+palette:fire	Do mood lights in fire colors
+palette:ice	Set the mood lights to ice
+palette:ice	Switch the mood lights to ice palette
+palette:ice	Ice palette please
+palette:ice	Change the mood lights to ice
+palette:ice	Put the mood lights on ice
+palette:ice	Mood lights to ice palette
+palette:ice	Give me the ice palette
+palette:ice	Could you set the mood lights to ice
+palette:ice	Make the mood lights ice please
+palette:ice	Aye set the lights to ice
+palette:ice	Y'all switch the mood lights to ice
+palette:ice	Chuck the mood lights on ice
+palette:ice	Kindly set mood lights to ice palette
+palette:ice	Yo set the mood lights to ice
+palette:ice	Set mood lights to ice palette
+palette:ice	Switch mood lighting to ice colors
+palette:ice	Turn mood lights ice
+palette:ice	Dial the mood lights ice
+palette:ice	Flip mood lighting into ice mode
+palette:ice	Stick mood lights on ice palette
+palette:ice	Mood lights tae ice palette
+palette:ice	Set them mood lights to ice
+palette:ice	Do mood lights in ice colors
+palette:ice	Slap ice palette on mood lights
+palette:ice	Cue ice mood lighting
+palette:ice	Load ice palette into mood lights
+palette:ice	Tint mood lights ice hues
+palette:ice	Chill mood lights into ice mode
+palette:ice	Whack mood lights over to ice
+palette:ice	Lemme get mood lights on ice palette
+palette:ice	Mood lights need ice vibes
+palette:neon	Set the mood lights to neon
+palette:neon	Switch the mood lights to neon palette
+palette:neon	Neon palette please
+palette:neon	Change the mood lights to neon
+palette:neon	Put the mood lights on neon
+palette:neon	Mood lights to neon palette
+palette:neon	Give me the neon palette
+palette:neon	Could you set the mood lights to neon
+palette:neon	Make the mood lights neon please
+palette:neon	Aye set the lights to neon
+palette:neon	Y'all switch the mood lights to neon
+palette:neon	Chuck the mood lights on neon
+palette:neon	Kindly set mood lights to neon palette
+palette:neon	Yo set the mood lights to neon
+palette:neon	Fix mood lights to neon palette
+palette:neon	Swap mood lighting to neon colors
+palette:neon	Turn mood lights into neon mode
+palette:neon	Dial the mood lights neon
+palette:neon	Whack mood lights over to neon
+palette:neon	Stick mood lights on neon palette
+palette:neon	Mood lights wearing neon colors
+palette:neon	Give mood lights a neon palette
+palette:neon	Get mood lighting neon
+palette:neon	Neon palette on the mood lights
+palette:neon	Cue neon mood lighting
+palette:neon	Preload neon palette into mood lights
+palette:neon	Tint mood lights neon hues
+palette:neon	Mood lights in neon colors
+palette:neon	Lemme get mood lights on neon palette
+palette:neon	Mood lights need neon vibes
+palette:ocean	Set the mood lights to ocean
+palette:ocean	Switch the mood lights to ocean palette
+palette:ocean	Ocean palette please
+palette:ocean	Change the mood lights to ocean
+palette:ocean	Put the mood lights on ocean
+palette:ocean	Mood lights to ocean palette
+palette:ocean	Give me the ocean palette
+palette:ocean	Can you set the mood lights to ocean
+palette:ocean	Make the mood lights ocean please
+palette:ocean	Aye set the lights to ocean
+palette:ocean	Y'all switch the mood lights to ocean
+palette:ocean	Chuck the mood lights on ocean
+palette:ocean	Kindly set mood lights to ocean palette
+palette:ocean	Yo set the mood lights to ocean
+palette:ocean	Set mood lights to ocean palette
+palette:ocean	Switch mood lighting into ocean colors
+palette:ocean	Turn the mood lights ocean
+palette:ocean	Dial mood lights to ocean
+palette:ocean	Bung mood lights on ocean palette
+palette:ocean	Put mood lights on ocean palette
+palette:ocean	Lemme get mood lights on ocean palette
+palette:ocean	Mood lights tae ocean palette
+palette:ocean	Do mood lights in ocean colors
+palette:ocean	Ocean palette for the mood lights
+palette:ocean	Cue ocean mood lighting
+palette:ocean	Load ocean palette into mood lights
+palette:ocean	Paint mood lights ocean hues
+palette:ocean	Mood lights go ocean vibes
+palette:ocean	Chuck mood lights into ocean mode
+palette:ocean	Set them mood lights to ocean palette
+palette:sunset	Set the mood lights to sunset
+palette:sunset	Switch the mood lights to sunset palette
+palette:sunset	Sunset palette please
+palette:sunset	Change the mood lights to sunset
+palette:sunset	Put the mood lights on sunset
+palette:sunset	Mood lights to sunset palette
+palette:sunset	Give me the sunset palette
+palette:sunset	Could you set the mood lights to sunset
+palette:sunset	Make the mood lights sunset please
+palette:sunset	Aye set the lights to sunset
+palette:sunset	Y'all switch the mood lights to sunset
+palette:sunset	Chuck the mood lights on sunset
+palette:sunset	Kindly set mood lights to sunset palette
+palette:sunset	Yo set the mood lights to sunset
+palette:sunset	Set mood lights to sunset palette
+palette:sunset	Shift mood lighting into sunset colors
+palette:sunset	Turn mood lights sunset
+palette:sunset	Tune mood lights to sunset
+palette:sunset	Shove mood lights onto sunset palette
+palette:sunset	Put mood lights on sunset palette
+palette:sunset	Mood lights on sunset colors
+palette:sunset	Give mood lights the sunset palette
+palette:sunset	Make mood lighting sunset
+palette:sunset	Sunset palette for the mood lights
+palette:sunset	Queue sunset mood lighting
+palette:sunset	Deploy sunset palette on mood lights
+palette:sunset	Bathe mood lights in sunset hues
+palette:sunset	Give mood lights sunset vibes
+palette:sunset	Mosey mood lights over to sunset
+palette:sunset	Set the mood lights to sunset will ye
+slot:0	Switch to profile one
+slot:0	Select profile one
+slot:0	Use the first profile
+slot:0	Go to profile one
+slot:0	First profile please
+slot:0	Load profile one
+slot:0	Activate the first profile
+slot:0	Pick slot one
+slot:0	Take me to profile one
+slot:0	Can you switch to profile one
+slot:0	Aye load the first profile
+slot:0	Y'all switch to profile one
+slot:0	Give us profile one mate
+slot:0	Kindly select the first profile
+slot:0	Yo switch to profile one
+slot:0	switch to slot one
+slot:0	choose the first profile
+slot:0	pick profile one
+slot:0	load up slot one
+slot:0	bring up the first profile
+slot:0	dial in profile one
+slot:0	flip over to slot one
+slot:0	give us profile one
+slot:0	gimme the first slot
+slot:0	chuck on profile one
+slot:0	nip over to slot one
+slot:0	sort me out with profile one
+slot:0	mosey over to slot one
+slot:0	lock in profile one
+slot:0	profile one for the win
+slot:0	put me on the first slot
+slot:0	switch to profile one only
+slot:0	take profile one boss
+slot:0	roll with profile one
+slot:0	put profile one live
+slot:0	we locking in profile one
+slot:0	come round to profile one
+slot:0	stick on profile one
+slot:1	Switch to profile two
+slot:1	Select profile two
+slot:1	Use the second profile
+slot:1	Go to profile two
+slot:1	Second profile please
+slot:1	Load profile two
+slot:1	Activate the second profile
+slot:1	Pick slot two
+slot:1	Take me to profile two
+slot:1	Can you switch to profile two
+slot:1	Aye load the second profile
+slot:1	Y'all switch to profile two
+slot:1	Give us profile two mate
+slot:1	Kindly select the second profile
+slot:1	Yo switch to profile two
+slot:1	switch to slot two
+slot:1	choose the second profile
+slot:1	pick profile two
+slot:1	load up slot two
+slot:1	bring up the second profile
+slot:1	dial in profile two
+slot:1	flip over to slot two
+slot:1	give us profile two
+slot:1	gimme the second slot
+slot:1	chuck on profile two
+slot:1	nip over to slot two
+slot:1	sort me out with profile two
+slot:1	mosey over to slot two
+slot:1	lock in profile two
+slot:1	profile two for the win
+slot:1	put me on the second slot
+slot:1	switch to profile two only
+slot:1	take profile two boss
+slot:1	roll with profile two
+slot:1	put profile two live
+slot:1	we locking in profile two
+slot:1	come round to profile two
+slot:1	stick on profile two
+slot:2	Switch to profile three
+slot:2	Select profile three
+slot:2	Use the third profile
+slot:2	Go to profile three
+slot:2	Third profile please
+slot:2	Load profile three
+slot:2	Activate the third profile
+slot:2	Pick slot three
+slot:2	Take me to profile three
+slot:2	Can you switch to profile three
+slot:2	Aye load the third profile
+slot:2	Y'all switch to profile three
+slot:2	Give us profile three mate
+slot:2	Kindly select the third profile
+slot:2	Yo switch to profile three
+slot:2	switch to slot three
+slot:2	choose the third profile
+slot:2	pick profile three
+slot:2	load up slot three
+slot:2	bring up the third profile
+slot:2	dial in profile three
+slot:2	flip over to slot three
+slot:2	give us profile three
+slot:2	gimme the third slot
+slot:2	chuck on profile three
+slot:2	nip over to slot three
+slot:2	sort me out with profile three
+slot:2	mosey over to slot three
+slot:2	lock in profile three
+slot:2	profile three for the win
+slot:2	put me on the third slot
+slot:2	switch to profile three only
+slot:2	take profile three boss
+slot:2	roll with profile three
+slot:2	put profile three live
+slot:2	we locking in profile three
+slot:2	come round to profile three
+slot:2	stick on profile three
+slot:3	Switch to profile four
+slot:3	Select profile four
+slot:3	Use the fourth profile
+slot:3	Go to profile four
+slot:3	Fourth profile please
+slot:3	Load profile four
+slot:3	Activate the fourth profile
+slot:3	Pick slot four
+slot:3	Take me to profile four
+slot:3	Can you switch to profile four
+slot:3	Aye load the fourth profile
+slot:3	Y'all switch to profile four
+slot:3	Give us profile four mate
+slot:3	Kindly select the fourth profile
+slot:3	Yo switch to profile four
+slot:3	switch to slot four
+slot:3	choose the fourth profile
+slot:3	pick profile four
+slot:3	load up slot four
+slot:3	bring up the fourth profile
+slot:3	dial in profile four
+slot:3	flip over to slot four
+slot:3	give us profile four
+slot:3	gimme the fourth slot
+slot:3	chuck on profile four
+slot:3	nip over to slot four
+slot:3	sort me out with profile four
+slot:3	mosey over to slot four
+slot:3	lock in profile four
+slot:3	profile four for the win
+slot:3	put me on the fourth slot
+slot:3	switch to profile four only
+slot:3	take profile four boss
+slot:3	roll with profile four
+slot:3	put profile four live
+slot:3	we locking in profile four
+slot:3	come round to profile four
+slot:3	stick on profile four
+status:battery	What's my battery level
+status:battery	How much battery do I have
+status:battery	How much charge is left
+status:battery	What's the battery at
+status:battery	Battery level please
+status:battery	How's the battery looking
+status:battery	Can you check my battery
+status:battery	Could you tell me the battery level
+status:battery	What percentage is the battery
+status:battery	How full is the battery
+status:battery	Give me the battery level
+status:battery	Tell me how much charge is left
+status:battery	What's the charge on this thing
+status:battery	How much juice is left
+status:battery	What's the battery reading
+status:battery	Check the battery for me
+status:battery	How's my charge holding up
+status:battery	What's the current battery charge
+status:battery	Can I see the battery level
+status:battery	Would you check the battery level
+status:battery	How much battery remains
+status:battery	Any idea how much charge is left
+status:battery	Mind telling me the battery level
+status:battery	Could I get the battery status
+status:battery	How much power is left
+status:battery	Battery check please
+status:battery	What's my charge at right now
+status:battery	How much charge have I got
+status:battery	Kindly check the battery level
+status:battery	How much charge you got
+status:battery	What's the battery saying
+status:battery	Any charge left in it
+status:battery	How much battery is left
+status:battery	What's the battery percentage
+status:battery	What's the charge looking like
+status:battery	How much charge is showing
+status:device	Is my device connected
+status:device	Is Bluetooth connected
+status:device	What's the connection status
+status:device	Is the device paired
+status:device	Are we connected right now
+status:device	How's the Bluetooth connection
+status:device	Is my device online
+status:device	What's the device status
+status:device	Can you check the connection
+status:device	Is the device connected to Bluetooth
+status:device	How's the connection looking
+status:device	Is Bluetooth working
+status:device	Are the devices connected
+status:device	What's the Bluetooth status
+status:device	Is my device linked
+status:device	Do I have a connection
+status:device	Is the connection still good
+status:device	Could you check the Bluetooth status
+status:device	Is the device paired right now
+status:device	How strong is the Bluetooth connection
+status:device	Is everything connected
+status:device	What's the connection doing
+status:device	Tell me the connection status
+status:device	Is my device showing up
+status:device	Are we paired
+status:device	Is the Bluetooth link active
+status:device	Check my device connection please
+status:device	What's my device connection status
+status:device	Is the device currently connected
+status:device	How's my device connection
+status:device	Can you tell me the connection status
+status:device	Is Bluetooth connected now
+status:device	Have I got a connection
+status:device	Is the connection active
+status:device	What's up with the connection
+status:device	Is my device talking to Bluetooth
+status:device	Is the Bluetooth connection stable
+status:device	Could you check if it's connected
+status:device	Is the device still connected
+status:device	How is the device connection
+status:device	Is my device connected properly
+status:device	Is the Bluetooth connection good
+status:latest_score	What was my latest score
+status:latest_score	How did my last session go
+status:latest_score	What is my last score
+status:latest_score	Tell me my latest score
+status:latest_score	How was my last session
+status:latest_score	What score did I get last time
+status:latest_score	Tell me how my last session went
+status:latest_score	What was the last session score
+status:latest_score	How did the last session go
+status:latest_score	What is the most recent score
+status:latest_score	Can you tell me my latest score
+status:latest_score	How was my most recent session
+status:latest_score	What was my most recent score
+status:latest_score	Tell me the latest score
+status:latest_score	What did my last session score
+status:latest_score	How did my latest session go
+status:latest_score	What was my last session result
+status:latest_score	Which score did I get last
+status:latest_score	Tell me how the last session went
+status:latest_score	What is my most recent session score
+status:latest_score	How did my previous session go
+status:latest_score	What was the score from my last session
+status:latest_score	Tell me the score from my last session
+status:latest_score	What was my latest session score
+status:latest_score	Tell me my most recent score
+status:latest_score	How did my last run go
+status:latest_score	What did I score last session
+status:latest_score	What was the last score I got
+status:latest_score	How was the latest session
+status:latest_score	What is the score from the last session
+status:latest_score	How did my last dab session go
+status:latest_score	How did my last dab go
+status:latest_score	What was my last dab score
+status:latest_score	How was my most recent dab
+status:latest_score	What was my latest score please
+status:latest_score	How did my last session go mate
+status:latest_score	What was my latest score bestie
+status:latest_score	How was my last session pal
+status:latest_score	Kindly tell me the latest score
+status:latest_score	How did my last session go bestie
+status:prev_profile	Which profile did I use before
+status:prev_profile	What profile was used previously
+status:prev_profile	Which preset did I use last
+status:prev_profile	What was the previous profile
+status:prev_profile	Which profile was active before
+status:prev_profile	Tell me the previous profile
+status:prev_profile	What profile did I just use
+status:prev_profile	Which slot was used previously
+status:prev_profile	What preset was selected before
+status:prev_profile	Which profile was I using before
+status:prev_profile	What was my previous preset
+status:prev_profile	Which profile came before
+status:prev_profile	What profile was running before
+status:prev_profile	Tell me which profile was used before
+status:prev_profile	Can you tell me the last profile
+status:prev_profile	What was the last profile used
+status:prev_profile	Which preset was used last
+status:prev_profile	What slot did I use before
+status:prev_profile	Which profile did I have before
+status:prev_profile	What profile was selected previously
+status:prev_profile	Which preset was active before
+status:prev_profile	What was my last profile
+status:prev_profile	Which slot was active before
+status:prev_profile	Tell me the profile I used before
+status:prev_profile	What preset did I use previously
+status:prev_profile	Which profile was I on before
+status:prev_profile	What was the profile before this
+status:prev_profile	Which preset came before
+status:prev_profile	What slot was used last
+status:prev_profile	Can you tell me the previous preset
+status:prev_profile	What was the previous profile bestie
+status:prev_profile	Which profile did I use before mate
+status:prev_profile	Which preset did I use last pal
+status:prev_profile	Kindly tell me the previous profile
+status:prev_profile	Please tell me the previous profile
+status:prev_profile	Which profile did I use before though
+status:profile	Which profile is active
+status:profile	What profile am I on
+status:profile	Which preset is running
+status:profile	What slot is selected
+status:profile	Tell me the active profile
+status:profile	What is my current profile
+status:profile	Which preset is active
+status:profile	What profile am I using
+status:profile	What slot am I on
+status:profile	Which profile is loaded
+status:profile	What preset am I on
+status:profile	What is the active slot
+status:profile	Tell me which profile is active
+status:profile	Which profile is currently selected
+status:profile	What profile is active right now
+status:profile	Which preset is running now
+status:profile	What slot is currently active
+status:profile	Which profile is loaded right now
+status:profile	Could you tell me the current profile
+status:profile	What preset have I got active
+status:profile	Which slot have I got selected
+status:profile	What profile am I running
+status:profile	Which preset is active at the moment
+status:profile	What preset is on the go
+status:profile	Which profile is in use
+status:profile	What profile have I got on
+status:profile	What profile am I on mate
+status:profile	Which profile am I on at the minute
+status:profile	Kindly tell me the current profile
+status:profile	Which profile am I on bestie
+status:profile	What profile I got running
+status:profile	What profile have I got on the now
+status:profile	Which preset is active please
+status:session	Is a session running
+status:session	Is the session heating
+status:session	How much time is left
+status:session	Is it heating right now
+status:session	How long is left in the session
+status:session	Is the session still going
+status:session	How much session time remains
+status:session	Is anything running right now
+status:session	Is the chamber heating
+status:session	How much time remains
+status:session	Is a session active
+status:session	Are we heating right now
+status:session	How long until the session ends
+status:session	Is the session running
+status:session	How much time is remaining
+status:session	Is it currently heating
+status:session	Has the session started
+status:session	How long is left
+status:session	Is the session in progress
+status:session	How much time is left on it
+status:session	Is it heating up
+status:session	Can you tell me if it's running
+status:session	Is the session still active
+status:session	Any time left in the session
+status:session	How long is remaining
+status:session	Is it still heating
+status:session	What's the session status
+status:session	How much time is left now
+status:session	Is a session underway
+status:session	Tell me if a session is running
+status:session	Are we still heating
+status:session	How long has the session got left
+status:session	How much session time have we got
+status:session	Is the session heating now
+status:session	Any session running right now
+status:session	What's the time left
+status:session	How much longer is left
+status:session	Could you check if it's running
+status:session	Is the session on
+status:session	Is the session still running
+status:session	How much time is left in the session
+status:session	Is it warming up
+status:temperature	What's the temperature right now
+status:temperature	How hot is the chamber
+status:temperature	What's the chamber temperature
+status:temperature	How hot is it right now
+status:temperature	Can you check the temperature
+status:temperature	What temperature is the chamber at
+status:temperature	How hot is the chamber getting
+status:temperature	Tell me the chamber temperature
+status:temperature	What's the current temperature
+status:temperature	How hot is the bowl
+status:temperature	What's the heat right now
+status:temperature	How warm is the chamber
+status:temperature	What's the chamber temp
+status:temperature	Could you tell me how hot it is
+status:temperature	What's the temperature reading
+status:temperature	How hot is the chamber now
+status:temperature	What's the temp on the chamber
+status:temperature	How hot is this thing
+status:temperature	Give me the temperature reading
+status:temperature	What's the temperature at the moment
+status:temperature	How hot has it got
+status:temperature	What's the chamber temperature now
+status:temperature	Check the temperature for me
+status:temperature	How hot is the bowl right now
+status:temperature	What's the heat reading
+status:temperature	Could I see the temperature
+status:temperature	Mind checking the temperature
+status:temperature	What temperature is it at
+status:temperature	How hot is it in there
+status:temperature	What's the chamber heat
+status:temperature	Can you tell me the temp
+status:temperature	What's the temperature looking like
+status:temperature	What's the bowl temperature
+status:temperature	Tell me how hot the chamber is
+status:temperature	How hot is it currently
+status:temperature	What temperature are we at
+status:temperature	What's the temp like
+status:temperature	Tell me the temperature please
+status:temperature	What's the temperature in the chamber
+status:week_best	What is my best session this week
+status:week_best	What was my best score this week
+status:week_best	Tell me my best session this week
+status:week_best	Which session was best this week
+status:week_best	What is my top score this week
+status:week_best	How did my best session go this week
+status:week_best	What is my highest score this week
+status:week_best	Tell me my best score this week
+status:week_best	What was my top session this week
+status:week_best	Which score was best this week
+status:week_best	What is my best result this week
+status:week_best	Tell me the best score this week
+status:week_best	What is the best session this week
+status:week_best	How was my best session this week
+status:week_best	What was my highest session score this week
+status:week_best	Which session scored best this week
+status:week_best	What is my best weekly score
+status:week_best	What was my best run this week
+status:week_best	Tell me my top score this week
+status:week_best	Please tell me the best session this week
+status:week_best	What top score did I get this week
+status:week_best	Which session is my best this week
+status:week_best	Which session was best so far this week
+status:week_best	Tell me which session was best this week
+status:week_best	What is my best score for the week
+status:week_best	Which of my sessions was best this week
+status:week_best	How did my best session this week go
+status:week_best	What was my best score during the week
+status:week_best	Please tell me my top score this week
+status:week_best	What is the highest score this week
+status:week_best	What was my best score this week mate
+status:week_best	What is my best session this week bestie
+status:week_best	Kindly tell me my best score this week
+status:week_best	What is my best score this week please
+status:week_best	Which session was best this week bestie
+status:week_best	How was my best session this week pal
+status:week_best	Which session had the best score this week
+tab:achievements	open achievements
+tab:achievements	show awards
+tab:achievements	bring up progress
+tab:achievements	pull up my achievements
+tab:achievements	check achievements
+tab:achievements	take me to achievements
+tab:achievements	fire up progress
+tab:achievements	gimme my awards
+tab:achievements	lemme see progress
+tab:achievements	have a squiz at achievements
+tab:achievements	have a shufti at awards
+tab:achievements	mosey over to progress
+tab:achievements	give us a look at achievements
+tab:achievements	I wanna see awards
+tab:achievements	display achievements itself
+tab:achievements	yeet me to progress
+tab:achievements	slide to awards
+tab:achievements	achievements tab
+tab:achievements	do open achievements
+tab:achievements	show us progress
+tab:achievements	whip open achievements
+tab:achievements	carry me to progress
+tab:achievements	crack open the awards page
+tab:achievements	jump to awards list
+tab:achievements	show achievements
+tab:achievements	view achievements
+tab:achievements	display achievements
+tab:achievements	go to achievements
+tab:achievements	bring up achievements
+tab:achievements	pull up achievements
+tab:achievements	open awards
+tab:achievements	view awards
+tab:achievements	display awards
+tab:achievements	show progress
+tab:achievements	open progress
+tab:achievements	view progress
+tab:achievements	show my achievements
+tab:achievements	show my awards
+tab:achievements	show my progress
+tab:achievements	achievements please
+tab:achievements	achievements
+tab:achievements	open the achievements tab
+tab:achievements	show the achievements tab
+tab:achievements	can you show achievements
+tab:achievements	could you open achievements
+tab:achievements	I want to see achievements
+tab:achievements	I would like to see progress
+tab:achievements	let me see awards
+tab:achievements	navigate to achievements
+tab:achievements	switch to achievements
+tab:achievements	jump to achievements
+tab:achievements	can I see my progress
+tab:achievements	show me achievements
+tab:achievements	display my awards
+tab:achievements	could you show me awards
+tab:achievements	chuck us achievements
+tab:achievements	gimme achievements
+tab:achievements	lemme see achievements
+tab:achievements	kindly show achievements
+tab:achievements	show achievements please
+tab:achievements	show me them awards
+tab:achievements	show my trophies
+tab:appearance	open appearance
+tab:appearance	show theme settings
+tab:appearance	bring up appearance
+tab:appearance	pull up my theme settings
+tab:appearance	check theme settings
+tab:appearance	take me to theme settings
+tab:appearance	fire up theme settings
+tab:appearance	gimme my theme settings
+tab:appearance	lemme see appearance
+tab:appearance	have a squiz at theme settings
+tab:appearance	have a shufti at appearance
+tab:appearance	mosey over to theme settings
+tab:appearance	give us a look at appearance
+tab:appearance	I wanna see theme settings
+tab:appearance	display theme settings itself
+tab:appearance	yeet me to appearance
+tab:appearance	slide to theme settings
+tab:appearance	appearance tab
+tab:appearance	do open appearance
+tab:appearance	show us appearance
+tab:appearance	whip open theme settings
+tab:appearance	carry me to appearance
+tab:appearance	crack open the appearance settings page
+tab:appearance	jump to appearance menu
+tab:appearance	show appearance
+tab:appearance	view appearance
+tab:appearance	display appearance
+tab:appearance	go to appearance
+tab:appearance	take me to appearance
+tab:appearance	pull up appearance
+tab:appearance	open appearance settings
+tab:appearance	show appearance settings
+tab:appearance	view appearance settings
+tab:appearance	open theme settings
+tab:appearance	view theme settings
+tab:appearance	open theme
+tab:appearance	show theme
+tab:appearance	view theme
+tab:appearance	open themes
+tab:appearance	show themes
+tab:appearance	appearance please
+tab:appearance	appearance
+tab:appearance	theme settings
+tab:appearance	open my appearance
+tab:appearance	show my theme
+tab:appearance	can you open appearance
+tab:appearance	could you show theme settings
+tab:appearance	I want to see appearance
+tab:appearance	I would like theme settings
+tab:appearance	navigate to appearance
+tab:appearance	switch to appearance
+tab:appearance	jump to appearance
+tab:appearance	open the appearance tab
+tab:appearance	show the theme tab
+tab:appearance	let me see appearance
+tab:appearance	can I see theme settings
+tab:appearance	give me appearance
+tab:appearance	bring up theme settings
+tab:appearance	display theme settings
+tab:appearance	show me appearance
+tab:appearance	show me themes
+tab:appearance	could you show me appearance settings
+tab:appearance	I would like to see theme settings
+tab:appearance	chuck us appearance
+tab:appearance	gimme appearance settings
+tab:appearance	lemme see theme settings
+tab:appearance	open appearance mate
+tab:appearance	kindly show theme settings
+tab:appearance	show appearance please
+tab:appearance	theme settings please
+tab:appearance	open the theme tab
+tab:appearance	show my appearance settings
+tab:appearance	gee us a look at theme settings
+tab:appearance	show me them theme settings
+tab:curves	open the heat curve studio
+tab:curves	show the curves tab
+tab:curves	pull up the curves
+tab:curves	display heat curves
+tab:curves	switch to curves
+tab:curves	bring up the curve editor
+tab:curves	load the heat curve studio
+tab:curves	fire up the curves tab
+tab:curves	jump to heat curves
+tab:curves	navigate to curves
+tab:curves	reveal the heat curve studio
+tab:curves	take me to curves
+tab:curves	pop open the curves tab
+tab:curves	get the curves screen up
+tab:curves	slide over to curves
+tab:curves	swap to the heat curve studio
+tab:curves	show us the curves mate
+tab:curves	could ye bring up the curves
+tab:curves	giz a look at the heat curves
+tab:curves	lemme peep the curves
+tab:curves	open the curves yaar
+tab:curves	gimme the curves bestie
+tab:curves	bring the curve studio forward
+tab:curves	hop to the curves tab
+tab:curves	chuck the curves tab on
+tab:curves	fetch the curve studio
+tab:curves	could you display the curves tab
+tab:curves	yall show the curves tab
+tab:curves	pop open the curves pal
+tab:curves	navigate over to the heat curves
+tab:curves	Open Heat Curve Studio
+tab:curves	Show me the curves tab
+tab:curves	Curves please
+tab:curves	Heat Curve Studio please
+tab:curves	Bring up the curves tab
+tab:curves	Go to curves
+tab:curves	Switch to the curves tab
+tab:curves	Can you open curves?
+tab:curves	Could you show Heat Curve Studio?
+tab:curves	Mind opening the curves tab?
+tab:curves	Take me to Heat Curve Studio
+tab:curves	I wanna see the curves
+tab:curves	Lemme see the curves
+tab:curves	Curves tab now
+tab:curves	Show the Heat Curve Studio
+tab:curves	Open the curves tab
+tab:curves	Display Heat Curve Studio
+tab:curves	Get the curves up
+tab:curves	Jump to the curves tab
+tab:curves	Load up Heat Curve Studio
+tab:curves	Curves screen please
+tab:curves	Open curves luv
+tab:curves	Aye show me curves
+tab:curves	Y'all show the curves tab
+tab:curves	Kindly open Heat Curve Studio
+tab:curves	Can I see the curves?
+tab:curves	Bring the curves tab up
+tab:dashboard	open the dashboard
+tab:dashboard	show the dashboard tab
+tab:dashboard	bring up the control deck
+tab:dashboard	pull up the dashboard
+tab:dashboard	display the control deck
+tab:dashboard	switch to dashboard
+tab:dashboard	take me to the control deck
+tab:dashboard	fire up the dashboard tab
+tab:dashboard	pop open the control deck
+tab:dashboard	get the dashboard up
+tab:dashboard	reveal the dashboard screen
+tab:dashboard	load the control deck
+tab:dashboard	navigate to the dashboard
+tab:dashboard	jump to control deck
+tab:dashboard	hop over to the dashboard
+tab:dashboard	show us the dashboard mate
+tab:dashboard	can ye open the dashboard
+tab:dashboard	giz a squiz at the dashboard
+tab:dashboard	fetch the dashboard
+tab:dashboard	lemme peep the dashboard
+tab:dashboard	open the dashboard yaar
+tab:dashboard	gimme the dashboard bestie
+tab:dashboard	chuck the dashboard on
+tab:dashboard	could you show the control deck
+tab:dashboard	slide over to the control deck
+tab:dashboard	yall open the dashboard
+tab:dashboard	pop open the dashboard pal
+tab:dashboard	Show me the dashboard
+tab:dashboard	Dashboard please
+tab:dashboard	Control Deck please
+tab:dashboard	Pull up the Control Deck
+tab:dashboard	Bring up the dashboard
+tab:dashboard	Go to the dashboard tab
+tab:dashboard	Switch to Control Deck
+tab:dashboard	Can you open the dashboard?
+tab:dashboard	Could you show me Control Deck?
+tab:dashboard	Mind opening the dashboard?
+tab:dashboard	Take me to Control Deck
+tab:dashboard	I wanna see the dashboard
+tab:dashboard	Lemme see the dashboard
+tab:dashboard	Dashboard tab now
+tab:dashboard	Show the Control Deck tab
+tab:dashboard	Open Control Deck
+tab:dashboard	Display the dashboard
+tab:dashboard	Load up the dashboard
+tab:dashboard	Dashboard screen please
+tab:dashboard	Open the dashboard luv
+tab:dashboard	Aye open the dashboard
+tab:dashboard	Y'all show me the dashboard
+tab:dashboard	Kindly open the dashboard
+tab:dashboard	Can I see the dashboard?
+tab:dashboard	Bring the Control Deck up
+tab:lantern	open mood lights
+tab:lantern	show the lantern settings
+tab:lantern	pull up the mood lights
+tab:lantern	display the lantern LED settings
+tab:lantern	switch to mood lights
+tab:lantern	bring up the lantern tab
+tab:lantern	load the mood lights tab
+tab:lantern	fire up the lantern settings
+tab:lantern	jump to mood lights
+tab:lantern	navigate to lantern settings
+tab:lantern	reveal the mood lights tab
+tab:lantern	take me to the lantern tab
+tab:lantern	pop open the lantern settings
+tab:lantern	get the mood lights up
+tab:lantern	slide over to the lantern tab
+tab:lantern	swap to mood lights
+tab:lantern	show me the LED settings
+tab:lantern	would ye show the mood lights
+tab:lantern	giz a squiz at the lantern settings
+tab:lantern	lemme peep the mood lights
+tab:lantern	open mood lights yaar
+tab:lantern	gimme the lantern tab bestie
+tab:lantern	bring the mood lights forward
+tab:lantern	hop over to mood lights
+tab:lantern	chuck the lantern tab on
+tab:lantern	fetch the mood lights tab
+tab:lantern	could you display the lantern settings
+tab:lantern	yall open mood lights
+tab:lantern	pop open the lantern pal
+tab:lantern	show us the mood lights mate
+tab:lantern	Show me the lantern tab
+tab:lantern	Lantern LED settings please
+tab:lantern	Pull up Mood Lights
+tab:lantern	Go to Mood Lights
+tab:lantern	Switch to lantern settings
+tab:lantern	Can you open Mood Lights?
+tab:lantern	Could you show lantern LED settings?
+tab:lantern	Mind opening the lantern tab?
+tab:lantern	Take me to Mood Lights
+tab:lantern	I wanna see lantern settings
+tab:lantern	Lemme see Mood Lights
+tab:lantern	Lantern tab now
+tab:lantern	Show the Mood Lights tab
+tab:lantern	Open lantern settings
+tab:lantern	Display Mood Lights
+tab:lantern	Load up the lantern tab
+tab:lantern	Mood Lights screen please
+tab:lantern	Show us Mood Lights mate
+tab:lantern	Open lantern settings luv
+tab:lantern	Aye show me Mood Lights
+tab:lantern	Y'all show the lantern tab
+tab:lantern	Kindly open Mood Lights
+tab:lantern	Can I see the lantern settings?
+tab:profiles	open the profiles tab
+tab:profiles	show the flash profiles
+tab:profiles	pull up the profiles
+tab:profiles	display the profiles tab
+tab:profiles	switch to flash profiles
+tab:profiles	bring up the profiles screen
+tab:profiles	load the profiles tab
+tab:profiles	fire up the profiles
+tab:profiles	jump to profiles
+tab:profiles	navigate to flash profiles
+tab:profiles	reveal the profiles tab
+tab:profiles	take me to profiles
+tab:profiles	pop open the profiles
+tab:profiles	get the profiles up
+tab:profiles	slide over to profiles
+tab:profiles	swap to the profiles tab
+tab:profiles	show me my flash profiles
+tab:profiles	will ye open the profiles tab
+tab:profiles	giz a squiz at the profiles
+tab:profiles	lemme peep the profiles
+tab:profiles	open the profiles yaar
+tab:profiles	gimme the profiles bestie
+tab:profiles	bring the flash profiles forward
+tab:profiles	hop over to profiles
+tab:profiles	chuck the profiles tab on
+tab:profiles	fetch the profiles tab
+tab:profiles	could you display the profiles tab
+tab:profiles	yall pull up profiles
+tab:profiles	pop open the profiles pal
+tab:profiles	show us the profiles mate
+tab:profiles	Open Profiles
+tab:profiles	Show me the Profiles tab
+tab:profiles	Profiles please
+tab:profiles	Flash profiles please
+tab:profiles	Pull up flash profiles
+tab:profiles	Bring up the Profiles tab
+tab:profiles	Go to flash profiles
+tab:profiles	Switch to Profiles tab
+tab:profiles	Can you open Profiles?
+tab:profiles	Could you show flash profiles?
+tab:profiles	Mind opening the Profiles tab?
+tab:profiles	Take me to flash profiles
+tab:profiles	I wanna see Profiles
+tab:profiles	Lemme see flash profiles
+tab:profiles	Profiles tab now
+tab:profiles	Show the flash profiles tab
+tab:profiles	Open flash profiles
+tab:profiles	Navigate to Profiles
+tab:profiles	Jump to flash profiles
+tab:profiles	Load up Profiles
+tab:profiles	Profiles screen please
+tab:profiles	Show us flash profiles mate
+tab:profiles	Open Profiles luv
+tab:profiles	Aye show me Profiles
+tab:profiles	Y'all show the flash profiles tab
+tab:profiles	Kindly open Profiles
+tab:profiles	Can I see the flash profiles?
+tab:profiles	Bring the Profiles tab up
+tab:sessions	open session history
+tab:sessions	show past sessions
+tab:sessions	bring up session log
+tab:sessions	pull up my session history
+tab:sessions	check session history
+tab:sessions	take me to session history
+tab:sessions	gimme the session history
+tab:sessions	lemme see past sessions
+tab:sessions	have a squiz at session history
+tab:sessions	have a shufti at past sessions
+tab:sessions	mosey over to session history
+tab:sessions	give us a look at session history
+tab:sessions	I wanna see session history
+tab:sessions	display session history itself
+tab:sessions	yeet me to session history
+tab:sessions	slide to session history
+tab:sessions	session history tab
+tab:sessions	do open session history
+tab:sessions	show us session history
+tab:sessions	whip open session history
+tab:sessions	carry me to session history
+tab:sessions	crack open the session log
+tab:sessions	jump to session records
+tab:sessions	show session history
+tab:sessions	view session history
+tab:sessions	display session history
+tab:sessions	go to session history
+tab:sessions	bring up session history
+tab:sessions	pull up session history
+tab:sessions	show me session history
+tab:sessions	can you show session history
+tab:sessions	could you open session history
+tab:sessions	I want to see session history
+tab:sessions	I would like session history
+tab:sessions	session history please
+tab:sessions	session history
+tab:sessions	let me see session history
+tab:sessions	navigate to session history
+tab:sessions	switch to session history
+tab:sessions	jump to session history
+tab:sessions	open the history tab
+tab:sessions	show the sessions tab
+tab:sessions	open my session history
+tab:sessions	show my past sessions
+tab:sessions	view my past sessions
+tab:sessions	bring up my past sessions
+tab:sessions	can I see session history
+tab:sessions	give me session history
+tab:sessions	open past sessions
+tab:sessions	display past sessions
+tab:sessions	could you show me session history
+tab:sessions	I would like to see my session history
+tab:sessions	chuck us session history
+tab:sessions	gimme session history
+tab:sessions	lemme see session history
+tab:sessions	kindly show session history
+tab:sessions	show session history please
+tab:sessions	gee us a look at session history
+tab:sessions	show me them past sessions
+tab:settings	open settings
+tab:settings	show preferences
+tab:settings	bring up settings
+tab:settings	pull up my preferences
+tab:settings	check preferences
+tab:settings	take me to settings
+tab:settings	fire up settings
+tab:settings	gimme my settings
+tab:settings	lemme see preferences
+tab:settings	have a squiz at settings
+tab:settings	have a shufti at preferences
+tab:settings	mosey over to settings
+tab:settings	give us a look at preferences
+tab:settings	I wanna see settings
+tab:settings	display settings itself
+tab:settings	yeet me to settings
+tab:settings	slide to preferences
+tab:settings	settings tab
+tab:settings	do open preferences
+tab:settings	show us settings
+tab:settings	whip open preferences
+tab:settings	carry me to settings
+tab:settings	crack open the preferences page
+tab:settings	jump to settings menu
+tab:settings	show settings
+tab:settings	view settings
+tab:settings	display settings
+tab:settings	go to settings
+tab:settings	pull up settings
+tab:settings	open preferences
+tab:settings	view preferences
+tab:settings	display preferences
+tab:settings	settings please
+tab:settings	settings
+tab:settings	preferences
+tab:settings	open my settings
+tab:settings	show my preferences
+tab:settings	can you open settings
+tab:settings	could you show settings
+tab:settings	I want to see settings
+tab:settings	I would like preferences
+tab:settings	navigate to settings
+tab:settings	switch to settings
+tab:settings	jump to settings
+tab:settings	open the settings tab
+tab:settings	show the settings tab
+tab:settings	let me see settings
+tab:settings	can I see settings
+tab:settings	give me settings
+tab:settings	bring up preferences
+tab:settings	show me settings
+tab:settings	display my preferences
+tab:settings	I would like to see settings
+tab:settings	could you show me preferences
+tab:settings	I want to see my settings
+tab:settings	chuck us settings
+tab:settings	gimme settings
+tab:settings	lemme see settings
+tab:settings	open settings mate
+tab:settings	kindly open settings
+tab:settings	show settings please
+tab:settings	I would like to see my settings
+tab:settings	preferences please
+tab:settings	open the preferences tab
+tab:settings	gee us a look at settings
+tab:settings	show me them settings

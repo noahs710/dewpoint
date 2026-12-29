@@ -49,6 +49,7 @@ pub mod capture_owner;
 #[cfg(any(windows, test))]
 mod whisper_live;
 pub mod parser;
+mod phrasebook;
 pub mod types;
 #[cfg(windows)]
 mod winrt;

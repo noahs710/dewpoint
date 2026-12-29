@@ -17,21 +17,24 @@ const MIN_DAB_SECONDS: u32 = 5;
 const MAX_DAB_SECONDS: u32 = 3600;
 
 fn tokenize(transcript: &str) -> Vec<String> {
-    let lower = transcript.to_lowercase();
+    let lower = transcript.to_lowercase().replace(['\'', '\u{2019}'], "");
     let mut tokens: Vec<String> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
         .collect();
     // whisper tiny often hears "dab" as "tab"; repair it only next to dab verbs.
-    let dab_verb = tokens
-        .iter()
-        .any(|t| matches!(t.as_str(), "start" | "begin" | "stop" | "end" | "cancel" | "abort" | "boost"));
-    if dab_verb {
-        for token in &mut tokens {
-            if token == "tab" || token == "tabs" {
-                *token = "dab".to_owned();
-            }
+    let dab_verb = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "start" | "begin" | "stop" | "end" | "cancel" | "abort" | "boost" | "fire" | "kick" | "kill" | "halt" | "cease" | "quit" | "turbo" | "nuke" | "redline"
+        )
+    });
+    for token in &mut tokens {
+        if dab_verb && (token == "tab" || token == "tabs") {
+            *token = "dab".to_owned();
+        } else if token == "sesh" || token == "seshes" {
+            *token = if token == "sesh" { "session".to_owned() } else { "sessions".to_owned() };
         }
     }
     tokens
@@ -260,7 +263,9 @@ pub fn has_dab_intent(transcript: &str) -> bool {
 
 pub fn parse(transcript: &str) -> CommandParse {
     let tokens = tokenize(transcript);
-    if tokens.is_empty() {
+    if tokens.is_empty()
+        || tokens.iter().any(|t| matches!(t.as_str(), "not" | "dont" | "doesnt" | "didnt" | "cant" | "cannot" | "wont" | "never" | "no" | "nope" | "nah" | "nor" | "neither"))
+    {
         return CommandParse::default();
     }
     let mut out = CommandParse::default();
@@ -295,14 +300,20 @@ pub fn parse(transcript: &str) -> CommandParse {
         }
     }
 
-    let stop = has(&["stop", "end", "cancel", "abort", "finish"]);
-    let start = has(&["start", "begin", "run", "kick"]);
-    let dab_word = has(&["dab", "dabs", "session", "cycle", "heat", "heating"]);
+    let stop = has(&["stop", "end", "cancel", "abort", "finish", "halt", "kill", "terminate", "cease", "quit", "pause", "cut", "douse", "extinguish"]);
+    let start = has(&["start", "begin", "run", "kick", "fire", "launch", "ignite", "commence", "engage", "preheat", "do", "roll"]);
+    let dab_word = has(&["dab", "dabs", "session", "sessions", "cycle", "heat", "heating", "warmup", "dabbing", "bowl", "wax", "oil", "herb", "concentrate", "shatter", "rosin", "extract", "heater"]);
+    let start_it = has(&["it"]) && has(&["up", "off"]) && has(&["start", "fire", "kick", "warm", "heat", "crank", "do", "preheat"]);
+    let heat_up = has(&["up"]) && has(&["heat", "warm", "preheat", "heating"]);
+    let boost = has(&["boost", "turbo", "overdrive", "nuke", "redline"])
+        || (has(&["send"]) && has(&["it", "moon", "full"]))
+        || (has(&["full", "max", "maximum", "all", "eleven"]) && has(&["power", "heat", "mode", "boost", "turbo", "beans", "out", "send", "crank"]))
+        || (has(&["give", "gimme"]) && has(&["everything", "all"]));
     if stop && (dab_word || tokens.len() <= 3 || has(&["it", "device"])) {
         out.actions.push(AiAction::StopDab);
-    } else if has(&["boost"]) {
+    } else if boost {
         out.actions.push(AiAction::Boost);
-    } else if start && dab_word {
+    } else if (start && dab_word) || start_it || heat_up {
         out.actions.push(AiAction::StartDab { duration_s: parse_duration(&tokens) });
     }
     out.actions.truncate(3);
@@ -400,6 +411,22 @@ mod tests {
         assert_eq!(parse_command("stop the dab and boost for 10 seconds"), vec![AiAction::StopDab]);
         assert_eq!(parse_command("boost"), vec![AiAction::Boost]);
         assert_eq!(parse_command("boost for ten seconds"), vec![AiAction::Boost]);
+        assert_eq!(parse_command("fire it up"), vec![AiAction::StartDab { duration_s: None }]);
+        assert_eq!(parse_command("kick it off"), vec![AiAction::StartDab { duration_s: None }]);
+        assert_eq!(parse_command("warm up for two minutes"), vec![AiAction::StartDab { duration_s: Some(120) }]);
+        assert_eq!(parse_command("start a sesh for 90 seconds"), vec![AiAction::StartDab { duration_s: Some(90) }]);
+        assert_eq!(parse_command("start a 2 minute dab"), vec![AiAction::StartDab { duration_s: Some(120) }]);
+        assert_eq!(parse_command("send it"), vec![AiAction::Boost]);
+        assert_eq!(parse_command("nuke it"), vec![AiAction::Boost]);
+        assert_eq!(parse_command("crank it to eleven"), vec![AiAction::Boost]);
+        assert_eq!(parse_command("send it to the moon"), vec![AiAction::Boost]);
+        assert_eq!(parse_command("cut the heat"), vec![AiAction::StopDab]);
+        assert_eq!(parse_command("kill the sesh"), vec![AiAction::StopDab]);
+        assert_eq!(parse_command("extinguish the dab"), vec![AiAction::StopDab]);
+        assert!(parse_command("don't send it").is_empty());
+        assert!(parse_command("never boost").is_empty());
+        assert!(parse_command("do not fire it up").is_empty());
+        assert!(parse_command("don't start a dab for 2 minutes").is_empty());
     }
 
     #[test]
