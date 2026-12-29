@@ -3,7 +3,7 @@
 //! mounts controls and resize grips, and chooses whether real tray support is ready.
 use rune::tok::Family;
 use rune::{
-    App, CloseResponse, Color, El, ResizeEdge, TextStyle, Tx, WindowOptions, col, el, row, text,
+    CloseResponse, Color, El, ResizeEdge, TextStyle, Tx, WindowOptions, col, el, row, text,
 };
 
 /// Primary native handle captured from the owned app's on_ready callback.
@@ -137,21 +137,6 @@ pub fn user_close_request<S: MainWindowOwner>(state: &mut S, tx: &mut Tx) -> Clo
         }
     }
 }
-/// Caller must independently register actual tray integration and update
-/// keep_running_configured to the same value. Do not opt in to keep_running unless
-/// a real tray reopen/quit pathway will be installed. Failure falls back to Quit.
-pub fn configure_main<S: MainWindowOwner + 'static>(
-    app: App<S>,
-    alpha: WindowAlpha,
-    permit_tray: bool,
-) -> App<S> {
-    let app = crate::rune_gpu_policy::configure_app(app)
-        .compositor(crate::glass_optics::GlassCompositor::default())
-        .window_options(main_options(alpha))
-        .on_close_request(user_close_request::<S>);
-    if permit_tray { app.keep_running() } else { app }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptionAction {
     Minimize,

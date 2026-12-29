@@ -27,7 +27,7 @@ const TOPICS: &[Topic] = &[
         key: "nav-voice",
         section: Some(VOICE),
         group: "",
-        terms: "microphone mic whisper wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio",
+        terms: "microphone mic whisper gpu cpu vulkan hardware acceleration recognition quality backend wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio",
     },
     Topic {
         title: "Voice coach & display",
@@ -115,7 +115,8 @@ fn voice_panel_for_query(query: &str) -> usize {
         || (has("text") && has("speech")) || words(query).any(|w| w.starts_with("repl"))
     {
         1
-    } else if has("ai") || has("model") || has("models") || has("vision")
+    } else if words(query).any(|w| matches!(w, "gpu" | "cpu" | "vulkan" | "hardware" | "acceleration" | "recognition" | "quality" | "backend"))
+        || has("ai") || has("model") || has("models") || has("vision")
         || has("practice") || has("transcription") || has("transcribe") || has("audio")
     {
         2
@@ -393,6 +394,24 @@ mod tests {
         assert_eq!(voice_panel_for_query("spoken replies"), 1);
         assert_eq!(voice_panel_for_query("local ai model"), 2);
         assert_eq!(voice_panel_for_query("wake microphone"), 0);
+    }
+
+    #[test]
+    fn hardware_search_opens_local_ai_without_starting_services() {
+        for query in ["GPU", "cpu", "Vulkan", "speech acceleration", "voice hardware", "whisper gpu"] {
+            let mut state = State::default();
+            state.page(6);
+            state.experience.search = Some(TextEdit::new(query));
+            let mut rt = Runtime::new(state, crate::view, (720., 520.), Env::new(true, 1.));
+            rt.frame(0.);
+            assert!(rt.find("search-section-voice").is_some(), "{query}");
+            rt.click("search-section-voice");
+            rt.frame(0.);
+            assert_eq!(rt.state.experience.section, Some(VOICE), "{query}");
+            assert_eq!(rt.state.experience.voice_panel, 2, "{query}");
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+            assert!(rt.state.ai.is_none());
+        }
     }
 
     #[test]

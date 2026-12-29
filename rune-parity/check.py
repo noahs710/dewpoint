@@ -13,7 +13,7 @@ SUITES = {
     "core": ["-p", "dewpoint-core", "-p", "dewpoint-voice", "-p", "dewpoint-api"],
     "ai": ["--manifest-path", "crates/dewpoint-ai/Cargo.toml"],
     "installer": ["--manifest-path", "installer/Cargo.toml"],
-    "rune": ["--manifest-path", "rune-preview/Cargo.toml", "--lib", "--bin", "dewpoint-rune-preview", "--timings"],
+    "rune": ["--manifest-path", "rune-preview/Cargo.toml", "--timings"],
 }
 
 

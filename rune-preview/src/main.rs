@@ -2436,6 +2436,21 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
         Some(&s.display_observer),
     )
 }
+/// Caller must independently register actual tray integration and update
+/// keep_running_configured to the same value. Do not opt in to keep_running unless
+/// a real tray reopen/quit pathway will be installed. Failure falls back to Quit.
+fn configure_main<S: main_window_spec::MainWindowOwner + 'static>(
+    app: rune::App<S>,
+    alpha: main_window_spec::WindowAlpha,
+    permit_tray: bool,
+) -> rune::App<S> {
+    let app = crate::rune_gpu_policy::configure_app(app)
+        .compositor(crate::glass_optics::GlassCompositor::default())
+        .window_options(main_window_spec::main_options(alpha))
+        .on_close_request(main_window_spec::user_close_request::<S>);
+    if permit_tray { app.keep_running() } else { app }
+}
+
 impl main_window_spec::MainWindowOwner for State {
     fn close_inputs(&self) -> main_window_spec::CloseInputs {
         main_window_spec::CloseInputs {
@@ -2703,7 +2718,7 @@ fn main() {
             {
                 match prepare_hud_simulator_capture() {
                     Ok((state, owner)) => {
-                        let mut app = main_window_spec::configure_main(
+                        let mut app = configure_main(
                             spec.with_state(state),
                             main_window_spec::WindowAlpha::OpaquePreview,
                             false,
@@ -2724,7 +2739,7 @@ fn main() {
                     }
                 }
             }
-            let mut app = main_window_spec::configure_main(
+            let mut app = configure_main(
                 rune::App::new(spec),
                 main_window_spec::WindowAlpha::OpaquePreview,
                 false,
@@ -2744,7 +2759,7 @@ fn main() {
             let mut state = State::default();
             state.native_alpha_preview = true;
             state.hud_lifecycle.request_native_alpha(true);
-            main_window_spec::configure_main(
+            configure_main(
                 spec.with_state(state),
                 main_window_spec::WindowAlpha::NativeAlpha,
                 false,
@@ -2814,7 +2829,7 @@ fn main() {
                 state.tray_lifecycle.configure();
             }
             let permit_tray = state.tray_lifecycle.configured();
-            let app = main_window_spec::configure_main(
+            let app = configure_main(
                 spec.with_state(state),
                 main_window_spec::WindowAlpha::NativeAlpha,
                 permit_tray,
