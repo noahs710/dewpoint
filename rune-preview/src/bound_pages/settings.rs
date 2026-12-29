@@ -428,7 +428,7 @@ pub fn view(
 ) -> El {
     use crate::{
         experience::{chip, choice},
-        settings_nav::{self, API, HUD, VOICE},
+        settings_nav::{self, API, DIAGNOSTICS, HUD, VOICE},
     };
     let x = &state.experience;
     let mut page = col().w_full().min_w(0.).gap(12.);
@@ -449,7 +449,7 @@ pub fn view(
             let mut tools = card(
                 p,
                 [
-                    "COACH & DISPLAY",
+                    "SESSION COACH & DISPLAY",
                     "JOURNAL & CARDS",
                     "PROFILES & THEMES",
                     "PROGRESS",
@@ -458,7 +458,7 @@ pub fn view(
             );
             match x.section {
                 Some(0) => {
-                    tools = tools.child(choice(p, x, "coach", "Voice coach", &["Off", "On"]))
+                    tools = tools.child(choice(p, x, "coach", "Voice coach (automatic prompts)", &["Off", "On"]))
                 }
                 Some(3) => tools = tools.child(crate::intelligence::preferences(p, x)),
                 Some(4) => tools = tools.child(crate::experience::health_panel(p, x, snap)),
@@ -477,6 +477,9 @@ pub fn view(
         && !state.bridge.is_closed();
     let simulated =
         state.bridge.owned_mode() == Some(SessionMode::SimulatorOnly) && !state.bridge.is_closed();
+    if x.section == Some(DIAGNOSTICS) {
+        return shell(crate::connect_diagnostics::view(p, snap, &state.connect_diagnostics, live));
+    }
     let (status, status_color) = match snap.connection.status {
         ConnStatus::Disconnected => ("Disconnected", DIM),
         ConnStatus::Connecting => ("Connecting", p.primary),
@@ -780,11 +783,11 @@ pub fn view(
             .on_press(move |s:&mut crate::State,tx:&mut rune::Tx|crate::settings_nav::voice_tab(s,i,tx)));
     }
     let content=match x.voice_panel{
-        1=>crate::experience::speech_preferences(p,x).key("voice-replies"),
+        1=>crate::experience::speech_preferences(p,state).key("voice-replies"),
         2=>crate::ai_controls::view(p,state),
         _=>col().w_full().gap(10.)
             .child(prose(model.confirmed.voice_input.as_ref().map(|v|v.name.as_str())
-                .unwrap_or("Windows default microphone"),15.,600.,TEXT))
+                .unwrap_or("Auto microphone (active input)"),15.,600.,TEXT))
             .child(crate::service_controls::mic_picker(p,state,snap))
             .child(crate::service_controls::voice_controls(p,state))
     };

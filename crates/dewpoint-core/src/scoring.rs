@@ -40,6 +40,8 @@ pub struct SessionMetrics {
 #[serde(default)]
 pub struct ScoreBreakdown {
     pub draw_estimate: Option<DrawEstimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<MeasuredSessionQuality>,
     pub total: f64,
     pub grade: String,
     pub xp: u32,
@@ -62,6 +64,8 @@ pub struct ScoreBreakdown {
 pub struct LiveScore {
     #[serde(default)]
     pub draw_estimate: Option<DrawEstimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<MeasuredSessionQuality>,
     pub total: f64,
     pub grade: String,
     pub xp: u32,
@@ -87,7 +91,151 @@ pub struct LiveScore {
     pub samples: u32,
 }
 
-/// Completion is scaled by how much of the planned duration has actually elapsed, so the projected
+/// V3 measurements describe the recorded device telemetry, not the user,
+/// material, vapor, inhalation, or extraction. Missing observations remain
+/// None; zero is only meaningful for an actually measured quantity.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MeasuredSessionQuality {
+    pub valid_samples: u32,
+    /// Span between first and last admitted temperature samples. Does not
+    /// imply that every interval in the span was observed.
+    pub observed_window_s: Option<f64>,
+    /// Sum of consecutive admitted intervals at most two seconds long.
+    pub covered_s: Option<f64>,
+    pub coverage_pct: Option<f64>,
+    pub avg_temp_f: Option<f64>,
+    pub min_temp_f: Option<f64>,
+    pub max_temp_f: Option<f64>,
+    pub mean_abs_error_f: Option<f64>,
+    /// Population standard deviation of recorded error (actual - target).
+    pub stability_f: Option<f64>,
+    /// Percent of recorded, admitted samples within +/- 10 F of their target.
+    /// Not continuous time in a band or any measure of substance consumed.
+    pub target_tracking_pct: Option<f64>,
+    pub overshoot_f: Option<f64>,
+    /// Aligned, finite nonnegative reported power observations only. No
+    /// wattage, draw, or material inference is made.
+    pub reported_power_samples: u32,
+    /// Last explicitly observed active device timer; not trace span or guessed.
+    pub observed_elapsed_s: Option<f64>,
+    /// Recorded requested plan, rather than a measured physical result.
+    pub planned_s: Option<f64>,
+    pub planned_elapsed_pct: Option<f64>,
+}
+
+impl MeasuredSessionQuality {
+    pub(crate) fn finite(&self) -> bool {
+        [self.observed_window_s, self.covered_s, self.coverage_pct, self.avg_temp_f,
+            self.min_temp_f, self.max_temp_f, self.mean_abs_error_f, self.stability_f,
+            self.target_tracking_pct, self.overshoot_f, self.observed_elapsed_s,
+            self.planned_s, self.planned_elapsed_pct].into_iter().flatten().all(f64::is_finite)
+    }
+}
+
+const COVERAGE_MAX_GAP_S: f64 = 2.0;
+
+pub fn measure_session(trace: &[TracePoint], power: &[Option<f64>], planned_s: f64, active_s: Option<f64>) -> MeasuredSessionQuality {
+    let planned_s = (planned_s.is_finite() && planned_s > 0.5 && planned_s <= MAX_TRACE_T).then_some(planned_s);
+    let observed_elapsed_s = active_s.filter(|t| t.is_finite() && (0.0..=MAX_TRACE_T).contains(t));
+    let mut m = MeasuredSessionQuality {
+        planned_s, observed_elapsed_s,
+        planned_elapsed_pct: observed_elapsed_s.zip(planned_s).map(|(elapsed, planned)| elapsed / planned * 100.0),
+        ..Default::default()
+    };
+    let mut accepted = Vec::new();
+    let mut previous_t: Option<f64> = None;
+    let mut last_accepted: Option<f64> = None;
+    let mut covered_s = 0.0;
+    for (i, p) in trace.iter().enumerate() {
+        // Reject, do not clamp or reorder missing or impossible data. A gap,
+        // invalid record or duplicate cannot bridge two observed intervals.
+        if !p.t.is_finite() || !(0.0..=MAX_TRACE_T).contains(&p.t)
+            || !p.actual_f.is_finite() || !(0.0..=1000.0).contains(&p.actual_f)
+            || !p.target_f.is_finite()
+            || !(crate::fields::SAFE_TEMP_MIN_F..=crate::fields::SAFE_TEMP_MAX_F).contains(&p.target_f)
+            || last_accepted.is_some_and(|t| p.t <= t)
+        {
+            previous_t = None;
+            continue;
+        }
+        if let Some(dt) = previous_t.map(|t| p.t - t).filter(|dt| *dt <= COVERAGE_MAX_GAP_S) {
+            covered_s += dt;
+        }
+        previous_t = Some(p.t);
+        last_accepted = Some(p.t);
+        if power.len() == trace.len() && power[i].is_some_and(|v| v.is_finite() && v >= 0.) {
+            m.reported_power_samples = m.reported_power_samples.saturating_add(1);
+        }
+        accepted.push(p);
+    }
+    m.valid_samples = u32::try_from(accepted.len()).unwrap_or(u32::MAX);
+    if accepted.is_empty() {
+        return m;
+    }
+    let actuals = accepted.iter().map(|p| p.actual_f).collect::<Vec<_>>();
+    let errors = accepted.iter().map(|p| p.actual_f - p.target_f).collect::<Vec<_>>();
+    m.avg_temp_f = Some(mean(&actuals));
+    m.min_temp_f = actuals.iter().copied().reduce(f64::min);
+    m.max_temp_f = actuals.iter().copied().reduce(f64::max);
+    m.overshoot_f = errors.iter().copied().reduce(f64::max).map(|v| v.max(0.));
+    if accepted.len() >= 2 {
+        let window = accepted.last().unwrap().t - accepted.first().unwrap().t;
+        if window > 0. {
+            m.observed_window_s = Some(window);
+            m.covered_s = Some(covered_s);
+            m.coverage_pct = Some((covered_s / window * 100.).clamp(0., 100.));
+        }
+        m.mean_abs_error_f = Some(mean(&errors.iter().map(|v| v.abs()).collect::<Vec<_>>()));
+        m.stability_f = Some(stddev(&errors, mean(&errors)));
+        m.target_tracking_pct = Some(100. * errors.iter().filter(|v| v.abs() <= 10.).count() as f64 / errors.len() as f64);
+    }
+    m
+}
+
+/// New recording: no skill/vapor score, no points or XP, no consumption
+/// estimate. Legacy fields are compatibility placeholders, never results.
+pub(crate) fn measured_recording(trace: &[TracePoint], power: &[Option<f64>], planned_s: f64, active_s: Option<f64>) -> ScoreBreakdown {
+    let m = measure_session(trace, power, planned_s, active_s);
+    let metrics = SessionMetrics {
+        duration_s: m.observed_elapsed_s.or(m.observed_window_s).unwrap_or(0.),
+        planned_duration_s: m.planned_s.unwrap_or(0.),
+        avg_temp_f: m.avg_temp_f.unwrap_or(0.),
+        min_temp_f: m.min_temp_f.unwrap_or(0.),
+        max_temp_f: m.max_temp_f.unwrap_or(0.),
+        mean_abs_error_f: m.mean_abs_error_f.unwrap_or(0.),
+        stability_f: m.stability_f.unwrap_or(0.),
+        stable_pct: m.target_tracking_pct.unwrap_or(0.),
+        overshoot_f: m.overshoot_f.unwrap_or(0.),
+        samples: m.valid_samples,
+        ..Default::default()
+    };
+    let summary = if m.valid_samples == 0 {
+        "No valid temperature telemetry was recorded. No consumption or user score is measured."
+    } else {
+        "Recorded device telemetry only. No consumption or user score is measured."
+    }.into();
+    ScoreBreakdown {
+        measurement: Some(m), scoring_version: SCORING_VERSION, grade: "-".into(),
+        summary, metrics, ..Default::default()
+    }
+}
+
+pub(crate) fn live_measurement(trace: &[TracePoint], power: &[Option<f64>], planned_s: f64, active_s: Option<f64>) -> LiveScore {
+    let m = measure_session(trace, power, planned_s, active_s);
+    LiveScore {
+        measurement: Some(m), scoring_version: SCORING_VERSION, grade: "-".into(),
+        elapsed_s: m.observed_elapsed_s.unwrap_or(0.),
+        planned_s: m.planned_s.unwrap_or(0.),
+        samples: m.valid_samples,
+        stability_f: m.stability_f.unwrap_or(0.),
+        mean_abs_error_f: m.mean_abs_error_f.unwrap_or(0.),
+        ..Default::default()
+    }
+}
+
+/// Legacy v2 compatibility helper for historical algorithm fixtures.
+/// Do not use for new device sessions. Completion is scaled by how much of the planned duration has actually elapsed, so the projected
 /// total climbs as the session progresses while stability, precision, extraction and smoothness
 /// come from the real samples collected so far.
 pub fn live_score(trace: &[TracePoint], planned_s: f64, elapsed_s: f64, kind: SessionKind) -> Option<LiveScore> {
@@ -107,6 +255,7 @@ pub fn live_with_draw(trace: &[TracePoint], planned_s: f64, elapsed_s: f64, kind
     let breakdown = score_recording(&sorted, planned, kind, draw, Some(elapsed_s));
     Some(LiveScore {
         draw_estimate: draw,
+        measurement: None,
         total: breakdown.total,
         grade: breakdown.grade,
         xp: breakdown.xp,
@@ -132,7 +281,8 @@ pub fn live_with_draw(trace: &[TracePoint], planned_s: f64, elapsed_s: f64, kind
 pub const EXTRACTION_LOW_F: f64 = 430.0;
 pub const EXTRACTION_HIGH_F: f64 = 590.0;
 
-pub const SCORING_VERSION: u32 = 2;
+pub const SCORING_VERSION: u32 = 3;
+const LEGACY_SCORING_VERSION: u32 = 2;
 pub const CONSISTENCY_MAX: f64 = 45.0;
 pub const PULL_MAX: f64 = 25.0;
 pub const STABILITY_MAX: f64 = 5.0;
@@ -298,10 +448,12 @@ fn metrics_for_sorted(sorted: &[TracePoint], planned_duration_s: f64) -> Session
     }
 }
 
+/// Explicit legacy v2 compatibility/historical fixture calculation. New recordings use measured_recording.
 pub fn score_session(trace: &[TracePoint], planned_duration_s: f64, kind: SessionKind) -> ScoreBreakdown {
     score_with_draw(trace, planned_duration_s, kind, None)
 }
 
+/// Legacy v2 compatibility only; new sessions never infer draw events.
 pub fn score_with_draw(trace: &[TracePoint], planned_duration_s: f64, kind: SessionKind, draw: Option<DrawEstimate>) -> ScoreBreakdown {
     score_recording(trace, planned_duration_s, kind, draw, None)
 }
@@ -315,6 +467,7 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
     if pts.is_empty() {
         return ScoreBreakdown {
             draw_estimate: None,
+            measurement: None,
             total: 0.0,
             grade: "D".into(),
             xp: 0,
@@ -325,7 +478,7 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
             smoothness: 0.0,
             consistency: 0.0,
             pull: 0.0,
-            scoring_version: SCORING_VERSION,
+            scoring_version: LEGACY_SCORING_VERSION,
             tags: Vec::new(),
             summary: "No telemetry was captured for this session.".into(),
             metrics: m,
@@ -432,6 +585,7 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
 
     ScoreBreakdown {
         draw_estimate: draw,
+        measurement: None,
         total,
         grade,
         xp,
@@ -442,7 +596,7 @@ pub(crate) fn score_recording(trace: &[TracePoint], planned_duration_s: f64, kin
         smoothness,
         consistency,
         pull,
-        scoring_version: SCORING_VERSION,
+        scoring_version: LEGACY_SCORING_VERSION,
         tags,
         summary,
         metrics: m,
@@ -545,8 +699,77 @@ fn draw_requires_correlated_active_samples() {
     assert!(estimate_draw(&trace, &power).is_none());
 }
 #[cfg(test)]
+mod measured_tests {
+    use super::*;
+
+    fn sample(t: f64, actual_f: f64) -> TracePoint {
+        TracePoint { t, actual_f, target_f: 500. }
+    }
+
+    #[test]
+    fn measured_empty_and_single_samples_do_not_fabricate_coverage_or_timer() {
+        let m = measure_session(&[], &[], f64::NAN, None);
+        assert_eq!(m, MeasuredSessionQuality::default());
+        let single = measure_session(&[sample(2., 500.)], &[Some(0.)], 60., Some(0.));
+        assert_eq!(single.valid_samples, 1);
+        assert_eq!(single.reported_power_samples, 1);
+        assert_eq!(single.avg_temp_f, Some(500.));
+        assert_eq!(single.coverage_pct, None);
+        assert_eq!(single.target_tracking_pct, None);
+        assert_eq!(single.planned_elapsed_pct, Some(0.));
+    }
+
+    #[test]
+    fn measured_gaps_and_invalid_samples_are_not_covered() {
+        let points = [sample(0., 500.), sample(1., 518.), sample(2., f64::NAN),
+            sample(3., 490.), sample(10., 500.), sample(11., 500.),
+            sample(11., 530.), sample(9., 530.)];
+        let power = [Some(0.), None, Some(2.), Some(-1.), Some(1.), Some(1.), Some(1.), Some(1.)];
+        let m = measure_session(&points, &power, 60., Some(30.));
+        assert_eq!(m.valid_samples, 5);
+        assert_eq!(m.reported_power_samples, 3);
+        assert_eq!(m.observed_window_s, Some(11.));
+        assert_eq!(m.covered_s, Some(2.));
+        assert!((m.coverage_pct.unwrap() - 200. / 11.).abs() < 1e-9);
+        assert_eq!(m.target_tracking_pct, Some(80.));
+        assert_eq!(m.mean_abs_error_f, Some(5.6));
+        assert_eq!(m.overshoot_f, Some(18.));
+        assert_eq!(m.planned_elapsed_pct, Some(50.));
+        assert_eq!(measure_session(&points, &power[..1], 60., None).reported_power_samples, 0);
+    }
+
+    #[test]
+    fn implausible_temperature_samples_are_not_admitted_or_counted() {
+        let m = measure_session(&[sample(0., -1.), sample(1., 500.), sample(2., 2000.)],
+            &[Some(1.), Some(1.), Some(1.)], 60., None);
+        assert_eq!(m.valid_samples, 1);
+        assert_eq!(m.reported_power_samples, 1);
+        assert_eq!(m.avg_temp_f, Some(500.));
+        assert_eq!(m.coverage_pct, None);
+    }
+
+    #[test]
+    fn measured_perfect_or_hot_trace_does_not_award_extraction_draw_or_xp() {
+        let full = [sample(0., 500.), sample(1., 500.), sample(2., 500.)];
+        let scored = measured_recording(&full, &[Some(1.), Some(2.), Some(1.)], 60., Some(60.));
+        let live = live_measurement(&full, &[], 60., Some(60.));
+        assert_eq!(scored.scoring_version, SCORING_VERSION);
+        assert_eq!((scored.total, scored.grade.as_str(), scored.xp), (0., "-", 0));
+        assert_eq!((scored.extraction, scored.completion, scored.pull), (0., 0., 0.));
+        assert!(scored.tags.is_empty() && scored.draw_estimate.is_none());
+        assert_eq!(scored.measurement.unwrap().target_tracking_pct, Some(100.));
+        assert_eq!(scored.measurement.unwrap().planned_elapsed_pct, Some(100.));
+        assert_eq!((live.total, live.grade.as_str(), live.xp), (0., "-", 0));
+        assert!(live.draw_estimate.is_none());
+        let back: ScoreBreakdown = serde_json::from_str(&serde_json::to_string(&scored).unwrap()).unwrap();
+        assert_eq!(back, scored);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use super::LEGACY_SCORING_VERSION as SCORING_VERSION;
 
     fn flat_trace(duration: f64, target: f64, actual: impl Fn(f64) -> f64) -> Vec<TracePoint> {
         let mut v = Vec::new();

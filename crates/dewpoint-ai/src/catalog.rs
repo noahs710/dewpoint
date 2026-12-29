@@ -143,8 +143,9 @@ pub enum VisionBackend {
 impl VisionBackend {
     pub const ALL: [Self; 2] = [Self::Cpu, Self::Vulkan];
     pub fn id(self) -> &'static str { match self { Self::Cpu => "cpu", Self::Vulkan => "vulkan-radeon" } }
-    pub fn from_id(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|b| b.id() == id) }
-    pub fn label(self) -> &'static str { match self { Self::Cpu => "CPU (default)", Self::Vulkan => "Vulkan (single AMD Radeon RX GPU, experimental)" } }
+    // Keep the persisted legacy ID for compatibility with existing installs.
+    pub fn from_id(id: &str) -> Option<Self> { if id == "vulkan" { Some(Self::Vulkan) } else { Self::ALL.into_iter().find(|b| b.id() == id) } }
+    pub fn label(self) -> &'static str { match self { Self::Cpu => "CPU (default)", Self::Vulkan => "Vulkan (single compatible GPU, experimental)" } }
     pub fn runtime_id(self) -> &'static str { match self { Self::Cpu => VISION_RUNTIME, Self::Vulkan => VISION_VULKAN_RUNTIME } }
 }
 const WHISPER_BIN: &str = "bin/whisper";

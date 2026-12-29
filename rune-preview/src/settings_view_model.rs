@@ -183,6 +183,7 @@ mod tests {
             snapshot_after_ack: snapshot.map(Arc::new),
             session_observation: None,
             device_action: None,
+            command_ack: None,
         };
         feedback.begin(Toggle::AutoRecord, ActionId(1), true);
         feedback.finish(

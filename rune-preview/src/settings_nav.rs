@@ -1,11 +1,12 @@
 use crate::{
     DIM, MUTED, Palette, State, TEXT, c, ca, experience::chip, interactive_feedback, label, panel,
 };
-use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row};
 
 pub const VOICE: usize = 6;
 pub const API: usize = 7;
 pub const HUD: usize = 8;
+pub const DIAGNOSTICS: usize = 9;
 struct Topic {
     title: &'static str,
     key: &'static str,
@@ -26,14 +27,14 @@ const TOPICS: &[Topic] = &[
         key: "nav-voice",
         section: Some(VOICE),
         group: "",
-        terms: "microphone mic whisper wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker windows transcription transcribe humor length text to speech tts record audio",
+        terms: "microphone mic whisper wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio",
     },
     Topic {
-        title: "Coach & display",
+        title: "Voice coach & display",
         key: "tools-0",
         section: Some(0),
         group: "",
-        terms: "voice breathing pace accessibility contrast motion reduced captions keyboard forecast spoken replies",
+        terms: "voice coach automatic session prompts status warmup warming ready breathing pace accessibility contrast motion reduced captions keyboard forecast spoken replies",
     },
     Topic {
         title: "Dashboard & HUD",
@@ -75,7 +76,7 @@ const TOPICS: &[Topic] = &[
         key: "tools-5",
         section: Some(5),
         group: "",
-        terms: "storage backup restore recover recovery export clear session sessions history data automatic local diagnostics troubleshooting routines automation retention clean",
+        terms: "storage backup restore recover recovery export clear session sessions history data automatic local routines automation retention clean",
     },
     Topic {
         title: "Local API",
@@ -83,6 +84,13 @@ const TOPICS: &[Topic] = &[
         section: Some(API),
         group: "",
         terms: "rest server websocket port address copy localhost",
+    },
+    Topic {
+        title: "Connection diagnostics",
+        key: "nav-diagnostics",
+        section: Some(DIAGNOSTICS),
+        group: "",
+        terms: "bluetooth transport host latency cadence timing read request batch polling stale sample interval diagnostics troubleshooting connection error adapter health",
     },
 ];
 
@@ -102,7 +110,7 @@ fn topic_matches(topic: &Topic, query: &str) -> bool {
 
 fn voice_panel_for_query(query: &str) -> usize {
     let has = |word: &str| words(query).any(|w| w == word);
-    if has("shortcut") || has("speaker") || has("spoken") || has("humor")
+    if has("shortcut") || has("speaker") || has("spoken") || has("humor") || has("kokoro") || has("pocket")
         || has("tts") || (has("windows") && has("voice"))
         || (has("text") && has("speech")) || words(query).any(|w| w.starts_with("repl"))
     {
@@ -182,10 +190,9 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
         );
     }
     head = head.child(
-        text_input(search, TextStyle::new(13., 500.))
+        crate::text_fields::single_line(search, TextStyle::new(13., 500.))
             .key("settings-search")
             .label("Find a setting")
-            .single_line()
             .max_len(80)
             .grow(1.)
             .min_w(0.)
@@ -379,12 +386,32 @@ mod tests {
         assert_eq!(sections("clear session history"), vec![Some(5)]);
         assert_eq!(sections("wake microphone"), vec![Some(VOICE)]);
         assert_eq!(sections("auto-record"), vec![None]);
+        assert_eq!(sections("host latency"), vec![Some(DIAGNOSTICS)]);
         assert!(sections("unrecognized-settings-token").is_empty());
         assert_eq!(voice_panel_for_query("practice shortcut"), 1);
         assert_eq!(voice_panel_for_query("windows voice"), 1);
         assert_eq!(voice_panel_for_query("spoken replies"), 1);
         assert_eq!(voice_panel_for_query("local ai model"), 2);
         assert_eq!(voice_panel_for_query("wake microphone"), 0);
+    }
+
+    #[test]
+    fn diagnostics_search_opens_read_only_preview_panel() {
+        let mut state = State::default();
+        state.page(6);
+        state.experience.search = Some(TextEdit::new("host latency"));
+        let mut rt = rune::Runtime::new(state, crate::view, (1440., 900.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("search-nav-diagnostics");
+        rt.frame(0.);
+        assert_eq!(rt.state.experience.section, Some(DIAGNOSTICS));
+        assert!(rt.find("connect-diagnostics").is_some());
+        assert!(rt.find("diagnostic-health").is_some());
+        let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains("Device-free mode"), "{text}");
+        assert!(text.contains("No accepted physical timing observations"), "{text}");
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
     }
 
     #[test]

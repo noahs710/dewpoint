@@ -1,6 +1,78 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+/// Deterministically witness negotiated overlap without wall-clock timing.
+/// Only synthetic, read-only commands issued after device opening are traced.
+struct ReadWindowWitness {
+    inner: Arc<dyn crate::link::Link>,
+    enabled: AtomicBool,
+    events: StdMutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl crate::link::Link for ReadWindowWitness {
+    async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+        if self.enabled.load(SeqCst) {
+            assert_eq!(packet.get(2), Some(&crate::protocol::OP_READ_SHORT));
+            self.events.lock().unwrap().push(String::from_utf8(packet[7..].to_vec()).unwrap());
+        }
+        self.inner.send(packet).await
+    }
+    async fn recv(&self) -> Result<Vec<u8>, CoreError> {
+        let reply = self.inner.recv().await;
+        if self.enabled.load(SeqCst) && reply.is_ok() {
+            self.events.lock().unwrap().push("reply".into());
+        }
+        reply
+    }
+    async fn disconnect(&self) { self.inner.disconnect().await }
+}
+
+#[tokio::test]
+async fn active_session_pairs_preserve_values_and_limit_read_overlap() {
+    for family in [Family::Peak, Family::Proxy] {
+        let witness = Arc::new(ReadWindowWitness {
+            inner: virtual_link(family, "Polling fixture"),
+            enabled: AtomicBool::new(false),
+            events: Default::default(),
+        });
+        let dev = PuffcoDevice::open(witness.clone()).await.unwrap();
+        assert!(dev.client.can_group_reads());
+        let previous = LiveTelemetry::default();
+        let power = dev.read_f("heater_power").await.unwrap();
+        let target = if family == Family::Proxy { 515.0 } else { dev.read_f("session_target").await.unwrap_or(previous.session_target_f) };
+        let elapsed = dev.read_f("elapsed").await.unwrap();
+        let total = dev.read_f("total_time").await.unwrap();
+        witness.enabled.store(true, SeqCst);
+        let candidate = Host::read_active_session_fields(&dev, &previous, Some(515.0)).await;
+        witness.enabled.store(false, SeqCst);
+        assert_eq!(candidate, (power, target, elapsed, total));
+        let expected = if family == Family::Peak {
+            vec!["/p/htr/pwr", "/p/app/thc/temp", "reply", "reply", "/p/app/stat/elap", "/p/app/stat/tott", "reply", "reply"]
+        } else {
+            // Proxy reuses its already observed target; no extra target wire read.
+            vec!["/p/htr/pwr", "reply", "/p/app/stat/elap", "/p/app/stat/tott", "reply", "reply"]
+        };
+        assert_eq!(witness.events.lock().unwrap().as_slice(), expected.as_slice());
+        dev.client.shutdown().await;
+        assert!(!dev.client.can_group_reads());
+    }
+}
+
+#[test]
+fn host_command_latency_labels_do_not_include_arguments() {
+    assert_eq!(command_latency_kind(&Op::Connect { id: "sensitive-id".into() }), "connect");
+    assert_eq!(command_latency_kind(&Op::ConnectDiscovered { id: "sensitive-id".into() }), "connect");
+    assert_eq!(command_latency_kind(&Op::Start { slot: Some(2) }), "start");
+    assert_eq!(command_latency_kind(&Op::Stop), "stop");
+    let cmd = Cmd::new(None, Op::Stop, None);
+    let started = cmd.queued_at + Duration::from_millis(12);
+    let finished = started + Duration::from_millis(34);
+    assert_eq!(host_duration_ms(started, cmd.queued_at), 12);
+    assert_eq!(host_duration_ms(finished, started), 34);
+    assert_eq!(host_duration_ms(finished, cmd.queued_at), 46);
+}
+
 struct TimedLink {
     inner: Arc<dyn crate::link::Link>,
     trigger: &'static str,

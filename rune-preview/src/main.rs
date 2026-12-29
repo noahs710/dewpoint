@@ -8,6 +8,7 @@ mod background;
 mod bound_pages;
 mod control_intents;
 mod core_bridge;
+mod connect_diagnostics;
 mod curve_run_confirmation;
 mod curve_run_overlay;
 mod curve_run_state;
@@ -66,6 +67,7 @@ mod simulator_picker;
 mod simulator_picker_view;
 mod simulator_state;
 mod tray_lifecycle_candidate;
+mod text_fields;
 mod ui_backend;
 
 mod palette;
@@ -180,6 +182,7 @@ struct State {
     )>,
     last_snapshot: std::sync::Arc<dewpoint_core::snapshot::Snapshot>,
     display_observer: display_observer::DisplayObserver,
+    connect_diagnostics: connect_diagnostics::DiagnosticsHistory,
     opacity_model: opacity_model::OpacityModel,
     hud_lifecycle: hud_native::HudLifecycle,
     /// HUD subtitle: voices heard in the last few seconds, or a short local-AI reply.
@@ -327,6 +330,7 @@ impl State {
             history_pending: None,
             last_snapshot: snapshot.clone(),
             display_observer: Default::default(),
+            connect_diagnostics: Default::default(),
             opacity_model: opacity_model::OpacityModel::new(&snapshot.settings),
             hud_lifecycle: Default::default(),
             hud_subtitle: Default::default(),
@@ -777,6 +781,7 @@ impl State {
         let service_changed = self.poll_service_receipt();
         let evidence = self.bridge.poll_evidence();
         let next = self.bridge.snapshot();
+        self.connect_diagnostics.observe(&next, self.live_launch && self.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !self.bridge.is_closed());
         let picker_was_open = self.navigation.overlay == navigation_model::Overlay::DevicePicker;
         let old_connected = self.last_snapshot.connection.status
             == dewpoint_core::snapshot::ConnStatus::Connected;
@@ -800,6 +805,7 @@ impl State {
             || old_hud != self.hud_lifecycle.phase()
             || report_hud_failure;
         for item in evidence {
+            self.connect_diagnostics.observe_command_ack(&item, &next, self.live_launch && self.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !self.bridge.is_closed());
             self.remember_flow.finish(&item, &next);
             let result = self.action_tracker.finish(
                 &item.result,
@@ -1416,7 +1422,8 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     let pairing_here = s.page == 0 && !connected;
     if !pairing_here { sidebar = sidebar.child(device_button); }
     if snap.daily.completed && snap.daily.dismissed && !snap.daily.id.is_empty() {
-            let title = if snap.daily.title.trim().is_empty() { "Daily challenge".to_string() } else { snap.daily.title.clone() };
+            let title = if snap.daily.title.trim().is_empty() { if snap.daily.retired { "Legacy challenge".into() } else { "Daily challenge".into() } } else { snap.daily.title.clone() };
+            let retired=snap.daily.retired;
             let date = snap.daily.date.clone();
             let id = snap.daily.id.clone();
             let round = snap.daily.round;
@@ -1435,8 +1442,8 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
                     .child(label("+", 14.0, 700.0, p.secondary)))
                 .key("sidebar-daily-challenge")
                 .role("button")
-                .label(format!("Daily challenge: {title}, {streak} day streak"))
-                .help("Open the minimized daily challenge")
+                .label(format!("{}: {title}, {streak} day streak",if retired {"Legacy challenge"} else {"Daily challenge"}))
+                .help(if retired {"Open the minimized historical challenge"} else {"Open the minimized daily challenge"})
                 .focusable(true), p.secondary, true)
                 .on_press(move |state: &mut State| {
                     if state.bridge.pending_count() != 0 { return; }
@@ -2078,7 +2085,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Overlay::None => None,
         Overlay::Shortcuts => Some(overlays::shortcuts(p)),
         Overlay::CurveImport => Some(curve_transfer::import_view(p, s)),
-        Overlay::CurveShare => Some(curve_transfer::share_view(p, s)),
         Overlay::CurveRunConfirm => s
             .curve_review()
             .as_ref()
@@ -2505,7 +2511,7 @@ fn main() {
         families: ("Inter", "JetBrains Mono"),
         min_size: Some(main_window_spec::MIN_SIZE),
         on_key: Some(on_key),
-        setup: Some(|s, wake| { s.bridge.install_wake(wake.clone()); s.start_updater(wake.clone()); s.start_ai(wake); }),
+        setup: Some(|s, wake| { s.bridge.install_wake(wake.clone()); s.start_updater(wake.clone()); dewpoint_rune_preview::local_tts::install_wake(wake.clone()); s.start_ai(wake); }),
         poll: Some(|s, now, tx| {
             let changed = s.refresh();
             if std::mem::take(&mut s.update_handoff) { tx.quit(); }
@@ -2515,7 +2521,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            crate::intelligence::tick(s,tx) | crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | changed
+            crate::intelligence::tick(s,tx) | crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | dewpoint_rune_preview::local_tts::take_update() | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),
@@ -3727,6 +3733,10 @@ mod tests {
         fn click(rt: &mut Runtime<State>, key: &str) {
             rt.frame(0.0);
             let (x, y) = rt.find(key).expect(key);
+            let element = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect(key);
+            assert!(x >= element.visible[0] && x <= element.visible[0] + element.visible[2]
+                && y >= element.visible[1] && y <= element.visible[1] + element.visible[3]
+                && element.visible[2] > 0. && element.visible[3] > 0., "{key} is offscreen: {:?} {:?}", element.rect, element.visible);
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.0);
@@ -3765,6 +3775,10 @@ mod tests {
         rt.frame(0.0);
         let initial = rt.state.bridge.snapshot().curves.len();
         click(&mut rt, "curve-new");
+        // Chart-first editing puts metadata beneath the full-width plot.
+        // Scroll to the fields just as a user would before sending pointer events.
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("curves-page"));
+        rt.frame(0.0);
         click(&mut rt, "curve-name-input");
         rt.key(rune::KeyEvent {
             key: rune::Key::Command('a'),
@@ -3800,6 +3814,8 @@ mod tests {
             "Native editable metadata"
         );
         assert!(rt.state.curve_text.permit_save(&rt.state.curve_model));
+        rt.update(|_, tx| tx.scroll_to_instant("curves-page", 0., 0.));
+        rt.frame(0.0);
         click(&mut rt, "curve-save");
         wait(&mut rt);
         let id = match rt.state.last_tracked.as_ref().unwrap() {

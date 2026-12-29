@@ -163,7 +163,9 @@ pub fn compute_stats(sessions: &[SessionRecord], custom_curves: u32, counters: &
     let mut days: Vec<chrono::NaiveDate> = Vec::new();
     for r in sessions {
         s.sessions += 1;
-        let recorded = r.score.is_some() && !r.trace.is_empty();
+        // New v3 telemetry records are still counted in the library, but
+        // cannot drive retired user/consumption/time-based achievements or XP.
+        let recorded = r.score.as_ref().is_some_and(|s| s.scoring_version < crate::scoring::SCORING_VERSION) && !r.trace.is_empty();
         if !recorded {
             continue;
         }
@@ -275,7 +277,7 @@ pub const ACHIEVEMENTS: &[AchievementDef] = &[
     AchievementDef { id: "steady_hand", name: "Steady Hand", description: "Hold chamber temperature within a 6°F spread for a whole session.", icon: "WAVE_SINE", tier: Tier::Silver, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "terp_purist", name: "Terp Purist", description: "Complete a session that never exceeds 470°F.", icon: "LEAF", tier: Tier::Silver, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "cloud_chaser", name: "Cloud Chaser", description: "Average 520°F or hotter across a completed session.", icon: "CLOUD", tier: Tier::Silver, category: Category::Skill, goal: 1.0 },
-    AchievementDef { id: "full_extraction", name: "Full Extraction", description: "Keep 90% of a session inside the 430-590°F vapor band.", icon: "GAUGE", tier: Tier::Gold, category: Category::Skill, goal: 1.0 },
+    AchievementDef { id: "full_extraction", name: "Legacy range", description: "Historical v2 temperature-band milestone (not material extraction).", icon: "GAUGE", tier: Tier::Gold, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "temp_storm", name: "Temp Storm", description: "Push the chamber to 570°F or higher.", icon: "THERMOMETER_HOT", tier: Tier::Gold, category: Category::Skill, goal: 1.0 },
     AchievementDef { id: "alchemist", name: "Alchemist", description: "Earn 1000 lifetime XP.", icon: "FLASK", tier: Tier::Gold, category: Category::Skill, goal: 1000.0 },
     AchievementDef { id: "curve_curious", name: "Curve Curious", description: "Run a heat curve session to completion.", icon: "CHART_LINE", tier: Tier::Bronze, category: Category::Curves, goal: 1.0 },
@@ -477,14 +479,29 @@ mod tests {
             r.trace.push(TracePoint { t, target_f: target, actual_f: actual });
             t += 1.0;
         }
-        r.finalize();
+        r.score = Some(crate::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
         r
+    }
+
+    #[test]
+    fn measured_v3_does_not_feed_legacy_skill_or_time_achievements() {
+        let mut r = rec(1, 12, 90.0, 570.0, 570.0, SessionKind::Curve);
+        r.score = None;
+        r.finalize_with_elapsed(Some(90.));
+        let stats = compute_stats(&[r], 0, &Counters::default());
+        assert_eq!(stats.sessions, 1);
+        assert_eq!(stats.completed_sessions, 0);
+        assert_eq!(stats.full_extraction_sessions, 0);
+        assert_eq!(stats.total_duration_s, 0.);
+        assert_eq!(stats.best_score, 0.);
+        assert_eq!(stats.total_xp, 0);
+        assert_eq!(stats.temp_storm_sessions, 0);
     }
 
     #[test]
     fn first_dab_and_curve_unlocks() {
         let mut r = rec(1, 12, 40.0, 500.0, 465.0, SessionKind::Curve);
-        r.finalize();
+        r.score = Some(crate::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
         assert_eq!(r.grade(), "S+", "{:?}", r.score);
         let mut unlocked = BTreeMap::new();
         let fresh = check_unlocks(&[r], 0, &Counters::default(), &mut unlocked, "2026-12-26T00:00:00Z");
@@ -697,7 +714,7 @@ mod tests {
 
         let mut partial = rec(3, 14, 40.0, 490.0, 490.0, SessionKind::Curve);
         partial.planned_duration_s = 100.0;
-        partial.finalize();
+        partial.score = Some(crate::scoring::score_session(&partial.trace, partial.planned_duration_s, partial.kind));
         let s = compute_stats(&[partial], 0, &Counters::default());
         assert_eq!(s.completed_sessions, 1);
         assert!(s.total_xp > 0 && s.total_duration_s == 40.0);
@@ -760,7 +777,7 @@ mod tests {
             for i in 0..=40 {
                 r.trace.push(TracePoint { t: i as f64, target_f: 490.0, actual_f: 490.0 });
             }
-            r.finalize();
+            r.score = Some(crate::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
             r
         };
         let mut night = session_at(local_dt(10, 23));

@@ -8,7 +8,7 @@ use crate::lantern::{LanternKind, LedParams};
 use crate::led_scene::LedScene;
 use crate::led_show::LedShow;
 use crate::profile::Profile;
-use crate::scoring::{LiveScore, SessionKind, TracePoint};
+use crate::scoring::{LiveScore, MeasuredSessionQuality, SessionKind, TracePoint};
 use crate::session::SessionRecord;
 use crate::store::{LedSchedule, Settings};
 use serde::{Deserialize, Serialize};
@@ -421,6 +421,10 @@ pub fn palettes_info() -> Vec<PaletteInfo> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ScanInfo {
     pub scanning: bool,
+    /// Automatic acquisition has not yet begun connecting. A user may cancel
+    /// that intent; the discovery scan itself can still complete normally.
+    #[serde(default)]
+    pub auto_connecting: bool,
     pub devices: Vec<ScannedDevice>,
     pub error: Option<String>,
     pub last_scan: Option<String>,
@@ -481,6 +485,10 @@ pub struct SessionSummary {
     pub stability_f: f64,
     pub completion_pct: f64,
     pub trace_len: usize,
+    #[serde(default)]
+    pub scoring_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<MeasuredSessionQuality>,
 }
 
 impl From<&SessionRecord> for SessionSummary {
@@ -510,6 +518,8 @@ impl From<&SessionRecord> for SessionSummary {
             stability_f: m.map(|m| m.stability_f).unwrap_or(0.0),
             completion_pct: m.map(|m| m.completion_pct).unwrap_or(0.0),
             trace_len: r.trace.len(),
+            scoring_version: r.score.as_ref().map_or(0, |s| s.scoring_version),
+            measurement: r.score.as_ref().and_then(|s| s.measurement),
         }
     }
 }

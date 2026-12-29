@@ -12,7 +12,7 @@ use crate::{
 };
 use dewpoint_core::{snapshot::Snapshot, store::VoiceInput};
 use dewpoint_voice::InputDevice;
-use rune::{El, TextEdit, TextStyle, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, col, el, row};
 fn label(value: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     base_label(value, size, weight, color)
         .wrap_anywhere()
@@ -396,10 +396,9 @@ pub fn api_port_editor(p: Palette, s: &State, snapshot: &Snapshot) -> El {
         let valid = Preference::port(snapshot, d.base, &d.text.text).is_some();
         body = body
             .child(
-                text_input(&d.text, TextStyle::new(12.0, 600.0))
+                crate::text_fields::single_line(&d.text, TextStyle::new(12.0, 600.0))
                     .key("api-port-input")
                     .label("Saved API port")
-                    .single_line()
                     .max_len(5)
                     .w_full()
                     .h(32.)
@@ -472,6 +471,9 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
         s.mic_enumerable(),
         |s| s.enumerate_microphones(),
     ));
+    if base.is_none() {
+        body=body.child(label("Auto selects an available microphone or a uniquely active input when voice is enabled. Speak during startup if multiple microphones are available; manual selection remains available.",11.,400.,MUTED));
+    }
     match &model.catalog {
         Catalog::Idle => {}
         Catalog::Pending => {
@@ -480,16 +482,16 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
         Catalog::Unavailable(e) => body = body.child(label(e, 11., 400., DIM)),
         Catalog::Confirmed(rows) => {
             if rows.is_empty() {
-                body=body.child(label("No named input was enumerated; the OS query may be unavailable. Windows default is not verified.",11.,400.,DIM));
+                body=body.child(label("No named input was enumerated; the OS query may be unavailable. Auto cannot select an unavailable endpoint.",11.,400.,DIM));
             }
             let before = base.clone();
             body = body.child(choice_action(
                 p,
                 "service-mic-default",
                 if base.is_none() {
-                    "Windows default (saved)"
+                    "Auto microphone (saved)"
                 } else {
-                    "Use Windows default"
+                    "Use Auto microphone"
                 },
                 eligible && base.is_some(),
                 base.is_none(),

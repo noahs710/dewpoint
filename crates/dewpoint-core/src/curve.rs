@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 pub const CURVE_NAME_MAX: usize = 48;
 pub const CURVE_DESC_MAX: usize = 200;
+pub const MAX_SHARE_CODE_BYTES: usize = 16_384;
 pub const KEYFRAME_MAX_T: f64 = 120.0;
 pub const MIN_KEYFRAMES: usize = 2;
 
@@ -272,8 +273,8 @@ impl Curve {
             .iter()
             .map(|kf| {
                 serde_json::json!([
-                    (kf.t * 100.0).round() / 100.0,
-                    (kf.temp_f * 10.0).round() / 10.0,
+                    kf.t,
+                    kf.temp_f,
                     kf.interp.code().to_string()
                 ])
             })
@@ -298,6 +299,9 @@ impl Curve {
     /// descriptions that are too long are truncated on character boundaries; out-of-range numbers
     /// are rejected rather than silently clamped.
     pub fn from_share_code(code: &str) -> Result<Curve, CoreError> {
+        if code.len() > MAX_SHARE_CODE_BYTES {
+            return Err(CoreError::Invalid("share code exceeds the input limit".into()));
+        }
         let trimmed = code.trim();
         let body = trimmed
             .strip_prefix("DEW1-")
@@ -387,6 +391,44 @@ impl Curve {
         // Strict pass first so out-of-range numbers are rejected instead of clamped by validate_and_fix.
         curve.validate()?;
         curve.validate_and_fix()
+    }
+
+    /// Prepare the same unique, local-only custom curve in the import preview
+    /// and again under the Store lock before writing. Shared IDs never grant
+    /// permission to overwrite a stored curve. The complete snapshot may
+    /// contain edited presets; fall back to factory rows only for absent IDs.
+    pub fn prepare_import_code(code: &str, existing: &[Curve]) -> Result<Self, CoreError> {
+        let mut curve = Self::from_share_code(code)?;
+        curve.builtin = false;
+        curve.created_at.clear();
+        let factory = Self::builtin_presets();
+        let reserved = existing.iter().chain(factory.iter().filter(|p| {
+            !existing.iter().any(|c| c.id == p.id)
+        })).collect::<Vec<_>>();
+
+        // slug() generates a random fallback for names without ASCII letters
+        // or digits. Imports need a deterministic preview/commit identity.
+        let base = if curve.name.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            slug(&curve.name)
+        } else {
+            "curve".into()
+        };
+        let id = (1..=1000).find_map(|n| {
+            let suffix = if n == 1 { String::new() } else { format!("-{n}") };
+            let stem = base[..base.len().min(48 - suffix.len())].trim_end_matches('-');
+            let candidate = format!("{stem}{suffix}");
+            (!reserved.iter().any(|c| c.id == candidate)).then_some(candidate)
+        }).ok_or_else(|| CoreError::Invalid("no unique import curve id is available".into()))?;
+        let name = (1..=1000).find_map(|n| {
+            let suffix = if n == 1 { String::new() } else { format!(" {n}") };
+            let stem = curve.name.trim().chars().take(CURVE_NAME_MAX - suffix.len()).collect::<String>();
+            let candidate = format!("{}{suffix}", stem.trim_end());
+            (!reserved.iter().any(|c| c.name.eq_ignore_ascii_case(&candidate))).then_some(candidate)
+        }).ok_or_else(|| CoreError::Invalid("no unique import curve name is available".into()))?;
+        curve.id = id;
+        curve.name = name;
+        curve.validate()?;
+        Ok(curve)
     }
 
     pub fn builtin_presets() -> Vec<Curve> {
@@ -1122,6 +1164,50 @@ mod tests {
         let back = Curve::from_share_code(&encode_payload(&payload)).unwrap();
         assert!(close(back.keyframes[0].t, 0.0));
         assert!(close(back.keyframes[1].t, 10.0));
+    }
+
+    #[test]
+    fn share_code_keeps_adjacent_fractional_keyframes_and_bounds_core_input() {
+        let curve = Curve::new("precision", "Precision fixture", vec![
+            Keyframe::new(0.0, 450.0125, Interp::Smooth),
+            Keyframe::new(10.001, 451.0375, Interp::Hold),
+            Keyframe::new(10.002, 452.0625, Interp::Linear),
+        ], 20.0);
+        curve.validate().unwrap();
+        let restored = Curve::from_share_code(&curve.share_code()).unwrap();
+        assert_eq!(restored.keyframes, curve.keyframes);
+        assert_eq!(restored.duration_s, curve.duration_s);
+        let oversized = format!("DEW1-{}", " ".repeat(MAX_SHARE_CODE_BYTES));
+        assert!(Curve::from_share_code(&oversized).unwrap_err().to_string().contains("input limit"));
+    }
+
+    #[test]
+    fn import_identity_is_deterministic_and_bounded_even_with_collisions() {
+        // U+6E29 U+5EA6 (no ASCII alphanumeric characters).
+        let unicode_name = "\u{6e29}\u{5ea6}";
+        let curve = Curve::new("private-id", unicode_name, vec![
+            Keyframe::new(0.0, 450.0, Interp::Linear),
+            Keyframe::new(10.0, 460.0, Interp::Hold),
+        ], 20.0);
+        let code = curve.share_code();
+        let a = Curve::prepare_import_code(&code, &[]).unwrap();
+        let b = Curve::prepare_import_code(&code, &[]).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.id, "curve");
+        assert!(!a.builtin && a.created_at.is_empty());
+        let c = Curve::prepare_import_code(&code, &[a.clone()]).unwrap();
+        assert_eq!(c.id, "curve-2");
+        assert_ne!(c.name, a.name);
+        let mut long = curve.clone();
+        long.name = "a".repeat(CURVE_NAME_MAX);
+        let code = long.share_code();
+        let a = Curve::prepare_import_code(&code, &[]).unwrap();
+        let b = Curve::prepare_import_code(&code, &[a.clone()]).unwrap();
+        assert_eq!(b.name.chars().count(), CURVE_NAME_MAX);
+        assert!(b.name.ends_with(" 2"));
+        assert_ne!(a.id, b.id);
+        assert_ne!(a.name, b.name);
+        b.validate().unwrap();
     }
 
     #[test]

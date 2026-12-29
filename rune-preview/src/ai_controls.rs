@@ -3,9 +3,9 @@
 //! requested for text only; proposals do not dispatch physical actions.
 use crate::{DIM, MUTED, State, TEXT, ca, interactive_feedback, label};
 use dewpoint_ai::{InstallError, InstallProgress, InstallState, Status};
-use dewpoint_ai::store::Feature;
+use dewpoint_ai::store::{Feature, SpeechAcceleration};
 use dewpoint_ai::catalog::{SpeechModel, VisionModel, VisionBackend};
-use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, Tx, col, el, row};
 use std::{
     sync::{
         Arc, Mutex, MutexGuard,
@@ -20,6 +20,7 @@ enum JobKind {
     VoiceAutoSetup { ticket: u64, model: SpeechModel },
     InstallSpeechModel(SpeechModel),
     SelectSpeechModel(SpeechModel),
+    SelectSpeechAcceleration(SpeechAcceleration),
     InstallVisionModel(VisionModel),
     SelectVisionModel(VisionModel),
     InstallVisionBackend(VisionBackend),
@@ -46,6 +47,7 @@ impl JobKind {
             Self::InstallFeature(Feature::Vision) => "Preparing AI vision components.",
             Self::InstallSpeechModel(_) => "Preparing selected speech quality tier.",
             Self::SelectSpeechModel(_) => "Saving selected speech model.",
+            Self::SelectSpeechAcceleration(_) => "Saving speech hardware preference.",
             Self::InstallVisionModel(_) => "Preparing selected vision model and matching projector.",
             Self::SelectVisionModel(_) => "Saving selected vision model.",
             Self::InstallVisionBackend(_) => "Installing or verifying selected vision runtime.",
@@ -516,6 +518,11 @@ impl AiService {
     fn request_install_speech_model(&mut self, model: SpeechModel) {
         if !self.status.speech_model_ready(model) { self.start_job(JobKind::InstallSpeechModel(model)); }
     }
+    fn request_speech_acceleration(&mut self, preference: SpeechAcceleration) {
+        if self.status.speech_acceleration != preference {
+            self.start_job(JobKind::SelectSpeechAcceleration(preference));
+        }
+    }
     fn request_select_speech_model(&mut self, model: SpeechModel) {
         if model != self.status.speech_model && self.status.speech_model_ready(model) { self.start_job(JobKind::SelectSpeechModel(model)); }
     }
@@ -652,6 +659,10 @@ impl AiService {
                 JobKind::VoiceAutoSetup { .. } => Notice::failure("Voice setup requires an explicit Enable voice request."),
                 JobKind::InstallFeature(feature) => install(&dir, Some(feature), None, None, None, updates, cancel, waker),
                 JobKind::InstallSpeechModel(model) => install(&dir, Some(Feature::Speech), Some(model), None, None, updates, cancel, waker),
+                JobKind::SelectSpeechAcceleration(preference) => match dewpoint_ai::store::set_speech_acceleration_in(&dir, preference) {
+                    Ok(_) => Notice::success(format!("{} saved. The backend is checked on the next explicit Enable voice request; no microphone was opened.", preference.label())),
+                    Err(err) => Notice::failure(err),
+                },
                 JobKind::SelectSpeechModel(model) => match dewpoint_ai::store::set_speech_model_in(&dir, model) {
                     Ok(_) => Notice::success(format!("{} selected for future explicit speech requests.", model.label())),
                     Err(err) => Notice::failure(err),
@@ -918,7 +929,7 @@ fn mib(bytes: u64) -> String {
 }
 
 /// Admission is intentionally false for preview, simulator, muted recognizers,
-/// unknown releases, pending control, and default microphone (not explicitly chosen).
+/// unknown releases, pending control, and Auto microphone (review recording requires an exact manual choice).
 pub(crate) fn push_to_talk(s:&mut State,held:bool,enabled:bool){
     if !held {
         if s.experience.ptt {
@@ -1138,7 +1149,19 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             card = card.child(button(p, toggle_key, if requested { "Turn off" } else { "Enable for local requests" }, eligible).checked(requested)
                 .on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_feature_enabled(feature); }));
             if feature == Feature::Speech {
-                card = card.child(copy("SPEECH QUALITY TIERS (CPU)", 11., 600., MUTED));
+                card = card.child(copy("VOICE HARDWARE", 11., 600., MUTED));
+                for preference in SpeechAcceleration::ALL {
+                    let key = match preference {
+                        SpeechAcceleration::Auto => "ai-speech-hardware-auto",
+                        SpeechAcceleration::Cpu => "ai-speech-hardware-cpu",
+                        SpeechAcceleration::Gpu => "ai-speech-hardware-gpu",
+                    };
+                    let selected = status.speech_acceleration == preference;
+                    card = card.child(button(p, key, preference.label(), !selected).checked(selected)
+                        .on_press(move |s: &mut State| if let Some(ai)=s.ai_service() { ai.request_speech_acceleration(preference); }));
+                }
+                card = card.child(copy("Applies to hands-free Whisper. Auto uses the qualified Vulkan GPU only when its measured footprint is small and current memory and prewarm checks pass; otherwise CPU. GPU explicitly requires those checks and reports failure. Small Accuracy, file transcription and Pocket TTS currently use CPU.", 11., 400., MUTED));
+                card = card.child(copy("SPEECH QUALITY TIERS", 11., 600., MUTED));
                 for tier in SpeechModel::ALL {
                     let (install_key, select_key) = match tier {
                         SpeechModel::TinyFast => ("ai-tier-install-tiny", "ai-tier-select-tiny"),
@@ -1147,7 +1170,12 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     };
                     let installed = status.speech_model_ready(tier);
                     let selected = tier == status.speech_model;
-                    card = card.child(copy(format!("{} | {}", tier.label(), if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }), 11., 450., TEXT));
+                    let recommendation = match tier {
+                        SpeechModel::BaseBalanced => " (recommended)",
+                        SpeechModel::TinyFast => " (smaller, faster)",
+                        SpeechModel::SmallAccuracy => " (larger, slower)",
+                    };
+                    card = card.child(copy(format!("{}{} | {}", tier.label(), recommendation, if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }), 11., 450., TEXT));
                     if installed {
                         card = card.child(button(p, select_key, if selected { "Selected" } else { "Select tier" }, !selected).checked(selected)
                             .on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_select_speech_model(tier); }));
@@ -1155,7 +1183,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         card = card.child(button(p, install_key, "Install this tier", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_speech_model(tier); }));
                     }
                 }
-                card = card.child(copy("Installing a tier never changes the selected model. Larger English models can improve accuracy but may be slower; actual speed and accuracy on your recordings are unverified.", 11., 400., MUTED));
+                card = card.child(copy("Fresh Windows desktop setup recommends Base Balanced (~150 MiB download including runtime). Tiny Fast is available for a smaller, faster setup. Installing a tier never changes the selected model; existing choices remain yours.", 11., 400., MUTED));
             } else {
                 card = card.child(copy("VISION QUALITY TIERS (EXPERIMENTAL)", 11., 600., MUTED));
                 for tier in VisionModel::ALL {
@@ -1190,7 +1218,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         card = card.child(button(p, install_key, "Install runtime only", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_vision_backend(backend); }));
                     }
                 }
-                card = card.child(copy("Vulkan explicitly checks a single Radeon RX adapter, memory headroom and actual model/projector GPU placement at each request. No automatic CPU fallback; CPU remains available by explicit selection.", 11., 400., MUTED));
+                card = card.child(copy("Vulkan checks a single compatible adapter, available-memory headroom (including shared memory where applicable) and actual model/projector GPU placement at every request. No automatic CPU fallback; CPU remains available by explicit selection.", 11., 400., MUTED));
                 card = card.child(copy("Compact vision failed a synthetic accuracy test. Detailed vision is an optional larger, unbenchmarked model (~1.59 GiB model/projector); neither is proven accurate. Installing does not select or enable it.", 11., 400., MUTED));
             }
         }
@@ -1211,8 +1239,8 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         if status.feature_available(Feature::Vision) {
             card = card.child(copy("LOCAL VISION ASSISTANT", 11., 600., MUTED))
                 .child(copy("Type a prompt and optionally select a PNG or 24-bit BMP. No microphone, live screen, device telemetry, or history is accessed. Image is used only for this request. Replies may be wrong; HUD suggestions require Apply.", 11., 400., MUTED))
-                .child(text_input(&service.prompt, TextStyle::new(12., 400.))
-                    .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).padding(8.).radius(8.)
+                .child(crate::text_fields::multiline(&service.prompt, TextStyle::new(12., 400.))
+                    .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).radius(8.)
                     .fill(ca(p.base, 0.52)).border(1., ca(p.primary, 0.2)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
                     .on_edit_opt(|s: &mut State| s.ai_service().filter(|ai| !ai.busy() && ai.status.feature_available(Feature::Vision)).map(|ai| &mut ai.prompt))
                     .on_input_change(|s: &mut State, _| if let Some(ai) = s.ai_service() { ai.reply = None; ai.notice = None; ai.discard_hud_caption(); }))
@@ -1304,6 +1332,7 @@ mod tests {
             speech_enabled: state == InstallState::Installed,
             vision_enabled: state == InstallState::Installed,
             speech_model: SpeechModel::TinyFast,
+            speech_acceleration: SpeechAcceleration::Auto,
             vision_model: VisionModel::CompactExperimental,
             vision_backend: VisionBackend::Cpu,
             components: dewpoint_ai::catalog::COMPONENTS.iter().map(|c| dewpoint_ai::store::ComponentStatus { id:c.id, label:c.label, ok:state == InstallState::Installed, detail:"fixture".into(), download_bytes:c.size }).collect(),

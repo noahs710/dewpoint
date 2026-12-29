@@ -35,10 +35,15 @@ fn insight(x: &Experience, r: &SessionRecord, rows: &[SessionSummary]) -> String
     }
     let mut text = format!("Target {:.0}°F", r.target_temp_f);
     if let Some(sc) = &r.score {
+        if sc.scoring_version>=3 {
+            if let Some(q)=sc.measurement.as_ref().filter(|_|sc.scoring_version==3) {
+                text += &format!(" · Target tracking {} · Coverage {}", crate::intelligence::measured_value(q.target_tracking_pct,0,"%"), crate::intelligence::measured_value(q.coverage_pct,0,"%"));
+            } else { text += " · Measured telemetry unavailable."; }
+        } else if sc.metrics.samples>=2 {
         text += &format!(" · {:.1}°F spread", sc.metrics.stability_f);
         if let Some(d) = &sc.draw_estimate {
             text += &format!(
-                " · {} estimated draws · {:.0}% rhythm consistency",
+                " · {} inferred thermal events · {:.0}% pattern consistency",
                 d.events, d.consistency_pct
             );
         }
@@ -51,25 +56,26 @@ fn insight(x: &Experience, r: &SessionRecord, rows: &[SessionSummary]) -> String
             );
         }
         if sc.metrics.completion_pct >= 80. && sc.metrics.stability_f <= 5. {
-            text += "\nSteady hand earned: at least 80% complete with at most 5°F spread.";
+            text += "\nLegacy score reports at least 80% planned time elapsed and at most 5°F spread.";
         }
         if sc.metrics.overshoot_f > 4. {
             text += &format!(
-                "\nSmart adjustment: this run peaked {:.0}°F over target. Try lowering the target about 5°F next time and watch the first draw.",
+                "\nRecorded peak was {:.0}°F over target.",
                 sc.metrics.overshoot_f
             );
         } else if sc.metrics.stability_f > 6. {
             text += &format!(
-                "\nSmart adjustment: {:.1}°F spread suggests uneven pull or air. Slow the draw rhythm or add 1–2 seconds of warm-up before drawing.",
+                "\nRecorded temperature spread: {:.1}°F. Cause cannot be established from this data.",
                 sc.metrics.stability_f
             );
         }
         if sc.metrics.completion_pct < 85.
+            && sc.metrics.planned_duration_s > 0.5
             && r.planned_duration_s >= 20.
             && r.planned_duration_s <= 120.
         {
             text += &format!(
-                "\nSmart timing: only {:.0}% of the planned {:.0}s completed. Plan about {:.0}s shorter or keep the session running to plan.",
+                "\nLegacy timing estimate: {:.0}% of planned {:.0}s elapsed; about {:.0}s difference.",
                 sc.metrics.completion_pct,
                 r.planned_duration_s,
                 ((r.planned_duration_s as f64 * (1. - sc.metrics.completion_pct / 100.)) / 5.)
@@ -79,9 +85,10 @@ fn insight(x: &Experience, r: &SessionRecord, rows: &[SessionSummary]) -> String
         }
         if sc.metrics.extraction_pct < 70. && sc.metrics.completion_pct >= 60. {
             text += &format!(
-                "\nSmart timing: {:.0}% in the vapor band. Hold the target inside 430–590°F longer and finish before cooling below the band.",
+                "\nLegacy range estimate: {:.0}% of sampled intervals in the 430–590°F temperature band, not material extraction.",
                 sc.metrics.extraction_pct
             );
+        }
         }
     }
     let mut groups = rated
@@ -253,9 +260,17 @@ mod tests {
     #[test]
     fn insights_need_repeated_ratings_and_followup_expires() {
         use dewpoint_voice::VoiceStatusQuery::*;
-        let r = crate::scored_result_fixture::scored_result_fixture(Default::default())
+        let mut r = crate::scored_result_fixture::scored_result_fixture(Default::default())
             .last_result
             .unwrap();
+        // The modal fixture intentionally has no measured samples. This test
+        // requires a synthetic historical record with usable telemetry to exercise
+        // the legacy comparison, so construct its trace rather than claiming
+        // that the layout-only fixture measured anything.
+        r.trace = (0..=15).map(|t| dewpoint_core::scoring::TracePoint {
+            t: t as f64, actual_f: 500. + (t % 3) as f64, target_f: 500.,
+        }).collect();
+        r.score = Some(dewpoint_core::scoring::score_session(&r.trace,r.planned_duration_s,r.kind));
         let mut x = Experience::default();
         let mut rows = Vec::new();
         for i in 0..6 {

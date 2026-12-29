@@ -302,6 +302,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
     let max_width = max_width.clamp(360.0, 648.0);
     let metric_w = ((max_width - 48.0 - 12.0) / 2.0).max(220.0);
     let result = s.last_result.as_ref()?;
+    let measured = result.score.as_ref().is_some_and(|sc| sc.scoring_version >= 3);
     let grade = result.grade();
     let grade_color = match grade {
         "S+" => p.primary,
@@ -322,10 +323,12 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         .min_w(0.0)
         .gap(5.0)
         .child(label(
-            if grade == "-" {
+            if measured {
+                "THERMAL TELEMETRY"
+            } else if grade == "-" {
                 "SESSION SAVED"
             } else {
-                "SESSION SCORE"
+                "THERMAL SCORE"
             },
             10.5,
             600.0,
@@ -334,13 +337,11 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         .child(label(result.display_title(), 23.0, 700.0, TEXT).min_w(0.0).wrap_anywhere())
         .child(
             label(
-                format!(
-                    "{} · {} · {:.1} pts · +{} XP",
-                    crate::read_views::date_label(&result.started_at),
-                    kind,
-                    result.total()*reveal,
-                    result.xp()
-                ),
+                if measured {
+                    format!("{} · {} · Recorded device data", crate::read_views::date_label(&result.started_at), kind)
+                } else {
+                    format!("{} · {} · Legacy {:.1} pts · +{} XP", crate::read_views::date_label(&result.started_at), kind, result.total()*reveal, result.xp())
+                },
                 12.5,
                 400.0,
                 MUTED,
@@ -350,7 +351,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         );
     let mut tags = row().gap(5.0).flex_wrap();
     for tag in result.tags() {
-        tags = tags.child(pill(tag.clone(), p.primary));
+        tags = tags.child(pill(crate::intelligence::display_score_tag(tag), p.primary));
     }
     heading = heading.child(tags);
     let badge = el()
@@ -359,7 +360,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
         .fill(ca(grade_color, 0.10))
         .border(3.0, ca(grade_color, 0.95))
         .center()
-        .child(mono(grade, 38.0, grade_color).dim((0.3+0.7*reveal) as f32));
+        .child(mono(if measured { "–" } else { grade }, 38.0, grade_color).dim((0.3+0.7*reveal) as f32));
     let mut modal = sheet_panel().w(max_width).max_h(max_height).scroll(ScrollSpec::default()).padding(24.0).gap(14.0).child(
         row()
             .gap(11.0)
@@ -375,6 +376,9 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
             )),
     );
     if let Some(score) = &result.score {
+        if measured {
+            modal = modal.child(crate::bound_pages::history::measured_details(p, score.measurement.as_ref().filter(|_| score.scoring_version == 3)));
+        } else {
         let metric = |name: &str, v: f64, max: f64, color: u32| {
             let value = if v.is_finite() {
                 format!("{v:.1} / {max:.0}")
@@ -410,7 +414,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
                         ),
                 )
         };
-        let v2 = score.scoring_version >= 2;
+        let v2 = score.scoring_version == 2;
         let metrics = if v2 {
             row()
                 .gap(12.0)
@@ -420,14 +424,14 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
                     col()
                         .gap(20.0)
                         .child(metric("Consistency", score.consistency, 45.0, p.primary))
-                        .child(metric("Cloud pull", score.pull, 25.0, p.secondary))
+                        .child(metric("Temp deficit", score.pull, 25.0, p.secondary))
                         .child(metric("Stability", score.stability, 5.0, 0x7ddf9f)),
                 )
                 .child(
                     col()
                         .gap(20.0)
-                        .child(metric("Extraction", score.extraction, 10.0, 0xff8dc7))
-                        .child(metric("Completion", score.completion, 10.0, p.iris))
+                        .child(metric("Range points", score.extraction, 10.0, 0xff8dc7))
+                        .child(metric("Elapsed points", score.completion, 10.0, p.iris))
                         .child(metric("Smoothness", score.smoothness, 5.0, 0xf6ca6f)),
                 )
         } else {
@@ -439,14 +443,14 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
                     col()
                         .gap(20.0)
                         .child(metric("Stability", score.stability, 30.0, p.secondary))
-                        .child(metric("Extraction", score.extraction, 15.0, p.primary))
+                        .child(metric("Range points", score.extraction, 15.0, p.primary))
                         .child(metric("Smoothness", score.smoothness, 10.0, 0xf6ca6f)),
                 )
                 .child(
                     col()
                         .gap(20.0)
-                        .child(metric("Precision", score.precision, 30.0, 0x67e4ae))
-                        .child(metric("Completion", score.completion, 15.0, p.iris))
+                        .child(metric("Target tracking", score.precision, 30.0, 0x67e4ae))
+                        .child(metric("Elapsed points", score.completion, 15.0, p.iris))
                         .child(mono(
                             format!(
                                 "{:.0}°F avg · {:.1}°F error",
@@ -461,7 +465,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
             modal = modal.child(
                 label(
                     format!(
-                        "{:.0}°F avg · {:.1}°F pull dip · {:.0}% consistency",
+                        "{:.0}°F avg · {:.1}°F temp deficit · {:.0}% consistency",
                         score.metrics.avg_temp_f,
                         score.metrics.pull_f,
                         if dewpoint_core::scoring::CONSISTENCY_MAX > 0.0 {
@@ -495,7 +499,7 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
             modal = modal.child(
                 label(
                     format!(
-                        "Draw estimate: {} detected events · {:.0}% consistency",
+                        "Legacy thermal event estimate: {} events · {:.0}% consistency",
                         draw.events, draw.consistency_pct
                     ),
                     11.5,
@@ -507,10 +511,11 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
             );
         }
         modal = modal.child(el().h(5.0)).child(
-            label(score.summary.clone(), 12.5, 400.0, MUTED)
+            label(crate::intelligence::display_score_summary(score), 12.5, 400.0, MUTED)
                 .min_w(0.0)
                 .wrap(),
         );
+        }
     }
     if !s.celebrations.is_empty() {
         let mut list = col().gap(6.0).child(label("UNLOCKED", 11.5, 600.0, MUTED));
@@ -601,14 +606,30 @@ mod result_modal_tests {
     }
 
     #[test]
+    fn measured_result_uses_only_known_telemetry_and_no_score_or_xp() {
+        let mut fixture = crate::scored_result_fixture::scored_result_fixture(Snapshot::default());
+        let score=fixture.last_result.as_mut().unwrap().score.as_mut().unwrap();
+        score.scoring_version=3;
+        score.grade="-".into(); score.total=0.; score.xp=0; score.tags.clear();
+        score.measurement=Some(dewpoint_core::scoring::MeasuredSessionQuality { target_tracking_pct:Some(82.), valid_samples:8, ..Default::default() });
+        let state=crate::State::from_preview_snapshot(fixture);
+        let mut rt=Runtime::new(state,render_result,(720.,520.),Env::new(true,1.));
+        rt.frame(0.);
+        let elements=rt.elements();
+        let texts=elements.iter().filter_map(|e|e.text.as_deref()).collect::<Vec<_>>();
+        assert!(texts.contains(&"THERMAL TELEMETRY") && texts.contains(&"Target tracking") && texts.contains(&"82%"));
+        assert!(texts.contains(&"Unavailable"));
+        assert!(!texts.iter().any(|t|t.contains(" pts")||t.contains("+0 XP")||*t=="Range points"||*t=="Elapsed points"));
+    }
+    #[test]
     fn session_result_fits_and_keeps_metrics_and_buttons_reachable() {
         let fixture = crate::scored_result_fixture::scored_result_fixture(Snapshot::default());
         let v2_metrics = [
             "Consistency",
-            "Cloud pull",
+            "Temp deficit",
             "Stability",
-            "Extraction",
-            "Completion",
+            "Range points",
+            "Elapsed points",
             "Smoothness",
         ];
         for size in [(720.0, 520.0), (360.0, 240.0)] {
@@ -675,7 +696,7 @@ mod result_modal_tests {
                 let metric_names: &[&str] = if version == 2 {
                     &v2_metrics
                 } else {
-                    &["Stability", "Extraction", "Smoothness", "Precision", "Completion"]
+                    &["Stability", "Range points", "Smoothness", "Target tracking", "Elapsed points"]
                 };
                 for name in metric_names {
                     let e = find_text(&elements, sheet_idx, name);

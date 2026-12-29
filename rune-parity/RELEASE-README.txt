@@ -1,6 +1,6 @@
 DEWPOINT  /  Windows x64  /  Native Rune release
 
-VERSION 1.4.1  /  SESSION INTELLIGENCE
+VERSION 1.5.0  /  CONNECT
 The pairing screen cycles through Peak Pro, Proxy, CARTA 2 and CARTA Sport.
 Open Pairing help to see every model together. Device selection stays manual.
 CARTA monitoring is experimental. It only writes the clock on connection.

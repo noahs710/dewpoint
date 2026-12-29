@@ -8,7 +8,7 @@ use dewpoint_core::{
     session::{SessionIndex, SessionRecord},
     snapshot::SessionSummary,
 };
-use rune::{Drag, El, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{Drag, El, ScrollSpec, Shape, TextEdit, TextStyle, Tx, col, el, row};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -150,7 +150,13 @@ pub fn fixture(s: &mut State, tab: Tab) {
                 target_f: target,
             });
         }
-        r.finalize();
+        // Synthetic preview includes both preserved historical scoring and new
+        // measured telemetry so report/replay layouts exercise both regimes.
+        if index < 3 {
+            r.score=Some(dewpoint_core::scoring::score_session(&r.trace,r.planned_duration_s,r.kind));
+        } else {
+            r.finalize();
+        }
         snap.sessions.push(SessionSummary::from(&r));
         records.push(r);
     }
@@ -462,10 +468,9 @@ fn input(p: Palette, edit: &TextEdit, ask: bool) -> El {
     } else {
         "Search notes, tags, profiles or dates"
     };
-    text_input(edit, TextStyle::new(13., 500.))
+    crate::text_fields::single_line(edit, TextStyle::new(13., 500.))
         .key(if ask { "lab-question" } else { "lab-query" })
         .label(hint)
-        .single_line()
         .max_len(120)
         .grow(1.)
         .min_w(0.)
@@ -765,11 +770,94 @@ fn detail(p: Palette, s: &State) -> El {
 
 pub fn version(v: u32) -> String {
     match v {
-        2=>"Score v2 · Consistency 45, pull 25, extraction 10, completion 10, stability 5 and smoothness 5. Draws are estimates.".into(),
-        0|1=>"Legacy score · The original precision-based breakdown is preserved. Its weights differ from v2.".into(),
+        3=>"Measured thermal telemetry • No consumption, airflow, material or quality rating.".into(),
+        2=>"Legacy score v2 · Original thermal/event-based weights retained. Temperature deficits and inferred events do not measure inhalation or material extraction.".into(),
+        0|1=>"Legacy score · Original thermal weights retained; no verified material or airflow measurements.".into(),
         _=>format!("Score v{v} · Stored result. Component weights are unavailable.")
     }
 }
+/// Display-only translation of historical algorithm tags; stored records stay unchanged.
+pub(crate) fn display_score_tag(tag: &str) -> &str {
+    match tag {
+        "Full Extraction" => "Legacy plan elapsed",
+        "Big Pull" => "Legacy temp deficit",
+        "Smooth Flow" => "Legacy thermal pattern",
+        "Cloud Chaser" => "High average temp",
+        "Terp Purist" => "Lower temp range",
+        "Quick Rip" => "Brief session",
+        "Perfect Session" => "Legacy high score",
+        _ => tag,
+    }
+}
+
+pub(crate) fn measured_value(value: Option<f64>, precision: usize, unit: &str) -> String {
+    value.filter(|v| v.is_finite() && *v >= 0. && (unit != "%" || *v <= 100.))
+        .map_or("Unavailable".into(), |v| format!("{v:.precision$}{unit}"))
+}
+
+pub(crate) fn short_tracking(quality: Option<dewpoint_core::scoring::MeasuredSessionQuality>) -> String {
+    let text=measured_value(quality.and_then(|q|q.target_tracking_pct),0,"%");
+    if text=="Unavailable" { "—".into() } else { text }
+}
+
+pub(crate) fn share_score_text(record: &dewpoint_core::session::SessionRecord) -> String {
+    match record.score.as_ref() {
+        Some(s) if s.scoring_version >= 3 => format!("Target tracking: {}", short_tracking(s.measurement.filter(|_|s.scoring_version==3))),
+        Some(s) => format!("Legacy {:.1} points · +{} XP",s.total,s.xp),
+        None => "Recorded telemetry".into(),
+    }
+}
+
+pub(crate) fn measurement_lines(quality: &dewpoint_core::scoring::MeasuredSessionQuality) -> Vec<(&'static str, String)> {
+    let pct = |v| measured_value(v, 0, "%");
+    let temp = |v| measured_value(v, 1, "°F");
+    let elapsed = match (quality.observed_elapsed_s, quality.planned_s) {
+        (Some(observed), Some(planned)) if observed.is_finite() && observed >= 0. && planned.is_finite() && planned > 0. => format!("{:.1} / {:.1}s", observed, planned),
+        _ => "Unavailable".into(),
+    };
+    vec![
+        ("Target tracking", pct(quality.target_tracking_pct)),
+        ("Telemetry coverage", pct(quality.coverage_pct)),
+        ("Temperature spread", temp(quality.stability_f)),
+        ("Mean target error", temp(quality.mean_abs_error_f)),
+        ("Observed time / plan", elapsed),
+        ("Peak overshoot", temp(quality.overshoot_f)),
+        ("Observed average", temp(quality.avg_temp_f)),
+        ("Valid samples", quality.valid_samples.to_string()),
+    ]
+}
+
+pub(crate) fn display_score_summary(score: &dewpoint_core::scoring::ScoreBreakdown) -> String {
+    if score.metrics.samples < 2 || !score.metrics.duration_s.is_finite() || score.metrics.duration_s <= 0. {
+        return "Historical measured telemetry is unavailable or insufficient. Stored score retained.".into();
+    }
+    format!("Legacy thermal score (v{}): based on recorded temperatures and estimated timing; does not measure material, consumption or airflow.", score.scoring_version)
+}
+
+#[cfg(test)]
+mod score_display_tests {
+    #[test]
+    fn legacy_score_display_preserves_values_without_material_claims() {
+        let mut score = dewpoint_core::scoring::ScoreBreakdown::default();
+        score.scoring_version=2;
+        score.summary="Full Extraction".into();
+        score.tags.push("Full Extraction".into());
+        score.metrics.samples=3;
+        score.metrics.duration_s=5.;
+        assert_eq!(super::display_score_tag(&score.tags[0]), "Legacy plan elapsed");
+        assert!(super::display_score_summary(&score).contains("does not measure material"));
+        assert_eq!(score.summary, "Full Extraction");
+        let measurement = dewpoint_core::scoring::MeasuredSessionQuality { target_tracking_pct: Some(82.), coverage_pct: None, ..Default::default() };
+        let rows=super::measurement_lines(&measurement);
+        assert_eq!(rows[0], ("Target tracking", "82%".into()));
+        assert_eq!(rows[1], ("Telemetry coverage", "Unavailable".into()));
+        assert_eq!(rows[4], ("Observed time / plan", "Unavailable".into()));
+        assert_eq!(super::measured_value(Some(f64::NAN), 0, "%"), "Unavailable");
+        score.metrics.samples=0;
+        assert!(super::display_score_summary(&score).contains("unavailable or insufficient"));
+    }
+}
+
 pub fn preferences(p: Palette, x: &Experience) -> El {
     col().gap(8.).w_full()
         .child(crate::experience::choice(p,x,"awareness","Usage summary",&["Off","On"]))

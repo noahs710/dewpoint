@@ -29,46 +29,50 @@ use tokio::{
     task::JoinHandle,
 };
 
-/// A saved selection must still be enumerated exactly. Only an unset
-/// preference is eligible for the unique verified Windows default endpoint.
-fn resolve_local_input(saved: Option<&str>, inputs: &[InputDevice]) -> Result<String, String> {
+/// A manual or already auto-resolved endpoint must still be enumerated exactly.
+/// There is no Windows-default/name fallback when an endpoint vanishes.
+fn resolve_local_input(saved: &str, inputs: &[InputDevice]) -> Result<String, String> {
     let valid = |d: &&InputDevice| !d.id.trim().is_empty() && d.id.len() <= 4096 && !d.id.chars().any(char::is_control);
-    let mut matches = inputs.iter().filter(|d| match saved {
-        Some(id) => dewpoint_voice::same_input_endpoint(&d.id,id),
-        None => d.is_default,
-    }).filter(valid);
-    let device = matches.next().ok_or_else(|| match saved {
-        Some(_) => "Saved microphone is unavailable. Choose a different microphone in Settings; no fallback was opened.",
-        None => "Windows has no verified default microphone. Select a microphone in Settings.",
-    }.to_string())?;
+    let mut matches = inputs.iter().filter(|d| dewpoint_voice::same_input_endpoint(&d.id,saved)).filter(valid);
+    let device = matches.next().ok_or_else(|| "Selected microphone is unavailable. Choose a different microphone in Settings; no fallback was opened.".to_string())?;
     if matches.next().is_some() { return Err("Microphone identity is ambiguous; select an exact input.".into()); }
     Ok(device.id.clone())
 }
-async fn local_input_endpoint(saved: Option<&str>) -> Result<String, StartFailure> {
+async fn local_input_endpoint(saved: &str) -> Result<String, StartFailure> {
     let inputs = tokio::task::spawn_blocking(dewpoint_voice::input_devices_checked).await
         .map_err(|e| StartFailure::Absent(format!("Microphone enumeration worker failed: {e}")))?
         .map_err(|e| StartFailure::Absent(format!("Microphone enumeration failed: {e}")))?;
     resolve_local_input(saved, &inputs).map_err(StartFailure::Absent)
 }
+async fn resolve_auto_input_endpoint() -> Result<String, StartFailure> {
+    // Bound UI startup even if an OS metadata/meter call unexpectedly stalls.
+    // This blocking task never opens any audio streams or retains PCM.
+    let selection = tokio::time::timeout(std::time::Duration::from_secs(4),
+        tokio::task::spawn_blocking(dewpoint_voice::auto_input_endpoint_checked)).await
+        .map_err(|_| StartFailure::Absent("Automatic microphone selection timed out. Select an exact input manually; no microphone was opened.".into()))?
+        .map_err(|e| StartFailure::Absent(format!("Automatic microphone worker failed: {e}")))?
+        .map_err(StartFailure::Absent)?;
+    // Identity must survive the meter query until the one capture is opened.
+    local_input_endpoint(&selection).await
+}
+
 #[cfg(test)]
 #[test]
-fn local_input_resolves_exact_saved_or_unique_current_default_only() {
+fn local_input_resolves_exact_saved_or_auto_resolved_endpoint_only() {
     fn input(id: &str, default: bool) -> InputDevice { InputDevice {id:id.into(),name:id.into(),is_default:default} }
     let inputs = vec![input("other", false),input("default", true)];
-    assert_eq!(resolve_local_input(None,&inputs).unwrap(),"default");
-    assert_eq!(resolve_local_input(Some("other"),&inputs).unwrap(),"other");
-    assert!(resolve_local_input(Some("missing"),&inputs).is_err());
-    assert!(resolve_local_input(None,&[input("other",false)]).is_err());
-    assert!(resolve_local_input(None,&[input("a",true),input("b",true)]).is_err());
-    assert!(resolve_local_input(Some("same"),&[input("same",true),input("same",false)]).is_err());
+    assert_eq!(resolve_local_input("other",&inputs).unwrap(),"other");
+    assert!(resolve_local_input("missing",&inputs).is_err());
+    assert!(resolve_local_input("",&inputs).is_err());
+    assert!(resolve_local_input("same",&[input("same",true),input("same",false)]).is_err());
     let raw="{0.0.1.00000000}.{01234567-89ab-cdef-0123-456789abcdef}";
     let legacy=format!(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\AudioInput\TokenEnums\MMAudioIn\{raw}");
     let different="{0.0.1.00000000}.{01234567-89ab-cdef-0123-456789abcdee}";
-    assert_eq!(resolve_local_input(Some(&legacy),&[input(raw,false),input(different,true)]).unwrap(),raw);
-    assert!(resolve_local_input(Some(&legacy),&[input(different,true)]).is_err());
+    assert_eq!(resolve_local_input(&legacy,&[input(raw,false),input(different,true)]).unwrap(),raw);
+    assert!(resolve_local_input(&legacy,&[input(different,true)]).is_err());
     let fake=format!(r"unverified\{raw}");
-    assert!(resolve_local_input(Some(&fake),&[input(raw,true)]).is_err());
-    assert!(resolve_local_input(Some(raw),&[input(raw,true),input(&legacy,false)]).is_err());
+    assert!(resolve_local_input(&fake,&[input(raw,true)]).is_err());
+    assert!(resolve_local_input(raw,&[input(raw,true),input(&legacy,false)]).is_err());
 }
 const REQUEST_CAPACITY: usize = 16;
 const VOICE_DRAIN_CAP: usize = 64;
@@ -205,6 +209,7 @@ struct VoiceOwned {
     stop_context_changed_at:std::time::Instant,
     lighting_context_changed_at:std::time::Instant,
     local: bool,
+    backend_status: String,
     decoder: Option<dewpoint_rune_preview::speech_worker::Decoder>,
     last_review_snapshot: Option<Arc<Snapshot>>,
 }
@@ -345,6 +350,7 @@ impl ServiceDriver for LiveDriver {
             }
             let snap = self.engine.snapshot();
             let decoder_updates;
+            let backend_status;
             let engine = match config.provider {
                 // Independent hard gate: even if a legacy request somehow
                 // reaches this driver, it acquires neither SAPI nor WinRT,
@@ -360,7 +366,10 @@ impl ServiceDriver for LiveDriver {
                     if snap.settings.voice_input.as_ref().map(|v| v.id.as_str()) != saved_endpoint.as_deref() {
                         return Err(StartFailure::Absent("Selected local voice microphone changed; nothing was opened.".into()));
                     }
-                    let endpoint = local_input_endpoint(saved_endpoint.as_deref()).await?;
+                    let initial_manual = match saved_endpoint.as_deref() {
+                        Some(id) => Some(local_input_endpoint(id).await?),
+                        None => None,
+                    };
                     let dir = dewpoint_ai::store::ai_dir();
                     let status = dewpoint_ai::status_in(&dir);
                     if !status.feature_available(dewpoint_ai::store::Feature::Speech) || status.speech_model != model {
@@ -369,18 +378,59 @@ impl ServiceDriver for LiveDriver {
                     // Verify the pinned runtime and the complete model once,
                     // before capture. Large model hashing is off both UI and
                     // asynchronous device workers; never rehash on a poll.
-                    let decoder = dewpoint_rune_preview::speech_worker::Decoder::start(&dir, model)
-                        .map_err(|_| StartFailure::Absent("Could not launch the local speech worker.".into()))?;
                     let verify_dir = dir.clone();
                     let verified_files = tokio::task::spawn_blocking(move || {
                         dewpoint_ai::store::verify_whisper_runtime_and_model(&verify_dir, model, &|| false)
                     }).await.map_err(|e| StartFailure::Absent(format!("Local speech verification worker failed: {e}")))?
                         .map_err(|e| StartFailure::Absent(format!("Local speech verification failed: {e}")))?;
-                    let current_endpoint = local_input_endpoint(saved_endpoint.as_deref()).await?;
+                    use dewpoint_ai::speech_acceleration::{self, SpeechAcceleration};
+                    use dewpoint_rune_preview::speech_worker::{Decoder, VulkanSpeechSelection};
+                    let acceleration = status.speech_acceleration;
+                    let current_ai = dewpoint_ai::store::load_config_in(&dir);
+                    if !current_ai.speech_enabled || current_ai.speech_model != model || current_ai.speech_acceleration != acceleration {
+                        return Err(StartFailure::Absent("Local speech preferences changed during model verification. Nothing was opened.".into()));
+                    }
+                    // Only this explicitly requested startup may run the verified
+                    // GPU prewarm. The worker consumes that synthetic reply itself.
+                    // Auto fallback is confined here, before microphone capture.
+                    let selection = if acceleration == SpeechAcceleration::Cpu {
+                        Err("CPU selected.")
+                    } else {
+                        speech_acceleration::qualify(&dir, model, acceleration)
+                            .and_then(|e| VulkanSpeechSelection::new(model, e.adapter_key, e.reserve_bytes))
+                    };
+                    let cpu_decoder = || Decoder::start(&dir, model).map_err(|_| StartFailure::Absent("Could not launch the local CPU speech worker.".into()));
+                    let (decoder, selected_backend) = match selection {
+                        Ok(selection) => {
+                            let gpu_dir = dir.clone();
+                            let result = tokio::task::spawn_blocking(move || Decoder::start_vulkan_experimental(&gpu_dir, model, selection))
+                                .await.map_err(|_| StartFailure::Absent("GPU initialization task failed; microphone remains off.".into()))?;
+                            match result {
+                                Ok(decoder) => (decoder, String::from("Local Whisper | GPU (Vulkan verified)")),
+                                Err(_) if acceleration == SpeechAcceleration::Auto =>
+                                    (cpu_decoder()?, String::from("Local Whisper | CPU (Auto: GPU startup or memory gate failed)")),
+                                Err(_) => return Err(StartFailure::Absent("Selected GPU could not pass the verified runtime, adapter, memory or prewarm gate. Microphone remains off.".into())),
+                            }
+                        }
+                        Err(reason) if acceleration == SpeechAcceleration::Gpu => return Err(StartFailure::Absent(format!("GPU unavailable: {reason} Microphone remains off."))),
+                        Err(reason) if acceleration == SpeechAcceleration::Auto =>
+                            (cpu_decoder()?, format!("Local Whisper | CPU (Auto: {reason})")),
+                        Err(_) => (cpu_decoder()?, String::from("Local Whisper | CPU")),
+                    };
+                    backend_status = selected_backend;
+                    // Check Auto consent again before sampling endpoint metadata/meter
+                    // values. The selection is pinned only once, after model verification.
+                    if self.engine.snapshot().settings.voice_input.as_ref().map(|v|v.id.as_str()) != saved_endpoint.as_deref() {
+                        return Err(StartFailure::Absent("Microphone preference changed before selection; nothing was opened.".into()));
+                    }
+                    let endpoint = match initial_manual.as_deref() {
+                        Some(id) => local_input_endpoint(id).await?,
+                        None => resolve_auto_input_endpoint().await?,
+                    };
                     let current = self.engine.snapshot();
                     let config = dewpoint_ai::store::load_config_in(&dir);
-                    if !dewpoint_voice::same_input_endpoint(&current_endpoint,&endpoint) || current.settings.voice_input.as_ref().map(|v| v.id.as_str()) != saved_endpoint.as_deref()
-                        || !config.speech_enabled || config.speech_model != model {
+                    if initial_manual.as_ref().is_some_and(|id|!dewpoint_voice::same_input_endpoint(id,&endpoint)) || current.settings.voice_input.as_ref().map(|v| v.id.as_str()) != saved_endpoint.as_deref()
+                        || !config.speech_enabled || config.speech_model != model || config.speech_acceleration != acceleration {
                         return Err(StartFailure::Absent("Selected local microphone or speech model changed during verification; nothing was opened.".into()));
                     }
                     // The resolved wake options remain device-family specific,
@@ -388,18 +438,24 @@ impl ServiceDriver for LiveDriver {
                     let prefs = self.voice_prefs.for_family(current.device_family() == dewpoint_core::fields::DeviceFamily::Carta);
                     decoder.set_vocabulary(&vocabulary_terms(&current, &prefs));
                     decoder_updates = Some(decoder.clone());
-                    VoiceEngine::start_local_transcriber(endpoint, prefs, move |pcm, rate, wake, cancel| {
+                    use dewpoint_ai::catalog::SpeechModel;
+                    let caption_mode = match model {
+                        SpeechModel::TinyFast => dewpoint_voice::LocalCaptionMode::Responsive,
+                        SpeechModel::BaseBalanced => dewpoint_voice::LocalCaptionMode::LongPhrases,
+                        SpeechModel::SmallAccuracy => dewpoint_voice::LocalCaptionMode::FinalOnly,
+                    };
+                    VoiceEngine::start_local_scored_transcriber_with_captions(endpoint, prefs, caption_mode, move |pcm, rate, wake, cancel| {
                         let _held_verified_files = &verified_files;
                         // The app prevents model changes while this worker is
                         // owned. Also reject an external model/preference change
                         // rather than silently using another tier's transcript.
                         let matches_model = || {
                             let c = dewpoint_ai::store::load_config_in(&dir);
-                            c.speech_enabled && c.speech_model == model
+                            c.speech_enabled && c.speech_model == model && c.speech_acceleration == acceleration
                         };
-                        if !matches_model() { return Err("Local speech model changed; stop the microphone before changing its tier.".into()); }
+                        if !matches_model() { return Err("Local speech preference changed; stop the microphone before changing its tier or backend.".into()); }
                         let text = decoder.decode(&dir, model, pcm, rate, wake, cancel)?;
-                        if !matches_model() { return Err("Local speech model changed during transcription; transcript discarded.".into()); }
+                        if !matches_model() { return Err("Local speech preference changed during transcription; transcript discarded.".into()); }
                         Ok(text)
                     }).map_err(StartFailure::Absent)?
                 }
@@ -408,12 +464,14 @@ impl ServiceDriver for LiveDriver {
             let local=config.provider.is_local();
             let reviews=local.then(||engine.subscribe_reviews());
             let decisions=local.then(||engine.subscribe_review_decisions());
-            let status = engine.status();
+            let mut status = engine.status();
+            status.engine = backend_status.clone();
             self.voice = Some(VoiceOwned {
                 generation,
                 engine,
                 commands: Some(commands),
                 reviews,decisions,local,
+                backend_status,
                 decoder: decoder_updates,
                 review_context_changed_at:std::time::Instant::now(),
                 stop_context_changed_at:std::time::Instant::now(),
@@ -527,7 +585,8 @@ impl ServiceDriver for LiveDriver {
         if let Some(decoder) = &owned.decoder {
             decoder.set_vocabulary(&vocabulary);
         }
-        let status = owned.engine.status();
+        let mut status = owned.engine.status();
+        status.engine = owned.backend_status.clone();
         let mut review_invalidated=false;
         if owned.local {
             if owned.last_review_snapshot.as_ref().is_none_or(|before|!same_lighting_capture_context(before,&review_snapshot)) {

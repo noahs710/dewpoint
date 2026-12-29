@@ -6,36 +6,11 @@ use crate::palette::Palette;
 use crate::{DIM, MUTED, TEXT, c, ca, label, mix, mono, panel, pill};
 use dewpoint_core::{
     curve::{Curve, Interp, fmt_duration},
+    curve_shapes::CurveShape,
     fields::{SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F, UI_DURATION_MAX_S, UI_DURATION_MIN_S},
     snapshot::{ConnStatus, Snapshot},
 };
 use rune::{El, Path, ScrollSpec, Shape, col, el, row};
-
-impl State {
-    /// Reset edited factory presets locally through the owned Store. Custom
-    /// curves are kept and nothing is sent to a device.
-    pub(crate) fn request_curve_preset_reset(&mut self) {
-        if !self.can_curve_persist() || self.bridge.pending_count() != 0
-            || self.curve_model.is_pending() || self.curve_model.draft().is_some()
-        {
-            self.action_note = Some("Finish or cancel the current curve edit before resetting presets.".into());
-            return;
-        }
-        if self.bridge.snapshot().curve_run.is_some() {
-            self.action_note = Some("Stop the active curve before resetting presets.".into());
-            return;
-        }
-        match self.bridge.dispatch(dewpoint_core::engine::Op::ResetCurvePresets) {
-            Ok(_) => {
-                self.action_note = Some("Restoring factory presets…".into());
-                self.last_action = None;
-                self.last_tracked = None;
-                self.refresh();
-            }
-            Err(e) => self.action_note = Some(format!("Preset reset unavailable: {e}")),
-        }
-    }
-}
 
 pub(crate) fn preset_edited(_snap: &Snapshot, curve: &Curve) -> bool {
     if !curve.builtin { return false; }
@@ -43,6 +18,9 @@ pub(crate) fn preset_edited(_snap: &Snapshot, curve: &Curve) -> bool {
 }
 fn presets_modified(snap: &Snapshot) -> bool {
     snap.curves.iter().filter(|c| c.builtin).any(|c| preset_edited(snap, c))
+}
+fn saved_curve(s: &Snapshot, curve: &Curve) -> bool {
+    !curve.builtin || preset_edited(s, curve)
 }
 fn glass_panel(p: Palette) -> El {
     panel(p).radius(22.)
@@ -138,11 +116,8 @@ fn can_move(model: &CurveViewModel, dt: f64, dtemp: f64) -> bool {
     let (t, temp) = (k.t + dt, k.temp_f + dtemp);
     (0.0..=c.duration_s).contains(&t)
         && (SAFE_TEMP_MIN_F..=SAFE_TEMP_MAX_F).contains(&temp)
-        && !c
-            .keyframes
-            .iter()
-            .enumerate()
-            .any(|(j, k)| j != i && k.t == t)
+        && i.checked_sub(1).and_then(|j|c.keyframes.get(j)).is_none_or(|prev|t>prev.t)
+        && c.keyframes.get(i+1).is_none_or(|next|t<next.t)
 }
 fn move_point(state: &mut State, dt: f64, dtemp: f64) {
     if !can_move(&state.curve_model, dt, dtemp) {
@@ -156,7 +131,7 @@ fn move_point(state: &mut State, dt: f64, dtemp: f64) {
 fn can_duration(model: &CurveViewModel, delta: f64) -> bool {
     model.draft().is_some_and(|c| {
         let d = c.duration_s + delta;
-        (UI_DURATION_MIN_S..=UI_DURATION_MAX_S).contains(&d) && c.keyframes.iter().all(|k| k.t <= d)
+        (UI_DURATION_MIN_S..=UI_DURATION_MAX_S).contains(&d)
     })
 }
 fn step_duration(state: &mut State, delta: f64) {
@@ -165,121 +140,43 @@ fn step_duration(state: &mut State, delta: f64) {
     }
     if let Some(c) = state.curve_model.draft() {
         let value = c.duration_s + delta;
-        let _ = state.curve_model.set_duration(value);
+        if let Err(error)=state.curve_model.rescale_duration(value) {
+            state.action_note=Some(format!("Could not resize curve duration: {error:?}"));
+        }
     }
 }
 fn editor_controls(p: Palette, m: &CurveViewModel) -> El {
-    let pending = m.is_pending();
+    let pending = m.is_pending() || m.is_dragging();
     let active = selected_point(m);
     let active_text = active
-        .map(|(i, k)| {
-            format!(
-                "KEYFRAME {} | {:.1}s | {:.0}F | {}",
-                i + 1,
-                k.t,
-                k.temp_f,
-                k.interp.label()
-            )
-        })
-        .unwrap_or_else(|| "No keyframe selected".into());
-    let can_remove =
-        m.draft().is_some_and(|c| c.keyframes.len() > 2) && active.is_some() && !pending;
-    col()
-        .gap(7.0)
-        .child(label(active_text, 11.0, 600.0, MUTED))
-        .child(
-            row()
-                .gap(5.0)
-                .child(local_control(
-                    p,
-                    "curve-time-minus",
-                    "Time -1s",
-                    false,
-                    84.0,
-                    !pending && can_move(m, -1.0, 0.0),
-                    |s| move_point(s, -1.0, 0.0),
-                ))
-                .child(local_control(
-                    p,
-                    "curve-time-plus",
-                    "Time +1s",
-                    false,
-                    84.0,
-                    !pending && can_move(m, 1.0, 0.0),
-                    |s| move_point(s, 1.0, 0.0),
-                ))
-                .child(local_control(
-                    p,
-                    "curve-temp-minus",
-                    "Temp -5F",
-                    false,
-                    84.0,
-                    !pending && can_move(m, 0.0, -5.0),
-                    |s| move_point(s, 0.0, -5.0),
-                ))
-                .child(local_control(
-                    p,
-                    "curve-temp-plus",
-                    "Temp +5F",
-                    false,
-                    84.0,
-                    !pending && can_move(m, 0.0, 5.0),
-                    |s| move_point(s, 0.0, 5.0),
-                )),
-        )
-        .child(
-            row()
-                .gap(5.0)
-                .child(local_control(
-                    p,
-                    "curve-interp",
-                    "Interpolation",
-                    false,
-                    111.0,
-                    !pending && active.is_some(),
-                    |s| {
-                        if let Some((i, k)) = selected_point(&s.curve_model) {
-                            let next = match k.interp {
-                                Interp::Linear => Interp::Smooth,
-                                Interp::Smooth => Interp::Hold,
-                                Interp::Hold => Interp::Linear,
-                            };
-                            let _ = s.curve_model.set_interpolation(i, next);
-                        }
-                    },
-                ))
-                .child(local_control(
-                    p,
-                    "curve-remove",
-                    "Remove",
-                    false,
-                    84.0,
-                    can_remove,
-                    |s| {
-                        if let Some(i) = s.curve_model.selected_keyframe() {
-                            let _ = s.curve_model.remove_keyframe(i);
-                        }
-                    },
-                ))
-                .child(local_control(
-                    p,
-                    "curve-duration-minus",
-                    "Duration -5s",
-                    false,
-                    111.0,
-                    !pending && can_duration(m, -5.0),
-                    |s| step_duration(s, -5.0),
-                ))
-                .child(local_control(
-                    p,
-                    "curve-duration-plus",
-                    "Duration +5s",
-                    false,
-                    111.0,
-                    !pending && can_duration(m, 5.0),
-                    |s| step_duration(s, 5.0),
-                )),
-        )
+        .map(|(i,k)|format!("POINT {}  /  {:.1}s  /  {:.0} F",i+1,k.t,k.temp_f))
+        .unwrap_or_else(||"Select a point on the chart".into());
+    let can_remove=m.draft().is_some_and(|c|c.keyframes.len()>2) && active.is_some() && !pending;
+    let mut interpolation=row().w_full().gap(6.).flex_wrap().center_y()
+        .child(label("Segment",11.,500.,MUTED));
+    for (mode,key,title) in [(Interp::Linear,"curve-interp-linear","Linear"),
+        (Interp::Smooth,"curve-interp-smooth","Smooth"),(Interp::Hold,"curve-interp-hold","Hold")] {
+        let selected=active.is_some_and(|(_,k)|k.interp==mode);
+        interpolation=interpolation.child(local_control(p,key,title,selected,88.,!pending && active.is_some(),move |s|{
+            if let Some(i)=s.curve_model.selected_keyframe(){let _=s.curve_model.set_interpolation(i,mode);}
+        }).checked(selected));
+    }
+    let time=row().w_full().gap(5.).flex_wrap()
+        .child(local_control(p,"curve-time-minus","Time -1s",false,90.,!pending && can_move(m,-1.,0.),|s|move_point(s,-1.,0.)))
+        .child(local_control(p,"curve-time-plus","Time +1s",false,90.,!pending && can_move(m,1.,0.),|s|move_point(s,1.,0.)))
+        .child(local_control(p,"curve-temp-minus","Temp -5F",false,90.,!pending && can_move(m,0.,-5.),|s|move_point(s,0.,-5.)))
+        .child(local_control(p,"curve-temp-plus","Temp +5F",false,90.,!pending && can_move(m,0.,5.),|s|move_point(s,0.,5.)))
+        .child(local_control(p,"curve-remove","Remove",false,84.,can_remove,|s|{
+            if let Some(i)=s.curve_model.selected_keyframe(){let _=s.curve_model.remove_keyframe(i);}
+        }));
+    let duration=row().w_full().gap(6.).flex_wrap().center_y()
+        .child(label(format!("Duration: {:.0}s",m.draft().map_or(0.,|c|c.duration_s)),12.,600.,TEXT))
+        .child(local_control(p,"curve-duration-minus","-5s",false,68.,!pending&&can_duration(m,-5.),|s|step_duration(s,-5.)))
+        .child(local_control(p,"curve-duration-plus","+5s",false,68.,!pending&&can_duration(m,5.),|s|step_duration(s,5.)))
+        .child(label("Rescales point times together",11.,400.,DIM).wrap());
+    glass_panel(p).key("curve-editor-controls").w_full().padding(12.).gap(8.)
+        .child(label(active_text,13.,700.,p.primary))
+        .child(time).child(interpolation).child(duration)
 }
 fn summary(curve: &Curve) -> String {
     let mut text = curve
@@ -346,38 +243,42 @@ fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
         card
     }
 }
+fn open_shape_draft(state:&mut State,shape:CurveShape) {
+    let snap=state.bridge.snapshot();
+    // Materialize one shape-named draft with existing editable placeholders;
+    // nothing is installed, persisted or sent to a device.
+    if let Err(error)=state.curve_model.begin_starter_shape(&snap,shape){
+        state.action_note=Some(format!("Cannot create shape draft: {error:?}"));
+    }else{state.action_note=None;}
+    state.curve_text.sync(&state.curve_model);
+}
+fn starter_card(p:Palette,shape:CurveShape,enabled:bool)->El {
+    let pts=shape.normalized_points().iter().map(|k|[5.+k.time_fraction as f32*64.,4.+(1.-k.height_fraction as f32)*24.]).collect::<Vec<_>>();
+    let graphic=Shape::new().stroke(pts,2.3,c(p.primary)).view_box(74.,32.);
+    let card=row().key(format!("curve-starter-{}",shape.label().to_ascii_lowercase()))
+        .role("button").label(format!("Start a {} curve draft",shape.label())).disabled(!enabled)
+        .w_full().min_h(48.).gap(8.).px(9.).py(6.).radius(12.).center_y()
+        .fill(ca(p.primary,0.055)).border(1.,ca(p.primary,0.19))
+        .child(el().size(74.,32.).shape(graphic).a11y_hidden())
+        .child(col().grow(1.).min_w(0.).gap(1.)
+            .child(label(shape.label(),13.,700.,TEXT))
+            .child(label(shape.description(),9.5,450.,MUTED).w_full().wrap()));
+    if enabled {card.focusable(true).with_feedback(p.primary,true).on_press(move |s:&mut State|open_shape_draft(s,shape))}else{card}
+}
 fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel, width: f32) -> El {
-    let mut cards = col()
-        .w_full()
-        .gap(6.0)
-        .child(row().w_full().center_y().gap(6.)
-            .child(label("PRESET LIBRARY", 10.5, 700., p.primary).grow(1.))
-            .child(pill(if presets_modified(s) { "EDITED" } else { "FACTORY" }, if presets_modified(s) { p.primary } else { DIM })));
-    for c in s.curves.iter().filter(|c| c.builtin) {
-        cards = cards.child(curve_card(
-            p,
-            c,
-            m.selected_id() == Some(c.id.as_str()),
-            m.draft().is_none() && !m.is_pending(),
-        ));
+    let enabled=m.draft().is_none()&&!m.is_pending();
+    let mut cards=col().w_full().gap(6.)
+        .child(label("MY CURVES",10.5,700.,p.primary));
+    for c in s.curves.iter().filter(|c|saved_curve(s,c)) {
+        cards=cards.child(curve_card(p,c,m.selected_id()==Some(c.id.as_str()),enabled));
     }
-    if !s.curves.iter().any(|c| c.builtin) {
-        cards = cards.child(label("No presets loaded", 11.0, 400.0, DIM));
+    if !s.curves.iter().any(|c|saved_curve(s,c)) {
+        cards=cards.child(label("Nothing saved yet. Create your own curve or choose a starter below.",11.,450.,MUTED).w_full().wrap());
     }
-    cards = cards.child(label("MY CURVES", 10.5, 700., p.secondary).pl(3.0).pt(4.));
-    for c in s.curves.iter().filter(|c| !c.builtin) {
-        cards = cards.child(curve_card(
-            p,
-            c,
-            m.selected_id() == Some(c.id.as_str()),
-            m.draft().is_none() && !m.is_pending(),
-        ));
-    }
-    if !s.curves.iter().any(|c| !c.builtin) {
-        cards = cards.child(panel(p).radius(13.).padding(10.).child(label("No saved custom curves yet. Use + New Curve to build one.", 10.5, 450., DIM).wrap()));
-    }
-    cards = cards.child(label("Choose a curve, then select Edit.", 9.5, 450., DIM).wrap().pt(4.));
-    glass_panel(p).w(width).min_w(0.0).padding(13.0).gap(10.0).key("curve-catalogue").child(cards)
+    cards=cards.child(label("FIVE STARTING SHAPES",10.5,700.,p.secondary).pt(6.))
+        .child(label("Every shape opens a local editable draft, not a device session.",10.5,450.,DIM).w_full().wrap());
+    for shape in CurveShape::ALL {cards=cards.child(starter_card(p,shape,enabled));}
+    glass_panel(p).w(width).min_w(0.).padding(13.).gap(9.).key("curve-catalogue").child(cards)
 }
 fn fresh(s: &Snapshot) -> bool {
     s.connection.status == ConnStatus::Connected
@@ -396,12 +297,69 @@ fn current_run<'a>(
     let run = s.curve_run.as_ref()?;
     (m.selected_id() == Some(run.curve_id.as_str())).then_some(run)
 }
-// Shape::view_box stretches each axis independently. Construct the shape in
-// the plot's exact logical dimensions, rather than stretching a fixed 600x210
-// source (which made circular keyframes elliptical on ultrawide displays).
+const PLOT_INSET:f32=7.;
+const PLOT_LOW:f64=350.;
+const PLOT_HIGH:f64=600.;
+#[derive(Clone,Copy,Debug)]
+struct PlotMapping {w:f32,h:f32,duration:f64}
+impl PlotMapping {
+    fn new(size:(f32,f32),duration:f64)->Option<Self>{
+        let (w,h)=size;
+        if !w.is_finite()||!h.is_finite()||!duration.is_finite()||duration<=0.||w<=2.*PLOT_INSET||h<=2.*PLOT_INSET{return None;}
+        Some(Self{w:w-2.*PLOT_INSET,h:h-2.*PLOT_INSET,duration})
+    }
+    fn point(self,t:f64,temp:f64)->[f32;2]{[PLOT_INSET+(t/self.duration)as f32*self.w,PLOT_INSET+((PLOT_HIGH-temp)/(PLOT_HIGH-PLOT_LOW))as f32*self.h]}
+    fn input(self,x:f32,y:f32)->Option<(f64,f64)>{
+        if !x.is_finite()||!y.is_finite(){return None;}
+        let t=((x-PLOT_INSET)as f64/self.w as f64*self.duration).clamp(0.,self.duration);
+        let temp=(PLOT_HIGH-(y-PLOT_INSET)as f64/self.h as f64*(PLOT_HIGH-PLOT_LOW)).clamp(SAFE_TEMP_MIN_F,SAFE_TEMP_MAX_F);
+        // Pointer moves snap to half-second/whole-degree coordinates. Preserve
+        // exact prior f64 state on Escape via VM drag rollback.
+        Some((((t*2.).round()/2.).clamp(0.,self.duration),temp.round().clamp(SAFE_TEMP_MIN_F,SAFE_TEMP_MAX_F)))
+    }
+    fn nearest(self,curve:&Curve,x:f32,y:f32)->Option<(usize,[f32;2])>{
+        if !x.is_finite()||!y.is_finite(){return None;}
+        curve.keyframes.iter().enumerate().map(|(i,k)|{let pt=self.point(k.t,k.temp_f);(i,pt,(pt[0]-x).powi(2)+(pt[1]-y).powi(2))})
+            .filter(|(_,_,distance)|*distance<=18.*18.)
+            .min_by(|a,b|a.2.total_cmp(&b.2)).map(|(i,pt,_)|(i,pt))
+    }
+}
+fn plot_gesture(state:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx,generation:u64) {
+    if state.curve_text.generation()!=generation{return;}
+    let Some(curve)=state.curve_model.draft() else{return};
+    let mapping=PlotMapping::new((d.w,d.h),curve.duration_s);
+    match d.phase {
+        rune::Phase::Down=>{
+            d.data=0.;
+            if let Some((i,pt))=mapping.and_then(|map|map.nearest(curve,d.x,d.y)){
+                if state.curve_model.begin_keyframe_drag(i).is_ok(){
+                    d.data=(i+1)as f32;d.data_xy=[d.x-pt[0],d.y-pt[1]];
+                    tx.instant();
+                }
+            }
+        }
+        rune::Phase::Move|rune::Phase::Up=>{
+            if d.data<1.||!state.curve_model.is_dragging(){return;}
+            if d.cancelled() || (mapping.is_none() && matches!(d.phase,rune::Phase::Up)){
+                let _=state.curve_model.finish_keyframe_drag(true);tx.instant();return;
+            }
+            // Ignore a pure selection click: importing precise keyframes must
+            // not quantize them just because the user clicked them.
+            if d.dx.abs()>0.5||d.dy.abs()>0.5{
+                if let Some((t,temp))=mapping.and_then(|map|map.input(d.x-d.data_xy[0],d.y-d.data_xy[1])){
+                    let _=state.curve_model.drag_keyframe(d.data as usize-1,t,temp);
+                    tx.instant();
+                }
+            }
+            if matches!(d.phase,rune::Phase::Up){let _=state.curve_model.finish_keyframe_drag(false);tx.instant();}
+        }
+    }
+}
+// Shape::view_box spans the actual drawing width and height. The same mapping
+// also drives pointer hit testing; no stale fixed viewport or stretched points.
 fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> Shape {
     let (w, h) = size;
-    let inset = 7.0;
+    let inset = PLOT_INSET;
     let plot_w = (w - 2.0 * inset).max(1.0);
     let plot_h = (h - 2.0 * inset).max(1.0);
     let duration = m
@@ -409,8 +367,9 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
         .map(|c| c.duration_s)
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(60.0);
-    let x = |t: f64| inset + (t / duration) as f32 * plot_w;
-    let y = |v: f64| inset + plot_h * ((600.0 - v) / 250.0) as f32;
+    let mapping=PlotMapping::new(size,duration);
+    let x=|t:f64|mapping.map_or(inset,|map|map.point(t,PLOT_LOW)[0]);
+    let y=|v:f64|mapping.map_or(inset,|map|map.point(0.,v)[1]);
     let mut grid = Shape::new();
     // Soft plotting field with a baseline band so the trace reads as a glass surface.
     grid = grid.fill_path(
@@ -502,7 +461,7 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
     }
     grid.view_box(w, h)
 }
-fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> El {
+fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32), generation:u64) -> El {
     // 24pt padding, 35pt label column, 4pt row gap; reserve two points for
     // the border. Height reserves the x-axis caption, gap and padding.
     let plot_size = ((size.0 - 65.0).max(40.0), (size.1 - 66.0).max(40.0));
@@ -526,6 +485,11 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> El {
     }
     let curve = m.preview_curve(s);
     let live = current_run(s, m);
+    let mut plot=el().key("curve-plot").size(plot_size.0,plot_size.1).shape(plotting_shape(p,s,m,plot_size));
+    if m.draft().is_some()&&!m.is_pending(){
+        plot=plot.role("group").label("Editable curve chart").help("Click a keyframe to select it; drag to edit. Escape cancels the drag. Use the controls below for keyboard edits.")
+            .no_window_drag().on_drag(move|s:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx|plot_gesture(s,d,tx,generation));
+    }
     col().key("curve-chart")
         .w_full()
         .h(size.1)
@@ -550,15 +514,14 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)) -> El {
         .shadow(4., 14., ca(0x02040c, 0.22))
         .child(row().w_full().center_y().gap(8.)
             .child(el().w(3.).h(12.).radius(1.5).fill(ca(if live.is_some() { p.secondary } else { p.primary }, 0.92)))
-            .child(label(if live.is_some() { "LIVE CURVE TELEMETRY" } else { "CURVE PREVIEW" }, 9.5, 700., mix(TEXT, p.primary, 0.10)))
+            .child(label(if m.draft().is_some(){"DRAG POINTS TO EDIT"}else if live.is_some() { "LIVE CURVE TELEMETRY" } else { "CURVE PREVIEW" }, 9.5, 700., mix(TEXT, p.primary, 0.10)))
             .child(el().grow(1.))
             .child(label(curve.map(|c| format!("{} pts", c.keyframes.len())).unwrap_or_else(|| "no curve".into()), 9.5, 600., DIM)))
         .child(
             row().h(plot_size.1)
                 .gap(4.0)
                 .child(ys)
-                .child(el().key("curve-plot").size(plot_size.0, plot_size.1)
-                    .shape(plotting_shape(p, s, m, plot_size))),
+                .child(plot),
         )
         .child(row().gap(4.0).child(el().w(35.0)).child(ts))
 }
@@ -596,6 +559,12 @@ fn chart_dimensions(size: (f32, f32), reserve: f32, min_chart: f32) -> (f32, f32
     (width, (size.1 - reserve).max(min_chart + 19.).max(aspect_height))
 }
 
+fn curve_stop(p:Palette,stop_control:Option<&crate::physical_control_render::RenderControl>)->El{
+    let expected=stop_control.cloned();
+    local_control(p,"curve-stop","Stop Curve",true,160.,expected.is_some(),move |state|{
+        if let Some(expected)=expected.clone(){state.request_physical_control(expected,crate::control_intents::ControlAction::Stop);}
+    })
+}
 fn stage(
     p: Palette,
     s: &Snapshot,
@@ -607,6 +576,13 @@ fn stage(
     size: (f32, f32),
 ) -> El {
     let curve = m.preview_curve(s);
+    if curve.is_none(){
+        let mut empty=glass_panel(p).key("curve-stage").w(size.0).min_w(0.).min_h(200.).padding(20.).gap(10.)
+            .child(label("Make it yours",23.,700.,TEXT))
+            .child(label("Create a new custom curve or explore one of the five starting shapes. Nothing runs until an explicitly saved curve is selected and its run is confirmed.",13.,400.,MUTED).w_full().wrap());
+        if s.curve_run.is_some() || s.session.curve_run {empty=empty.child(curve_stop(p,stop_control));}
+        return empty;
+    }
     let run = current_run(s, m);
     let title = curve
         .map(|c| c.name.as_str())
@@ -669,38 +645,64 @@ fn stage(
         )
         ;
     if m.draft().is_some() {
-        body = body.child(fields(
-            p,
-            editor,
-            m.is_pending(),
-            |s: &mut State, g, f| s.curve_text.edit_mut(&s.curve_model, g, f),
-            |s: &mut State, g, f| {
-                let _ = s.curve_text.changed(&mut s.curve_model, g, f);
-            },
-        ));
+        let editing=m.is_dragging();
+        if s.curve_run.is_some() || s.session.curve_run {body=body.child(curve_stop(p,stop_control));}
+        body=body.child(
+                row().w_full().flex_wrap()
+                    .gap(7.0)
+                    .child(local_control(
+                        p,
+                        "curve-save",
+                        "Save",
+                        true,
+                        100.0,
+                        can_persist
+                            && !m.is_pending() && !editing
+                            && m.validate_draft().is_ok()
+                            && editor.permit_save(m),
+                        |s| s.request_curve_persistence(true),
+                    ))
+                    .child(local_control(
+                        p,
+                        "curve-cancel",
+                        "Cancel",
+                        false,
+                        80.0,
+                        !m.is_pending() && !editing,
+                        |s| {
+                            if s.curve_model.cancel().is_ok() {
+                                s.curve_text.sync(&s.curve_model);
+                            }
+                        },
+                    ))
+                    .child(local_control(
+                        p,
+                        "curve-add",
+                        "+ Keyframe",
+                        false,
+                        110.0,
+                        !m.is_pending() && !editing && m.draft().and_then(add_candidate).is_some(),
+                        |s| {
+                            if let Some((t, v)) = s.curve_model.draft().and_then(add_candidate) {
+                                let _ = s.curve_model.add_keyframe(t, v, Interp::Linear);
+                            }
+                        },
+                    )),
+            );
     }
+
     body = body
-        .child(chart(p, s, m, chart_size))
+        .child(chart(p,s,m,chart_size,editor.generation()))
         .child(
             row()
                 .w_full()
                 .justify_between()
                 .center_y()
                 .child(
-                    row()
+                    row().grow(1.).min_w(0.).flex_wrap()
                         .gap(10.0)
                         .child(label("Curve setpoint", 11.0, 500.0, p.primary))
-                        .child(label(
-                            if actual.is_some() {
-                                "Chamber actual"
-                            } else {
-                                "Chamber actual unavailable"
-                            },
-                            11.0,
-                            500.0,
-                            if actual.is_some() { p.secondary } else { DIM },
-                        ))
-                        .child(label("Keyframe", 11.0, 500.0, TEXT)),
+                        .child(label(if m.draft().is_some(){"Keyframe • local draft"}else if actual.is_some(){"Chamber actual • keyframe"}else{"Chamber actual unavailable • keyframe"},11.,500.,if actual.is_some(){p.secondary}else{DIM})),
                 )
                 .child(mono(
                     curve
@@ -709,11 +711,10 @@ fn stage(
                     10.0,
                     DIM,
                 )),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(7.0)
+        );
+    if m.draft().is_none(){
+        body=body.child(
+            row().w_full().gap(7.0).flex_wrap()
                 .child(stat(
                     p,
                     "ELAPSED TIME",
@@ -738,51 +739,12 @@ fn stage(
                     TEXT,
                 )),
         );
+    }
     if m.draft().is_some() {
-        body = body
-            .child(
-                row()
-                    .gap(7.0)
-                    .child(local_control(
-                        p,
-                        "curve-save",
-                        "Save",
-                        true,
-                        100.0,
-                        can_persist
-                            && !m.is_pending()
-                            && m.validate_draft().is_ok()
-                            && editor.permit_save(m),
-                        |s| s.request_curve_persistence(true),
-                    ))
-                    .child(local_control(
-                        p,
-                        "curve-cancel",
-                        "Cancel",
-                        false,
-                        80.0,
-                        !m.is_pending(),
-                        |s| {
-                            if s.curve_model.cancel().is_ok() {
-                                s.curve_text.sync(&s.curve_model);
-                            }
-                        },
-                    ))
-                    .child(local_control(
-                        p,
-                        "curve-add",
-                        "+ Keyframe",
-                        false,
-                        110.0,
-                        !m.is_pending() && m.draft().and_then(add_candidate).is_some(),
-                        |s| {
-                            if let Some((t, v)) = s.curve_model.draft().and_then(add_candidate) {
-                                let _ = s.curve_model.add_keyframe(t, v, Interp::Linear);
-                            }
-                        },
-                    )),
-            )
-            .child(editor_controls(p, m));
+        body=body.child(editor_controls(p,m));
+        body=body.child(fields(p,editor,m.is_pending()||m.is_dragging(),
+            |s:&mut State,g,f|s.curve_text.edit_mut(&s.curve_model,g,f),
+            |s:&mut State,g,f|{let _=s.curve_text.changed(&mut s.curve_model,g,f);}));
         if let Err(error) = m.validate_draft() {
             body = body.child(label(
                 format!("Draft validation: {error:?}"),
@@ -793,13 +755,10 @@ fn stage(
         }
     } else {
         body = body.child(
-            row()
+            row().w_full().flex_wrap()
                 .gap(7.0)
                 .child(if s.curve_run.is_some() || s.session.curve_run {
-                    let expected=stop_control.cloned();
-                    local_control(p,"curve-stop","Stop Curve",true,160.0,expected.is_some(),move |state|{
-                        if let Some(expected)=expected.clone(){state.request_physical_control(expected,crate::control_intents::ControlAction::Stop);}
-                    })
+                    curve_stop(p,stop_control)
                 }else{
                     let expected=m.selected(s).cloned();
                     let displayed=std::sync::Arc::new(s.clone());
@@ -844,21 +803,21 @@ fn stage(
                     can_persist && !m.is_pending() && m.selected(s).is_some_and(|c| !c.builtin),
                     |state| state.request_curve_persistence(false),
                 ))
-                .child(local_control(
-                    p,
-                    "curve-share",
-                    "Share",
-                    false,
-                    77.0,
-                    !m.is_pending() && m.selected(s).is_some(),
-                    |state| state.open_curve_share(),
-                )),
+                .child({
+                    let enabled=!m.is_pending()&&m.selected(s).is_some();
+                    let node=control(p,"Copy share code",false,132.).key("curve-share").role("button")
+                        .label("Copy selected curve share code").disabled(!enabled);
+                    if enabled {node.focusable(true).with_feedback(p.primary,true)
+                        .on_press(|s:&mut State,tx:&mut rune::Tx|s.copy_selected_curve_code(tx))}else{node}
+                }),
         );
     }
     body = body
         .child(label(
             if m.is_pending() {
                 "A request is awaiting confirmation."
+            } else if m.draft().is_some(){
+                "Draft edits are local. Select or drag a point; Save requires owned storage."
             } else {
                 if can_run {"Run opens a confirmation of the exact saved curve. Save/Delete require confirmed readback."}
                 else if stop_control.is_some() && (s.curve_run.is_some()||s.session.curve_run) {"Stop requests the existing scoped same-device stop. No new curve may start while active."}
@@ -872,10 +831,11 @@ fn stage(
         .child(el().w_full().h(1.0).fill(ca(p.tint, 0.16)));
     if let Some(curve) = curve {
         let keyframes = curve.sorted();
-        for (group, chunk) in keyframes.chunks(4).enumerate() {
+        let columns=((size.0-32.)/145.).floor().clamp(1.,4.)as usize;
+        for (group, chunk) in keyframes.chunks(columns).enumerate() {
             let mut r = row().w_full().gap(6.0);
             for (i, k) in chunk.iter().enumerate() {
-                let n = group * 4 + i;
+                let n = group * columns + i;
                 let active = m.selected_keyframe() == Some(n);
                 let title = format!(
                     "#{} / {:.1}s / {:.0}F / {}",
@@ -908,7 +868,7 @@ fn stage(
                         .child(mono(format!("{:.1}s", k.t), 10.5, if active { TEXT } else { mix(TEXT, DIM, 0.25) }))
                         .child(label(format!("{:.0}F / {}", k.temp_f, k.interp.label()), 9.0, 500.0, DIM)))
                     .key(format!("curve-keyframe-{n}"));
-                r = r.child(if m.draft().is_some() && !m.is_pending() {
+                r = r.child(if m.draft().is_some() && !m.is_pending() && !m.is_dragging() {
                     chip.role("button")
                         .label(title)
                         .checked(active)
@@ -936,8 +896,8 @@ pub fn view(
     stop_control:Option<&crate::physical_control_render::RenderControl>,
     viewport: (f32, f32),
 ) -> El {
-    let builtin = snap.curves.iter().filter(|c| c.builtin).count();
-    let custom = snap.curves.len() - builtin;
+    let custom=snap.curves.iter().filter(|c|saved_curve(snap,c)).count();
+    let editing=model.draft().is_some();
     let status = if let Some(run) = &snap.curve_run {
         if fresh(snap) {
             run.phase.label()
@@ -950,29 +910,19 @@ pub fn view(
     let stacked = viewport.0 < 840.0;
     let library_width = [248_f32, 212., 312.][p.arrangement.min(2)]
         .min((viewport.0 - 600.0).max(212.0));
-    let stage_size = if stacked {
+    let stage_size = if stacked || editing {
         (viewport.0.max(1.0), (viewport.1 - 52.0).max(1.0))
     } else {
         ((viewport.0 - library_width - 12.0).max(1.0), (viewport.1 - 52.0).max(1.0))
     };
     let edited = presets_modified(snap);
     let mut header_left = col().gap(4.).min_w(0.)
-        .child(label(format!("{builtin} presets · {custom} custom · {status}"),12.5,500.,MUTED));
-    let mut header_actions = row().gap(8.).flex_wrap();
-    if edited {
-        header_left=header_left.child(label("Reset keeps your custom curves.",11.,450.,DIM).wrap());
-        header_actions=header_actions
-        .child(local_control(
-            p,
-            "curve-reset-presets",
-            "Reset presets",
-            false,
-            126.0,
-            can_persist && model.draft().is_none() && !model.is_pending() && edited && snap.curve_run.is_none(),
-            |s| s.request_curve_preset_reset(),
-        ));
+        .child(label(if editing{"Curve draft — changes stay local".into()}else{format!("{custom} saved · five starters · {status}")},12.5,500.,MUTED));
+    let header_actions = row().gap(8.).flex_wrap();
+    if edited && !editing {
+        header_left=header_left.child(label("Legacy edited presets are preserved in My Curves.",11.,450.,DIM).wrap());
     }
-    let header_actions=header_actions.child(local_control(
+    let header_actions=if editing {header_actions} else {header_actions.child(local_control(
             p,
             "curve-new",
             "+ New Curve",
@@ -994,7 +944,7 @@ pub fn view(
             104.0,
             model.draft().is_none() && !model.is_pending(),
             |s| s.open_curve_import(),
-        ));
+        ))};
     let header = if stacked {
         col().w_full().gap(8.0)
             .child(header_left)
@@ -1004,7 +954,9 @@ pub fn view(
             .child(header_left)
             .child(header_actions)
     };
-    let content = if stacked {
+    let content = if editing {
+        stage(p,snap,model,editor,can_persist,can_run,stop_control,stage_size)
+    } else if stacked {
         col().w_full().gap(12.0)
             .child(catalogue(p, snap, model, viewport.0).min_w(0.0))
             .child(stage(p, snap, model, editor, can_persist,can_run,stop_control,stage_size))
@@ -1028,6 +980,10 @@ mod interaction_tests {
     use super::*;
     use crate::{State, view};
     use rune::Runtime;
+    use dewpoint_core::curve::Keyframe;
+    fn custom_fixture()->Curve{
+        Curve::new("local-fixture","Local fixture",vec![Keyframe::new(0.,470.,Interp::Smooth),Keyframe::new(20.,505.,Interp::Linear)],45.)
+    }
 
     #[test]
     fn edited_factory_preset_is_detected_without_touching_custom_curves() {
@@ -1070,7 +1026,7 @@ mod interaction_tests {
     #[test]
     fn curve_fullscreen_plot_grows_and_keeps_keyframe_geometry_unstretched() {
         let mut snap = Snapshot::default();
-        snap.curves = Curve::builtin_presets();
+        snap.curves = vec![custom_fixture()];
         let mut plots = Vec::new();
         for (size, scale) in [((1180., 760.), 1.0), ((1440., 900.), 1.25), ((3440., 1440.), 1.0), ((1180., 1440.), 1.0)] {
             let mut state = State::from_preview_snapshot(snap.clone());
@@ -1105,7 +1061,7 @@ mod interaction_tests {
     #[test]
     fn new_curve_edit_and_cancel_are_local_only() {
         let mut snap = Snapshot::default();
-        snap.curves = Curve::builtin_presets();
+        snap.curves = vec![custom_fixture()];
         let mut state = State::from_preview_snapshot(snap.clone());
         state.page(1);
         let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
@@ -1116,7 +1072,7 @@ mod interaction_tests {
             rt.pointer_up(x, y);
             rt.frame(0.0);
         };
-        let id = snap.curves[1].id.clone();
+        let id = snap.curves[0].id.clone();
         click(&mut rt, &format!("curve-card-{id}"));
         assert_eq!(rt.state.curve_model.selected_id(), Some(id.as_str()));
         click(&mut rt, "curve-new");
@@ -1136,15 +1092,13 @@ mod interaction_tests {
     }
 
     #[test]
-    fn saved_curve_edit_and_builtin_copy_are_local_only() {
+    fn saved_curve_edit_and_legacy_override_copy_are_local_only() {
         let mut snap = Snapshot::default();
         snap.curves = Curve::builtin_presets();
+        snap.curves[0].description.push_str(" (owner edit)");
         let original = snap.curves[0].clone();
-        let mut saved = original.clone();
-        saved.id = "local-fixture".into();
-        saved.name = "Local fixture".into();
-        saved.builtin = false;
-        snap.curves.insert(0, saved.clone());
+        let saved=custom_fixture();
+        snap.curves.insert(0,saved.clone());
         let mut state = State::from_preview_snapshot(snap.clone());
         state.page(1);
         let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
@@ -1176,7 +1130,7 @@ mod interaction_tests {
     fn curve_page_stacks_and_fits_at_minimum_window_in_view_and_draft() {
         let mut snap = Snapshot::default();
         snap.curves = Curve::builtin_presets();
-        let mut custom = snap.curves[0].clone();
+        let mut custom=custom_fixture();
         custom.id = "long-custom".into();
         custom.name = "Long custom curve name that must wrap inside the catalogue".into();
         custom.builtin = false;
@@ -1193,11 +1147,16 @@ mod interaction_tests {
             let elements = rt.elements();
             let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).expect(key).rect;
             let page = rect("curves-page");
-            let catalogue = rect("curve-catalogue");
             let stage = rect("curve-stage");
             let plot = rect("curve-plot");
             assert_eq!(elements.iter().find(|e| e.key.as_deref() == Some("curves-page")).unwrap().scroll_axes, [false, true]);
-            assert!(stage[1] >= catalogue[1] + catalogue[3], "narrow layout stacks catalogue above stage: {catalogue:?} {stage:?}");
+            if draft{
+                assert!(elements.iter().all(|e|e.key.as_deref()!=Some("curve-catalogue")),"draft should not bury chart beneath the catalogue");
+                assert!(stage[1]<page[1]+140.,"draft stage starts near top: {stage:?} {page:?}");
+            }else{
+                let catalogue=rect("curve-catalogue");
+                assert!(stage[1]>=catalogue[1]+catalogue[3],"narrow browsing stacks library and stage");
+            }
             assert!(plot[2] > 450.0 && plot[2] / plot[3] <= 3.51, "narrow plot readable: {plot:?}");
             for e in elements {
                 if e.rect[0] >= 0.0 && e.rect[2] > 0.0 {
@@ -1210,4 +1169,59 @@ mod interaction_tests {
             }
         }
     }
+
+    #[test]
+    fn five_shape_starters_are_distinct_local_drafts_and_saved_custom_is_visible(){
+        let mut snap=Snapshot::default();
+        snap.curves=Curve::builtin_presets();
+        snap.curves.push(custom_fixture());
+        let mut state=State::from_preview_snapshot(snap.clone());state.page(1);
+        let mut rt=Runtime::new(state,view,(1440.,900.),rune::Env::new(true,1.));rt.frame(0.);
+        let keys=rt.elements().into_iter().filter_map(|e|e.key).filter(|k|k.starts_with("curve-starter-")).collect::<Vec<_>>();
+        assert_eq!(keys.len(),5);
+        for shape in CurveShape::ALL{
+            let key=format!("curve-starter-{}",shape.label().to_ascii_lowercase());
+            assert!(keys.contains(&key));
+            rt.click(&key);rt.frame(0.2);
+            let draft=rt.state.curve_model.draft().expect("starter opens inert draft");
+            assert!(!draft.builtin&&draft.id.is_empty()&&draft.validate().is_ok());
+            assert_eq!(draft.name,shape.label());
+            assert_eq!(draft.keyframes.len(),shape.normalized_points().len());
+            assert!(rt.find("curve-run").is_none());
+            assert_eq!(rt.state.bridge.pending_count(),0);
+            assert_eq!(rt.state.bridge.snapshot().curves,snap.curves);
+            rt.click("curve-cancel");rt.frame(0.4);
+        }
+        assert!(rt.find("curve-card-local-fixture").is_some());
+    }
+
+    #[test]
+    fn chart_drag_updates_curve_and_cancel_rolls_back_without_device_requests(){
+        let mut snap=Snapshot::default();snap.curves=vec![custom_fixture()];
+        let mut state=State::from_preview_snapshot(snap.clone());state.page(1);
+        state.curve_model.begin_new(&snap).expect("local draft");state.curve_text.sync(&state.curve_model);
+        let mut rt=Runtime::new(state,view,(1440.,900.),rune::Env::new(true,1.));rt.frame(0.);
+        let original=rt.state.curve_model.draft().unwrap().keyframes[1].clone();
+        let rect=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("curve-plot")).unwrap().rect;
+        let map=PlotMapping::new((rect[2],rect[3]),rt.state.curve_model.draft().unwrap().duration_s).unwrap();
+        let origin=map.point(original.t,original.temp_f);
+        let desired=map.point(original.t+3.,original.temp_f-15.);
+        rt.pointer_down(rect[0]+origin[0],rect[1]+origin[1]);
+        rt.pointer_move(rect[0]+desired[0],rect[1]+desired[1]);rt.frame(0.1);
+        let moved=&rt.state.curve_model.draft().unwrap().keyframes[1];
+        assert!((moved.t-original.t-3.).abs()<0.51&& (moved.temp_f-original.temp_f+15.).abs()<1.1,"actual {moved:?}");
+        rt.cancel_pointer();rt.frame(0.2);
+        assert_eq!(rt.state.curve_model.draft().unwrap().keyframes[1],original);
+        assert!(!rt.state.curve_model.is_dragging());
+        let desired=map.point(original.t+6.,original.temp_f+10.);
+        rt.pointer_down(rect[0]+origin[0],rect[1]+origin[1]);
+        rt.pointer_move(rect[0]+desired[0],rect[1]+desired[1]);rt.frame(0.3);
+        rt.pointer_up(rect[0]+desired[0],rect[1]+desired[1]);rt.frame(0.4);
+        let moved=&rt.state.curve_model.draft().unwrap().keyframes[1];
+        assert!((moved.t-original.t-6.).abs()<0.51&& (moved.temp_f-original.temp_f-10.).abs()<1.1);
+        assert!(!rt.state.curve_model.is_dragging());
+        assert_eq!(rt.state.bridge.pending_count(),0);
+        assert_eq!(rt.state.bridge.snapshot().curves,snap.curves);
+    }
+
 }

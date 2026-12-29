@@ -1,6 +1,6 @@
 use crate::{MUTED, Palette, State, TEXT, c, ca, label, panel};
 use dewpoint_core::snapshot::Snapshot;
-use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text_input};
+use rune::{El, TextEdit, TextStyle, Tx, col, el, row};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -69,17 +69,42 @@ fn path() -> std::path::PathBuf {
 
 impl Experience {
     pub fn reply(&self, text:String)->String{
-        let mut response=match self.setting("length"){
+        let response=match self.setting("length"){
             1=>text.split_once(": ").map_or(text.clone(),|(_,v)|v.to_owned()),
-            2=>format!("{text} This is the most recent device reading."),
+            2=>text,
             _=>text
         };
-        if self.setting("humor")==1{response.push_str(" My crystal ball runs on Bluetooth.")}
         response
     }
     pub fn set(&mut self,field:&str,value:Value,live:bool){ self.prefs[&self.key][field]=value; self.save(live); }
     pub fn profile(&self) -> &Value {
         &self.prefs[&self.key]
+    }
+    pub fn tts_provider(&self, live: bool) -> dewpoint_rune_preview::local_tts::Provider {
+        use dewpoint_rune_preview::local_tts::{Provider, provider_from_preference};
+        let saved = self.prefs["default"]["tts_provider"].as_str();
+        match saved {
+            Some("pocket") => Provider::Pocket,
+            Some("kokoro") => Provider::Kokoro,
+            _ if !live => Provider::Pocket,
+            _ => provider_from_preference(saved),
+        }
+    }
+    pub fn tts_speaker(&self, live: bool) -> u64 {
+        use dewpoint_rune_preview::local_tts::Provider;
+        match self.tts_provider(live) {
+            Provider::Pocket => 0,
+            Provider::Kokoro => self.setting("speaker"),
+        }
+    }
+    fn choose_tts(&mut self, provider: dewpoint_rune_preview::local_tts::Provider, live: bool) {
+        use dewpoint_rune_preview::local_tts::Provider;
+        self.prefs["default"]["tts_provider"] = json!(match provider {
+            Provider::Pocket => "pocket",
+            Provider::Kokoro => "kokoro",
+        });
+        if live { dewpoint_rune_preview::local_tts::interrupt(); }
+        self.save(live);
     }
     pub fn setting(&self, name: &str) -> u64 {
         if name=="mini" && self.routine_mini_set{return 1;}
@@ -221,12 +246,7 @@ impl Experience {
         if let Some(r) = &s.last_result {
             if self.result.as_ref().map(|x| &x.0) != Some(&r.id) {
                 self.result = Some((r.id.clone(), now));
-                self.summary = Some(format!(
-                    "{}  ·  {:.1} points  ·  +{} XP",
-                    r.grade(),
-                    r.total(),
-                    r.xp()
-                ));
+                self.summary = Some(crate::intelligence::share_score_text(r));
                 changed = true;
             }
         } else {
@@ -391,6 +411,25 @@ pub fn choice(
 fn line(value: impl Into<String>) -> El {
     label(value, 12., 450., MUTED).w_full().wrap()
 }
+fn accent_input(edit: &TextEdit, p: Palette) -> El {
+    // Use the editor's actual text alignment (rather than centering the
+    // container) so glyphs, selection, caret and IME share the same origin.
+    crate::text_fields::single_line(edit, TextStyle::new(12., 500.))
+        .key("custom-accent")
+        .label("Hex accent")
+        .max_len(6)
+        .w(90.)
+        .h(30.)
+        .px(8.)
+        .radius(8.)
+        .align(rune::Align::Center)
+        .align_y(rune::Align::Center)
+        .fill(ca(p.base, 0.6))
+        .color(c(TEXT))
+        .on_edit_opt(move |s: &mut State| {
+            Some(s.experience.accent.get_or_insert_with(|| TextEdit::new(format!("{:06X}", p.primary))))
+        })
+}
 pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     let x = &s.experience;
     let card = panel(p)
@@ -421,26 +460,7 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
         .center_y()
         .gap(7.)
         .child(label("Accent #", 12., 500., TEXT))
-        .child(
-            text_input(edit, TextStyle::new(12., 500.))
-                .key("custom-accent")
-                .label("Hex accent")
-                .single_line()
-                .max_len(6)
-                .w(90.)
-                .h(30.)
-                .px(8.)
-                .radius(8.)
-                .fill(ca(p.base, 0.6))
-                .color(c(TEXT))
-                .on_edit_opt(move |s: &mut State| {
-                    Some(
-                        s.experience
-                            .accent
-                            .get_or_insert_with(|| TextEdit::new(format!("{:06X}", p.primary))),
-                    )
-                }),
-        );
+        .child(accent_input(edit, p));
     if let Some(color) = u32::from_str_radix(&edit.text, 16)
         .ok()
         .filter(|_| edit.text.len() == 6)
@@ -467,15 +487,36 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     let widget = widget_editor(p, x);
     card.child(colors).child(widget)
 }
-pub fn speech_preferences(p: Palette, x: &Experience) -> El {
-    col().w_full().gap(8.)
+pub fn speech_preferences(p: Palette, s: &State) -> El {
+    use dewpoint_rune_preview::local_tts::{self, Provider};
+    let x=&s.experience;
+    let provider=x.tts_provider(s.live_launch);
+    let mut body=col().w_full().gap(8.)
+        .child(label("LOCAL VOICE OUTPUT",12.,700.,p.primary))
+        .child(line("Local neural speech is separate from Whisper microphone recognition. Pocket is the recommended fast voice. No Microsoft synthesizer or cloud voice fallback."))
+        .child(line("Pocket and Kokoro speech output use CPU. Choose Auto, CPU or verified GPU for Whisper recognition in Local AI. GPU placement is confirmed before listening."))
         .child(row().gap(6.).flex_wrap()
-            .child(choice(p,x,"speaker","Windows voice",&["Default","1","2","3","4"]))
+            .child(chip(p,if provider==Provider::Pocket{"Pocket (selected)"}else{"Use Pocket"}).key("tts-provider-pocket").on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
+            .child(chip(p,if provider==Provider::Kokoro{"Kokoro (selected)"}else{"Use Kokoro"}).key("tts-provider-kokoro").on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
+        .child(row().gap(6.).flex_wrap()
+            .child(choice(p,x,"voice","Spoken replies",&["Off","Minimal","Friendly","Professional","Playful"]))
             .child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"]))
-            .child(choice(p,x,"humor","Humor",&["Off","On"]))
             .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();})))
-        .child(line("Unavailable voices use the system default."))
-        .child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
+        .child(line("Short replies are compact; other modes use the available actual response, without repeated canned lines. If the local voice is unavailable, captions remain."));
+    body=if provider==Provider::Kokoro {body.child(choice(p,x,"speaker","Kokoro voice",provider.voice_names()))} else {body.child(line(format!("Pocket voice: {}",provider.voice_names()[0])))};
+    if s.live_launch {
+        let status=local_tts::status_for(provider);
+        body=body.child(label(status.text,12.,600.,if status.verified{p.primary}else{MUTED}).w_full().wrap().key("local-tts-status").role("status"))
+            .child(line(format!("Optional install: approximately {} MiB download. Local-only synthesis. No microphone recording is needed.",provider.download_bytes().div_ceil(1024*1024))));
+        if status.installing {
+            body=body.child(chip(p,"Cancel voice install").key("local-tts-cancel").on_press(|_:&mut State|local_tts::cancel_install()));
+        } else {
+            body=body.child(chip(p,if status.present{format!("Verify / repair {} voice",provider.name())}else{format!("Install {} voice",provider.name())}).key("local-tts-install").on_press(move |s:&mut State|{
+                if s.live_launch && s.experience.tts_provider(true)==provider && let Err(error)=local_tts::request_install_for(provider){s.experience.note=error;}
+            }));
+        }
+    } else {body=body.child(line("Preview only. Open the live app to install or use the local voice."));}
+    body.child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
         .child(line("Stop live voice first. Hold the shortcut for up to 8 seconds to practice without running a command."))
 }
 pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
@@ -592,6 +633,24 @@ pub fn spoken(style: u64, answer: &str) -> Option<String> {
     if answer.len() > 180 || answer.chars().any(char::is_control) {
         return None;
     }
+    // Give the phonemizer a short, ordinary sentence, not UI punctuation or
+    // a repeated catchphrase. The source answer remains unchanged in captions.
+    if let Some(percent) = answer.strip_prefix("Battery: ").and_then(|v| v.strip_suffix("%.")).and_then(|v| v.parse::<u16>().ok()).filter(|v| *v <= 100) {
+        let value = spoken_number(percent);
+        return Some(match style {
+            1 => format!("{value} percent battery."),
+            2 | 4 => format!("You're at {value} percent battery."),
+            _ => format!("Battery is at {value} percent."),
+        });
+    }
+    if let Some(temp) = answer.strip_prefix("Current temperature: ").and_then(|v| v.strip_suffix(" F.")).and_then(|v| v.parse::<i16>().ok()).filter(|v| (-999..=999).contains(v)) {
+        let value = if temp < 0 { format!("minus {}", spoken_number(temp.unsigned_abs())) } else { spoken_number(temp as u16) };
+        return Some(match style {
+            1 => format!("{value} degrees Fahrenheit."),
+            2 | 4 => format!("It's at {value} degrees Fahrenheit."),
+            _ => format!("Current temperature is {value} degrees Fahrenheit."),
+        });
+    }
     if ![
         "Battery: ",
         "Current temperature: ",
@@ -611,6 +670,19 @@ pub fn spoken(style: u64, answer: &str) -> Option<String> {
         return None;
     }
     Some(format!("{prefix}{answer}"))
+}
+
+fn spoken_number(value: u16) -> String {
+    const SMALL: [&str;20] = ["zero","one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen"];
+    const TENS: [&str;10] = ["","","twenty","thirty","forty","fifty","sixty","seventy","eighty","ninety"];
+    match value {
+        0..=19 => SMALL[value as usize].into(),
+        20..=99 if value % 10 == 0 => TENS[(value / 10) as usize].into(),
+        20..=99 => format!("{}-{}", TENS[(value / 10) as usize], SMALL[(value % 10) as usize]),
+        100..=999 if value % 100 == 0 => format!("{} hundred", SMALL[(value / 100) as usize]),
+        100..=999 => format!("{} hundred {}", SMALL[(value / 100) as usize], spoken_number(value % 100)),
+        _ => value.to_string(),
+    }
 }
 use dewpoint_core::{session::SessionRecord, snapshot::SessionSummary};
 pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> String {
@@ -639,7 +711,11 @@ pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> Str
     }
 }
 pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
-    let peers: Vec<_> = rows.iter().filter(|x| x.id != r.id && x.grade != "-" && x.total.is_finite()).collect();
+    if r.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) {
+        return "Measured telemetry only; no legacy points comparison.".into();
+    }
+    let version=r.score.as_ref().map_or(0,|sc|sc.scoring_version);
+    let peers: Vec<_> = rows.iter().filter(|x| x.id != r.id && x.scoring_version==version && x.grade != "-" && x.total.is_finite()).collect();
     let same: Vec<_> = peers.iter().copied().filter(|x| x.family == r.family && x.kind == r.kind).collect();
     let (chosen, label) = if same.len() >= 2 { (same, "same family and session type") } else { (peers, "all scored sessions") };
     let n = chosen.len();
@@ -675,19 +751,17 @@ fn report(r: &SessionRecord) -> String {
     let tags = r
         .tags()
         .iter()
-        .map(|t| format!("<span>{}</span>", escape(t)))
+        .map(|t| format!("<span>{}</span>", escape(crate::intelligence::display_score_tag(t))))
         .collect::<String>();
     format!(
         r##"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Dewpoint session</title>
 <style>body{{background:#09111d;color:#eef6ff;font:16px system-ui;margin:6vw auto;max-width:860px}}main{{padding:5%;border:1px solid #36516a;border-radius:26px;background:linear-gradient(145deg,#19354a,#111526)}}b{{color:#79ebdd;font-size:3em}}span{{display:inline-block;background:#31465d;padding:7px 14px;margin:4px;border-radius:20px}}svg{{background:#0a1525;border-radius:16px;margin:22px 0;width:100%}}</style>
-<main>DEWPOINT &nbsp; / &nbsp; {}<h1>{}</h1><b>{} · {:.1}</b> &nbsp; +{} XP
+<main>DEWPOINT &nbsp; / &nbsp; {}<h1>{}</h1><b>{}</b>
 <svg viewBox="0 0 800 250" role="img" aria-label="Temperature over time" fill="none" stroke-width="3"><polyline points="{}" stroke="#ffcf83" stroke-dasharray="7 6"/><polyline points="{}" stroke="#79ebdd"/></svg>
-0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p></main>"##,
+0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p><p>Score reflects recorded thermal signals, not material extraction or airflow.</p></main>"##,
         escape(&r.started_at),
         escape(&r.display_title()),
-        escape(&r.grade()),
-        r.total(),
-        r.xp(),
+        escape(&crate::intelligence::share_score_text(r)),
         points(true),
         points(false)
     )
@@ -745,8 +819,13 @@ mod tests {
         );
         assert!(dewpoint_voice::practice("start a dab", "puffco").contains("Missing wake"));
         for i in 1..=4 {
-            assert!(spoken(i, "Battery: 42%.").unwrap().contains("42%"));
+            assert!(spoken(i, "Battery: 42%.").unwrap().contains("forty-two percent"));
         }
+        assert_eq!(spoken(2, "Battery: 75%."),Some("You're at seventy-five percent battery.".into()));
+        assert_eq!(spoken(1, "Current temperature: 72 F."),Some("seventy-two degrees Fahrenheit.".into()));
+        assert_eq!(spoken(3, "Current temperature: -5 F."),Some("Current temperature is minus five degrees Fahrenheit.".into()));
+        assert_eq!(spoken_number(505),"five hundred five");
+        assert_eq!(spoken_number(100),"one hundred");
         assert!(spoken(0, "Battery: 42%.").is_none());
         assert!(spoken(2, "Start session").is_none());
         assert!(spoken(3, "Best in the last seven days: 92.1 points, grade S.").unwrap().starts_with("Device report."));
@@ -764,6 +843,26 @@ mod tests {
         assert_eq!(x.setting("voice"), 0);
         x.key = "device:A".into();
         assert_eq!(x.setting("voice"), 1);
+    }
+    #[test]
+    fn local_tts_provider_is_explicit_and_preserves_legacy_speaker() {
+        use dewpoint_rune_preview::local_tts::Provider;
+        let mut x=Experience::default();
+        x.key="device:one".into();
+        x.prefs["device:one"]["speaker"]=json!(3);
+        assert_eq!(x.tts_provider(false),Provider::Pocket);
+        assert_eq!(x.tts_speaker(false),0);
+        x.choose_tts(Provider::Kokoro,false);
+        assert_eq!(x.tts_provider(false),Provider::Kokoro);
+        assert_eq!(x.tts_speaker(false),3);
+        x.choose_tts(Provider::Pocket,false);
+        assert_eq!(x.tts_speaker(false),0);
+        assert_eq!(x.prefs["device:one"]["speaker"],json!(3));
+        x.key="device:two".into();
+        assert_eq!(x.tts_provider(false),Provider::Pocket);
+        x.choose_tts(Provider::Kokoro,false);
+        x.key="device:one".into();
+        assert_eq!(x.tts_speaker(false),3);
     }
     #[test]
     fn atmosphere_defaults_bounds_and_keeps_readable_palette_colors() {
@@ -816,6 +915,31 @@ mod tests {
         x.observe(&s, Instant::now(), false);
         assert!(x.drops[0].contains("link lost"));
         assert_eq!(x.setting("reward"), 0);
+    }
+    #[test]
+    fn accent_field_centers_the_actual_editor_and_remains_editable() {
+        let palette=crate::THEMES[0];
+        let edit=TextEdit::new("D3F57C");
+        let node=accent_input(&edit,palette);
+        let spec=node.text.as_ref().expect("actual Rune text editor");
+        assert_eq!(spec.align,rune::Align::Center);
+        assert_eq!(spec.cold.align_y,rune::Align::Center);
+        for dpi in [1.,1.25] {
+            let mut state=State::default();
+            state.experience.accent=Some(edit.clone());
+            let mut rt=rune::Runtime::new(state,|s:&State,_:&mut rune::Cx<State>| {
+                accent_input(s.experience.accent.as_ref().unwrap(),crate::THEMES[0])
+            },(160.,72.),rune::Env::new(true,dpi));
+            rt.frame(0.);
+            let (x,y)=rt.find("custom-accent").expect("accent editor");
+            rt.pointer_down(x,y); rt.pointer_up(x,y);
+            rt.key(rune::KeyEvent{key:rune::Key::Command('a'),mods:rune::Mods{cmd:true,..Default::default()}});
+            rt.key(rune::KeyEvent{key:rune::Key::Text("A1B2C3".into()),mods:Default::default()});
+            rt.frame(0.2);
+            assert_eq!(rt.state.experience.accent.as_ref().unwrap().text,"A1B2C3");
+            assert!(rt.state.experience.profile()["accent"].is_null());
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
     }
     #[test]
     fn search_opens_matching_personalization() {

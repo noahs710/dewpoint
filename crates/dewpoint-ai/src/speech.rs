@@ -143,6 +143,17 @@ pub fn whisper_threads() -> usize {
     thread_budget(std::thread::available_parallelism().map_or(1, |n| n.get()), physical_cores())
 }
 
+/// Keep the resident and offline CLI decoder on the same bounded search width.
+/// Tiny's synthetic fast-speech fixture improved at width 8 with the unchanged
+/// prompt and no regressions in sampled contrast/negation phrases. Base and
+/// Small have not been evaluated with a wider beam; preserve their default 5.
+pub const fn whisper_beam_width(model: SpeechModel) -> usize {
+    match model {
+        SpeechModel::TinyFast => 8,
+        SpeechModel::BaseBalanced | SpeechModel::SmallAccuracy => 5,
+    }
+}
+
 pub fn transcribe_wav(wav: &Path) -> Result<String, String> {
     transcribe_wav_in(&store::ai_dir(), wav)
 }
@@ -205,7 +216,7 @@ fn local_decoder_command(dir: &Path, model: SpeechModel, snapshot: &Path, thread
     let dir = std::path::absolute(dir).map_err(|_| "Local speech directory unavailable.")?;
     let snapshot = std::path::absolute(snapshot).map_err(|_| "Selected audio path unavailable.")?;
     let cli = catalog::whisper_cli(&dir);
-    let model = dir.join(model.model_dest());
+    let model_path = dir.join(model.model_dest());
     let root = cli.parent().ok_or("Local speech runtime directory unavailable.")?;
     let mut command = Command::new(&cli);
     let prompt=prompt_for_wake(wake);
@@ -215,9 +226,10 @@ fn local_decoder_command(dir: &Path, model: SpeechModel, snapshot: &Path, thread
         .env_remove("GGML_BACKEND_PATH")
         .env_remove("WHISPER_ARG_DEVICE")
         .env_remove("WHISPER_COMMON_MINIAUDIO_SKIP")
-        .arg("-m").arg(&model).arg("-f").arg(snapshot)
+        .arg("-m").arg(&model_path).arg("-f").arg(snapshot)
         .arg("-nt").arg("-np").arg("-ng")
         .arg("-t").arg(threads.clamp(1, 8).to_string()).arg("-l").arg("en")
+        .arg("-bs").arg(whisper_beam_width(model).to_string())
         .arg("--prompt").arg(prompt.as_ref());
     #[cfg(windows)]
     {
@@ -582,11 +594,27 @@ mod selected_wav_tests {
         assert!(args.windows(2).any(|a| a[0] == "-m" && Path::new(&a[1]).ends_with(SpeechModel::BaseBalanced.model_dest())));
         assert!(!args.iter().any(|a| a.contains("ggml-tiny")));
         assert!(args.windows(2).any(|a| a[0] == "-t" && a[1] == "8"));
+        assert!(args.windows(2).any(|a| a[0] == "-bs" && a[1] == "5"));
         assert!(args.iter().any(|a| a == "-ng"));
         assert!(args.iter().any(|a| a == "-nt"));
         assert!(args.windows(2).any(|a| a[0] == "--prompt" && a[1] == INITIAL_PROMPT));
         assert!(cmd.get_envs().any(|(k, v)| k == "WHISPER_COMMON_MINIAUDIO_SKIP" && v.is_none()));
         assert!(cmd.get_envs().any(|(k, v)| k == "GGML_BACKEND_PATH" && v.is_none()));
+    }
+
+    #[test]
+    fn only_tiny_uses_wider_search_in_bounded_cli_tier_selection() {
+        for (model, expected) in [(SpeechModel::TinyFast, 8), (SpeechModel::BaseBalanced, 5),
+                                  (SpeechModel::SmallAccuracy, 5)] {
+            assert_eq!(whisper_beam_width(model), expected);
+            let cmd = local_decoder_command(Path::new("synthetic-ai"), model,
+                Path::new("selected.wav"), 4, Some("Puffco")).unwrap();
+            let args = cmd.get_args().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>();
+            let value = expected.to_string();
+            assert_eq!(args.iter().filter(|x| x.as_str() == "-bs").count(), 1);
+            assert!(args.windows(2).any(|a| a[0] == "-bs" && a[1] == value));
+            assert!(args.windows(2).any(|a| a[0] == "--prompt" && a[1] == INITIAL_PROMPT));
+        }
     }
 
     #[test]

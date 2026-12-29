@@ -12,7 +12,7 @@ use dewpoint_voice::{
     clamp_dab_duration, wake_word, VoicePrefs, VoiceReviewDecision, VoiceStartMode, VoiceState, VoiceStatusQuery,
     MAX_PHRASE_WINDOW_MS, MIN_PHRASE_WINDOW_MS, PHRASE_WINDOW_STEP_MS,
 };
-use rune::{El, Tx, TextEdit, TextStyle, col, el, row, text_input};
+use rune::{El, Tx, TextEdit, TextStyle, col, el, row};
 use std::time::{Duration, Instant};
 
 /// A live recognizer needs prompt event/status draining; other services retain
@@ -26,6 +26,17 @@ fn service_poll_interval(
     } else {
         Some(Duration::from_millis(350))
     }
+}
+
+/// A resident voice-output model belongs only to an accepted live listening
+/// state and an enabled spoken-reply preference. An in-flight mute/stop wins
+/// over the previous listening snapshot, so stale status cannot rewarm it.
+fn tts_can_reside(live: bool, replies_enabled: bool, host: Option<&HostStatus>, pending: Option<&HostRequest>) -> bool {
+    live && replies_enabled
+        && !matches!(pending, Some(HostRequest::Mute(true)|HostRequest::Voice(None)|HostRequest::RetryVoiceRelease))
+        && host.is_some_and(|h| !h.closing
+            && matches!(&h.voice, Phase::Running { config,.. } if config.provider.is_local())
+            && h.voice_status.as_ref().is_some_and(|v|v.state==VoiceState::Listening))
 }
 
 fn current_voice_prefs(s: &State) -> VoicePrefs {
@@ -440,6 +451,10 @@ impl State {
         };
         match self.bridge.request_service(action.clone()) {
             Ok(()) => {
+                if self.live_launch && matches!(&action,HostRequest::Mute(true)|HostRequest::Voice(None)|HostRequest::RetryVoiceRelease) {
+                    dewpoint_rune_preview::local_tts::maintain_for(self.experience.tts_provider(true),false);
+                    dewpoint_rune_preview::local_tts::interrupt();
+                }
                 if matches!(&action, HostRequest::Poll) {
                     self.service_ui.status_bootstrap_attempted = true;
                     self.service_ui.last_poll = Some(Instant::now());
@@ -545,6 +560,10 @@ impl State {
     pub(crate) fn poll_service_runtime(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.poll_default_voice_setup();
         if self.voice_auto_setup_pending() { tx.wake_after(Duration::from_millis(100)); }
+        if self.live_launch {
+            let active=tts_can_reside(self.can_live_services(),self.experience.setting("voice")!=0,self.service_ui.status.as_ref(),self.service_ui.pending_control.as_ref());
+            dewpoint_rune_preview::local_tts::maintain_for(self.experience.tts_provider(true),active);
+        }
         let now = Instant::now();
         let voice_generation = self.service_ui.status.as_ref().and_then(|h| {
             match &h.voice {
@@ -598,7 +617,7 @@ impl State {
                     #[cfg(windows)]
                     if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature|VoiceStatusQuery::WeekBest|VoiceStatusQuery::LatestScore|VoiceStatusQuery::PreviousProfile|VoiceStatusQuery::Theme) {
                         if let Some(text)=crate::experience::spoken(self.experience.setting("voice"),&answer){
-                            dewpoint_rune_preview::speak(self.experience.reply(text), self.experience.setting("speaker"));
+                            dewpoint_rune_preview::local_tts::speak_for(self.experience.tts_provider(true),self.experience.reply(text),self.experience.tts_speaker(true));
                         }
                     }
                     answer
@@ -1798,8 +1817,8 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         let valid = validation.set_family_wake(carta, &editor.edit.text);
         let edit_ready = draft_eligible && editor.pending.is_none();
         let (editor_hint, editor_hint_color) = wake_editor_status(&editor.edit.text, valid, editor.pending.is_some());
-        body = body.child(text_input(&editor.edit, TextStyle::new(12., 500.))
-            .key("service-voice-wake-input").label("Your wake phrase").single_line().max_len(40).w_full().h(37.).px(10.).radius(8.)
+        body = body.child(crate::text_fields::single_line(&editor.edit, TextStyle::new(12., 500.))
+            .key("service-voice-wake-input").label("Your wake phrase").max_len(40).w_full().h(37.).px(10.).radius(8.)
             .fill(ca(p.base, 0.5)).border(1., ca(p.tint, 0.3)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
             .align(rune::Align::Center).align_y(rune::Align::Center)
             .placeholder("Type a new wake phrase",crate::c(DIM))
@@ -1827,7 +1846,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let phrase=alias.text.trim().to_ascii_lowercase();
     let valid=VoicePrefs::valid_alias(&phrase,target)&&prefs.aliases.len()<12;
     body=body.child(label("Shortcuts (optional). Say your wake phrase, then a phrase you choose. They only show local status and never control heating.",11.,500.,MUTED).w_full().wrap())
-        .child(text_input(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").single_line().max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
+        .child(crate::text_fields::single_line(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).child(button(p,"alias-target",target,true).on_press(|s:&mut State|s.service_ui.alias_target=(s.service_ui.alias_target+1)%10))
         .child(button(p,"alias-add","Save shortcut",prefs_eligible&&valid).on_press(move|s:&mut State|{
             let mut next=current_voice_prefs(s);
@@ -1846,7 +1865,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let vocab=s.service_ui.vocab.as_ref().unwrap_or(&empty);
     let words=VoicePrefs::vocabulary_words(&vocab.text);
     body=body.child(label("Words to recognize (optional). Add names or nicknames you say often. These are hints only, never commands.",11.,500.,MUTED).w_full().wrap())
-        .child(text_input(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").single_line().max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
+        .child(crate::text_fields::single_line(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).center_y()
             .child(label(if prefs.vocabulary.is_empty(){"No saved words.".into()}else{prefs.vocabulary.join(" · ")},11.,500.,MUTED).grow(1.).wrap())
             .child(button(p,"vocab-save","Save words",prefs_eligible).on_press(move|s:&mut State|{
@@ -2515,6 +2534,30 @@ mod tests {
         assert_eq!(service_poll_interval(true, false, Some(Listening), false), slow);
         assert_eq!(service_poll_interval(false, false, Some(Listening), false), None);
         assert_eq!(service_poll_interval(true, true, Some(Listening), true), None);
+    }
+
+    #[test]
+    fn spoken_model_lifecycle_obeys_confirmed_listening_and_pending_mute() {
+        use crate::service_lifecycle::{Effect,ServiceAdmission,ServiceLifecycle};
+        let config=VoiceConfig {input_id:Some("fixture-mic".into()),online_dictation:false,provider:VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::BaseBalanced)};
+        let mut life=ServiceLifecycle::for_explicitly_owned_host(ServiceAdmission {microphone:true,..Default::default()});
+        let effects=life.request_voice(Some(config.clone())).unwrap();
+        let Effect::StartVoice{ticket:g,..}=effects[0] else {panic!("voice fixture")};
+        let mut host=HostStatus{api:Phase::Off,voice:Phase::Running{generation:g,config},voice_status:Some(dewpoint_voice::VoiceStatus{
+            state:VoiceState::Listening,detail:String::new(),last_phrase:None,last_phrase_seq:0,last_command:None,last_command_at:None,input_level:0.,engine:"fixture".into(),partial_phrase:None,wake_enabled:true,wake_word:"fixture".into(),phrase_window_ms:3000,wake_armed:false,wake_armed_remaining_ms:0,
+        }),voice_prefs:Default::default(),closing:false,resources_verified_quiescent:false};
+        assert!(tts_can_reside(true,true,Some(&host),None));
+        assert!(!tts_can_reside(false,true,Some(&host),None));
+        assert!(!tts_can_reside(true,false,Some(&host),None));
+        assert!(!tts_can_reside(true,true,Some(&host),Some(&HostRequest::Mute(true))));
+        assert!(!tts_can_reside(true,true,Some(&host),Some(&HostRequest::Voice(None))));
+        host.voice_status.as_mut().unwrap().state=VoiceState::Muted;
+        assert!(!tts_can_reside(true,true,Some(&host),Some(&HostRequest::Mute(false))));
+        host.voice_status.as_mut().unwrap().state=VoiceState::Listening;
+        host.closing=true;
+        assert!(!tts_can_reside(true,true,Some(&host),None));
+        host.closing=false;host.voice_status=None;
+        assert!(!tts_can_reside(true,true,Some(&host),None));
     }
 
     #[test]

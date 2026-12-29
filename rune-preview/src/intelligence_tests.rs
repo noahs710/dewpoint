@@ -19,7 +19,8 @@ fn record(i: usize) -> SessionRecord {
             target_f: 470.,
         });
     }
-    r.finalize();
+    // Explicit archived v2 score fixture; production finalization uses v3 telemetry.
+    r.score = Some(dewpoint_core::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
     r
 }
 

@@ -7,7 +7,7 @@ use crate::{parser::parse_command, types::{VoiceCommand, VoicePrefs, VoiceReview
 /// model; physical proposals still need an exact same-utterance wake and command.
 const RATE: usize = 16_000;
 const FRAME: usize = 320;
-const PRE_ROLL: usize = 15; // 300 ms
+const PRE_ROLL: usize = 25; // 500 ms, includes 80 ms onset debounce
 const ONSET: usize = 4; // 80 ms consecutive activity
 const END_SILENCE: usize = 30; // 600 ms; reset fixed suppression boundary
 const MAX_END_SILENCE: usize = 35; // 700 ms
@@ -36,29 +36,70 @@ fn estimate_utterance_start(now: std::time::Instant, remaining_pcm: usize, captu
 const MAX_FRAMES: usize = 8 * RATE / FRAME;
 const MAX_PACKET: usize = RATE;
 
-#[derive(Default)]
+/// Interim captions are display-only and share the same resident local model
+/// as completed phrases. Keep short commands on the final-only fast path, and
+/// do not speculate with the slowest tier. No change to wake/intent admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalCaptionMode {
+    Responsive,
+    LongPhrases,
+    FinalOnly,
+}
+impl LocalCaptionMode {
+    /// Minimum captured PCM (including preroll) and additional PCM between
+    /// previews. Captions never start during the quiet endpoint.
+    fn schedule(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Responsive => Some((RATE * 5 / 2, RATE * 2)),
+            Self::LongPhrases => Some((RATE * 4, RATE * 3)),
+            Self::FinalOnly => None,
+        }
+    }
+}
+const ENDPOINT_DRAIN: std::time::Duration = std::time::Duration::from_millis(150);
+
 struct CaptionPreview {
     job: Option<std::thread::JoinHandle<Option<String>>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     next: usize,
+    mode: LocalCaptionMode,
 }
 impl CaptionPreview {
+    fn new(mode: LocalCaptionMode) -> Self {
+        Self { job: None, cancel: Default::default(), next: 0, mode }
+    }
     fn update(&mut self, samples:&[i16], decoder:&std::sync::Arc<Decoder>, wake:impl FnOnce()->String)->Option<String>{
-        let mut line=None;
-        if self.job.as_ref().is_some_and(|j|j.is_finished()){
-            line=self.job.take()?.join().ok().flatten();
-        }
-        if self.job.is_none() && samples.len()>=self.next.max(RATE*8/5){
-            self.next=samples.len()+RATE*3/2;
+        let line = self.collect_finished();
+        let Some((minimum, interval)) = self.mode.schedule() else { return line; };
+        if self.job.is_none() && samples.len()>=self.next.max(minimum){
+            self.next=samples.len()+interval;
             let pcm=samples.to_vec();
             let stop=self.cancel.clone();
             let decode=decoder.clone();
             let hint=wake();
             self.job=std::thread::Builder::new().name("caption-preview".into()).spawn(move||{
-                decode(&pcm,RATE as u32,&hint,&||stop.load(std::sync::atomic::Ordering::Acquire)).ok()
+                decode(&pcm,RATE as u32,&hint,&||stop.load(std::sync::atomic::Ordering::Acquire)).ok().map(|result|result.text)
             }).ok();
         }
         line
+    }
+    fn collect_finished(&mut self) -> Option<String> {
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            self.job.take()?.join().ok().flatten()
+        } else { None }
+    }
+    /// Capture has already paused. A caption finishing within this short,
+    /// cancellable grace consumes its framed reply normally, keeping the
+    /// resident model warm for final inference. The text is discarded here.
+    /// Do not wait on discontinuities, owner invalidation or arbitrary work.
+    fn drain_before_final(&mut self, grace: std::time::Duration, current: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while self.job.as_ref().is_some_and(|job| !job.is_finished()) && current() {
+            let remaining = grace.saturating_sub(start.elapsed());
+            if remaining.is_zero() { break; }
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(5)));
+        }
+        let _ = self.collect_finished();
     }
 }
 impl Drop for CaptionPreview {
@@ -67,7 +108,7 @@ impl Drop for CaptionPreview {
         if let Some(job)=self.job.take(){let _=job.join();}
     }
 }
-pub(crate) type Decoder = dyn Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync;
+pub(crate) type Decoder = dyn Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<crate::types::LocalTranscript, String> + Send + Sync;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum LocalIntent {
@@ -108,9 +149,11 @@ fn direct_tokens(text: &str) -> Option<Vec<DirectToken>> {
 /// only one complete ordinary request qualifies. Hesitations, interrogatives,
 /// negations, quoted/annotated text, numbers, durations, repeated starts and
 /// arbitrary extra words remain review-only proposals.
-fn direct_tail_ok(tokens: &[DirectToken], core_start: usize, core_end: usize) -> bool {
+fn direct_tail_ok(tokens: &[DirectToken], core_start: usize, core_end: usize, allow_verb_comma: bool) -> bool {
     if core_end <= core_start || core_end > tokens.len() { return false; }
-    if !tokens[core_start..core_end - 1].iter().all(|token| token.punctuation == DirectPunctuation::None) {
+    if !tokens[core_start..core_end - 1].iter().enumerate().all(|(i, token)| {
+        token.punctuation == DirectPunctuation::None || (i == 0 && allow_verb_comma && token.punctuation == DirectPunctuation::Comma)
+    }) {
         return false;
     }
     let last_core = &tokens[core_end - 1];
@@ -167,17 +210,31 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
         i += wake.len();
     }
     if i >= tokens.len() { return false; }
-    // One polite lead-in after the wake; hesitation fillers never qualify.
-    if matches!(tokens[i].word.as_str(), "please" | "kindly") {
-        if !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+    // One courtesy token plus one harmless hesitation after the exact wake.
+    // Do not tolerate trailing or embedded hesitation, which may indicate a
+    // correction or incomplete request. Never relax unaddressed Direct grammar.
+    let (mut courtesy, mut hesitation) = (false, false);
+    while i < tokens.len() {
+        let seen = match tokens[i].word.as_str() {
+            "please" | "kindly" => &mut courtesy,
+            "um" | "uh" if wake_required => &mut hesitation,
+            _ => break,
+        };
+        if *seen || !matches!(tokens[i].punctuation, DirectPunctuation::None | DirectPunctuation::Comma) { return false; }
+        *seen = true;
         i += 1;
     }
     let body_start = i;
     if body_start >= tokens.len() { return false; }
     // Existing ordinary session request: start/begin [a|the|my] [new|fresh] dab[ session]|sesh|session.
+    // Whisper may add a single comma after the imperative verb ("Puffco,
+    // Start, dab"). Admit only this location with the exact same-utterance
+    // address and a complete existing object grammar. Never strip periods,
+    // other punctuation, corrections or arbitrary words.
+    let verb_comma = wake_required && tokens[body_start].punctuation == DirectPunctuation::Comma;
     let mut core_end = None;
     if matches!(tokens[body_start].word.as_str(), "start" | "begin")
-        && tokens[body_start].punctuation == DirectPunctuation::None
+        && (tokens[body_start].punctuation == DirectPunctuation::None || verb_comma)
     {
         let mut j = body_start + 1;
         let mut prefix_ok = true;
@@ -204,22 +261,27 @@ pub fn exact_direct_start_phrase(text: &str, wake_word: &str) -> bool {
             }
         }
     }
-    if core_end.is_some_and(|end| direct_tail_ok(&tokens, body_start, end)) { return true; }
+    if core_end.is_some_and(|end| direct_tail_ok(&tokens, body_start, end, verb_comma)) { return true; }
     // Explicitly bounded heating synonyms, not open-ended natural language.
     const SHORT_START: &[&[&str]] = &[
         &["start"], &["start", "heating"], &["heat", "up"], &["heat", "it", "up"], &["start", "it", "up"],
     ];
-    SHORT_START.iter().any(|pattern| {
+    // Already parsed by the ordinary command grammar, but permit these
+    // explicit heating aliases only when the selected address is present.
+    const ADDRESSED_HEATING: &[&[&str]] = &[&["begin", "heating"], &["begin", "heat"], &["heat", "up", "a", "dab"]];
+    SHORT_START.iter().chain(ADDRESSED_HEATING.iter().filter(|_| wake_required)).any(|pattern| {
         let end = body_start + pattern.len();
-        end <= tokens.len()
+        let allow_comma = verb_comma && matches!(*pattern, ["start" | "begin", "heating" | "heat"]);
+        (!hesitation || matches!(*pattern, ["start" | "begin", "heating" | "heat"] | ["heat", "up", "a", "dab"]))
+            && end <= tokens.len()
             && pattern.iter().enumerate().all(|(offset, word)| tokens[body_start + offset].word == *word)
-            && direct_tail_ok(&tokens, body_start, end)
+            && direct_tail_ok(&tokens, body_start, end, allow_comma)
     })
 }
 
 /// Deliberately separate from the flexible command parser. Only the exact
 /// active wake and a complete bounded ordinary start request can qualify for
-/// direct start. Repaired words, hesitation fillers, repeated starts and
+/// direct start. Repaired words, extra/embedded/trailing hesitations, repeated starts and
 /// numeric/time requests are always manual-review proposals.
 pub(crate) fn start_evidence(text: &str, prefs: &VoicePrefs, command: &VoiceCommand) -> VoiceStartEvidence {
     if *command != VoiceCommand::StartSession { return VoiceStartEvidence::ReviewOnly; }
@@ -389,8 +451,10 @@ pub(crate) fn local_followup_intent(text: &str, prefs: &VoicePrefs) -> LocalInte
 fn frame_energy(frame: &[i16]) -> f32 {
     if frame.is_empty() { return 0.0; }
     let count = frame.len() as f64;
-    let sum = frame.iter().map(|&s| s as f64).sum::<f64>();
-    let squares = frame.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
+    let (sum, squares) = frame.iter().fold((0.0, 0.0), |(sum, squares), &sample| {
+        let sample = f64::from(sample);
+        (sum + sample, squares + sample * sample)
+    });
     ((squares / count - (sum / count).powi(2)).max(0.0).sqrt() / 32768.0) as f32
 }
 /// Display-only logarithmic level; never change VAD input or decoder PCM.
@@ -452,14 +516,24 @@ impl Segmenter {
     fn reset_with_floor(&mut self, floor: f32) {
         *self = Self { floor: floor.clamp(0.0005, 0.035), ..Self::new() };
     }
+    fn discard_until_quiet(&mut self) {
+        // Keep calibrated noise floor but never retain pre-gap audio or a
+        // partial phrase. Wait for a fresh quiet boundary before recognition.
+        self.reset_with_floor(self.floor);
+        self.suppress = true;
+    }
+    #[cfg(test)]
     fn feed(&mut self, frame: [i16; FRAME]) -> Option<Segment> {
         let energy = frame_energy(&frame);
+        self.feed_with_energy(frame, energy)
+    }
+    fn feed_with_energy(&mut self, frame: [i16; FRAME], energy: f32) -> Option<Segment> {
         let start_threshold = (self.floor * 3.0).clamp(0.003, 0.07);
         let continuation_threshold = (start_threshold * 0.62).max(0.0013);
         if self.suppress {
             if energy < continuation_threshold { self.quiet += 1; } else { self.quiet = 0; }
             if self.quiet >= END_SILENCE {
-                *self = Self::new();
+                self.reset_with_floor(self.floor);
             } else if let Some(floor) = self.stationary.feed(energy) {
                 // A stationary low/moderate noise floor is the new quiet
                 // boundary, not a decodable utterance. Preserve no pre-roll.
@@ -508,10 +582,12 @@ impl Segmenter {
 pub(crate) struct WhisperLive {
     pub endpoint: String,
     pub decoder: std::sync::Arc<Decoder>,
+    pub caption_mode: LocalCaptionMode,
 }
 #[cfg(windows)]
 impl crate::engine::Backend for WhisperLive {
     fn run(&mut self, inner: &std::sync::Arc<crate::engine::Inner>) -> crate::engine::SessionOutcome {
+        use crate::capture::RawPacket;
         use crate::engine::SessionOutcome;
         use crate::types::VoiceState;
         use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -533,7 +609,7 @@ impl crate::engine::Backend for WhisperLive {
             else { SessionOutcome::Ended }
         };
         if !inner.local_current(epoch) { return changed(); }
-        let mut capture = match crate::capture::Capture::open(&self.endpoint) {
+        let capture = match crate::capture::Capture::open(&self.endpoint) {
             Ok(capture) => capture,
             Err(error) => return SessionOutcome::Failed { state: VoiceState::NoMic, detail: format!("Cannot open the selected local voice microphone: {error}") },
         };
@@ -544,10 +620,10 @@ impl crate::engine::Backend for WhisperLive {
             "Wake phrase is optional. Say a command directly, for example mute, stop or open settings. Physical actions require manual review. Capture pauses during local decoding."
         };
         inner.set_listening("Local Whisper (experimental)", detail);
-        let mut capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
+        let capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
         let mut utterance_started_at = None;
         let mut segmenter = Segmenter::new();
-        let mut preview=CaptionPreview::default();
+        let mut preview=CaptionPreview::new(self.caption_mode);
         let mut pending = Vec::with_capacity(MAX_PACKET + FRAME);
         let mut packet = Vec::with_capacity(MAX_PACKET);
         let mut last_packet = std::time::Instant::now();
@@ -556,19 +632,29 @@ impl crate::engine::Backend for WhisperLive {
         let mut meter = 0.0;
         while inner.local_current(epoch) {
             packet.clear();
-            match capture.pump_raw(&mut packet, MAX_PACKET) {
-                Ok(false) => {
+            match capture.pump_command_raw(&mut packet, MAX_PACKET) {
+                Ok(RawPacket::Empty) => {
                     if last_packet.elapsed() >= std::time::Duration::from_secs(2) {
                         return SessionOutcome::Failed { state: VoiceState::NoMic, detail: "No audio from the selected microphone for two seconds.".into() };
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     continue;
                 }
-                Ok(true) => { last_packet = std::time::Instant::now(); }
+                Ok(RawPacket::Samples) => { last_packet = std::time::Instant::now(); }
+                Ok(RawPacket::Discontinuity) => {
+                    last_packet = std::time::Instant::now();
+                    pending.clear();
+                    packet.clear();
+                    utterance_started_at = None;
+                    segmenter.discard_until_quiet();
+                    preview = CaptionPreview::new(self.caption_mode);
+                    inner.local_discard(epoch, "Microphone audio or timing gap; waiting for a fresh phrase.");
+                    continue;
+                }
                 Err(_) => return SessionOutcome::Failed { state: VoiceState::Error, detail: "Local microphone read failed. Check the selected input.".into() },
             }
             if packet.len() >= MAX_PACKET {
-                inner.local_notice(epoch, "Microphone packet exceeded the local utterance bound; audio discarded.");
+                inner.local_discard(epoch, "Microphone packet exceeded the local utterance bound; audio discarded.");
                 return SessionOutcome::Ended;
             }
             pending.extend_from_slice(&packet);
@@ -583,13 +669,12 @@ impl crate::engine::Backend for WhisperLive {
                 inner.on_level(meter);
                 if energy > 2.0 / 32768.0 { last_signal = std::time::Instant::now(); }
                 let was_active = !segmenter.speech.is_empty();
-                match segmenter.feed(frame) {
+                match segmenter.feed_with_energy(frame, energy) {
                     Some(Segment::Utterance(samples)) => { utterance = Some(samples); break; }
                     Some(Segment::TooLong) => {
                         utterance_started_at = None;
-                        preview=CaptionPreview::default();
-                        inner.on_partial("");
-                        inner.local_notice(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
+                        preview=CaptionPreview::new(self.caption_mode);
+                        inner.local_discard(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
                     }
                     None if !was_active && !segmenter.speech.is_empty() => {
                         utterance_started_at = estimate_utterance_start(last_packet,
@@ -604,22 +689,36 @@ impl crate::engine::Backend for WhisperLive {
                 last_warning = std::time::Instant::now();
             }
             let Some(samples) = utterance else {
-                if segmenter.quiet==0 { if let Some(text)=preview.update(&segmenter.speech,&self.decoder,||inner.prefs().wake_word){if inner.local_current(epoch){inner.on_partial(&text);}} }
+                // Completed previews may be shown during the quiet endpoint,
+                // but never start new speculative inference during the silence.
+                let partial = if segmenter.quiet == 0 {
+                    preview.update(&segmenter.speech, &self.decoder, || inner.prefs().wake_word)
+                } else { preview.collect_finished() };
+                if let Some(text) = partial { inner.on_local_partial(epoch, &text); }
                 continue;
             };
-            preview=CaptionPreview::default();
-            inner.on_partial("");
             // An unprovable onset is never passed as a fresh confirmation.
             let Some(started_at) = utterance_started_at.take() else {
-                inner.local_notice(epoch, "Cannot establish utterance capture timing; audio discarded.");
+                preview = CaptionPreview::new(self.caption_mode);
+                inner.local_discard(epoch, "Cannot establish utterance capture timing; audio discarded.");
                 continue;
             };
-            // Never retain a backlog that may be interpreted after the current
-            // utterance. Pause and drop capture while the synchronous decoder
-            // works; subsequent capture starts with fresh PCM and no pre-roll.
-            drop(capture);
+            // Stop and reset the stream before inference: no capture/backlog
+            // while decoding, and no costly COM endpoint reactivation afterward.
+            // Failure is fail-closed rather than recognizing across a gap.
+            if capture.pause_and_discard().is_err() {
+                inner.local_discard(epoch, "Could not clear microphone audio; phrase discarded.");
+                return SessionOutcome::Failed { state: VoiceState::Error, detail: "Could not pause the selected microphone.".into() };
+            }
             pending.clear();
             packet.clear();
+            // Give an almost-finished display-only request a bounded chance
+            // to consume its reply without killing the warm model. Then hard
+            // cancel any remaining request before the full utterance decode.
+            // Audio cannot accumulate because capture has already paused.
+            preview.drain_before_final(ENDPOINT_DRAIN, || inner.local_current(epoch));
+            preview = CaptionPreview::new(self.caption_mode);
+            inner.on_local_partial(epoch, "");
             inner.on_level(0.0);
             inner.local_notice(epoch, "Transcribing the bounded utterance locally...");
             let cancel = || !inner.local_current(epoch);
@@ -631,7 +730,7 @@ impl crate::engine::Backend for WhisperLive {
             let result = (self.decoder)(&samples, RATE as u32, &active_wake, &cancel);
             if !inner.local_current(epoch) { return changed(); }
             match result {
-                Ok(text) => inner.on_local_capture_result(epoch, &text, started_at),
+                Ok(result) => inner.on_local_capture_result(epoch, &result, started_at),
                 Err(error) => {
                     // No raw audio/transcript in a log. Decoder error detail
                     // may be displayed as a local status only.
@@ -640,12 +739,10 @@ impl crate::engine::Backend for WhisperLive {
                 }
             }
             if !inner.local_current(epoch) { return changed(); }
-            capture = match crate::capture::Capture::open(&self.endpoint) {
-                Ok(capture) => capture,
-                Err(error) => return SessionOutcome::Failed { state: VoiceState::NoMic,
-                    detail: format!("Cannot reopen the selected local microphone: {error}") },
-            };
-            capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
+            if let Err(error) = capture.resume_empty() {
+                return SessionOutcome::Failed { state: VoiceState::NoMic,
+                    detail: format!("Cannot resume the selected local microphone: {error}") };
+            }
             // Segmenter was already reset after the finished utterance; retain
             // its calibrated floor for the same selected endpoint and epoch.
             last_packet = std::time::Instant::now();
@@ -662,20 +759,84 @@ mod tests {
     use super::*;
     #[test]
     fn caption_preview_is_bounded_and_cancelled_before_final_decode(){
-        let mut preview=CaptionPreview::default();
+        let mut preview=CaptionPreview::new(LocalCaptionMode::Responsive);
         let (send,recv)=std::sync::mpsc::channel();
         let decoder:std::sync::Arc<Decoder>=std::sync::Arc::new(move|pcm,_,wake,cancel|{
             send.send((pcm.len(),wake.to_string())).unwrap();
             while !cancel(){std::thread::yield_now();}
             Ok("Puffco start".into())
         });
-        let audio=vec![0;RATE*2];
-        assert!(preview.update(&audio[..RATE],&decoder,||panic!()).is_none());
+        let audio=vec![0;RATE*5/2];
+        assert!(preview.update(&audio[..RATE*2],&decoder,||panic!()).is_none());
         assert!(preview.update(&audio,&decoder,||"puffco".into()).is_none());
-        assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),(RATE*2,"puffco".into()));
+        assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),(RATE*5/2,"puffco".into()));
         assert!(preview.update(&audio,&decoder,||panic!()).is_none());
         drop(preview);
         assert!(recv.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_commands_and_slow_tiers_do_not_submit_speculative_decodes() {
+        let decoder: std::sync::Arc<Decoder> = std::sync::Arc::new(|_,_,_,_| panic!("unexpected preview decode"));
+        let audio = vec![0; RATE * 8];
+        let mut fast = CaptionPreview::new(LocalCaptionMode::Responsive);
+        assert!(fast.update(&audio[..RATE*5/2-1], &decoder, || panic!()).is_none());
+        let mut balanced = CaptionPreview::new(LocalCaptionMode::LongPhrases);
+        assert!(balanced.update(&audio[..RATE*4-1], &decoder, || panic!()).is_none());
+        let mut slow = CaptionPreview::new(LocalCaptionMode::FinalOnly);
+        assert!(slow.update(&audio, &decoder, || panic!()).is_none());
+        assert!(fast.job.is_none() && balanced.job.is_none() && slow.job.is_none());
+    }
+
+    #[test]
+    fn endpoint_drain_discards_completed_caption_without_cancelling_decoder() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let release = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let (r, c) = (release.clone(), saw_cancel.clone());
+        let (send, recv) = std::sync::mpsc::channel();
+        let decoder: Arc<Decoder> = Arc::new(move |_,_,_,cancel| {
+            send.send(()).unwrap();
+            while !r.load(Ordering::Acquire) {
+                if cancel() { c.store(true, Ordering::Release); return Err("cancelled".into()); }
+                std::thread::yield_now();
+            }
+            c.store(cancel(), Ordering::Release);
+            Ok("Puffco start".into()) // must never become final command evidence
+        });
+        let audio = vec![0; RATE*5/2];
+        let mut preview = CaptionPreview::new(LocalCaptionMode::Responsive);
+        assert!(preview.update(&audio,&decoder,||"puffco".into()).is_none());
+        recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        preview.drain_before_final(std::time::Duration::from_secs(2), || {
+            release.store(true, Ordering::Release);
+            true
+        });
+        assert!(preview.job.is_none());
+        assert!(preview.collect_finished().is_none(), "caption text discarded");
+        drop(preview);
+        assert!(!saw_cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stale_owner_skips_endpoint_wait_and_hard_cancels() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let c = saw_cancel.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let decoder: Arc<Decoder> = Arc::new(move |_,_,_,cancel| {
+            send.send(()).unwrap();
+            while !cancel() { std::thread::yield_now(); }
+            c.store(true, Ordering::Release);
+            Err("cancelled".into())
+        });
+        let mut preview = CaptionPreview::new(LocalCaptionMode::Responsive);
+        assert!(preview.update(&vec![0;RATE*5/2], &decoder, ||"puffco".into()).is_none());
+        recv.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        preview.drain_before_final(ENDPOINT_DRAIN, || false);
+        assert!(preview.job.is_some(), "owner invalidation cannot wait for inference");
+        drop(preview);
+        assert!(saw_cancel.load(Ordering::Acquire));
     }
 
     fn active() -> [i16; FRAME] {
@@ -745,6 +906,30 @@ mod tests {
     }
 
     #[test]
+    fn exact_heat_up_a_dab_is_addressed_only_and_never_overrides_stop() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word = "puffco".into();
+        prefs.wake_enabled = true;
+        for phrase in ["Puffco heat up a dab", "Puffco, heat up a dab!", "Puffco please heat up a dab now."] {
+            assert_eq!(local_intent(phrase, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{phrase}");
+            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral, "{phrase}");
+        }
+        for phrase in [
+            "heat up a dab", "Carta heat up a dab", "Puffcoo heat up a dab",
+            "Puffco don't heat up a dab", "Puffco heat up a dab?",
+            "Puffco should I heat up a dab", "\"Puffco heat up a dab\"",
+            "Puffco heat up a dab or stop", "Puffco heat up a dab wait stop",
+            "Puffco heat up a dab for 60 seconds", "Puffco heat up a dab at 500",
+        ] {
+            assert_eq!(start_evidence(phrase, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{phrase}");
+        }
+        assert_eq!(local_intent("heat up a dab", &prefs), LocalIntent::NoWake);
+        assert_eq!(local_intent("Puffco heat up a dab wait stop", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+        prefs.wake_enabled = false;
+        assert_eq!(start_evidence("heat up a dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+    }
+
+    #[test]
     fn direct_start_evidence_requires_exact_literal_wake_and_start() {
         let mut prefs = VoicePrefs::default(); prefs.wake_word = "puffco".into();
         for exact in [
@@ -760,6 +945,12 @@ mod tests {
             "Hey Puffco start.", "Puffco, start, please.", "Puffco, please start heating.",
             "Puffco start heating now please.", "Puffco, heat up.", "Puffco, heat it up, thanks.",
             "Puffco start it up now.",
+            "Puffco, Start, dab.", "Puffco start, a dab", "Puffco, begin, the session please.",
+            "Puffco, start, a fresh sesh now.", "Puffco begin heating.", "Puffco begin heat.",
+            "Puffco start, heating.", "Puffco begin, heating.",
+            "Okay, hey Puffco, um start sesh please.", "Puffco, um start a dab.",
+            "Puffco, uh, please start session.", "Puffco, please, um start a dab now.",
+            "Puffco, uh heat up a dab.",
         ] {
             assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession), "{exact}");
             assert_eq!(start_evidence(exact, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral, "{exact}");
@@ -769,18 +960,31 @@ mod tests {
             "Puffco start heating for 30 seconds", "Puffco start heating at 500 degrees",
             "Puffco start the blue profile", "Puffco starting a dab", "Puffco start heating stop",
             "Puffco start now stop", "Puffco start and stop", "Puffco heat it up and stop.",
-            "Puffco start dev", "Puffco start dab start sesh", "Puffco start dab for 60 seconds",
+            "Puffco start dev", "Puffco stir a dab", "Puffco started dab", "Puffco start dab start sesh", "Puffco start dab for 60 seconds",
             "Puffco start a dab at five fifty", "Puffco start a dab at five fifty for two minutes",
             "Puffco start a dab now at 550", "Puffco start a dab for...", "start dab", "Carta start dab",
             "Puffcoo start dab", "Puffco don't start dab", "Puffco should I start dab", "Puffco can you start a dab",
             "Puffco could you start a dab", "Puffco start dab?", "Puffco [start] dab", "[Puffco] start dab",
-            "Puffco start dab...", "Puffco start dab.?", "Puffco start-dab", "Puffco start, dab",
-            "\"Puffco start dab\"", "Puffco start dab start session", "Okay, hey Puffco, um start sesh please.",
-            "Puffco, um start a dab.", "Puffco start a dab, um.", "Puffco start a dab thanks um.",
+            "Puffco start dab...", "Puffco start dab.?", "Puffco start-dab", "Puffco start. dab",
+            "\"Puffco start dab\"", "Puffco start dab start session",
+            "Puffco start a dab, um.", "Puffco start a dab thanks um.",
+            "Puffco um uh start a dab", "Puffco um start", "Puffco uh start it up",
+            "Puffco, um. start dab", "Puffco, uh start, um a dab", "Puffco um don't start dab",
+            "Puffco, um start dab wait stop", "Puffco, um start dab or stop",
+            "Puffco, um I heard music start dab", "I heard Puffco um start dab",
+            "Puffco, um could you start dab", "Puffco um start dab?", "\"Puffco um start dab\"",
+            "Puffco, um start dev", "Puffco, um stir a dab", "Puffco, um started dab",
+            "Puffco, um start dab for 30 seconds", "Puffco, um start dab then boost",
             "Puffco, please please start a dab.", "Hey hey Puffco start dab.", "Puffco start an dab.",
             "Puffco start this session.", "Puffco start dab right now.", "Puffco start dab and stop.",
             "Puffco start dab or stop.", "Puffco stop then start dab.", "Puffco start dab no stop.",
             "Puffco start dab wait stop.", "Puffco start dab — wait",
+            "Puffco, start,, dab", "Puffco, start! dab", "Puffco, start? dab", "Puffco, start... dab",
+            "Puffco, start, a, dab", "Puffco, start, dab, session", "Puffco, start, dab?",
+            "Puffco, don't start, dab", "Puffco, start, dab no stop", "Puffco, start, dab or stop",
+            "Puffco, start, dev", "Puffco, start, dab start dab", "Puffco, start, dab for 30 seconds",
+            "Puffco, should I start, dab", "Puffco, start, music", "start, dab", "Carta, start, dab",
+            "Puffco, boot up", "Puffco, begin. heating", "Puffco, heat, up", "Puffco, begin heating?",
         ] {
             assert_eq!(start_evidence(uncertain, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{uncertain}");
         }
@@ -794,7 +998,11 @@ mod tests {
         assert_eq!(start_evidence("Opal assistant start a dab.", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
         prefs.wake_enabled = false;
         assert_eq!(start_evidence("start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("um start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+        assert_eq!(start_evidence("start, dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
+        assert_eq!(start_evidence("begin heating", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
         assert_eq!(start_evidence("Opal assistant start dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
+        assert_eq!(start_evidence("Opal assistant start, dab", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ExactLiteral);
         assert_eq!(start_evidence("start dab at 550", &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly);
         assert_eq!(start_evidence("start dab", &prefs, &VoiceCommand::StopSession), VoiceStartEvidence::ReviewOnly);
     }
@@ -823,12 +1031,13 @@ mod tests {
         for exact in [
             "Puffco start a dab wait stop", "Puffco, start a dab.... wait stop", "Puffco start session stop",
             "Puffco start sesh cancel", "Puffco, start the dab, stop.", "Hey Puffco start my session wait stop",
-            "Puffco begin the session cancel",
+            "Puffco begin the session cancel", "Puffco, start, dab wait stop", "Puffco, start, a dab, cancel.",
+            "Puffco, begin heating wait stop", "Puffco, um start a dab wait stop", "Puffco, uh heat up a dab cancel",
         ] {
             assert_eq!(local_intent(exact, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession), "{exact}");
             assert_eq!(start_evidence(exact, &prefs, &VoiceCommand::StartSession), VoiceStartEvidence::ReviewOnly, "{exact}");
         }
-        for invalid in ["Puffco start a dab or stop", "Puffco start a dab wait don't stop", "Carta start a dab wait stop", "Puffco start dev wait stop", "Puffco start a dab wait stop the music"] {
+        for invalid in ["Puffco start a dab or stop", "Puffco start a dab wait don't stop", "Carta start a dab wait stop", "Puffco start dev wait stop", "Puffco start a dab wait stop the music", "Puffco start, dab or stop", "Puffco start, dab wait don't stop"] {
             assert!(!matches!(local_intent(invalid, &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartSession | VoiceCommand::StopSession)), "{invalid}");
         }
     }
@@ -930,15 +1139,28 @@ mod tests {
     }
 
     #[test]
+    fn preroll_retains_soft_leading_speech_before_onset_debounce() {
+        let mut vad = Segmenter::new();
+        // 360ms leading low-energy speech below the start threshold, then
+        // 80ms of clearly voiced frames. Old 300ms ring lost its first 7 frames.
+        let soft = std::array::from_fn(|i| if i % 2 == 0 { 30 } else { -30 });
+        for _ in 0..40 { assert!(vad.feed([0; FRAME]).is_none()); }
+        for _ in 0..18 { assert!(vad.feed(soft).is_none()); }
+        for _ in 0..ONSET { assert!(vad.feed(active()).is_none()); }
+        assert_eq!(vad.speech.len(), PRE_ROLL * FRAME);
+        assert_eq!(vad.speech.chunks_exact(FRAME).filter(|f| *f == soft).count(), 18);
+    }
+
+    #[test]
     fn conservative_utterance_timestamp_includes_pcm_and_endpoint_buffer() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
         let start = estimate_utterance_start(now, 1600, 3200).unwrap();
-        assert_eq!(now.duration_since(start), Duration::from_millis(600));
+        assert_eq!(now.duration_since(start), Duration::from_millis(800));
         assert!(estimate_utterance_start(now, usize::MAX, 3200).is_none());
         // Decoder completion notably later does not change this timestamp.
         let completion = now + Duration::from_secs(2);
-        assert_eq!(completion.duration_since(start), Duration::from_millis(2600));
+        assert_eq!(completion.duration_since(start), Duration::from_millis(2800));
     }
 
     #[test]
@@ -975,6 +1197,26 @@ mod tests {
             second |= matches!(vad.feed(noise(n)), Some(Segment::Utterance(_)));
         }
         assert!(second);
+    }
+
+    #[test]
+    fn capture_gap_discards_partial_phrase_and_its_tail_until_fresh_quiet() {
+        let mut vad = Segmenter::new();
+        vad.floor = 0.01;
+        for _ in 0..30 { assert!(vad.feed(active()).is_none()); }
+        assert!(!vad.speech.is_empty());
+        vad.discard_until_quiet();
+        assert!(vad.speech.is_empty() && vad.lead.is_empty() && vad.suppress);
+        for _ in 0..40 { assert!(vad.feed(active()).is_none()); }
+        for _ in 0..END_SILENCE { assert!(vad.feed([0; FRAME]).is_none()); }
+        assert!(!vad.suppress);
+        assert_eq!(vad.floor, 0.01);
+        for _ in 0..20 { assert!(vad.feed(active()).is_none()); }
+        let mut complete = None;
+        for _ in 0..MAX_END_SILENCE {
+            if let Some(Segment::Utterance(samples)) = vad.feed([0; FRAME]) { complete = Some(samples); }
+        }
+        assert_eq!(complete.unwrap().len(), (20 + end_silence_frames(20, 0.01)) * FRAME);
     }
 
     #[test]

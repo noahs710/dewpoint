@@ -1,5 +1,5 @@
 use crate::fields::Family;
-use crate::scoring::{estimate_draw, score_recording, ScoreBreakdown, SessionKind, TracePoint};
+use crate::scoring::{measured_recording, ScoreBreakdown, SessionKind, TracePoint};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,9 +90,11 @@ impl SessionRecord {
     }
 
     pub(crate) fn finalize_with_elapsed(&mut self, active_s: Option<f64>) {
-        let planned = if self.planned_duration_s > 0.0 { self.planned_duration_s } else { 45.0 };
-        let draw = estimate_draw(&self.trace, &self.heater_power);
-        self.score = Some(score_recording(&self.trace, planned, self.kind, draw, active_s));
+        // Never silently replace a stored historical v0-v2 score.
+        if self.score.as_ref().is_some_and(|s| s.scoring_version < crate::scoring::SCORING_VERSION) {
+            return;
+        }
+        self.score = Some(measured_recording(&self.trace, &self.heater_power, self.planned_duration_s, active_s));
     }
 
     pub fn grade(&self) -> &str {
@@ -112,6 +114,9 @@ impl SessionRecord {
     }
 
     pub fn duration_s(&self) -> f64 {
+        if let Some(m) = self.score.as_ref().and_then(|s| s.measurement) {
+            return m.observed_elapsed_s.or(m.observed_window_s).unwrap_or(0.);
+        }
         self.score
             .as_ref()
             .map(|s| s.metrics.duration_s)
@@ -148,12 +153,17 @@ mod tests {
             rec.trace.push(TracePoint { t: i as f64, target_f: 500.0, actual_f: 465.0 });
         }
         rec.finalize();
-        assert_eq!(rec.grade(), "S+", "{:?}", rec.score);
-        assert!(rec.xp() >= 95);
+        assert_eq!(rec.grade(), "-", "{:?}", rec.score);
+        assert_eq!(rec.xp(), 0);
+        let score = rec.score.as_ref().unwrap();
+        assert_eq!(score.scoring_version, 3);
+        assert_eq!(score.measurement.unwrap().mean_abs_error_f, Some(35.0));
+        assert_eq!(score.measurement.unwrap().target_tracking_pct, Some(0.0));
         let json = serde_json::to_string(&rec).unwrap();
         let back: SessionRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back.id, "abc");
-        assert_eq!(back.grade(), "S+");
+        assert_eq!(back.grade(), "-");
+        assert_eq!(back.score, rec.score);
     }
 
     #[test]
@@ -162,21 +172,22 @@ mod tests {
         rec.planned_duration_s = 0.0;
         rec.finalize();
         let score = rec.score.as_ref().expect("empty trace still stores a breakdown");
-        assert_eq!((score.total, score.grade.as_str(), score.xp), (0.0, "D", 0));
-        assert_eq!(score.metrics.planned_duration_s, 45.0);
+        assert_eq!((score.total, score.grade.as_str(), score.xp), (0.0, "-", 0));
+        assert_eq!(score.metrics.planned_duration_s, 0.0);
+        assert_eq!(score.measurement.unwrap().planned_s, None);
         assert!(score.tags.is_empty());
         assert!(!score.summary.is_empty());
-        assert_eq!(rec.grade(), "D");
+        assert_eq!(rec.grade(), "-");
         assert_eq!(rec.total(), 0.0);
         assert_eq!(rec.xp(), 0);
         assert!(rec.tags().is_empty());
 
         rec.planned_duration_s = f64::NAN;
         rec.finalize();
-        assert_eq!(rec.score.as_ref().unwrap().metrics.planned_duration_s, 45.0);
+        assert_eq!(rec.score.as_ref().unwrap().measurement.unwrap().planned_s, None);
         rec.planned_duration_s = -10.0;
         rec.finalize();
-        assert_eq!(rec.score.as_ref().unwrap().metrics.planned_duration_s, 45.0);
+        assert_eq!(rec.score.as_ref().unwrap().measurement.unwrap().planned_s, None);
 
         let mut bad = SessionRecord::new("bad", "2026-12-26T10:00:00Z", "2026-12-26T10:00:01Z");
         bad.planned_duration_s = 30.0;
@@ -186,8 +197,18 @@ mod tests {
         ];
         bad.finalize();
         let s = bad.score.as_ref().unwrap();
-        assert_eq!((s.total, s.grade.as_str(), s.xp, s.metrics.samples), (0.0, "D", 0, 0));
+        assert_eq!((s.total, s.grade.as_str(), s.xp, s.metrics.samples), (0.0, "-", 0, 0));
         assert_eq!(s.metrics.planned_duration_s, 30.0);
+    }
+
+    #[test]
+    fn legacy_score_is_not_recomputed_by_finalize() {
+        let mut r = SessionRecord::new("legacy", "2026-12-26T10:00:00Z", "2026-12-26T10:00:45Z");
+        r.trace.push(TracePoint { t: 0., target_f: 500., actual_f: 480. });
+        let legacy: ScoreBreakdown = serde_json::from_str(r#"{"scoring_version":2,"total":89.5,"grade":"A","xp":90,"extraction":10.0,"completion":9.0}"#).unwrap();
+        r.score = Some(legacy.clone());
+        r.finalize();
+        assert_eq!(r.score, Some(legacy));
     }
 
     #[test]
@@ -234,7 +255,7 @@ mod tests {
         rec.planned_duration_s = 45.0;
         rec.target_temp_f = 490.0;
         rec.trace.push(TracePoint { t: 0.0, target_f: 490.0, actual_f: 490.0 });
-        rec.finalize();
+        rec.score = Some(crate::scoring::score_session(&rec.trace, rec.planned_duration_s, rec.kind));
 
         let mut value = serde_json::to_value(&rec).unwrap();
         let obj = value.as_object_mut().unwrap();

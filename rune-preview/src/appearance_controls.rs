@@ -508,9 +508,10 @@ fn position_input(s:&State,p:Palette,x:bool)->El {
     let title=if x {"Desktop X (px)"} else {"Desktop Y (px)"};
     col().w(0.).grow(1.).min_w(0.).gap(4.)
         .child(label(title,11.,600.,MUTED))
-        .child(rune::text_input(field,rune::TextStyle::new(13.,600.))
-            .key(if x {"hud-coordinate-x"}else{"hud-coordinate-y"}).label(title).single_line().max_len(12)
-            .w_full().h(34.).px(8.).radius(8.).fill(ca(p.base,0.42)).border(1.,ca(p.tint,0.16))
+        .child(crate::text_fields::single_line(field,rune::TextStyle::new(13.,600.))
+            .key(if x {"hud-coordinate-x"}else{"hud-coordinate-y"}).label(title).max_len(12)
+            .w_full().h(34.).px(8.).radius(8.).align(rune::Align::Center).align_y(rune::Align::Center)
+            .fill(ca(p.base,0.42)).border(1.,ca(p.tint,0.16))
             .color(c(TEXT)).on_edit_opt(move|s:&mut State|Some(if x{&mut s.hud_position_panel.x}else{&mut s.hud_position_panel.y})))
 }
 pub(crate) fn hud_position(s:&State,p:Palette)->El {

@@ -5,6 +5,22 @@ All notable changes to Dewpoint are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - Unreleased
+
+- Dewpoint Connect: improve Bluetooth host responsiveness, model detection and recovery, HUD presentation, local voice handling and connection diagnostics.
+- Remove passive-card hover movement and bright flashes; unify single-line vertical alignment and multiline editor spacing; simplify picker model labels while retaining verification evidence.
+- Heat Curve Studio v2: five generic shape starters, responsive custom-first chart editing and keyframe dragging, duration rescaling, and one-click code sharing. Preserve existing edited/custom curves and legacy share-code compatibility.
+- Improve explicit addressed voice command punctuation, Coach setup/status, and visual cue priority. Keep Coach captions compatible with listening while requiring confirmed mic-off for spoken Coach output.
+- Replace unsupported consumption, draw and elapsed-time scores for new recordings with measured telemetry and explicit missing-data status. Preserve legacy values/rewards and retire non-verifiable challenges. CSV exports distinguish measured values from absent legacy scores.
+- Add automatic exact input selection, fresh-setup Base Balanced, bounded Tiny search-width improvement and optional pinned offline Kokoro voice with voice-specific English pronunciation. No model bundled; real human recognition and voice quality remain separate acceptance gates.
+- Add owner-auditioned Pocket TTS 18M offline voice as the recommended new output provider, with explicit install and a separate legacy Kokoro selection. Natural spoken battery and temperature sentences, cancellation and lifecycle-scoped installed-file preverification; both shipped voice runtimes remain CPU-only. No silent model download or fallback.
+- Preserve 200 ms more buffered speech onset and expose uncalibrated Whisper token diagnostics from the same inference. Confidence is descriptive, not physical-action authorization; ambiguous requests do not gain a heating route.
+- Keep the verified Pocket TTS voice resident while hands-free voice is enabled and unmuted, release on mute, and stream bounded PCM for faster first audio. Separate local-candidate helper and complete notices; no model bundled.
+- Add Auto/CPU/GPU Whisper preference for a separately pinned, locally qualified Vulkan Tiny/Base runtime; verify physical adapter, dedicated budget, actual model placement and discarded synthetic prewarm before opening the microphone. Explicit GPU reports unavailable rather than substituting CPU. This is a local development qualification, not a supported broadly distributed GPU runtime yet.
+- Enable connection as soon as a unique compatible device is streamed by the active scan. An explicit selection retires discovery, waits for confirmed adapter stop, and invalidates stale scan-generation events; active-session and device capability gates remain in place.
+- Recognize exact addressed `heat up a dab` and an ordinary bounded lead-in hesitation before an explicit session request. Existing explicit wake, Direct preference, cancellation priority and physical admission remain unchanged; ambiguous or conflicting words are not promoted to a start.
+- Local-only development candidate; physical-device, microphone and installed-update acceptance tracked separately.
+
 ## [1.4.1] - 2026-12-29
 
 - Refine action notifications into compact, icon-free rows with exact acknowledgment and observed-state feedback, selectable Compact/Clear glass/Solid styles, and top-layer placement that remains above hovered navigation.

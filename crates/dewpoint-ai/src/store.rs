@@ -2,6 +2,7 @@
 //! install status, uninstall, and the persisted enable flag.
 
 use crate::catalog::{self, Component, ComponentKind, SpeechModel, VisionModel, VisionBackend};
+pub use crate::speech_acceleration::SpeechAcceleration;
 use rune_update::model::Checksum;
 use rune_update::transport::{HttpRequest, Transport, UreqTransport, copy_verified};
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ pub struct Config {
     pub speech_enabled: bool,
     pub vision_enabled: bool,
     pub speech_model: SpeechModel,
+    pub speech_acceleration: SpeechAcceleration,
     pub vision_model: VisionModel,
     pub vision_backend: VisionBackend,
 }
@@ -58,9 +60,32 @@ pub fn resolve_ai_dir(override_dir: Option<OsString>, local_appdata: Option<OsSt
     std::env::temp_dir().join("dewpoint").join("ai")
 }
 
+// The legacy catalog/default stays Tiny so old configs with an absent or
+// invalid tier retain their previous interpretation. Only a pristine AI store
+// gets the new desktop recommendation; any existing artifact is legacy evidence.
+fn pristine_ai_store(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn fresh_config() -> Config {
+    Config {
+        speech_model: if cfg!(all(windows, target_arch = "x86_64")) {
+            SpeechModel::BaseBalanced
+        } else {
+            SpeechModel::TinyFast
+        },
+        ..Config::default()
+    }
+}
+
 pub fn load_config_in(dir: &Path) -> Config {
-    let Ok(text) = fs::read_to_string(dir.join(CONFIG_FILE)) else {
-        return Config::default();
+    let text = match fs::read_to_string(dir.join(CONFIG_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && pristine_ai_store(dir) => return fresh_config(),
+        Err(_) => return Config::default(),
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return Config::default();
@@ -70,13 +95,36 @@ pub fn load_config_in(dir: &Path) -> Config {
     Config { enabled: value.get("enabled").and_then(Value::as_bool).unwrap_or(false), speech_enabled,
         vision_enabled: speech_enabled && backend.is_some() && value.get("vision_enabled").and_then(Value::as_bool).unwrap_or(false),
         speech_model: value.get("speech_model").and_then(Value::as_str).and_then(SpeechModel::from_id).unwrap_or_default(),
+        speech_acceleration: SpeechAcceleration::from_saved(value.get("speech_acceleration")),
         vision_model: value.get("vision_model").and_then(Value::as_str).and_then(VisionModel::from_id).unwrap_or_default(), vision_backend: backend.unwrap_or_default() }
 }
 
 pub fn save_config_in(dir: &Path, config: &Config) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    let body = json!({ "enabled": config.enabled, "speech_enabled": config.speech_enabled, "vision_enabled": config.speech_enabled && config.vision_enabled, "speech_model": config.speech_model.id(), "vision_model": config.vision_model.id(), "vision_backend": config.vision_backend.id() }).to_string();
-    write_atomic(&dir.join(CONFIG_FILE), body.as_bytes())
+    write_atomic(&dir.join(CONFIG_FILE), config_json(config).as_bytes())
+}
+
+fn config_json(config: &Config) -> String {
+    json!({ "enabled": config.enabled, "speech_enabled": config.speech_enabled, "vision_enabled": config.speech_enabled && config.vision_enabled, "speech_model": config.speech_model.id(), "speech_acceleration": config.speech_acceleration.id(), "vision_model": config.vision_model.id(), "vision_backend": config.vision_backend.id() }).to_string()
+}
+
+// An explicit installer may create model/runtime files before enabling speech.
+// Pin the pristine recommendation first so a partial or cancelled setup cannot
+// be mistaken for legacy assets on subsequent status refreshes. Never write it
+// during passive inspection, and never replace a pre-existing configuration.
+fn pin_pristine_config_before_install(dir: &Path) -> Result<(), String> {
+    if pristine_ai_store(dir) {
+        let config = fresh_config();
+        let body = config_json(&config);
+        // Publish the already-written and synced staging file only if the
+        // destination is still absent (e.g. a concurrent CLI preference save).
+        write_atomic_with(&dir.join(CONFIG_FILE), body.as_bytes(), |tmp, target| {
+            fs::hard_link(tmp, target)?;
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 pub fn set_enabled_in(dir: &Path, enabled: bool) -> Result<Config, String> {
@@ -104,6 +152,13 @@ pub fn set_speech_model_in(dir: &Path, model: SpeechModel) -> Result<Config, Str
     Ok(config)
 }
 
+/// Save a future explicit voice-start preference without opening any service.
+pub fn set_speech_acceleration_in(dir: &Path, acceleration: SpeechAcceleration) -> Result<Config, String> {
+    let mut config = load_config_in(dir);
+    config.speech_acceleration = acceleration;
+    save_config_in(dir, &config)?;
+    Ok(config)
+}
 /// Explicit requests use the selected local model path; never substitute Tiny
 /// when the chosen model is missing or corrupt.
 pub fn selected_speech_model_path(dir: &Path) -> PathBuf {
@@ -178,6 +233,7 @@ pub struct Status {
     pub speech_enabled: bool,
     pub vision_enabled: bool,
     pub speech_model: SpeechModel,
+    pub speech_acceleration: SpeechAcceleration,
     pub vision_model: VisionModel,
     pub vision_backend: VisionBackend,
     pub components: Vec<ComponentStatus>,
@@ -259,6 +315,7 @@ pub fn status_in(dir: &Path) -> Status {
         speech_enabled: config.speech_enabled,
         vision_enabled: config.vision_enabled,
         speech_model: config.speech_model,
+        speech_acceleration: config.speech_acceleration,
         vision_model: config.vision_model,
         vision_backend: config.vision_backend,
         components,
@@ -381,6 +438,52 @@ pub fn verify_whisper_runtime_and_model(dir: &Path, model: SpeechModel, cancel: 
         files.push(verified_whisper_file(&base.join(member.installed_name), member.installed_size, hash, cancel)?);
     }
     files.push(verified_whisper_file(&dir.join(model.dest), model.size, model.sha256, cancel)?);
+    Ok(VerifiedWhisperFiles { _files: files })
+}
+
+/// Optional, separately built b5907 Vulkan runtime. The distribution must be
+/// explicitly supplied/installed as a complete bundle; no downloads or fallback.
+pub fn whisper_vulkan_runtime_dir(dir: &Path) -> PathBuf { dir.join("bin").join("whisper-vulkan") }
+
+const WHISPER_VULKAN_PINS: &[(&str, u64, &str)] = &[
+    ("dewpoint-whisper-vk-witness.dll", 14848, "2cfd82f738577d18de6542cd9ad79299f5c70fa83c0fef6cf0731541e46ab59f"),
+    ("ggml-base.dll", 731136, "2e7f0bdbcb498b3f793e04e7ee56261f628ce20dd23557e4a31c4411459edf6e"),
+    ("ggml-cpu-alderlake.dll", 1021440, "5d1c896c63a52784c8a90a11f70029e0cd23188d93248f939a23308b89920726"),
+    ("ggml-cpu-cannonlake.dll", 1064960, "428407a1c4b8fee3d1e8cd08116a6b637c6cab14c54202e913bb0a284e7f26ac"),
+    ("ggml-cpu-cascadelake.dll", 1069568, "1a714e792f2dd75bbb4cb49cc3db6d5736423540294a2543e39c627439618a62"),
+    ("ggml-cpu-haswell.dll", 1022464, "4c9b8e2ca5cf1e2e4c8d95519a4cb43147cedaa57903d57d38433dc26eed5977"),
+    ("ggml-cpu-icelake.dll", 1069568, "86ccafc096574d1a61d40a171637eae5664bfd56f175275a820151545e4c6e98"),
+    ("ggml-cpu-sandybridge.dll", 1051648, "3a979658374c053e22a3dd5ee150c1f17d2c7d5633aeee8bd251751cf587be2b"),
+    ("ggml-cpu-skylakex.dll", 1064960, "d28cf96f68527d89431149a9c0f8812bc8d43dbe423293e869e1f75c0366fceb"),
+    ("ggml-cpu-sse42.dll", 854528, "53b0747864a7944fab2624a8bb16cbaa6258c55b623bc2e1b36b99bd69959b3e"),
+    ("ggml-cpu-x64.dll", 859648, "a7a10f74d0c053a1f35fb161d37d334822a46a86f1e69bd2d939739027063d38"),
+    ("ggml-vulkan.dll", 42118144, "cbcbf3172bac93e648976feb9568eeb0633f0665efe2f1ed9141a3240ce0ec5b"),
+    ("ggml.dll", 62464, "348ad16487803ea747c6bea6e771e570255011edf129602b08409b9823cbf40f"),
+    ("LICENSE.txt", 1099, "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285"),
+    ("prewarm.pcm16", 62240, "728f4517a1a71f8a615b62774b94b0e2b52cd65c27c8f83e82c3cc30e20ef1eb"),
+    ("whisper-cli.exe", 500736, "0386bdd636e0a9134381cde977cebe1851619071dafde856c9509414c6a553c2"),
+    ("whisper.dll", 1315840, "58d60393ffaa3e973646925b268ff9f3cd7119a39b0bc13c84b01ec9ac12b9d6"),
+];
+
+/// Hold file locks across worker lifetime exactly as for the CPU runtime.
+pub fn verify_whisper_vulkan_runtime_and_model(dir: &Path, model: SpeechModel, cancel: &dyn Fn() -> bool) -> Result<VerifiedWhisperFiles, String> {
+    if model == SpeechModel::SmallAccuracy { return Err("Only qualified Whisper Tiny and Base currently support experimental Vulkan.".into()); }
+    let component = catalog::component(model.model_id()).ok_or("Whisper model pin missing.")?;
+    let base = whisper_vulkan_runtime_dir(dir);
+    if !plain_whisper_metadata(&base)?.is_dir() { return Err("Vulkan speech runtime is not a regular directory.".into()); }
+    let mut seen = 0;
+    for entry in fs::read_dir(&base).map_err(|_| "Cannot list Vulkan speech runtime.")? {
+        if cancel() { return Err("Local AI request cancelled.".into()); }
+        let entry = entry.map_err(|_| "Cannot inspect Vulkan speech runtime.")?;
+        if !WHISPER_VULKAN_PINS.iter().any(|(name, _, _)| entry.file_name() == std::ffi::OsStr::new(name)) || !plain_whisper_metadata(&entry.path())?.is_file() {
+            return Err("Unexpected Vulkan speech runtime file.".into());
+        }
+        seen += 1;
+    }
+    if seen != WHISPER_VULKAN_PINS.len() { return Err("Vulkan speech runtime incomplete.".into()); }
+    let mut files = Vec::with_capacity(seen + 1);
+    for (name, size, sha) in WHISPER_VULKAN_PINS { files.push(verified_whisper_file(&base.join(name), *size, sha, cancel)?); }
+    files.push(verified_whisper_file(&dir.join(component.dest), component.size, component.sha256, cancel)?);
     Ok(VerifiedWhisperFiles { _files: files })
 }
 
@@ -614,6 +717,8 @@ fn install_ids_in_with_force(dir: &Path, ids: &[&str], force: bool, progress: &m
             installed_bytes: status.installed_bytes,
         });
     }
+    if cancel() { return Err(InstallError::Cancelled); }
+    pin_pristine_config_before_install(dir).map_err(InstallError::Failed)?;
     let overall_total: u64 = pending.iter().map(|c| c.size).sum();
     fs::create_dir_all(dir).map_err(|e| InstallError::Failed(format!("creating {}: {e}", dir.display())))?;
     let tmp = InstallScratch::new(dir).map_err(InstallError::Failed)?;
@@ -1041,11 +1146,73 @@ mod tests {
     #[test]
     fn config_roundtrip_and_defaults() {
         let dir = scratch("config");
-        assert_eq!(load_config_in(&dir), Config::default());
+        assert_eq!(load_config_in(&dir), fresh_config());
+        assert!(!dir.join(CONFIG_FILE).exists(), "passive status must not persist a setting");
         save_config_in(&dir, &Config { enabled: true, ..Config::default() }).unwrap();
         assert!(load_config_in(&dir).enabled);
         fs::write(dir.join(CONFIG_FILE), "not json").unwrap();
         assert!(!load_config_in(&dir).enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speech_acceleration_preference_survives_config_updates_and_defaults_auto() {
+        let dir = scratch("speech-acceleration");
+        assert_eq!(load_config_in(&dir).speech_acceleration, SpeechAcceleration::Auto);
+        assert!(!dir.join(CONFIG_FILE).exists());
+        for preference in SpeechAcceleration::ALL {
+            let stored = set_speech_acceleration_in(&dir, preference).unwrap();
+            assert_eq!(stored.speech_acceleration, preference);
+            assert_eq!(status_in(&dir).speech_acceleration, preference);
+            assert_eq!(set_enabled_in(&dir, true).unwrap().speech_acceleration, preference);
+            assert_eq!(load_config_in(&dir).speech_acceleration, preference);
+        }
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_enabled":true}"#).unwrap();
+        assert_eq!(load_config_in(&dir).speech_acceleration, SpeechAcceleration::Auto);
+        fs::write(dir.join(CONFIG_FILE), r#"{"speech_acceleration":"unknown"}"#).unwrap();
+        assert_eq!(load_config_in(&dir).speech_acceleration, SpeechAcceleration::Cpu);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fresh_speech_default_is_pinned_only_by_explicit_setup() {
+        let dir = scratch("fresh-speech-tier");
+        let expected = fresh_config().speech_model;
+        let fresh = status_in(&dir);
+        assert_eq!(fresh.speech_model, expected);
+        assert!(!fresh.feature_enabled(Feature::Speech));
+        assert!(!dir.join(CONFIG_FILE).exists());
+        assert_eq!(fresh.feature_download_bytes(Feature::Speech),
+            if cfg!(all(windows, target_arch = "x86_64")) { 157_132_639 } else { 52_719_223 });
+        assert_eq!(install_feature_in(&dir, Feature::Speech, &mut |_| {}, &|| true).unwrap_err(), InstallError::Cancelled);
+        assert!(!dir.join(CONFIG_FILE).exists(), "pre-cancel must not persist a preference");
+        pin_pristine_config_before_install(&dir).unwrap();
+        fs::create_dir_all(dir.join("models/whisper")).unwrap();
+        fs::write(dir.join("models/whisper/partial"), b"fixture").unwrap();
+        assert_eq!(load_config_in(&dir).speech_model, expected);
+        assert!(!load_config_in(&dir).speech_enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_and_explicit_speech_tiers_never_get_implicitly_upgraded() {
+        let dir = scratch("legacy-speech-tier");
+        fs::create_dir_all(dir.join("models/whisper")).unwrap();
+        fs::write(dir.join(SpeechModel::TinyFast.model_dest()), b"legacy fixture").unwrap();
+        assert_eq!(load_config_in(&dir).speech_model, SpeechModel::TinyFast);
+        pin_pristine_config_before_install(&dir).unwrap();
+        assert!(!dir.join(CONFIG_FILE).exists());
+        for text in ["{}", r#"{"speech_enabled":true}"#, r#"{"speech_model":"unknown"}"#, "not json"] {
+            fs::write(dir.join(CONFIG_FILE), text).unwrap();
+            assert_eq!(load_config_in(&dir).speech_model, SpeechModel::TinyFast);
+        }
+        for tier in SpeechModel::ALL {
+            let config = Config { speech_model: tier, speech_enabled: true, ..Config::default() };
+            save_config_in(&dir, &config).unwrap();
+            pin_pristine_config_before_install(&dir).unwrap();
+            assert_eq!(load_config_in(&dir), config);
+            assert_eq!(selected_speech_model_path(&dir), dir.join(tier.model_dest()));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1120,7 +1287,8 @@ mod tests {
         let s = status_in(&dir);
         assert_eq!(s.state, InstallState::NotInstalled);
         assert_eq!(s.ok_count, 0);
-        assert_eq!(s.missing_bytes, 359_335_858);
+        let expected = if cfg!(all(windows, target_arch = "x86_64")) { 463_749_274 } else { 359_335_858 };
+        assert_eq!(s.missing_bytes, expected);
         assert_eq!(s.installed_bytes, 0);
 
         // A model file with the wrong size and no manifest is only partial.

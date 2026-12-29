@@ -1243,11 +1243,11 @@ mod tests {
         assert!(direct.permits_direct_start(VoiceStartMode::Direct,"jarvis"));
         assert!(!direct.permits_direct_start(VoiceStartMode::Confirm,"jarvis"));
         assert!(!direct.permits_direct_start(VoiceStartMode::Direct,"puffco"));
-        for accepted in ["Jarvis, start a dab.","Hey Jarvis start dab.","Jarvis begin the session","Okay, Jarvis, start my session please.","Jarvis, start a new dab session now.","Jarvis, please start a dab, thanks."] {
+        for accepted in ["Jarvis, start a dab.","Hey Jarvis start dab.","Jarvis begin the session","Okay, Jarvis, start my session please.","Jarvis, start a new dab session now.","Jarvis, please start a dab, thanks.","Jarvis, um start a dab.","Jarvis, uh, please start session."] {
             let event=VoiceReviewEvent{phrase:accepted.into(),..base.clone()};
             assert!(LocalVoiceReview::capture(g,&event,&snap,Some("jarvis")).permits_direct_start(VoiceStartMode::Direct,"jarvis"),"{accepted}");
         }
-        for rejected in ["Drivers, start a dab.","Jarvis start dab start session","Jarvis start a dab?","Jarvis start a dab for one minute","Jarvis start a dab at five fifty for two minutes","Jarvis, um start a dab.","Jarvis, can you start a dab.","\"Jarvis start a dab.\"","Jarvis start a dab, stop.","Jarvis stop then start a dab.","Jarvis start this session."] {
+        for rejected in ["Drivers, start a dab.","Jarvis start dab start session","Jarvis start a dab?","Jarvis start a dab for one minute","Jarvis start a dab at five fifty for two minutes","Jarvis, um uh start a dab.","Jarvis start a dab, um.","Jarvis, um start.","Jarvis, um start dab wait stop.","Jarvis, can you start a dab.","\"Jarvis start a dab.\"","Jarvis start a dab, stop.","Jarvis stop then start a dab.","Jarvis start this session."] {
             let event=VoiceReviewEvent{phrase:rejected.into(),..base.clone()};
             assert!(!LocalVoiceReview::capture(g,&event,&snap,Some("jarvis")).permits_direct_start(VoiceStartMode::Direct,"jarvis"),"{rejected}");
         }

@@ -161,8 +161,10 @@ fn earned_styles_and_saved_gradient() {
     x.set("length", json!(1), false);
     assert_eq!(
         x.reply("Battery: 75%.".into()),
-        "75%. My crystal ball runs on Bluetooth."
+        "75%."
     );
+    x.set("length", json!(2), false);
+    assert_eq!(x.reply("Opened settings.".into()), "Opened settings.");
     x.set("order", json!([2, 0, 3, 1]), false);
     assert_eq!(order(&x), vec![2, 0, 3, 1]);
     x.set("order", json!([0, 0, 1, 2]), false);

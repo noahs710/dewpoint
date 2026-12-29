@@ -7,7 +7,6 @@ pub enum Overlay {
     Shortcuts,
     DevicePicker,
     CurveImport,
-    CurveShare,
     CurveRunConfirm,
     HistoryConfirm,
 }

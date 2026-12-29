@@ -75,7 +75,7 @@ fn glass_notices_stay_in_the_top_left_and_dismiss_without_click_through() {
 }
 
 #[test]
-fn toast_paints_above_hover_lifted_sidebar_and_active_navigation() {
+fn toast_paints_above_static_sidebar_and_hovered_active_navigation() {
     use action_feedback::{Kind, Notice};
     for size in [(720., 520.), (1180., 760.)] {
         let mut state = State::default();
@@ -96,11 +96,11 @@ fn toast_paints_above_hover_lifted_sidebar_and_active_navigation() {
         let toast = entry("action-feedback-toast");
         let sidebar = entry("sidebar");
         let nav = entry("nav-settings");
-        assert!(sidebar.scale > 1.0001 && nav.scale > 1.0001,
-            "fixture must exercise both lifted glass surfaces: {} {}", sidebar.scale, nav.scale);
+        assert!((sidebar.scale - 1.).abs() < 0.00001 && nav.scale > 1.0001,
+            "passive sidebar stays static; clickable navigation still lifts: {} {}", sidebar.scale, nav.scale);
         let same_rect = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(v, w)| (*v-w).abs() < 2.);
         assert!(rt.drawn_above("sidebar").iter().any(|surface| same_rect(surface.rect, toast.visible)),
-            "the lifted sidebar must have the actual toast painted over it");
+            "the sidebar must have the actual toast painted over it");
         assert!(!rt.drawn_above("action-feedback-toast").iter().any(|surface| surface.rect[3] > toast.rect[3] + 40.),
             "no full sidebar or other large surface may obscure the toast");
         let paint_index = |rect| rt.instances().iter().rposition(|instance| same_rect(instance.rect, rect)).unwrap();

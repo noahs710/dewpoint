@@ -443,6 +443,38 @@ mod family_wake_tests {
         assert_eq!(legacy.effective_wake(false), "dab ai");
     }
 }
+/// Scores collected from the selected Whisper hypothesis; NOT calibrated
+/// probabilities of word correctness, command intent or wake identity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalTokenScores {
+    pub mean: f32,
+    pub minimum: f32,
+    pub count: u32,
+}
+impl LocalTokenScores {
+    pub fn checked(mean: f32, minimum: f32, count: u32) -> Option<Self> {
+        (count > 0 && count <= 16384 && mean.is_finite() && minimum.is_finite()
+            && (0.0..=1.0).contains(&mean) && (0.0..=mean).contains(&minimum))
+            .then_some(Self { mean, minimum, count })
+    }
+    pub fn diagnostic(self) -> String {
+        format!("Whisper uncalibrated token scores (not command confidence): mean {:.2}, min {:.2}, {} tokens.", self.mean, self.minimum, self.count)
+    }
+}
+
+/// One decoder result. Metadata is display-only; parsing sees the unchanged text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalTranscript {
+    pub text: String,
+    pub scores: Option<LocalTokenScores>,
+}
+impl From<String> for LocalTranscript {
+    fn from(text: String) -> Self { Self { text, scores: None } }
+}
+impl From<&str> for LocalTranscript {
+    fn from(text: &str) -> Self { text.to_owned().into() }
+}
+
 /// Snapshot of the engine, cheap to clone for UI polling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceStatus {

@@ -2,17 +2,17 @@
 use crate::{
     DIM, MUTED, State, TEXT, c, ca,
     core_bridge::{ActionEvidence, ActionId, ActionOutcome},
-    label, mono,
+    label,
     navigation_model::Overlay,
     palette::Palette,
 };
 use dewpoint_core::{
-    curve::{Curve, slug},
+    curve::{Curve, MAX_SHARE_CODE_BYTES},
     engine::Op,
     snapshot::Snapshot,
 };
-use rune::{El, TextEdit, TextStyle, col, el, row, text_input};
-const MAX_CODE: usize = 16384;
+use rune::{El, TextEdit, TextStyle, col, el, row};
+const MAX_CODE: usize = MAX_SHARE_CODE_BYTES;
 #[derive(Clone, Debug)]
 struct PendingImport {
     id: ActionId,
@@ -21,43 +21,12 @@ struct PendingImport {
 #[derive(Default, Debug)]
 pub struct CurveTransfer {
     pub input: TextEdit,
-    share: Option<Curve>,
+    share_generation: u64,
     pending: Option<PendingImport>,
     pub note: Option<String>,
 }
 fn candidate(s: &Snapshot, raw: &str) -> Result<Curve, String> {
-    if raw.len() > MAX_CODE {
-        return Err("Share code exceeds the input limit.".into());
-    }
-    let mut c = Curve::from_share_code(raw).map_err(|e| e.to_string())?;
-    c.builtin = false;
-    c.created_at.clear();
-    let presets = Curve::builtin_presets();
-    let base = slug(&c.name);
-    let mut id = base.clone();
-    let mut i = 2;
-    while s.curves.iter().chain(presets.iter()).any(|x| x.id == id) {
-        id = format!("{base}-{i}");
-        i += 1;
-    }
-    c.id = id;
-    let base_name = c.name.trim().to_owned();
-    let taken = |name: &str| {
-        s.curves
-            .iter()
-            .chain(presets.iter())
-            .any(|x| x.name.eq_ignore_ascii_case(name))
-    };
-    if taken(&base_name) {
-        for n in 2..1000 {
-            let name = format!("{base_name} {n}");
-            if !taken(&name) {
-                c.name = name;
-                break;
-            }
-        }
-    }
-    Ok(c)
+    Curve::prepare_import_code(raw, &s.curves).map_err(|e| e.to_string())
 }
 fn matches_curve(expected: &Curve, actual: &Curve) -> bool {
     let mut actual = actual.clone();
@@ -118,20 +87,6 @@ impl State {
         self.curve_transfer.note = None;
         self.overlay(Overlay::CurveImport);
     }
-    pub(crate) fn open_curve_share(&mut self) {
-        if self.curve_transfer.pending()
-            || self.curve_model.draft().is_some()
-            || self.curve_model.is_pending()
-        {
-            return;
-        }
-        let snap = self.bridge.snapshot();
-        if let Some(curve) = self.curve_model.selected(&snap) {
-            self.curve_transfer.share = Some(curve.clone());
-            self.curve_transfer.note = None;
-            self.overlay(Overlay::CurveShare);
-        }
-    }
     fn import_curve_code(&mut self) {
         if self.navigation.overlay != Overlay::CurveImport
             || !self.can_curve_persist()
@@ -161,40 +116,52 @@ impl State {
             Err(e) => self.curve_transfer.note = Some(e.to_string()),
         }
     }
-    fn copy_curve_code(&mut self, tx: &mut rune::Tx) {
-        if self.navigation.overlay != Overlay::CurveShare {
+    /// One click, plain importable code, confirmed clipboard feedback only.
+    pub(crate) fn copy_selected_curve_code(&mut self, tx: &mut rune::Tx) {
+        if self.navigation.overlay != Overlay::None
+            || self.curve_transfer.pending()
+            || self.curve_model.draft().is_some()
+            || self.curve_model.is_pending()
+        {
             return;
         }
-        let Some(curve) = self.curve_transfer.share.clone() else {
+        let snapshot = self.bridge.snapshot();
+        let Some(curve) = self.curve_model.selected(&snapshot).cloned() else {
             return;
         };
-        let current = self.bridge.snapshot();
-        if !current
-            .curves
-            .iter()
-            .chain(Curve::builtin_presets().iter())
-            .any(|c| c == &curve)
-        {
-            self.curve_transfer.note = Some("Curve changed; reopen Share.".into());
+        if let Err(e) = curve.validate() {
+            self.action_note = Some(format!("Curve cannot be shared: {e}"));
             return;
         }
-        tx.copy_then(curve.share_code(), move |state: &mut State, result, _| {
-            if let Err(e) = result {
-                state.curve_transfer.note = Some(format!("Clipboard rejected: {e}"));
+        let code = curve.share_code();
+        if Curve::from_share_code(&code).is_err() {
+            self.action_note = Some("Share code could not be validated.".into());
+            return;
+        }
+        let Some(generation) = self.curve_transfer.share_generation.checked_add(1) else {
+            self.action_note = Some("Could not start a new clipboard request.".into());
+            return;
+        };
+        self.curve_transfer.share_generation = generation;
+        self.action_note = None;
+        tx.copy_then(code, move |state: &mut State, result, _| {
+            if state.curve_transfer.share_generation != generation {
                 return;
             }
-            state.curve_transfer.note = Some("Share code copied.".into());
-            if state.can_curve_persist() && state.bridge.pending_count() == 0 {
-                let current = state.bridge.snapshot();
-                if current
-                    .curves
-                    .iter()
-                    .chain(Curve::builtin_presets().iter())
-                    .any(|c| c == &curve)
-                {
-                    let _ = state.submit_preview_or_attached(Op::MarkCurveShared {
-                        id: curve.id.clone(),
-                    });
+            match result {
+                Ok(()) => {
+                    // Preserve the existing local share achievement after an
+                    // actual clipboard acknowledgment, never on click alone.
+                    if state.can_curve_persist() && state.bridge.pending_count() == 0 {
+                        let current = state.bridge.snapshot();
+                        if current.curves.iter().any(|c| c == &curve) {
+                            let _ = state.submit_preview_or_attached(Op::MarkCurveShared { id: curve.id.clone() });
+                        }
+                    }
+                    state.action_note = Some("Curve code copied.".into());
+                }
+                Err(e) => {
+                    state.action_note = Some(format!("Could not copy curve code: {e}"));
                 }
             }
         });
@@ -229,13 +196,12 @@ pub fn import_view(p: Palette, s: &State) -> El {
         && !s.curve_transfer.pending()
         && s.bridge.pending_count() == 0
         && preview.is_some();
-    let input = text_input(&s.curve_transfer.input, TextStyle::new(12., 400.))
+    let input = crate::text_fields::multiline(&s.curve_transfer.input, TextStyle::new(12., 400.))
         .key("curve-import-input")
         .label("Share code")
         .max_len(MAX_CODE)
         .h(100.)
         .w_full()
-        .padding(8.)
         .radius(10.)
         .fill(ca(p.base, 0.60))
         .border(1., ca(p.tint, 0.2))
@@ -278,13 +244,6 @@ pub fn import_view(p: Palette, s: &State) -> El {
                 ),
         )
 }
-pub fn share_view(p: Palette, s: &State) -> El {
-    let Some(curve) = s.curve_transfer.share.as_ref() else {
-        return panel().child(label("No selected curve", 14., 600., MUTED));
-    };
-    panel().child(label(format!("Share '{}'",curve.name),21.,600.,TEXT)).child(label("Anyone using Dewpoint can import this code from Heat Curve Studio > Import code.",12.5,400.,MUTED)).child(label("SHARE CODE",10.,600.,MUTED)).child(col().padding(8.).radius(8.).fill(ca(p.base,0.5)).child(mono(curve.share_code(),11.,TEXT).wrap())).child(label(s.curve_transfer.note.as_deref().unwrap_or("The code contains curve keyframes, interpolation, name and description with checksum."),12.,400.,MUTED)).child(row().gap(8.).child(button(p,"curve-share-copy","Copy code",true).on_press(|s:&mut State,tx:&mut rune::Tx|s.copy_curve_code(tx))).child(button(p,"curve-share-close","Done",true).on_press(|s:&mut State|s.overlay(Overlay::None))))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,18 +304,51 @@ mod tests {
             Some(expected.id.as_str())
         );
         assert_eq!(rt.state.navigation.overlay, Overlay::None);
+        let saved = unique_match(&rt.state.bridge.snapshot(), &expected).unwrap().share_code();
         click(&mut rt, "curve-share");
-        assert_eq!(rt.state.navigation.overlay, Overlay::CurveShare);
-        assert_eq!(
-            rt.state.curve_transfer.share.as_ref().unwrap().id,
-            expected.id
-        );
-        click(&mut rt, "curve-share-close");
+        assert_eq!(rt.state.navigation.overlay, Overlay::None);
+        let write = rt.take_copy_request().expect("one click should request a clipboard write");
+        assert_eq!(write.content().text(), saved);
+        let copy_id = write.id().expect("confirmed copy request");
+        assert!(!rt.state.action_note.as_deref().is_some_and(|note| note == "Curve code copied."));
+        assert_eq!(rt.state.bridge.snapshot().stats.counters.curves_shared, 0);
+        assert!(rt.complete_copy(copy_id, Ok(())));
+        rt.frame(0.);
+        assert_eq!(rt.state.action_note.as_deref(), Some("Curve code copied."));
+        assert!(rt.take_copy_request().is_none());
         assert!(rt.state.bridge.snapshot().device.is_none());
         assert!(!rt.state.bridge.snapshot().scan.scanning);
         drop(rt);
         let _ = owner.shutdown(Duration::from_secs(2));
     }
+    #[test]
+    fn one_click_share_does_not_claim_failed_clipboard_write() {
+        let mut snap = Snapshot::default();
+        snap.curves = Curve::builtin_presets();
+        // Geometry-only starters intentionally do not select pristine legacy
+        // factory records. Use a saved custom fixture to exercise Share.
+        let mut saved = snap.curves[0].clone();
+        saved.builtin = false;
+        saved.id = "clipboard-fixture".into();
+        saved.name = "Clipboard fixture".into();
+        let expected_code = saved.share_code();
+        snap.curves.push(saved);
+        let mut state = State::from_preview_snapshot(snap);
+        state.page(1);
+        assert_eq!(state.curve_model.selected_id(), Some("clipboard-fixture"));
+        let mut rt = Runtime::new(state, crate::view, (1440., 900.), Env::new(true, 1.));
+        click(&mut rt, "curve-share");
+        let write = rt.take_copy_request().expect("explicit copy request");
+        assert_eq!(write.content().text(), expected_code);
+        assert!(!rt.state.action_note.as_deref().is_some_and(|note| note == "Curve code copied."));
+        assert_eq!(rt.state.navigation.overlay, Overlay::None);
+        assert!(rt.complete_copy(write.id().unwrap(), Err(rune::CopyError::Failed("fixture refused".into()))));
+        rt.frame(0.);
+        assert!(rt.state.action_note.as_deref().unwrap().contains("Could not copy curve code"));
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        assert_eq!(rt.state.bridge.snapshot().stats.counters.curves_shared, 0);
+    }
+
     #[test]
     fn invalid_oversize_and_duplicate_imports_fail_or_get_distinct_identity() {
         let mut s = Snapshot::default();

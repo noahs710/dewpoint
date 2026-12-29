@@ -9,7 +9,7 @@ use crate::{
     palette::Palette,
 };
 use dewpoint_core::curve::{CURVE_DESC_MAX, CURVE_NAME_MAX};
-use rune::{El, TextEdit, TextStyle, col, text_input};
+use rune::{El, TextEdit, TextStyle, col};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurveField {
@@ -163,10 +163,9 @@ pub fn fields<S: 'static>(
 ) -> El {
     let generation = editor.generation();
     let enabled = editor.active() && !pending;
-    let name = text_input(&editor.name, TextStyle::new(14.0, 600.0))
+    let name = crate::text_fields::single_line(&editor.name, TextStyle::new(14.0, 600.0))
         .key("curve-name-input")
         .label("Curve name")
-        .single_line()
         .max_len(CURVE_NAME_MAX)
         .required(true)
         .invalid(editor.name.text.trim().is_empty())
@@ -181,13 +180,12 @@ pub fn fields<S: 'static>(
         .disabled(!enabled)
         .on_edit_opt(move |s: &mut S| access(s, generation, CurveField::Name))
         .on_input_change(move |s: &mut S, _| changed(s, generation, CurveField::Name));
-    let description = text_input(&editor.description, TextStyle::new(12.0, 400.0))
+    let description = crate::text_fields::multiline(&editor.description, TextStyle::new(12.0, 400.0))
         .key("curve-description-input")
         .label("Curve description")
         .max_len(CURVE_DESC_MAX)
         .w_full()
         .h(58.0)
-        .padding(8.0)
         .radius(8.0)
         .fill(ca(p.base, 0.52))
         .border(1.0, ca(p.tint, 0.18))

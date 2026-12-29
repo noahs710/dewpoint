@@ -188,6 +188,69 @@ pub fn input_devices_checked() -> Result<Vec<InputDevice>, String> {
     Ok(devices)
 }
 
+/// Read the endpoint's documented form-factor metadata without opening a
+/// stream. Unknown/non-voice forms remain available through manual selection.
+fn is_voice_form(endpoint: &windows::Win32::Media::Audio::IMMDevice) -> bool {
+    use windows::Win32::Media::Audio::{Handset, Headset, Microphone, PKEY_AudioEndpoint_FormFactor};
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt32};
+    // SAFETY: this COM property store is opened read-only on the owned thread;
+    // its returned PROPVARIANT is cleared on both conversion outcomes.
+    unsafe {
+        let Ok(properties) = endpoint.OpenPropertyStore(STGM_READ) else { return false; };
+        let Ok(mut value) = properties.GetValue(&PKEY_AudioEndpoint_FormFactor) else { return false; };
+        let form = PropVariantToUInt32(&value);
+        let _ = PropVariantClear(&mut value);
+        form.is_ok_and(|v| [Microphone, Headset, Handset].iter().any(|kind| kind.0 as u32 == v))
+    }
+}
+
+/// Explicit Auto microphone selection. Called only after the live voice owner
+/// has admitted the user's Enable request. The alternatives are inspected using
+/// endpoint metadata and (if needed) peak meters, never opened as PCM streams.
+/// See Microsoft's IAudioMeterInformation and PKEY_AudioEndpoint_FormFactor docs.
+pub fn auto_input_endpoint_checked() -> Result<String, String> {
+    use crate::auto_input::{Observation, METER_WINDOWS, WINDOW_MS, choose_auto_input};
+    use windows::Win32::Media::Audio::{eCapture, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+        Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}};
+    let _com = ComGuard::init().map_err(|e| format!("Cannot initialize Auto microphone selection: {e}"))?;
+    // SAFETY: enumerator/endpoint metadata, read-only volume/mute queries and
+    // endpoint meter scalars are scoped to this blocking COM thread. No IAudioClient,
+    // IAudioCaptureClient, PCM data or writes are involved.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None::<&windows::core::IUnknown>, CLSCTX_ALL)
+            .map_err(|e| format!("Auto microphone enumeration failed: {e}"))?;
+        let collection = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
+            .map_err(|e| format!("Auto microphone enumeration failed: {e}"))?;
+        let count = collection.GetCount().map_err(|e| format!("Auto microphone enumeration failed: {e}"))?;
+        if count > 32 { return Err("Too many active audio endpoints for Auto; choose an exact microphone manually.".into()); }
+        let mut observations = Vec::new();
+        let mut endpoints = Vec::new();
+        for index in 0..count {
+            let endpoint = collection.Item(index).map_err(|e| format!("Auto microphone enumeration changed: {e}"))?;
+            if !is_voice_form(&endpoint) { continue; }
+            let id = take_pwstr(endpoint.GetId().map_err(|e| format!("Auto microphone identity failed: {e}"))?);
+            let available = endpoint.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).is_ok_and(|volume| {
+                volume.GetMute().is_ok_and(|mute| !mute.as_bool())
+                    && volume.GetMasterVolumeLevelScalar().is_ok_and(|level| level.is_finite() && level > 0.)
+            });
+            observations.push(Observation {id,available,peaks:[None;METER_WINDOWS]});
+            endpoints.push(endpoint);
+        }
+        if observations.iter().filter(|o|o.available).count() > 1 {
+            let meters: Vec<_> = endpoints.iter().zip(&observations).map(|(endpoint,observation)| {
+                if observation.available { endpoint.Activate::<IAudioMeterInformation>(CLSCTX_ALL,None).ok() } else { None }
+            }).collect();
+            for window in 0..METER_WINDOWS {
+                std::thread::sleep(std::time::Duration::from_millis(WINDOW_MS));
+                for (observation,meter) in observations.iter_mut().zip(&meters) {
+                    observation.peaks[window]=meter.as_ref().and_then(|m|m.GetPeakValue().ok());
+                }
+            }
+        }
+        choose_auto_input(&observations).map_err(|e|e.to_string())
+    }
+}
+
 /// Legacy convenience API; callers that need the actual failure use checked.
 pub fn input_devices() -> Vec<InputDevice> {
     input_devices_checked().unwrap_or_default()

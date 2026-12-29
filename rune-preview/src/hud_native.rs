@@ -382,8 +382,18 @@ pub fn subtitle_space(width: f32, subtitle: &HudSubtitle) -> f32 {
     subtitle_space_scaled(width, subtitle, 1.0)
 }
 
+/// Keep the height stable when an interim transcription rewrites itself.
+/// Without this, a shorter partial hypothesis collapses the native window,
+/// followed immediately by another growth request for the same utterance.
+/// Monitor capacity and the native maximum remain hard bounds even when the
+/// last reserved area was larger.
+fn caption_reserve(wanted: f32, previous: Option<f32>, partial: bool, capacity: f32) -> f32 {
+    let wanted = if partial { wanted.max(previous.unwrap_or(0.)) } else { wanted };
+    wanted.min(capacity.max(0.))
+}
+
 /// Native coordinates are converted only from a valid current monitor and DPI.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct HudFrame {
     work: [i32; 4],
     pos: (i32, i32),
@@ -422,6 +432,35 @@ impl HudFrame {
             GrowthAnchor::Bottom => i64::from(base.pos.1)-i64::from(self.work[1]),
         };
         (free.max(0) as f64/self.scale).floor() as f32
+    }
+}
+
+/// A saved monitor can be unplugged or a desktop rearranged while the HUD is
+/// open. Recover a wholly invisible frame only after two identical native
+/// observations; partial visibility and ordinary dragging are left alone.
+/// Each unchanged offscreen frame gets at most one recovery request.
+#[derive(Debug, Default)]
+struct OffscreenRecovery {
+    candidate: Option<HudFrame>,
+    requested: bool,
+}
+impl OffscreenRecovery {
+    fn observe(&mut self, frame: HudFrame) -> Option<(i32,i32)> {
+        let [left,top,right,bottom] = frame.work.map(i64::from);
+        let (x,y) = (i64::from(frame.pos.0),i64::from(frame.pos.1));
+        let [w,h] = frame.extent.map(i64::from);
+        let intersects = x < right && x+w > left && y < bottom && y+h > top;
+        if intersects || right <= left || bottom <= top || w <= 0 || h <= 0 {
+            *self = Self::default();
+            return None;
+        }
+        if self.candidate != Some(frame) {
+            *self = Self { candidate: Some(frame), requested:false };
+            return None;
+        }
+        if self.requested { return None; }
+        self.requested=true;
+        Some(clamp_hud_position(frame.work,frame.extent,frame.pos))
     }
 }
 
@@ -550,6 +589,7 @@ pub struct HudLifecycle {
     geometry_settle_until: Option<Instant>,
     geometry_save_at: Option<Instant>,
     geometry_dirty: bool,
+    offscreen_recovery: OffscreenRecovery,
     queued_position: Option<QueuedPosition>,
     restore_pending: Option<RestorePlacement>,
     caption_suppressed: bool,
@@ -570,6 +610,7 @@ impl Default for HudLifecycle {
             geometry_settle_until: None,
             geometry_save_at: None,
             geometry_dirty:false,
+            offscreen_recovery: OffscreenRecovery::default(),
             queued_position:None,
             restore_pending: None,
             caption_suppressed: false,
@@ -622,6 +663,7 @@ impl HudLifecycle {
             self.expansion=None;
             self.queued_position=None;
             self.restore_pending=None;
+            self.offscreen_recovery=OffscreenRecovery::default();
             return;
         }
         if self.phase==HudPhase::Opening && handle.is_ready() {
@@ -723,6 +765,19 @@ impl HudLifecycle {
         };
         let queued=self.queued_position.take().is_some();
         let settled=self.geometry_settle_until.take().is_some();
+        // Never reposition while explicitly closing, restoring a known position,
+        // or waiting for a requested resize to be acknowledged. The valid
+        // native monitor's work area also excludes taskbars at any DPI.
+        if !force && !queued && !settled && self.expansion.is_none_or(|e|e.acknowledged) {
+            if let Some(pos)=self.offscreen_recovery.observe(frame) {
+                if let Some(handle)=self.handle.as_ref() {
+                    handle.set_position(pos);
+                    self.queued_position=Some(QueuedPosition::new(frame,pos));
+                    self.geometry_settle_until=Some(now+HUD_PLACEMENT_SETTLE);
+                    return true;
+                }
+            }
+        }
         let previous=self.geometry;
         let geometry=if let Some(expansion)=self.expansion.as_mut() {
             match expansion.observe(frame) {
@@ -800,7 +855,8 @@ impl HudLifecycle {
             let (w,h)=base.size();
             let wanted=subtitle_space_scaled(w,subtitle,scale);
             let anchor=self.expansion.map_or_else(||GrowthAnchor::choose(frame,base,wanted),|e|e.anchor);
-            let reserve=wanted.min(MAX_RESIZE_SIZE.1-h).min(frame.available(base,anchor));
+            let capacity=(MAX_RESIZE_SIZE.1-h).min(frame.available(base,anchor));
+            let reserve=caption_reserve(wanted,self.expansion.map(|e|e.reserved),subtitle.partial,capacity);
             // If the monitor cannot fit even one caption line, don't risk
             // hiding telemetry. Partial capacity uses a scrollable caption.
             if reserve<HUD_SUBTITLE_MIN_RESERVE {
@@ -908,6 +964,7 @@ impl HudLifecycle {
         self.phase = HudPhase::Opening;
         self.caption_suppressed=false;
         self.queued_position=None;
+        self.offscreen_recovery=OffscreenRecovery::default();
         self.restore_pending=Some(self.geometry.map_or(RestorePlacement::Anchor(self.placement),RestorePlacement::Saved));
         self.handle =
             Some(tx.open_shared_window(shared_hud_spec_with_geometry(view, self.native_alpha, self.geometry)));
@@ -957,6 +1014,7 @@ impl HudLifecycle {
         self.expansion = None;
         self.queued_position=None;
         self.restore_pending=None;
+        self.offscreen_recovery=OffscreenRecovery::default();
         self.caption_suppressed=false;
         if self.failure.is_none() {
             self.phase = HudPhase::Closed;
@@ -1056,6 +1114,7 @@ impl HudSubtitleState {
         // Advance the watermark without displaying unseen muted/off text,
         // and prevent its cached last phrase from reappearing on unmute.
         if st.state != dewpoint_voice::VoiceState::Listening {
+            if st.state == dewpoint_voice::VoiceState::Muted { self.clear_coach(); }
             self.partial = None;
             self.seen_phrase_seq=self.seen_phrase_seq.max(st.last_phrase_seq);
             if st.state!=dewpoint_voice::VoiceState::Muted {
@@ -1069,6 +1128,8 @@ impl HudSubtitleState {
             return;
         }
         if st.last_phrase_seq > self.seen_phrase_seq {
+            // Never allow a coach line to cover a newly recognized phrase.
+            self.clear_coach();
             self.seen_phrase_seq = st.last_phrase_seq;
             self.partial=None;
             self.voice_result=None;
@@ -1079,6 +1140,7 @@ impl HudSubtitleState {
             let started = self.partial.as_ref().is_none_or(|p| p.text != text);
             let at = if started { now } else { self.partial.as_ref().map_or(now, |p| p.at) };
             if started {self.voice_result=None;}
+            self.clear_coach();
             self.partial = Some(TimedLine { text, at });
         } else {
             self.partial = None;
@@ -1090,6 +1152,7 @@ impl HudSubtitleState {
     pub fn set_voice_result(&mut self,generation:u64,text:&str,now:Instant) {
         if self.voice_generation!=Some(generation) {return;}
         let text=bounded_line_limit(text,MAX_VOICE_RESULT_CHARS);
+        if !text.is_empty() { self.clear_coach(); }
         self.voice_result=(!text.is_empty()).then_some(TimedLine{text,at:now});
     }
 
@@ -1104,7 +1167,16 @@ impl HudSubtitleState {
     }
     /// Display-only voice coach cue with reply-style emphasis.
     pub fn set_coach(&mut self,text:String,now:Instant) {
+        // Lower priority than every user transcript, route result or AI reply.
+        if self.current(now).is_some_and(|line| line.kind != HudSubtitleKind::Coach) { return; }
         self.set_ai_caption(HudSubtitleKind::Coach,text.as_str(),now);
+    }
+    /// Withdraw only coach content, never the user's transcript or AI reply.
+    pub fn clear_coach(&mut self) -> bool {
+        if self.ai.as_ref().is_some_and(|(kind,_)| *kind == HudSubtitleKind::Coach) {
+            self.ai = None;
+            true
+        } else { false }
     }
     fn set_ai_caption(&mut self,kind:HudSubtitleKind,text:&str,now:Instant) {
         let text=bounded_line(text);
@@ -1118,7 +1190,8 @@ impl HudSubtitleState {
     /// Current subtitle line, or None when nothing is fresh.
     pub fn current(&self, now: Instant) -> Option<HudSubtitle> {
         let fresh=|line:&TimedLine|now.checked_duration_since(line.at).is_some_and(|age|age<HUD_SUBTITLE_HOLD);
-        if let Some((kind,line))=self.ai.as_ref().filter(|(_,line)|fresh(line)) {
+        let ai = self.ai.as_ref().filter(|(_,line)|fresh(line));
+        if let Some((kind,line))=ai.filter(|(kind,_)|*kind != HudSubtitleKind::Coach) {
             return Some(HudSubtitle {kind:*kind,text:line.text.clone(),partial:false});
         }
         if let Some(partial) = self.partial.as_ref().filter(|l| fresh(l)) {
@@ -1127,8 +1200,10 @@ impl HudSubtitleState {
         if let Some(result)=self.voice_result.as_ref().filter(|l|fresh(l)) {
             return Some(HudSubtitle {kind:HudSubtitleKind::VoiceResult,text:result.text.clone(),partial:false});
         }
-        let heard = self.heard.as_ref().filter(|l| fresh(l))?;
-        Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: heard.text.clone(), partial: false })
+        if let Some(heard) = self.heard.as_ref().filter(|l| fresh(l)) {
+            return Some(HudSubtitle { kind: HudSubtitleKind::Heard, text: heard.text.clone(), partial: false });
+        }
+        ai.map(|(kind,line)| HudSubtitle {kind:*kind,text:line.text.clone(),partial:false})
     }
 }
 
@@ -1499,7 +1574,7 @@ mod tests {
         assert!(rt.take_shell_request().is_none());
     }
 
-    fn voice_status(state: dewpoint_voice::VoiceState, phrase: Option<&str>, seq: u64, partial: Option<&str>) -> dewpoint_voice::VoiceStatus {
+    pub(super) fn voice_status(state: dewpoint_voice::VoiceState, phrase: Option<&str>, seq: u64, partial: Option<&str>) -> dewpoint_voice::VoiceStatus {
         dewpoint_voice::VoiceStatus {
             state,
             detail: "test".into(),
@@ -1774,6 +1849,40 @@ mod hud_geometry_observation_tests {
         assert_eq!(moved.target(current),(330,512));
     }
     #[test]
+    fn invisible_hud_recovers_once_after_monitor_change_without_fighting_drag() {
+        let mut recovery=OffscreenRecovery::default();
+        let on_left=frame((-1700,850),[588,110],1.25);
+        assert_eq!(recovery.observe(on_left),None);
+        let surviving=HudFrame {work:[0,0,1600,860],..on_left};
+        assert_eq!(recovery.observe(surviving),None);
+        // The monitor is now observed twice at the same physical geometry.
+        assert_eq!(recovery.observe(surviving),Some((0,750)));
+        assert_eq!(recovery.observe(surviving),None);
+        // A subsequent user drag with a sliver visible must not be snapped.
+        let visible=surviving.with_position((-570,100));
+        assert_eq!(recovery.observe(visible),None);
+        assert_eq!(recovery.observe(visible),None);
+        // Coordinate extremes don't wrap and a changing observation doesn't snap.
+        assert_eq!(recovery.observe(surviving.with_position((i32::MAX,100))),None);
+        let moved=surviving.with_position((-1800,100));
+        assert_eq!(recovery.observe(moved),None);
+        assert_eq!(recovery.observe(moved),Some((0,100)));
+    }
+    #[test]
+    fn partial_caption_does_not_resize_down_except_when_monitor_capacity_requires_it() {
+        let initial=frame((-1800,850),[588,110],1.25);
+        let base=initial.without_caption(0.,GrowthAnchor::Top).unwrap();
+        let anchor=GrowthAnchor::choose(initial,base,125.);
+        assert_eq!(anchor,GrowthAnchor::Bottom);
+        let capacity=initial.available(base,anchor);
+        assert_eq!(caption_reserve(44.,Some(80.),true,capacity),80.);
+        assert_eq!(caption_reserve(98.,Some(80.),true,capacity),98.);
+        assert_eq!(caption_reserve(44.,Some(98.),false,capacity),44.);
+        // Moving between monitors or a new taskbar may shrink actual capacity.
+        assert_eq!(caption_reserve(44.,Some(98.),true,52.),52.);
+        assert_eq!(caption_reserve(44.,Some(98.),true,-1.),0.);
+    }
+    #[test]
     fn forced_close_flushes_throttled_observed_geometry_without_real_store() {
         let now=Instant::now();
         let mut life=HudLifecycle::default();
@@ -1837,6 +1946,9 @@ mod hud_geometry_observation_tests {
         let t=Instant::now();
         let mut state=HudSubtitleState::default();
         state.set_ai_reply("Old response",t);
+        state.set_coach("Suppressed".into(),t+Duration::from_millis(1));
+        assert_eq!(state.current(t+Duration::from_millis(1)).unwrap().kind,HudSubtitleKind::AiReply);
+        state.clear_ai_reply();
         state.set_coach("  Breathe slowly\nand sip evenly. ".to_string(),t+Duration::from_millis(1));
         let now=t+Duration::from_millis(1);
         assert_eq!(state.current(now),Some(HudSubtitle{
@@ -1855,6 +1967,31 @@ mod hud_geometry_observation_tests {
         assert!(!line.text.contains('\n') && line.text.ends_with('…'));
         state.set_ai_reply("New reply",now);
         assert_eq!(state.current(now).unwrap().kind,HudSubtitleKind::AiReply);
+    }
+
+    #[test]
+    fn coach_does_not_hide_or_replay_over_live_voice_captions() {
+        use dewpoint_voice::VoiceState;
+        let t=Instant::now();
+        let mut state=HudSubtitleState::default();
+        state.observe_voice(Some(7),Some(&super::tests::voice_status(VoiceState::Listening,None,0,None)),t);
+        state.set_coach("Warm-up update".into(),t);
+        assert_eq!(state.current(t).unwrap().kind,HudSubtitleKind::Coach);
+        let t1=t+Duration::from_millis(1);
+        state.observe_voice(Some(7),Some(&super::tests::voice_status(VoiceState::Listening,None,0,Some("Puffco open settings"))),t1);
+        assert_eq!(state.current(t1).unwrap().kind,HudSubtitleKind::Heard);
+        state.set_coach("No overlap".into(),t1);
+        assert_eq!(state.current(t1).unwrap().text,"Puffco open settings");
+        let t2=t1+Duration::from_millis(1);
+        state.observe_voice(Some(7),Some(&super::tests::voice_status(VoiceState::Listening,Some("Puffco open settings"),1,None)),t2);
+        state.set_voice_result(7,"Opened settings",t2);
+        state.set_coach("No overlap".into(),t2);
+        assert_eq!(state.current(t2).unwrap().kind,HudSubtitleKind::VoiceResult);
+        assert!(state.current(t2+HUD_SUBTITLE_HOLD).is_none(),"old coach must not replay");
+        state.set_coach("New update".into(),t2+HUD_SUBTITLE_HOLD);
+        assert!(state.clear_coach());
+        assert!(!state.clear_coach());
+        assert!(state.current(t2+HUD_SUBTITLE_HOLD).is_none());
     }
 
     #[test]

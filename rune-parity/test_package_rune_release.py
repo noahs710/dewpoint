@@ -41,11 +41,46 @@ class PackageContractTest(unittest.TestCase):
             (path / "LICENSE").write_text("fixture", encoding="utf-8")
         (self.notices / "index.json").write_text(json.dumps({"packages": groups}), encoding="utf-8")
 
-    def package(self, name, digest=None):
+    def package(self, name, digest=None, extra=None):
         out = self.root / name
         cmd = [sys.executable, str(PACKAGER), "--exe", str(self.exe), "--sha256", digest or self.digest,
                "--notices", str(self.notices), "--readme", str(self.readme), "--out", str(out)]
-        return out, subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return out, subprocess.run(cmd + (extra or []), capture_output=True, text=True, check=False)
+
+    def test_explicit_resident_helper_requires_verified_binary_and_complete_notices(self):
+        helper=self.root/"synthetic-worker.exe"
+        pe=bytearray(self.exe.read_bytes())
+        struct.pack_into("<H",pe,0x80+24+68,3)
+        helper.write_bytes(pe)
+        digest=hashlib.sha256(pe).hexdigest().upper()
+        notices=self.root/"resident-notices"
+        notices.mkdir()
+        license_data=b"Synthetic license fixture"
+        (notices/"LICENSE").write_bytes(license_data)
+        manifest={"complete":True,"helper_sha256":digest,"helper_bytes":len(pe),"notice_files":{"LICENSE":hashlib.sha256(license_data).hexdigest()}}
+        (notices/"manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
+        args=["--resident-helper",str(helper),"--resident-sha256",digest,"--resident-notices",str(notices)]
+        out,proc=self.package("resident.zip",extra=args)
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        receipt=json.loads(proc.stdout)
+        self.assertEqual(receipt["resident_sha256"],digest)
+        with zipfile.ZipFile(out) as z:
+            self.assertEqual(z.read("Dewpoint/pocket-tts-resident.exe"),pe)
+            self.assertEqual(z.read("Dewpoint/Licenses/Pocket-Resident/LICENSE"),license_data)
+            self.assertIn(digest+"  pocket-tts-resident.exe",z.read("Dewpoint/SHA256.txt").decode())
+        out,proc=self.package("partial.zip",extra=args[:2])
+        self.assertNotEqual(proc.returncode,0)
+        self.assertFalse(out.exists())
+        (notices/"LICENSE").write_bytes(b"tampered")
+        out,proc=self.package("tampered-notice.zip",extra=args)
+        self.assertNotEqual(proc.returncode,0)
+        self.assertFalse(out.exists())
+        (notices/"LICENSE").write_bytes(license_data)
+        manifest["complete"]=False
+        (notices/"manifest.json").write_text(json.dumps(manifest),encoding="utf-8")
+        out,proc=self.package("incomplete-notice.zip",extra=args)
+        self.assertNotEqual(proc.returncode,0)
+        self.assertFalse(out.exists())
 
     def test_release_routes_and_no_legacy_preview_only_launcher(self):
         out, proc = self.package("release.zip")

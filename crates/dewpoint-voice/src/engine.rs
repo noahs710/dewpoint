@@ -173,6 +173,43 @@ impl Inner {
         recognition_note(&mut st.detail, Some(reason));
     }
 
+    /// Publish a display-only caption under the same epoch gate as finalized
+    /// commands. A preference change must not surface an older partial.
+    #[cfg(any(windows, test))]
+    pub(crate) fn on_local_partial(&self, epoch: u64, text: &str) {
+        let _gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.local_current(epoch) { return; }
+        let text = text.trim();
+        let mut status = self.lock_status();
+        status.partial_phrase = if text.is_empty() { None } else {
+            // Captions are never command evidence; bound oversized decoder output.
+            Some(text.chars().take(1024).collect())
+        };
+    }
+
+    /// Lost/truncated audio is not silence or command evidence. Revoke every
+    /// armed follow-up and prior unconfirmed proposal; retain the last actual
+    /// transcript but do not present its prior action as this phrase's status.
+    #[cfg(any(windows, test))]
+    pub(crate) fn local_discard(&self, epoch: u64, reason: &str) {
+        let _gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.local_current(epoch) { return; }
+        self.disarm();
+        self.clear_stop_grace();
+        let mut status = self.lock_status();
+        status.partial_phrase = None;
+        status.input_level = 0.0;
+        status.last_command = None;
+        status.last_command_at = None;
+        recognition_note(&mut status.detail, Some(reason));
+        drop(status);
+        let now = Instant::now();
+        let _ = self.review_decisions.send(VoiceReviewDecisionEvent {
+            decision: VoiceReviewDecision::Invalidate,
+            phrase: String::new(), utterance_started_at: now, emitted_at: now,
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn on_local_result(&self, epoch: u64, text: &str) {
         self.on_local_result_at(epoch, text, Instant::now());
@@ -184,12 +221,17 @@ impl Inner {
     }
 
     #[cfg(windows)]
-    pub(crate) fn on_local_capture_result(&self, epoch: u64, text: &str, utterance_started_at: Instant) {
-        self.on_local_result_with_capture(epoch, text, Instant::now(), utterance_started_at);
+    pub(crate) fn on_local_capture_result(&self, epoch: u64, result: &crate::types::LocalTranscript, utterance_started_at: Instant) {
+        self.on_local_scored_result(epoch, &result.text, result.scores, Instant::now(), utterance_started_at);
+    }
+
+    #[cfg(test)]
+    fn on_local_result_with_capture(&self, epoch: u64, text: &str, now: Instant, utterance_started_at: Instant) {
+        self.on_local_scored_result(epoch, text, None, now, utterance_started_at);
     }
 
     #[cfg(any(windows, test))]
-    fn on_local_result_with_capture(&self, epoch: u64, text: &str, now: Instant, utterance_started_at: Instant) {
+    fn on_local_scored_result(&self, epoch: u64, text: &str, scores: Option<crate::types::LocalTokenScores>, now: Instant, utterance_started_at: Instant) {
         use crate::whisper_live::{is_stop_followup, local_followup_intent, local_intent, start_evidence, LocalIntent};
         let gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
         if !self.local_current(epoch) { return; }
@@ -274,7 +316,13 @@ impl Inner {
             LocalIntent::Unsupported => if oversized { "Transcript exceeded the local limit; no command accepted." }
                 else { "No supported complete command after wake word." },
         };
-        recognition_note(&mut status.detail, Some(note));
+        // Diagnostic only; no confidence threshold, rewriting, extra decode or
+        // route selection. Same utterance and same publication epoch.
+        let scored_note = match scores.and_then(|s| crate::types::LocalTokenScores::checked(s.mean, s.minimum, s.count)) {
+            Some(score) => format!("{note} {}", score.diagnostic()),
+            None => format!("{note} Whisper token scores unavailable."),
+        };
+        recognition_note(&mut status.detail, Some(&scored_note));
         drop(status);
         if let LocalIntent::Ui(command) = intent {
             // Local speech is never logged as raw text. This gate serializes
@@ -344,6 +392,7 @@ impl Inner {
             if recognition_changed {
                 self.invalidate_local();
                 self.disarm();
+                if self.local_transcription { self.lock_status().partial_phrase = None; }
             }
             drop(current);
             if wake_changed {
@@ -875,10 +924,27 @@ impl VoiceEngine {
         endpoint: String, prefs: VoicePrefs,
         decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
     ) -> Result<VoiceEngine, String> {
+        Self::start_local_transcriber_with_captions(endpoint, prefs, crate::LocalCaptionMode::LongPhrases, decoder)
+    }
+
+    #[cfg(windows)]
+    pub fn start_local_transcriber_with_captions(
+        endpoint: String, prefs: VoicePrefs, caption_mode: crate::LocalCaptionMode,
+        decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Result<VoiceEngine, String> {
+        Self::start_local_scored_transcriber_with_captions(endpoint, prefs, caption_mode,
+            move |pcm, rate, wake, cancel| decoder(pcm, rate, wake, cancel).map(crate::types::LocalTranscript::from))
+    }
+
+    #[cfg(windows)]
+    pub fn start_local_scored_transcriber_with_captions(
+        endpoint: String, prefs: VoicePrefs, caption_mode: crate::LocalCaptionMode,
+        decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<crate::types::LocalTranscript, String> + Send + Sync + 'static,
+    ) -> Result<VoiceEngine, String> {
         if endpoint.trim().is_empty() { return Err("Choose an exact microphone endpoint before starting local voice.".into()); }
         let inner = Arc::new(Inner::new_local(prefs));
         Ok(Self::spawn_worker(inner, move || Box::new(OwnedMicrophoneBackend {
-            backend: Box::new(crate::whisper_live::WhisperLive { endpoint, decoder: Arc::new(decoder) }),
+            backend: Box::new(crate::whisper_live::WhisperLive { endpoint, decoder: Arc::new(decoder), caption_mode }),
             lease: None,
         })))
     }
@@ -886,6 +952,14 @@ impl VoiceEngine {
     #[cfg(not(windows))]
     pub fn start_local_transcriber(
         _endpoint: String, _prefs: VoicePrefs,
+        _decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Result<VoiceEngine, String> {
+        Err("Local voice capture is available on Windows only.".into())
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_local_transcriber_with_captions(
+        _endpoint: String, _prefs: VoicePrefs, _caption_mode: crate::LocalCaptionMode,
         _decoder: impl Fn(&[i16], u32, &str, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync + 'static,
     ) -> Result<VoiceEngine, String> {
         Err("Local voice capture is available on Windows only.".into())
@@ -1109,6 +1183,39 @@ mod tests {
 
 
     #[test]
+    fn scored_transcript_diagnostics_do_not_change_admission_or_survive_stale_epoch() {
+        use crate::types::LocalTokenScores;
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word = "puffco".into();
+        let inner = Inner::new_local(prefs);
+        let mut ui = inner.events.subscribe();
+        let mut reviews = inner.reviews.subscribe();
+        let epoch = inner.local_epoch();
+        let high = LocalTokenScores::checked(0.99, 0.98, 5);
+        let low = LocalTokenScores::checked(0.2, 0.1, 5);
+        let now = Instant::now();
+        for text in ["Puffco stir a dab", "Puffco started dab", "Puffco do not start dab"] {
+            inner.on_local_scored_result(epoch, text, high, now, now);
+            assert!(reviews.try_recv().is_err(), "{text}");
+            assert!(ui.try_recv().is_err());
+            assert!(inner.status().detail.contains("min 0.98"));
+        }
+        inner.on_local_scored_result(epoch, "Puffco open settings", low, now, now);
+        assert_eq!(ui.try_recv().unwrap().command, VoiceCommand::OpenTab("settings".into()));
+        assert!(inner.status().detail.contains("min 0.10"));
+        inner.on_local_scored_result(epoch, "Puffco start dab", low, now, now);
+        assert_eq!(reviews.try_recv().unwrap().start_evidence, VoiceStartEvidence::ExactLiteral);
+        inner.on_local_scored_result(epoch, "", high, now, now);
+        assert!(inner.status().detail.contains("No speech recognized."));
+        assert!(!inner.status().detail.contains("mean"));
+        inner.mute();
+        inner.unmute();
+        inner.on_local_scored_result(epoch, "Puffco open HUD", high, now, now);
+        assert!(!inner.status().detail.contains("min 0.98"));
+        assert!(ui.try_recv().is_err());
+    }
+
+    #[test]
     fn local_exact_start_decision_is_independent_of_command_and_proposal_streams() {
         let mut prefs = VoicePrefs::default(); prefs.wake_word = "puffco".into();
         let inner = Inner::new_local(prefs.clone());
@@ -1196,6 +1303,37 @@ mod tests {
         prefs.wake_word = "carta".into(); inner.set_prefs(prefs);
         inner.on_local_result_at(inner.local_epoch(), "stop", t + Duration::from_secs(1));
         assert!(reviews.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_caption_and_discard_are_epoch_scoped_and_disarm_followups() {
+        let inner = Inner::new_local(VoicePrefs::default());
+        let epoch = inner.local_epoch();
+        inner.set_listening("Local Whisper", "Listening");
+        let mut decisions = inner.review_decisions.subscribe();
+        let now = Instant::now();
+        *inner.lock_wake() = Some(now + Duration::from_secs(3));
+        *inner.local_stop_grace_until.lock().unwrap() = Some(now + Duration::from_secs(8));
+        *inner.status_until.lock().unwrap() = Some(now + Duration::from_secs(5));
+        inner.on_local_partial(epoch, "untrusted caption");
+        assert_eq!(inner.status().partial_phrase.as_deref(), Some("untrusted caption"));
+        inner.local_discard(epoch, "Microphone gap");
+        assert!(inner.status().partial_phrase.is_none());
+        assert!(!inner.status().wake_armed);
+        assert!(inner.local_stop_grace_until.lock().unwrap().is_none());
+        assert!(inner.status_until.lock().unwrap().is_none());
+        assert!(inner.status().detail.contains("Microphone gap"));
+        assert_eq!(decisions.try_recv().unwrap().decision, VoiceReviewDecision::Invalidate);
+        inner.on_local_partial(epoch, "before change");
+        let mut prefs = inner.prefs();
+        prefs.wake_word = "carta".into();
+        inner.set_prefs(prefs);
+        assert!(inner.status().partial_phrase.is_none());
+        inner.on_local_partial(epoch, "stale worker");
+        inner.local_discard(epoch, "stale reason");
+        assert!(inner.status().partial_phrase.is_none());
+        assert!(!inner.status().detail.contains("stale reason"));
+        assert!(decisions.try_recv().is_err());
     }
 
     #[test]

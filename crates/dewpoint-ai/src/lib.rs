@@ -15,7 +15,10 @@ mod image_input;
 mod process;
 pub mod screen;
 pub mod speech;
+pub mod speech_acceleration;
 pub mod store;
+pub mod tts;
+pub mod pocket_tts;
 pub mod vision;
 
 pub use store::{

@@ -1,7 +1,7 @@
 use crate::{MUTED, Palette, State, TEXT, c, ca, label};
 use dewpoint_core::session::SessionRecord;
 use dewpoint_core::snapshot::{ConnStatus, SessionSummary, Snapshot};
-use rune::{El, TextEdit, TextStyle, col, row, text_input};
+use rune::{El, TextEdit, TextStyle, col, row};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -20,33 +20,73 @@ pub struct CoachCue {
     pub text: String,
 }
 
+/// Notification cadence only. No breathing timing, consumption advice, or
+/// device control. Learning uses fully observed host session transitions.
 #[derive(Debug, Default)]
 pub struct Coach {
     sample: Option<u64>,
+    device: Option<String>,
+    last_sample_at: Option<Instant>,
     heating: bool,
-    ready: bool,
-    inhale: bool,
-    hold: bool,
-    finished: bool,
-    cooled: bool,
-    breath_at: Option<Instant>,
-    breath_phase: u8,
-    active: bool,
+    baseline: bool,
+    interrupted: bool,
+    awaiting_finish: bool,
+    started_at: Option<Instant>,
+    active_seen: bool,
+    ready_seen: bool,
+    learned_ms: Option<u64>,
+    last_notice_at: Option<Instant>,
     last_pulse: Option<Instant>,
 }
 
+const COACH_DEFAULT_MS: u64 = 15_000;
+const COACH_PACE_DEFAULT: u64 = 50;
+const COACH_MAX_GAP: Duration = Duration::from_secs(3);
+
 impl Coach {
     pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    // Drop the interrupted observation, but keep previous completed timing
+    // measurements for this device. Never span a stale/disconnected interval.
+    fn interrupt(&mut self) {
         self.sample = None;
+        self.last_sample_at = None;
         self.heating = false;
-        self.ready = false;
-        self.inhale = false;
-        self.hold = false;
-        self.finished = false;
-        self.cooled = false;
-        self.active = false;
-        self.breath_at = None;
+        self.baseline = false;
+        self.interrupted = true;
+        self.awaiting_finish = false;
+        self.started_at = None;
+        self.active_seen = false;
+        self.ready_seen = false;
+        self.last_notice_at = None;
         self.last_pulse = None;
+    }
+
+    fn spacing(&self, pace: u64) -> Duration {
+        let base = self.learned_ms.unwrap_or(COACH_DEFAULT_MS);
+        let pace = pace.min(100);
+        let scaled = if pace <= 50 {
+            base * (100 - pace) / 50
+        } else {
+            base * (150 - pace) / 100
+        };
+        Duration::from_millis(scaled.clamp(5000, 60_000))
+    }
+
+    fn due(&self, now: Instant, pace: u64) -> bool {
+        self.last_notice_at.is_none_or(|t| now.saturating_duration_since(t) >= self.spacing(pace))
+    }
+
+    fn learn(&mut self, elapsed: Duration) {
+        let millis = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        // Ignore brief/incomplete or unusually long observations. The value
+        // is a host notification interval, never a recommendation for use.
+        if (5000..=300_000).contains(&millis) {
+            let candidate = (millis / 4).clamp(10_000, 30_000);
+            self.learned_ms = Some(self.learned_ms.map_or(candidate, |prior| (prior * 3 + candidate) / 4));
+        }
     }
 
     pub fn pulse(&self, now: Instant) -> bool {
@@ -55,19 +95,17 @@ impl Coach {
     }
 
     fn cue(&mut self, now: Instant, kind: &'static str, text: String) -> Option<CoachCue> {
+        self.last_notice_at = Some(now);
         self.last_pulse = Some(now);
-        self.breath_at = None;
         Some(CoachCue { kind, text })
     }
 
-    /// Observes fresh accepted telemetry only. This is display/speech guidance:
-    /// it cannot change settings, profiles, duration or heater state.
     pub fn observe(
         &mut self,
         s: &Snapshot,
         now: Instant,
         enabled: bool,
-        breath: bool,
+        pace: u64,
         muted: bool,
         another_caption: bool,
         playful: bool,
@@ -76,145 +114,86 @@ impl Coach {
             self.reset();
             return None;
         }
-        if muted || another_caption {
-            self.observe(s, now, true, breath, false, false, playful);
-            self.breath_at = None;
-            return None;
-        }
-        if s.device.as_ref().is_none_or(|d| {
-            d.is_demo
-                || d.serial.trim().is_empty()
-                || matches!(
-                    d.chamber,
-                    dewpoint_core::fields::ChamberType::None
-                        | dewpoint_core::fields::ChamberType::Unknown
-                )
-        }) || s.connection.status != ConnStatus::Connected
-            || s.live.stale
-            || s.live.updated_ms == 0
-            || matches!(
-                s.live.state,
-                dewpoint_core::fields::OpState::Unknown
-                    | dewpoint_core::fields::OpState::Version
-                    | dewpoint_core::fields::OpState::Bonding
-                    | dewpoint_core::fields::OpState::FactoryTest
-            )
-        {
-            self.reset();
-            return None;
-        }
-
-        self.sample = Some(s.live.updated_ms);
-        let temp = s.live.temp_f;
-        let target = if s.live.session_target_f > 1.0 {
-            s.live.session_target_f
-        } else {
-            s.live.target_f
-        };
-        if !temp.is_finite() || !target.is_finite() {
-            return None;
-        }
-        let heating = s.live.heating && s.live.state.is_heating();
-        if s.session.active {
-            self.active = true;
-        }
-        if heating && !self.heating {
-            self.heating = true;
-            self.active = s.session.active;
-            self.breath_phase = 0;
-            self.ready = false;
-            self.inhale = false;
-            self.hold = false;
-            self.finished = false;
-            self.cooled = false;
-            if target > 1.0 {
-                let text = if playful {
-                    format!("Warming up! {target:.0} degrees is the goal.")
-                } else {
-                    format!("Warming to {target:.0} degrees.")
-                };
-                return self.cue(now, "warming", text);
+        let device = s.device.as_ref().filter(|d| {
+            !d.is_demo && !d.serial.trim().is_empty()
+                && !matches!(d.chamber, dewpoint_core::fields::ChamberType::None | dewpoint_core::fields::ChamberType::Unknown)
+        });
+        if let Some(device) = device {
+            if self.device.as_deref() != Some(device.serial.as_str()) {
+                self.reset();
+                self.device = Some(device.serial.clone());
             }
+        }
+        if device.is_none() || s.connection.status != ConnStatus::Connected
+            || s.live.stale || s.live.updated_ms == 0
+            || matches!(s.live.state,
+                dewpoint_core::fields::OpState::Unknown | dewpoint_core::fields::OpState::Version
+                | dewpoint_core::fields::OpState::Bonding | dewpoint_core::fields::OpState::FactoryTest)
+        {
+            self.interrupt();
+            return None;
+        }
+        let temp = s.live.temp_f;
+        let target = if s.live.session_target_f > 1.0 {s.live.session_target_f} else {s.live.target_f};
+        if !temp.is_finite() || !target.is_finite() {
+            self.interrupt();
+            return None;
+        }
+        if self.sample == Some(s.live.updated_ms) { return None; }
+        if self.sample.is_some_and(|prev| s.live.updated_ms < prev || s.live.updated_ms - prev > 3000)
+            || self.last_sample_at.is_some_and(|t| now.saturating_duration_since(t) > COACH_MAX_GAP)
+        {
+            self.interrupt();
+        }
+        self.sample = Some(s.live.updated_ms);
+        self.last_sample_at = Some(now);
+        let audible = !muted && !another_caption;
+        let heating = s.live.heating && s.live.state.is_heating();
+        let warming = heating && !self.heating;
+        let suppress_start = self.interrupted;
+        let stopping = !heating && self.heating && self.active_seen;
+        self.awaiting_finish |= stopping;
+        let finishing = self.awaiting_finish && !heating && !s.session.active;
+        if warming {
+            self.awaiting_finish = false;
+            self.started_at = self.baseline.then_some(now);
+            self.active_seen = s.session.active;
+            self.ready_seen = false;
         }
         if heating {
-            if !self.ready && target > 1.0 && temp >= target - 2.0 {
-                self.ready = true;
-                let text = if playful {
-                    format!("Ready! {:.0} degrees, take your time.", temp)
-                } else {
-                    format!("Ready at {:.0} degrees.", temp)
-                };
-                return self.cue(now, "ready", text);
+            self.active_seen |= s.session.active;
+        } else if finishing {
+            self.awaiting_finish = false;
+            if let Some(started) = self.started_at.take() {
+                self.learn(now.saturating_duration_since(started));
             }
-            if self.ready
-                && !self.inhale
-                && s.session.active
-                && (430.0..=590.0).contains(&temp)
-                && s.live.elapsed_s >= 3.0
-            {
-                self.inhale = true;
-                let text = if playful {
-                    "Sip slow and steady.".to_string()
-                } else {
-                    "Draw nice and steady.".to_string()
-                };
-                return self.cue(now, "inhale", text);
-            }
-            if !self.hold
-                && self.ready
-                && s.session.active
-                && s.live_score
-                    .as_ref()
-                    .is_some_and(|score| score.samples >= 3 && score.extraction_pct >= 65.0)
-            {
-                self.hold = true;
-                let text = if playful {
-                    "You’ve spent most of the session in range. Stop whenever you like.".to_string()
-                } else {
-                    "Most readings are in the vapor range. Stop when you are ready.".to_string()
-                };
-                return self.cue(now, "hold", text);
-            }
-        } else {
-            if self.heating && self.active && !s.session.active && !self.finished {
-                self.heating = false;
-                self.finished = true;
-                let text = if playful {
-                    "Session done. Nice work!".to_string()
-                } else {
-                    "Session finished. Well done.".to_string()
-                };
-                return self.cue(now, "finish", text);
-            }
-            self.heating = false;
-            if self.finished && !self.cooled && temp > 90.0 {
-                self.cooled = true;
-                let text = if playful {
-                    "Heater off. Give the chamber a little cool-down.".to_string()
-                } else {
-                    "Heating stopped. Let the chamber cool.".to_string()
-                };
-                return self.cue(now, "cooling", text);
-            }
+        } else if !self.awaiting_finish {
+            self.started_at = None;
         }
-        if breath && heating && s.session.active {
-            let due = self.breath_at.is_none_or(|at| now >= at);
-            if due {
-                self.breath_at = Some(now + Duration::from_secs(4));
-                let text = match self.breath_phase % 3 {
-                    0 => "Breathe in.",
-                    1 => "Hold.",
-                    _ => "Breathe out.",
-                };
-                self.breath_phase = (self.breath_phase + 1) % 3;
-                self.last_pulse = Some(now);
-                return Some(CoachCue {
-                    kind: "breath",
-                    text: text.into(),
-                });
-            }
-        } else {
-            self.breath_at = None;
+        self.heating = heating;
+        self.baseline = true;
+        self.interrupted = false;
+        // State transitions are high priority and never queued for replay.
+        // Frequency adjusts only periodic status updates. Where a sample
+        // reports both warming and target reached, prefer the current target.
+        let reached = heating && !self.ready_seen && target > 1.0 && temp >= target - 2.0;
+        self.ready_seen |= reached;
+        if suppress_start { self.last_notice_at = Some(now); }
+        if !audible {
+            if warming || reached || finishing { self.last_notice_at = Some(now); }
+            return None;
+        }
+        if finishing {
+            return self.cue(now, "finish", "Session ended. Heater off.".into());
+        }
+        if reached && !suppress_start {
+            return self.cue(now, "ready", format!("Near target. {temp:.0} degrees."));
+        }
+        if warming && !suppress_start && target > 1.0 {
+            return self.cue(now, "warming", if playful {format!("Heating to {target:.0} degrees.")} else {format!("Target {target:.0} degrees.")});
+        }
+        if heating && s.session.active && self.ready_seen && self.due(now, pace) && !suppress_start {
+            return self.cue(now, "status", "Session active.".into());
         }
         None
     }
@@ -406,11 +385,11 @@ pub fn records(rows: &[SessionSummary], selected: Option<&SessionRecord>) -> Rec
         .min_by(|a, b| a.stability_f.total_cmp(&b.stability_f));
     let extraction = rows
         .iter()
-        .filter(|r| r.extraction_pct > 0.)
+        .filter(|r| r.trace_len >= 2 && r.grade != "-" && r.extraction_pct.is_finite() && r.extraction_pct > 0.)
         .max_by(|a, b| a.extraction_pct.total_cmp(&b.extraction_pct));
     let longest = rows
         .iter()
-        .filter(|r| r.stability_f <= 5.0 && r.duration_s > 0.)
+        .filter(|r| r.trace_len >= 2 && r.grade != "-" && r.stability_f.is_finite() && r.stability_f <= 5.0 && r.duration_s > 0.)
         .max_by(|a, b| a.duration_s.total_cmp(&b.duration_s));
     let heat = selected.and_then(heat_up_seconds);
     Records {
@@ -421,11 +400,11 @@ pub fn records(rows: &[SessionSummary], selected: Option<&SessionRecord>) -> Rec
                 r.stability_f, r.title
             )
         }),
-        best_extraction: extraction.map_or("Best extraction: no data".into(), |r| {
-            format!("Best extraction: {:.0}% · {}", r.extraction_pct, r.title)
+        best_extraction: extraction.map_or("Legacy range share: no data".into(), |r| {
+            format!("Legacy 430–590°F range estimate: {:.0}% · {}", r.extraction_pct, r.title)
         }),
-        longest_steady: longest.map_or("Longest steady pull: no data".into(), |r| {
-            format!("Longest steady pull: {:.0} s · {}", r.duration_s, r.title)
+        longest_steady: longest.map_or("Longest recorded steady session: no data".into(), |r| {
+            format!("Longest recorded steady session: {:.0} s · {}", r.duration_s, r.title)
         }),
     }
 }
@@ -442,7 +421,7 @@ pub fn record_personal_best(x: &mut crate::experience::Experience, r: &SessionRe
         x.prefs["personal_records"]["fastest_heat_id"] = json!(r.id);
     }
     let best_score = x.prefs["personal_records"]["best_total"].as_f64();
-    if best_score.is_none_or(|b| r.total() > b) {
+    if r.score.as_ref().is_some_and(|sc|sc.scoring_version<3 && sc.grade!="-") && best_score.is_none_or(|b| r.total() > b) {
         x.prefs["personal_records"]["best_total"] = json!(r.total());
         x.prefs["personal_records"]["best_grade"] = json!(r.grade());
     }
@@ -1454,26 +1433,32 @@ pub fn cloud_lab_lines(record: &SessionRecord, rows: &[SessionSummary]) -> Vec<S
         record.trace.len()
     ));
     if let Some(score) = &record.score {
+        if score.scoring_version>=3 {
+            if let Some(q)=score.measurement.as_ref().filter(|_|score.scoring_version==3) {
+                for (name,value) in crate::intelligence::measurement_lines(q) { out.push(format!("{name}: {value}")); }
+            } else { out.push("Measured telemetry unavailable.".into()); }
+        } else if score.metrics.samples>=2 {
         if let Some(draw) = &score.draw_estimate {
             out.push(format!(
-                "Estimated draws: {} events · {:.0}% rhythm consistency",
+                "Legacy thermal event estimate: {} events · {:.0}% pattern consistency",
                 draw.events, draw.consistency_pct
             ));
         } else {
-            out.push("Estimated draws: no repeated dip pattern detected.".into());
+            out.push("Legacy thermal event estimate unavailable.".into());
         }
         out.push(format!(
-            "Cloud pull: {:.1} F mean pull dip · extraction {:.0}% · {} estimated-draw samples",
+            "Legacy thermal record: {:.1} F mean deficit · {:.0}% estimated temperature-range share · {} trace samples",
             score.metrics.pull_f, score.metrics.extraction_pct, score.metrics.samples
         ));
+        } else { out.push("Historical telemetry unavailable.".into()); }
     } else {
-        out.push("Cloud pull: unscored session; no draw estimate yet.".into());
+        out.push("Thermal score unavailable.".into());
     }
     if temps.len() >= 2 {
         let step = (temps.len() / 24).max(1);
         let sampled = temps.iter().step_by(step).copied().collect::<Vec<_>>();
         out.push(format!(
-            "Estimated draw rhythm graph (temperature trace): {}",
+            "Recorded temperature graph: {}",
             sparkline(&sampled)
         ));
     }
@@ -1501,10 +1486,10 @@ pub fn cloud_lab_lines(record: &SessionRecord, rows: &[SessionSummary]) -> Vec<S
         let (plo, phi) = peer_temps.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });
-        out.push(format!("Peer average: stability {:.2} F · extraction {:.0}% · duration {:.0} s · target range {:.0}-{:.0} F", avg(&|r| r.stability_f), avg(&|r| r.extraction_pct), avg(&|r| r.duration_s), if plo.is_finite(){plo}else{0.}, if phi.is_finite(){phi}else{0.}));
+        out.push(format!("Peer records: average duration {:.0} s · target range {:.0}-{:.0} F", avg(&|r| r.duration_s), if plo.is_finite(){plo}else{0.}, if phi.is_finite(){phi}else{0.}));
     }
     out.push(
-        "Uses recorded temperature, heater power and estimated draws only; never microphone audio."
+        "Uses recorded temperature and heater power; never microphone audio. No material or airflow measurement."
             .into(),
     );
     out
@@ -1644,10 +1629,10 @@ pub fn taste_guide(
     x: &crate::experience::Experience,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<String> {
-    let mut bands: std::collections::BTreeMap<i64, (Vec<f64>, usize, f64)> =
+    let mut bands: std::collections::BTreeMap<i64, (Vec<f64>, usize)> =
         std::collections::BTreeMap::new();
     for r in rows.iter().filter(|r| {
-        r.grade != "-" && r.total.is_finite() && r.target_temp_f > 1. && within(r, now, 180)
+        r.trace_len >= 2 && r.target_temp_f > 1. && within(r, now, 180)
     }) {
         let Some(rating) = x.prefs["ratings"][&r.id]["Overall"]
             .as_u64()
@@ -1656,27 +1641,26 @@ pub fn taste_guide(
             continue;
         };
         let band = (r.target_temp_f / 25.0).floor() as i64;
-        let entry = bands.entry(band).or_insert((Vec::new(), 0, 0.));
+        let entry = bands.entry(band).or_insert((Vec::new(), 0));
         entry.0.push(rating as f64);
         entry.1 += r.trace_len;
-        entry.2 = entry.2.max(r.extraction_pct);
     }
     let best = bands
         .into_iter()
-        .filter(|(_, (scores, _, _))| scores.len() >= 2)
+        .filter(|(_, (scores, _))| scores.len() >= 2)
         .max_by(|a, b| {
             let av = a.1.0.iter().sum::<f64>() / a.1.0.len() as f64;
             let bv = b.1.0.iter().sum::<f64>() / b.1.0.len() as f64;
             av.total_cmp(&bv)
         });
-    let Some((band, (scores, samples, extraction))) = best else {
+    let Some((band, (scores, samples))) = best else {
         return vec!["Taste guide: rate at least two sessions in a temperature band to learn your golden range.".into()];
     };
     let avg = scores.iter().sum::<f64>() / scores.len() as f64;
     let tags = rows
         .iter()
         .filter(|r| r.grade != "-" && (r.target_temp_f / 25.0).floor() as i64 == band)
-        .flat_map(|r| r.tags.iter().cloned())
+        .flat_map(|r| r.tags.iter().map(|t| crate::intelligence::display_score_tag(t).to_owned()))
         .filter(|t| !t.trim().is_empty())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -1684,7 +1668,7 @@ pub fn taste_guide(
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = vec![format!(
-        "Golden range: {}-{} F · average rating {avg:.1}/5 across {} sessions ({} trace samples, up to {extraction:.0}% extraction).",
+        "Golden range: {}-{} F · average rating {avg:.1}/5 across {} sessions ({} trace samples).",
         band * 25,
         band * 25 + 24,
         scores.len(),
@@ -1994,11 +1978,11 @@ pub fn share_preview(
     let (width, height) = opts.size.dims();
     let mut lines = vec![
         format!("Size: {} ({} x {})", opts.size.label(), width, height),
-        format!("Session: {} · {} · {:.1} points · +{} XP", record.display_title(), record.grade(), record.total(), record.xp()),
+        format!("Session: {} · {}", record.display_title(), crate::intelligence::share_score_text(record)),
         format!("Graph: {}", if opts.show_graph { format!("{} trace samples", record.trace.len()) } else { "off".into() }),
-        format!("Tags: {}", if opts.show_tags { if record.tags().is_empty() { "none".into() } else { record.tags().join(", ") } } else { "off".into() }),
+        format!("Tags: {}", if opts.show_tags { if record.tags().is_empty() { "none".into() } else { record.tags().iter().map(|t| crate::intelligence::display_score_tag(t)).collect::<Vec<_>>().join(", ") } } else { "off".into() }),
         format!("Background: {}", opts.background.as_ref().map_or("theme palette".into(), |p| format!("local image {}", p.file_name().and_then(|f| f.to_str()).unwrap_or("image")))),
-        "Contents: title, grade, score, XP, date and optional graph/tags. Journal notes and transcripts are never included.".into(),
+        "Contents: title, measured tracking or historical score, date and optional graph/tags. Journal notes and transcripts are never included.".into(),
     ];
     let mut warnings = Vec::new();
     if personal_like(&record.display_title()) || personal_like(&record.device_name) {
@@ -2088,7 +2072,8 @@ pub fn share_svg(
     let (w, h) = opts.size.dims();
     let bg = share_background_data(opts)?;
     let title = xml_escape(&bounded_text(&record.display_title(), 42));
-    let grade = xml_escape(record.grade());
+    let grade = xml_escape(if record.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) { "—" } else {record.grade()});
+    let score_text=xml_escape(&crate::intelligence::share_score_text(record));
     let date = xml_escape(&record.started_at.chars().take(10).collect::<String>());
     let pad = 70;
     let title_size =
@@ -2124,7 +2109,7 @@ pub fn share_svg(
     } else {
         svg.push_str(&format!(r##"<text x="{tx}" y="{ty}" fill="{accent}" font-family="Segoe UI,Arial,sans-serif" font-size="{grade_size}" font-weight="800"><animate attributeName="opacity" values="0;1;1" dur="0.9s" fill="freeze"/>{grade}</text>"##, accent=rgba_hex(p.primary)));
     }
-    svg.push_str(&format!(r##"<text x="{tx}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="46" font-weight="600"><animate attributeName="opacity" values="0;1" dur="0.9s" fill="freeze"/>{score:.1} points · +{xp} XP</text>"##, ty2=ty+54, score=record.total(), xp=record.xp()));
+    svg.push_str(&format!(r##"<text x="{tx}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="46" font-weight="600"><animate attributeName="opacity" values="0;1" dur="0.9s" fill="freeze"/>{score_text}</text>"##, ty2=ty+54));
     ty += 115;
     if opts.show_graph && record.trace.len() >= 2 {
         let gw = w - 2 * pad - 96;
@@ -2152,7 +2137,7 @@ pub fn share_svg(
     }
     if opts.show_tags && !record.tags().is_empty() {
         let mut x = tx;
-        for tag in record.tags().iter().take(6) {
+        for tag in record.tags().iter().take(6).map(|t| crate::intelligence::display_score_tag(t)) {
             let label = xml_escape(&bounded_text(tag, 10));
             svg.push_str(&format!(r##"<rect x="{x}" y="{ty}" width="170" height="48" rx="24" fill="{tint}" fill-opacity="0.25"/><text x="{x2}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="16" text-anchor="middle">{label}</text>"##, tint=rgba_hex(p.tint), x2=x+85, ty2=ty+32));
             x += 185;
@@ -2498,7 +2483,7 @@ pub fn share_png(
         h,
         tx,
         pad + 110 + 9 * scale,
-        record.grade(),
+        if record.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) { "-" } else {record.grade()},
         18,
         accent,
         4,
@@ -2509,7 +2494,7 @@ pub fn share_png(
         h,
         tx + 390.min(w as i32 / 4),
         pad + 225,
-        &format!("{:.1} PTS  +{} XP", record.total(), record.xp()),
+        &crate::intelligence::share_score_text(record),
         6,
         white,
         24,
@@ -2537,7 +2522,7 @@ pub fn share_png(
     }
     if opts.show_tags && !record.tags().is_empty() {
         let mut x = tx;
-        for tag in record.tags().iter().take(5) {
+        for tag in record.tags().iter().take(5).map(|t| crate::intelligence::display_score_tag(t)) {
             draw_text(&mut buf, w, h, x, ty, tag, 3, white, 10);
             x += 220;
             if x + 180 > w as i32 - pad {
@@ -2944,6 +2929,97 @@ fn share_signature(record: &SessionRecord, opts: &ShareOptions) -> String {
     )
 }
 
+/// Explain the existing cue admission rules without changing any sampling,
+/// command, caption or speech behavior. The status is descriptive, not a safety gate.
+fn coach_status_message(
+    snap: &Snapshot,
+    enabled: bool,
+    live: bool,
+    ptt: bool,
+    error_popup: bool,
+    sample_too_old: bool,
+    voice_state: Option<dewpoint_voice::VoiceState>,
+    another_caption: bool,
+) -> &'static str {
+    use dewpoint_core::fields::{ChamberType, OpState};
+    use dewpoint_voice::VoiceState;
+    if !enabled { return "Off. Turn Voice coach on to enable automatic prompts."; }
+    if !live { return "Preview only. Open the live app and connect your device for real prompts and audio."; }
+    if snap.connection.status != ConnStatus::Connected || snap.device.as_ref().is_none_or(|d| d.is_demo || d.serial.trim().is_empty()) {
+        return "On, waiting for a connected device.";
+    }
+    if snap.device.as_ref().is_none_or(|d| matches!(d.chamber, ChamberType::None | ChamberType::Unknown)) {
+        return "On, waiting for a recognized chamber.";
+    }
+    if sample_too_old || snap.live.stale || snap.live.updated_ms == 0
+        || matches!(snap.live.state, OpState::Unknown | OpState::Version | OpState::Bonding | OpState::FactoryTest)
+        || !snap.live.temp_f.is_finite()
+        || !(if snap.live.session_target_f > 1.0 { snap.live.session_target_f } else { snap.live.target_f }).is_finite()
+    { return "On, waiting for current device readings."; }
+    if ptt { return "On, paused during push-to-talk."; }
+    if error_popup { return "On, paused while an error is displayed."; }
+    if voice_state == Some(VoiceState::Muted) {
+        return "On, paused because the microphone service is muted.";
+    }
+    if another_caption { return "On, waiting for another reply or caption to finish."; }
+    if snap.live.heating && snap.live.state.is_heating() {
+        "On, watching the heating session. Prompts appear at selected device-state changes."
+    } else {
+        "On, waiting for heating or a session transition. No command or microphone is needed."
+    }
+}
+
+fn coach_audio_ready(known_off: bool, status_present: bool, voice_busy: bool) -> bool {
+    // Never announce coach audio into a listening, starting, stopping or
+    // unconfirmed microphone. Treat an unobserved owner state as unavailable.
+    known_off && !status_present && !voice_busy
+}
+fn coach_can_speak(s: &State) -> bool {
+    let host = s.service_ui.status.as_ref();
+    coach_audio_ready(host.is_some_and(|h| !h.closing && matches!(h.voice, crate::service_lifecycle::Phase::Off)),
+        host.is_some_and(|h| h.voice_status.is_some()),
+        s.bridge.service_pending() || s.local_whisper_voice_owned() || s.voice_auto_setup_pending())
+}
+
+fn coach_pace(x: &crate::experience::Experience) -> u64 {
+    x.layout_value("coach_pace").as_u64().filter(|v| *v <= 100).unwrap_or(COACH_PACE_DEFAULT)
+}
+fn set_coach_pace(s: &mut State, value: u64, persist: bool) {
+    s.experience.set("coach_pace", json!(value.min(100)), persist && s.live_launch);
+}
+fn coach_pace_slider(p: Palette, x: &crate::experience::Experience) -> El {
+    use crate::bound_pages::PageFeedback;
+    let value = coach_pace(x);
+    let interval = x.coach.spacing(value).as_secs_f32();
+    let w = 200.;
+    let knob = 16.;
+    let travel = w - knob;
+    let progress = value as f32 / 100.;
+    col().w_full().gap(5.)
+        .child(label(format!("Status update frequency: {value}%"), 12., 650., TEXT))
+        .child(label(format!("Routine status spacing: {interval:.1}s · {}", if x.coach.learned_ms.is_some() {"adapted from observed timing"} else {"default cadence"}), 11., 450., MUTED).w_full().wrap())
+        .child(row().w_full().gap(6.).center_y().flex_wrap()
+            .child(crate::experience::chip(p,"−").key("coach-pace-minus").label("Fewer status updates")
+                .on_press(move |s:&mut State| {let next=coach_pace(&s.experience).saturating_sub(10);set_coach_pace(s,next,true);}))
+            .child(rune::el().key("coach-pace-slider").role("slider").label("Status update frequency")
+                .help("Fewer notifications at the left; more frequent status updates at the right. Not a device control.")
+                .size(w,24.).radius(12.).with_slider_feedback(p.secondary,true)
+                .on_drag(move |s:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx|{
+                    if matches!(d.phase,rune::Phase::Down){d.data=coach_pace(&s.experience) as f32;}
+                    // Only commit on release; a lost/cancelled gesture restores
+                    // the exact preference and does not write it to disk.
+                    if d.cancelled(){set_coach_pace(s,d.data as u64,false);}
+                    else if d.w>0.&&d.x.is_finite(){set_coach_pace(s,(100.*d.x/d.w).round().clamp(0.,100.) as u64,matches!(d.phase,rune::Phase::Up));}
+                    tx.instant();
+                })
+                .child(rune::el().absolute(0.,9.).size(w,6.).radius(3.).fill(ca(0xffffff,0.14)))
+                .child(rune::el().absolute(0.,9.).size(knob/2.+progress*travel,6.).radius(3.).fill(ca(p.secondary,0.85)))
+                .child(rune::el().absolute(progress*travel,4.).size(knob,knob).radius(knob/2.).fill(c(p.secondary))))
+            .child(crate::experience::chip(p,"+").key("coach-pace-plus").label("More frequent status updates")
+                .on_press(move |s:&mut State| {let next=(coach_pace(&s.experience)+10).min(100);set_coach_pace(s,next,true); })))
+        .child(label("Fewer ← status alerts → More frequent",10.5,450.,MUTED).wrap())
+}
+
 pub fn flow_panel(p: Palette, s: &State) -> El {
     let snap = s.bridge.snapshot();
     let now = chrono::Utc::now();
@@ -2961,26 +3037,23 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         return card;
     };
     if section == 0 {
-        card = card.child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child(crate::experience::choice(
-                    p,
-                    x,
-                    "coach_breath",
-                    "Breathing pace",
-                    &["Off", "On"],
-                ))
-                .child(crate::experience::choice(
-                    p,
-                    x,
-                    "coach_style",
-                    "Coach style",
-                    &COACH_STYLES,
-                )),
-        );
-        card = card.child(line("Coach shows live tips. Choose a spoken voice for audio. Coach never uses the mic or controls heat."));
+        let enabled = x.setting("coach") == 1;
+        let voice_state = s.service_ui.status.as_ref().and_then(|v| v.voice_status.as_ref()).map(|st| st.state);
+        let another_caption = dewpoint_rune_preview::speaking() || s.hud_subtitle.current(monotonic)
+            .is_some_and(|subtitle| subtitle.kind != crate::hud_native::HudSubtitleKind::Coach);
+        let status = coach_status_message(&snap, enabled, s.live_launch, x.ptt, s.error_popup.is_some(),
+            s.live_launch && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000,
+            voice_state, another_caption);
+        card = card
+            .child(head(p, "HOW TO USE VOICE COACH", "coach-how-to"))
+            .child(line("Voice coach is an optional automatic status announcer, separate from voice commands. It uses device readings for short prewritten prompts around warm-up, target reached and session transitions. It never listens to you, starts a session or changes the device."))
+            .child(line("1. Connect your device first; these preferences are saved separately per device. 2. Set Voice coach to On above. 3. Open the HUD and watch for the Voice coach caption during a session."))
+            .child(label(status, 12., 650., if enabled { p.primary } else { MUTED }).w_full().wrap().key("coach-status").role("status"))
+            .child(line("You can leave the microphone listening for voice commands; coach captions still appear between your own phrases and replies. Coach audio requires the microphone to be fully stopped, not just muted. Prompts pause during microphone mute, push-to-talk, other captions or replies, and errors."))
+            .child(line("Coach captions are device status only. The retired timed breathing option is no longer used; existing saved preferences are preserved. The coach does not measure breathing or provide breathing instructions or safety warnings. Keep using the device's own indicators."));
+        card = card.child(coach_pace_slider(p, x))
+            .child(crate::experience::choice(p, x, "coach_style", "Coach style", &COACH_STYLES))
+            .child(line("The slider spaces routine status updates only; warm-up, target reached, and session end remain timely. The app adapts spacing after a fully observed run, ignoring incomplete observations. Device and session timing never change."));
         card = card.child(crate::experience::choice(
             p,
             x,
@@ -2988,8 +3061,15 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             "Spoken replies",
             &["Off", "Minimal", "Friendly", "Professional", "Playful"],
         ));
-        if let Some((text, _)) = &x.last_coach {
-            card = card.child(line(format!("Coach caption: {text}")));
+        let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
+            else if !s.live_launch { "Coach audio: Preview only." }
+            else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Coach audio: Install the selected local voice in Voice & AI. Captions only until ready." }
+            else if coach_can_speak(s) { "Coach audio: Local voice files present; verified before speaking." }
+            else { "Coach audio: Paused until the microphone is confirmed stopped. Captions can still appear while listening." };
+        card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
+            .child(line("Spoken replies Off means HUD captions only. Other modes also affect voice-command replies. Install or select the offline voice in Settings > Voice & AI > Spoken replies."));
+        if enabled && let Some((text, _)) = &x.last_coach {
+            card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }
         if let Some(hint) = conversation_hint(x, monotonic) {
             card = card.child(line(hint).key("flow-conversation"));
@@ -3095,7 +3175,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                     ),
             );
         card = card.child(line(
-            "Use Tab to move between controls and Enter to select. Coach captions always stay on.",
+            "Use Tab to move between controls and Enter to select. Eligible coach prompts remain visible independently of voice-command captions.",
         ));
     }
     if section == 1 {
@@ -3126,10 +3206,9 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             let edit_id = id.clone();
             let edit_note = saved_note;
             card = card.child(line(format!("Journal for {title}"))).child(
-                text_input(edit, TextStyle::new(12., 500.))
+                crate::text_fields::single_line(edit, TextStyle::new(12., 500.))
                     .key("journal-note")
                     .label("Session journal note")
-                    .single_line()
                     .max_len(600)
                     .w_full()
                     .h(32.)
@@ -3160,10 +3239,9 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             let label_id = id.clone();
             let label_saved = saved_label;
             card = card.child(
-                text_input(label_edit, TextStyle::new(12., 500.))
+                crate::text_fields::single_line(label_edit, TextStyle::new(12., 500.))
                     .key("journal-label")
                     .label("Strain or concentrate label")
-                    .single_line()
                     .max_len(40)
                     .w_full()
                     .h(32.)
@@ -3236,8 +3314,8 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                         s.experience.custom_tag=None;
                     }
                 });
-            tag_row=tag_row.child(text_input(tag,TextStyle::new(12.,500.)).key("journal-custom-tag").label("Custom tag")
-                .single_line().max_len(24).w(156.).h(30.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(c(TEXT))
+            tag_row=tag_row.child(crate::text_fields::single_line(tag,TextStyle::new(12.,500.)).key("journal-custom-tag").label("Custom tag")
+                .max_len(24).w(156.).h(30.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(c(TEXT))
                 .placeholder("Custom tag",c(MUTED)).on_edit_opt(move|s:&mut State|{
                     if s.experience.tag_for!=tag_id{s.experience.custom_tag=None;s.experience.tag_for=tag_id.clone();}
                     Some(s.experience.custom_tag.get_or_insert_with(||TextEdit::new("")))
@@ -3533,10 +3611,9 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         let search = x.collection_search.as_ref().unwrap_or(&search_local);
         let query = search.text.clone();
         card = card.child(
-            text_input(search, TextStyle::new(12., 500.))
+            crate::text_fields::single_line(search, TextStyle::new(12., 500.))
                 .key("collection-search")
                 .label("Search profile collections")
-                .single_line()
                 .max_len(40)
                 .w_full()
                 .h(32.)
@@ -4078,24 +4155,28 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
         }
     }
     let enabled = s.experience.setting("coach") == 1;
-    let breath = s.experience.setting("coach_breath") == 1;
+    let pace = coach_pace(&s.experience);
     let playful = s.experience.setting("coach_style") == 1;
+    let voice_status = s.service_ui.status.as_ref().and_then(|v| v.voice_status.as_ref());
     let muted = s.experience.ptt
         || s.error_popup.is_some()
         || (live && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000)
-        || s.service_ui
-            .status
-            .as_ref()
-            .and_then(|v| v.voice_status.as_ref())
-            .is_some_and(|st| {
-                st.state == dewpoint_voice::VoiceState::Listening
-                    || st.state == dewpoint_voice::VoiceState::Muted
-            });
+        || voice_status.is_some_and(|st| st.state == dewpoint_voice::VoiceState::Muted);
     let another_caption = dewpoint_rune_preview::speaking()
+        || voice_status.is_some_and(|st| st.partial_phrase.as_deref().is_some_and(|v| !v.trim().is_empty()))
         || s.hud_subtitle
             .current(now)
             .is_some_and(|h| h.kind != crate::hud_native::HudSubtitleKind::Coach);
+    #[cfg(windows)]
+    let audio_ready = coach_can_speak(s);
+    if !enabled || muted || another_caption || snap.live.stale || snap.connection.status != ConnStatus::Connected {
+        changed |= s.hud_subtitle.clear_coach();
+    }
     let mut cue_out: Option<(String, String)> = None;
+    if live && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000 {
+        s.experience.coach.interrupt();
+        return changed;
+    }
     if live
         && s.experience.coach.sample == Some(snap.live.updated_ms)
         && enabled
@@ -4108,9 +4189,9 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
         let x = &mut s.experience;
         if let Some(cue) =
             x.coach
-                .observe(&snap, now, enabled, breath, muted, another_caption, playful)
+                .observe(&snap, now, enabled, pace, muted, another_caption, playful)
         {
-            let reply = x.reply(cue.text);
+            let reply = cue.text;
             x.last_coach = Some((reply.clone(), now));
             cue_out = Some((reply.clone(), reply));
         }
@@ -4119,8 +4200,8 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     if let Some((text, reply)) = cue_out {
         s.hud_subtitle.set_coach(text, now);
         #[cfg(windows)]
-        if live && enabled && !muted && s.experience.setting("voice") != 0 {
-            dewpoint_rune_preview::speak(reply, s.experience.setting("speaker"));
+        if live && enabled && !muted && audio_ready && s.experience.setting("voice") != 0 {
+            dewpoint_rune_preview::local_tts::speak_once_for(s.experience.tts_provider(true),reply,s.experience.tts_speaker(true));
         }
         changed = true;
     } else if enabled && live && !muted && (snap.live.heating || snap.session.active || pulse) {
@@ -4183,7 +4264,9 @@ mod tests {
             });
         }
         r.heater_power = vec![Some(0.8), Some(0.7)];
-        r.finalize();
+        // These regression fixtures exercise historical score/achievement views.
+        // Real newly finalized records remain measured v3, without points.
+        r.score = Some(dewpoint_core::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
         if let Some(score) = &mut r.score {
             score.total = total;
         }
@@ -4194,154 +4277,144 @@ mod tests {
     }
 
     #[test]
-    fn coach_cues_follow_fresh_telemetry_hysteresis_and_silence_rules() {
-        let now = Instant::now();
-        let mut c = Coach::default();
-        let mut s = device_snapshot();
-        assert_eq!(
-            c.observe(&s, now, false, false, false, false, false),
-            None,
-            "off by default"
-        );
-        assert_eq!(
-            c.observe(&s, now, true, false, false, false, false)
-                .unwrap()
-                .kind,
-            "warming"
-        );
-        s.live.elapsed_s = 1.;
-        s.live.temp_f = 504.0;
-        assert_eq!(
-            c.observe(&s, now, true, false, false, false, false)
-                .unwrap()
-                .kind,
-            "ready"
-        );
-        assert_eq!(
-            c.observe(&s, now, true, false, false, false, false),
-            None,
-            "ready does not repeat"
-        );
-        s.live.temp_f = 500.0;
-        assert_eq!(
-            c.observe(&s, now, true, false, false, false, false),
-            None,
-            "hysteresis keeps ready latched"
-        );
-        s.live.elapsed_s = 5.;
-        s.live.temp_f = 505.0;
-        s.live_score = Some(dewpoint_core::scoring::LiveScore {
-            samples: 4,
-            extraction_pct: 70.0,
-            ..Default::default()
-        });
-        let cues = [
-            c.observe(&s, now, true, false, false, false, false)
-                .map(|v| v.kind),
-            c.observe(&s, now, true, false, false, false, false)
-                .map(|v| v.kind),
-        ];
-        assert!(
-            cues.contains(&Some("inhale")) && cues.contains(&Some("hold")),
-            "inhale and smart hold cues: {cues:?}"
-        );
-        s.live.heating = false;
-        s.live.state = OpState::Idle;
-        s.session.active = false;
-        assert_eq!(
-            c.observe(&s, now, true, false, false, false, false)
-                .unwrap()
-                .kind,
-            "finish"
-        );
-        assert_eq!(
-            c.observe(&s, now, true, false, false, false, false)
-                .unwrap()
-                .kind,
-            "cooling"
-        );
-        assert_eq!(
-            c.observe(&s, now, true, false, false, false, false),
-            None,
-            "cooling once only"
-        );
-        assert!(
-            !c.observe(&s, now, true, false, true, false, false)
-                .is_some(),
-            "muted silent"
-        );
-        assert!(
-            c.observe(&s, now, true, false, false, true, false)
-                .is_none(),
-            "other caption silent"
-        );
-        let mut stale = device_snapshot();
-        stale.live.stale = true;
-        assert!(
-            c.observe(&stale, now, true, false, false, false, false)
-                .is_none()
-        );
-        let mut broken = device_snapshot();
-        broken.connection.status = ConnStatus::Disconnected;
-        assert!(
-            c.observe(&broken, now, true, false, false, false, false)
-                .is_none()
-        );
-        let mut playful = Coach::default();
-        let s2 = device_snapshot();
-        let cue = playful
-            .observe(&s2, now, true, false, false, false, true)
-            .unwrap();
-        assert!(cue.text.contains("Warming up"), "playful style");
+    fn coach_status_distinguishes_enabled_from_paused_and_ready() {
+        use dewpoint_voice::VoiceState;
+        let mut snap = device_snapshot();
+        let status = |snap: &Snapshot, enabled, live, voice, ptt, popup, stale, other| {
+            coach_status_message(snap, enabled, live, ptt, popup, stale, voice, other)
+        };
+        assert!(status(&snap, false, true, None, false, false, false, false).starts_with("Off"));
+        assert!(status(&snap, true, false, None, false, false, false, false).starts_with("Preview"));
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("watching"));
+        assert!(status(&snap, true, true, Some(VoiceState::Listening), false, false, false, false).contains("watching"));
+        assert!(status(&snap, true, true, Some(VoiceState::Muted), false, false, false, false).contains("muted"));
+        assert!(coach_audio_ready(true, false, false));
+        for (off, present, busy) in [(false,false,false), (true,true,false), (true,false,true), (false,true,true)] {
+            assert!(!coach_audio_ready(off,present,busy));
+        }
+        assert!(status(&snap, true, true, None, true, false, false, false).contains("push-to-talk"));
+        assert!(status(&snap, true, true, None, false, true, false, false).contains("error"));
+        assert!(status(&snap, true, true, None, false, false, true, false).contains("current device readings"));
+        assert!(status(&snap, true, true, None, false, false, false, true).contains("another reply"));
+        snap.live.heating = false;
+        snap.live.state = OpState::Idle;
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("waiting for heating"));
+        snap.device.as_mut().unwrap().chamber = ChamberType::Unknown;
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("recognized chamber"));
+        snap.connection.status = ConnStatus::Disconnected;
+        assert!(status(&snap, true, true, None, false, false, false, false).contains("connected device"));
     }
 
     #[test]
-    fn breathing_pace_is_optional_paced_and_pulses_without_heater_commands() {
+    fn coach_cues_use_only_fresh_state_and_keep_priority_transitions_timely() {
         let t = Instant::now();
         let mut c = Coach::default();
         let mut s = device_snapshot();
-        s.live.temp_f = 400.0;
-        let warm = c.observe(&s, t, true, false, false, false, false).unwrap();
-        assert_eq!(warm.kind, "warming");
+        assert!(c.observe(&s,t,false,50,false,false,false).is_none());
+        assert_eq!(c.observe(&s,t,true,50,false,false,false).unwrap().kind,"warming");
+        s.live.temp_f=505.;
+        s.live.updated_ms+=1000;
+        assert_eq!(c.observe(&s,t+Duration::from_secs(1),true,50,false,false,false).unwrap().kind,"ready");
+        assert!(c.observe(&s,t+Duration::from_secs(1),true,50,false,false,false).is_none(),"duplicate sample");
+        for i in 2..16 {
+            s.live.updated_ms += 1000;
+            assert!(c.observe(&s,t+Duration::from_secs(i),true,50,false,false,false).is_none(), "routine status too soon");
+        }
+        s.live.updated_ms+=1000;
+        assert_eq!(c.observe(&s,t+Duration::from_secs(16),true,50,false,false,false).unwrap().kind,"status");
+        s.live.heating=false; s.live.state=OpState::Idle; s.session.active=false; s.live.updated_ms+=1000;
+        assert_eq!(c.observe(&s,t+Duration::from_secs(17),true,50,false,false,false).unwrap().kind,"finish","finish is immediate even after routine status");
+        assert_eq!(c.learned_ms,None,"cannot learn a run observed only after it began");
+        s.live.updated_ms+=1000;
+        assert!(c.observe(&s,t+Duration::from_secs(18),true,50,false,false,false).is_none());
+        s.live.stale=true;
+        assert!(c.observe(&s,t+Duration::from_secs(19),true,50,false,false,false).is_none());
+        assert!(!c.heating&&!c.baseline);
+    }
 
-        let first = c.observe(&s, t, true, true, false, false, false).unwrap();
-        assert_eq!(first.kind, "breath");
-        assert!(c.pulse(t));
-        assert!(
-            c.observe(
-                &s,
-                t + Duration::from_secs(1),
-                true,
-                true,
-                false,
-                false,
-                false
-            )
-            .is_none()
-        );
-        let second = c
-            .observe(
-                &s,
-                t + Duration::from_secs(4),
-                true,
-                true,
-                false,
-                false,
-                false,
-            )
-            .unwrap();
-        assert_ne!(first.text, second.text);
-        let before = s.live.heating;
-        let _ = c.observe(
-            &s,
-            t + Duration::from_secs(8),
-            true,
-            true,
-            false,
-            false,
-            false,
-        );
-        assert_eq!(before, s.live.heating, "breath never changes heater state");
+    #[test]
+    fn coach_learns_spacing_only_from_uninterrupted_observed_run() {
+        let t = Instant::now();
+        let mut c = Coach::default();
+        let mut s = device_snapshot();
+        s.live.heating = false;
+        s.live.state = OpState::Idle;
+        s.session.active = false;
+        assert!(c.observe(&s,t,true,50,false,false,false).is_none());
+        s.live.heating = true;
+        s.live.state = OpState::Active;
+        s.session.active = true;
+        s.live.temp_f = 505.;
+        for i in 1..=73 {
+            s.live.updated_ms += 1000;
+            if i == 73 {
+                s.live.heating = false; s.live.state=OpState::Idle; s.session.active=false;
+            }
+            let cue=c.observe(&s,t+Duration::from_secs(i),true,50,false,false,false);
+            if i==1 {assert_eq!(cue.unwrap().kind,"ready");}
+        }
+        assert_eq!(c.learned_ms,Some(18_000));
+        assert_eq!(c.spacing(0),Duration::from_secs(36));
+        assert_eq!(c.spacing(50),Duration::from_secs(18));
+        assert_eq!(c.spacing(100),Duration::from_secs(9));
+        // A disconnected mid-run interval cannot change learned spacing.
+        s.live.heating=true; s.live.state=OpState::Active; s.session.active=true;
+        s.live.updated_ms+=1000;
+        let _=c.observe(&s,t+Duration::from_secs(74),true,50,false,false,false);
+        s.connection.status=ConnStatus::Disconnected;
+        assert!(c.observe(&s,t+Duration::from_secs(75),true,50,false,false,false).is_none());
+        s.connection.status=ConnStatus::Connected;
+        s.live.heating=false; s.live.state=OpState::Idle; s.session.active=false; s.live.updated_ms+=1000;
+        assert!(c.observe(&s,t+Duration::from_secs(76),true,50,false,false,false).is_none());
+        assert_eq!(c.learned_ms,Some(18_000));
+        s.device.as_mut().unwrap().serial="other".into();
+        s.live.updated_ms+=1000;
+        assert!(c.observe(&s,t+Duration::from_secs(77),true,50,false,false,false).is_none());
+        assert_eq!(c.learned_ms,None);
+        assert_eq!(c.spacing(50),Duration::from_secs(15));
+    }
+
+    #[test]
+    fn muted_or_other_caption_drops_transitions_without_replay() {
+        let t=Instant::now();
+        let mut c=Coach::default();
+        let mut s=device_snapshot();
+        assert_eq!(c.observe(&s,t,true,50,false,false,false).unwrap().kind,"warming");
+        s.live.temp_f=505.;
+        s.live.updated_ms+=1000;
+        assert!(c.observe(&s,t+Duration::from_secs(1),true,50,false,true,false).is_none());
+        for i in 2..=9 {
+            s.live.updated_ms+=1000;
+            assert!(c.observe(&s,t+Duration::from_secs(i),true,50,false,false,false).is_none());
+        }
+        s.live.heating=false; s.live.state=OpState::Idle; s.session.active=false; s.live.updated_ms+=1000;
+        assert!(c.observe(&s,t+Duration::from_secs(10),true,50,true,false,false).is_none());
+        s.live.updated_ms+=1000;
+        assert!(c.observe(&s,t+Duration::from_secs(11),true,50,false,false,false).is_none());
+    }
+
+    #[test]
+    fn coach_pace_slider_is_local_and_cancel_restores_value() {
+        let snap=device_snapshot();
+        let state=crate::State::from_preview_snapshot(snap.clone());
+        let mut rt=rune::Runtime::new(state, |s:&State,_| coach_pace_slider(crate::palette::THEMES[0],&s.experience), (480.,180.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        assert_eq!(coach_pace(&rt.state.experience),50);
+        rt.click("coach-pace-plus");
+        assert_eq!(coach_pace(&rt.state.experience),60);
+        let rect=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("coach-pace-slider")).unwrap().rect;
+        rt.pointer_down(rect[0]+rect[2]*0.2,rect[1]+rect[3]*0.5);
+        rt.pointer_move(rect[0]+rect[2]*0.1,rect[1]+rect[3]*0.5);
+        rt.frame(0.1);
+        assert!(coach_pace(&rt.state.experience)<30);
+        rt.cancel_pointer();rt.frame(0.1);
+        assert_eq!(coach_pace(&rt.state.experience),60);
+        rt.pointer_down(rect[0]+rect[2]*0.85,rect[1]+rect[3]*0.5);
+        rt.pointer_up(rect[0]+rect[2]*0.85,rect[1]+rect[3]*0.5);
+        rt.frame(0.1);
+        assert!((83..=87).contains(&coach_pace(&rt.state.experience)));
+        assert_eq!(rt.state.bridge.pending_count(),0);
+        assert_eq!(*rt.state.bridge.snapshot(),snap);
     }
 
     #[test]
@@ -4458,7 +4531,7 @@ mod tests {
                 && all.contains("trace samples")
                 && all.contains("recorded range")
         );
-        assert!(all.contains("Estimated draws") && all.contains("rhythm"));
+        assert!(all.contains("thermal event estimate") && all.contains("Recorded temperature graph"));
         assert!(all.contains("Heater power average") && all.contains("never microphone audio"));
     }
 

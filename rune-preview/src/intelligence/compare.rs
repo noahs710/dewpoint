@@ -157,6 +157,9 @@ fn difference(a: &SessionRecord, b: &SessionRecord) -> String {
     let (Some(a), Some(b)) = (&a.score, &b.score) else {
         return "Both records need saved scores for a breakdown.".into();
     };
+    if a.scoring_version >= 3 || b.scoring_version >= 3 {
+        return "Measured telemetry and historical point scores are not comparable ratings.".into();
+    }
     if a.scoring_version != b.scoring_version || a.scoring_version != 2 {
         return "Different or legacy scoring rules. Stored totals are shown without attributing component differences.".into();
     }
@@ -165,9 +168,9 @@ fn difference(a: &SessionRecord, b: &SessionRecord) -> String {
     }
     let mut parts = [
         ("consistency", b.consistency - a.consistency),
-        ("pull", b.pull - a.pull),
-        ("completion", b.completion - a.completion),
-        ("extraction", b.extraction - a.extraction),
+        ("temp deficit", b.pull - a.pull),
+        ("elapsed points", b.completion - a.completion),
+        ("range points", b.extraction - a.extraction),
         ("stability", b.stability - a.stability),
         ("smoothness", b.smoothness - a.smoothness),
     ];
@@ -242,13 +245,19 @@ fn metrics(p: Palette, i: usize, r: &SessionRecord, lab: &Lab) -> El {
             r.chamber.map_or("Chamber unknown", |v| v.label())
         )));
     if let Some(sc) = &r.score {
+        if sc.scoring_version>=3 {
+            body=body.child(text(crate::intelligence::version(sc.scoring_version)));
+            if let Some(q)=sc.measurement.as_ref().filter(|_|sc.scoring_version==3) {
+                for (name,value) in crate::intelligence::measurement_lines(q) { body=body.child(text(format!("{name}: {value}"))); }
+            }
+        } else {
         body = body.child(text(format!(
             "Saved score  {:.1} · {} · v{}{}",
             sc.total,
             sc.grade,
             sc.scoring_version,
-            if sc.metrics.samples > 0 {
-                format!(" · {:.0}% complete", sc.metrics.completion_pct)
+            if sc.metrics.samples >= 2 && sc.metrics.planned_duration_s > 0.5 && sc.metrics.completion_pct.is_finite() {
+                format!(" · {:.0}% plan elapsed (legacy est.)", sc.metrics.completion_pct)
             } else {
                 String::new()
             }
@@ -281,6 +290,7 @@ fn metrics(p: Palette, i: usize, r: &SessionRecord, lab: &Lab) -> El {
                         .child(mono(format!("{val:.1}°F"), 11., TEXT).w(60.)),
                 );
             }
+        }
         }
     } else {
         body = body.child(text("No score saved."));
