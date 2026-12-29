@@ -50,6 +50,7 @@ pub enum HistoryFilterVoice {
 /// A control command recognized from a spoken phrase.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VoiceCommand {
+    HandsFree(crate::HandsFree),
     StartSession,
     /// Start the active flash profile now while overriding only the session length
     /// (temperature stays the profile's own). `duration_s` is the requested length; use
@@ -291,6 +292,7 @@ impl VoicePrefs {
         phrase.split_whitespace().all(|w|w.bytes().all(|c|c.is_ascii_lowercase()) && !matches!(w,"start"|"stop"|"begin"|"heat"|"confirm"|"cancel"|"never"|"not"|"no"|"mute"|"unmute")) &&
         phrase.split_whitespace().collect::<Vec<_>>().join(" ")==phrase &&
         crate::parse_command(phrase).is_none() &&
+        !matches!(crate::HandsFree::parse(phrase), Some(crate::HandsFree::Pause | crate::HandsFree::Resume | crate::HandsFree::Cancel)) &&
         matches!(target,"battery"|"temperature"|"open history"|"open settings"|"open hud"|"best session this week"|"slot one"|"slot two"|"slot three"|"slot four")
     }
     pub fn family_default(carta: bool) -> &'static str { if carta { "carta" } else { "puffco" } }
@@ -636,6 +638,7 @@ pub fn command_label(command: &VoiceCommand) -> String {
         VoiceCommand::SetPreference { option, on } => format!("Preference: {option:?} {}", match on { Some(true) => "on", Some(false) => "off", None => "toggle" }),
         VoiceCommand::SetTextSize(size) => format!("Text size: {size}"),
         VoiceCommand::SetReplyLength(length) => format!("Reply length: {length}"),
+        VoiceCommand::HandsFree(action) => action.label().to_owned(),
         VoiceCommand::OpenDevicePicker => "Open device picker".to_string(),
         VoiceCommand::ShowShortcuts => "Show shortcuts".to_string(),
         VoiceCommand::OpenCommandPalette => "Open command palette".to_string(),

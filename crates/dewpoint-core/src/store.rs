@@ -127,6 +127,10 @@ pub struct CurveVaultBackup {
     pub slot: u8,
     pub original_slot: u8,
     pub leaves: Vec<(String, Vec<u8>)>,
+    /// Exact authorized temporary bytes, journaled before modifying the slot.
+    /// Legacy backups without this evidence cannot overwrite changed leaves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_scratch: Option<Vec<(String, Vec<u8>)>>,
     pub created_at: String,
 }
 
@@ -373,23 +377,46 @@ pub fn data_dir() -> PathBuf {
     std::env::temp_dir().join("dewpoint")
 }
 
-/// One-time move of the pre-rename DabAI folder so existing sessions and curves carry over.
+/// One-time copy of the pre-rename DabAI folder. Publish a complete staged
+/// copy only; retain the original and keep using it if migration fails so a
+/// partially copied destination never shadows recoverable history.
 fn migrate_legacy_dir(new_dir: PathBuf, legacy_dir: PathBuf) -> PathBuf {
-    if !new_dir.exists() && legacy_dir.is_dir() {
-        if std::fs::create_dir_all(&new_dir).is_ok() {
-            if let Ok(entries) = std::fs::read_dir(&legacy_dir) {
-                for entry in entries.flatten() {
-                    let from = entry.path();
-                    if from.is_file() {
-                        if let Some(name) = from.file_name() {
-                            let _ = std::fs::copy(&from, new_dir.join(name));
-                        }
-                    }
-                }
+    migrate_legacy_dir_with(new_dir, legacy_dir, |from, to| std::fs::copy(from, to))
+}
+
+fn migrate_legacy_dir_with(
+    new_dir: PathBuf,
+    legacy_dir: PathBuf,
+    copy: impl Fn(&Path, &Path) -> std::io::Result<u64>,
+) -> PathBuf {
+    if new_dir.exists() || !legacy_dir.is_dir() { return new_dir; }
+    let Some(parent) = new_dir.parent() else { return legacy_dir };
+    let stage = parent.join(format!(".dewpoint-migrate-{}", uuid::Uuid::new_v4()));
+    // Only clean up a directory we successfully created and exclusively own.
+    if std::fs::create_dir(&stage).is_err() { return legacy_dir; }
+    let migrated = (|| -> std::io::Result<()> {
+        for entry in std::fs::read_dir(&legacy_dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_file() {
+                let target = stage.join(entry.file_name());
+                copy(&entry.path(), &target)?;
+                std::fs::OpenOptions::new().write(true).open(target)?.sync_all()?;
+            } else if !kind.is_dir() {
+                return Err(std::io::Error::other("Legacy data includes an unsupported filesystem entry."));
             }
         }
-    }
-    new_dir
+        // Do not replace a destination that appeared while staging.
+        if new_dir.try_exists()? {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Migration destination now exists."));
+        }
+        std::fs::rename(&stage, &new_dir)
+    })();
+    if migrated.is_ok() { return new_dir; }
+    let _ = std::fs::remove_dir_all(&stage);
+    // A concurrent complete migration can now be used; otherwise preserve
+    // legacy continuity instead of exposing default/empty preferences.
+    if new_dir.exists() { new_dir } else { legacy_dir }
 }
 
 pub fn default_store_path() -> PathBuf {
@@ -402,12 +429,39 @@ struct StoreLoadWarning {
     write_blocked: bool,
 }
 
+// Exact byte equality needs no hash/JSON reparse. Cap the one retained
+// witness at 8 MiB, so unusually long trace libraries use the original path.
+const MAX_COMMITTED_WITNESS_BYTES: usize = 8 * 1024 * 1024;
+#[derive(Clone)]
+struct CommittedHistory {
+    bytes: Vec<u8>,
+    session_ids: Vec<String>,
+}
+impl std::fmt::Debug for CommittedHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommittedHistory").field("bytes", &self.bytes.len())
+            .field("session_count", &self.session_ids.len()).finish()
+    }
+}
+impl CommittedHistory {
+    fn new(bytes: Vec<u8>, data: &StoreData) -> Option<Self> {
+        if bytes.len() > MAX_COMMITTED_WITNESS_BYTES { return None; }
+        Some(Self { bytes, session_ids: data.sessions.iter().map(|r| r.id.clone()).collect() })
+    }
+    fn matches(&self, bytes: &[u8], data: &StoreData) -> bool {
+        self.session_ids.iter().eq(data.sessions.iter().map(|r| &r.id)) && self.bytes == bytes
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
     pub data: StoreData,
     dirty: bool,
     load_warning: Option<StoreLoadWarning>,
+    // Exact disk bytes from our last verified load/commit, never a timestamp
+    // or length-only assumption about an independently edited file.
+    committed_history: Option<CommittedHistory>,
 }
 
 impl Store {
@@ -425,6 +479,7 @@ impl Store {
         }
 
         let mut load_warning = None;
+        let mut committed_history = None;
         let data = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<StoreData>(&bytes) {
                 parsed if match &parsed {
@@ -441,6 +496,7 @@ impl Store {
                     StoreData::default()
                 }
                 Ok(mut d) => {
+                    committed_history = CommittedHistory::new(bytes, &d);
                     d.version = STORE_VERSION;
                     d
                 }
@@ -474,12 +530,12 @@ impl Store {
                 StoreData::default()
             }
         };
-        Self { path, data, dirty: false, load_warning }
+        Self { path, data, dirty: false, load_warning, committed_history }
     }
 
     pub fn request_history_recovery(path: &Path) -> std::io::Result<()> {
         let archive = path.with_extension("history.json");
-        let data: StoreData = serde_json::from_slice(&std::fs::read(archive)?)?;
+        let data = read_supported_history(&archive)?;
         if data.sessions.is_empty() {
             return Err(std::io::Error::other("No session backup yet"));
         }
@@ -491,11 +547,18 @@ impl Store {
         let marker = self.path.with_extension("recover");
         if self.load_warning.is_some() || !marker.is_file() { return; }
         let recovered = (|| -> Result<(), String> {
-            let bytes = std::fs::read(self.path.with_extension("history.json")).map_err(|e| e.to_string())?;
-            let data: StoreData = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            let mut ids: std::collections::HashSet<_> = self.data.sessions.iter().map(|r| r.id.clone()).collect();
-            self.data.sessions.extend(data.sessions.into_iter().filter(|r| !r.id.is_empty() && ids.insert(r.id.clone())));
-            write_atomic(&self.path, &self.data).map_err(|e| e.to_string())?;
+            let data = read_supported_history(&self.path.with_extension("history.json")).map_err(|e| e.to_string())?;
+            let mut next = self.data.clone();
+            let mut ids: std::collections::HashSet<_> = next.sessions.iter().map(|r| r.id.clone()).collect();
+            next.sessions.extend(data.sessions.into_iter().filter(|r| !r.id.is_empty() && ids.insert(r.id.clone())));
+            if next.sessions.len() > MAX_STORED_SESSIONS {
+                return Err("Combined recovery history exceeds storage capacity. Original and archive were preserved.".into());
+            }
+            // Commit first. A failed replacement must not expose a recovered
+            // in-memory history that never reached disk.
+            write_atomic(&self.path, &next).map_err(|e| e.to_string())?;
+            self.data = next;
+            self.committed_history = None; // The next save revalidates the recovered bytes.
             std::fs::remove_file(marker).map_err(|e| e.to_string())
         })();
         if let Err(e) = recovered {
@@ -506,9 +569,23 @@ impl Store {
     fn archive_history(&self) -> Result<(), CoreError> {
         if self.path.with_extension("recover").exists() { return Ok(()); }
         let Ok(bytes) = std::fs::read(&self.path) else { return Ok(()) };
+        // Same exact committed bytes and same session IDs: the established
+        // archive rule would return without writing. Skip only deserialization.
+        // Any externally changed bytes or history membership take the old path.
+        if self.committed_history.as_ref().is_some_and(|known| known.matches(&bytes, &self.data)) {
+            return Ok(());
+        }
         let Ok(old) = serde_json::from_slice::<StoreData>(&bytes) else { return Ok(()) };
         if old.sessions.is_empty() || old.sessions.iter().map(|r| &r.id).eq(self.data.sessions.iter().map(|r| &r.id)) { return Ok(()); }
-        write_atomic(&self.path.with_extension("history.json"), &StoreData {sessions: old.sessions, ..Default::default()})
+        let archive = self.path.with_extension("history.json");
+        // A separate history archive may outlive a downgrade or become
+        // unreadable. Do not overwrite unknown recovery data while saving.
+        match read_supported_history(&archive) {
+            Ok(_) => {},
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(e) => return Err(CoreError::Storage(format!("History archive preserved: {e}"))),
+        }
+        write_atomic(&archive, &StoreData {sessions: old.sessions, ..Default::default()})
     }
 
     pub fn load_default() -> Self {
@@ -518,7 +595,7 @@ impl Store {
     }
 
     pub fn load_in_memory() -> Self {
-        Self { path: PathBuf::new(), data: StoreData::default(), dirty: false, load_warning: None }
+        Self { path: PathBuf::new(), data: StoreData::default(), dirty: false, load_warning: None, committed_history: None }
     }
 
     /// Explain startup recovery to the owner without exposing any stored data.
@@ -547,7 +624,9 @@ impl Store {
             return Ok(());
         }
         self.archive_history()?;
-        write_atomic(&self.path, &self.data)?;
+        let bytes = serde_json::to_vec_pretty(&self.data).map_err(|e| CoreError::Storage(e.to_string()))?;
+        write_atomic_bytes_with(&self.path, &bytes, |tmp, dest| std::fs::rename(tmp, dest))?;
+        self.committed_history = CommittedHistory::new(bytes, &self.data);
         self.dirty = false;
         Ok(())
     }
@@ -564,6 +643,28 @@ impl Store {
         f(&mut self.data);
         self.dirty = true;
     }
+}
+
+/// History archives are part of the Store schema. Deserializing into an older
+/// struct may silently discard new fields, so reject a future revision even
+/// when it otherwise parses. Never use it as a source of recovery records.
+fn read_supported_history(path: &Path) -> std::io::Result<StoreData> {
+    let bytes = std::fs::read(path)?;
+    #[derive(Deserialize)]
+    struct Header { version: u64 }
+    if serde_json::from_slice::<Header>(&bytes)
+        .is_ok_and(|header| header.version > u64::from(STORE_VERSION))
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            "History archive belongs to a newer Dewpoint version."));
+    }
+    let data: StoreData = serde_json::from_slice(&bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "History archive could not be parsed."))?;
+    if data.version > STORE_VERSION {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            "History archive belongs to a newer Dewpoint version."));
+    }
+    Ok(data)
 }
 
 /// Preserve the exact bytes we tried to parse. Never overwrite an earlier
@@ -601,10 +702,18 @@ fn write_atomic_with(
     data: &StoreData,
     replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), CoreError> {
+    let bytes = serde_json::to_vec_pretty(data).map_err(|e| CoreError::Storage(e.to_string()))?;
+    write_atomic_bytes_with(path, &bytes, replace)
+}
+
+fn write_atomic_bytes_with(
+    path: &Path,
+    bytes: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), CoreError> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| CoreError::Storage(format!("create dir {}: {e}", parent.display())))?;
     }
-    let bytes = serde_json::to_vec_pretty(data).map_err(|e| CoreError::Storage(e.to_string()))?;
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     // create_new prevents truncating a temp file owned by another writer, even
     // in the unlikely event of a random-name collision.
@@ -612,7 +721,7 @@ fn write_atomic_with(
         .map_err(|e| CoreError::Storage(format!("create temp store: {e}")))?;
     let result = (|| {
         use std::io::Write;
-        f.write_all(&bytes).map_err(|e| CoreError::Storage(format!("write temp store: {e}")))?;
+        f.write_all(bytes).map_err(|e| CoreError::Storage(format!("write temp store: {e}")))?;
         f.sync_all().map_err(|e| CoreError::Storage(format!("sync temp store: {e}")))?;
         Ok(())
     })();
@@ -635,6 +744,48 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("dewpoint-store-test-{}-{name}.json", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn committed_history_witness_has_explicit_memory_cap() {
+        assert!(CommittedHistory::new(vec![0; MAX_COMMITTED_WITNESS_BYTES + 1], &StoreData::default()).is_none());
+    }
+    #[test]
+    fn verified_committed_history_skips_reparse_but_external_bytes_are_archived() {
+        let p = temp_path("history-digest");
+        let archive = p.with_extension("history.json");
+        let mut data = StoreData::default();
+        data.sessions.push(SessionRecord::new("original", "a", "b"));
+        write_atomic(&p, &data).unwrap();
+        let mut store = Store::load(&p);
+        store.data.settings.api_port = 8138;
+        store.mark_dirty();
+        store.save().unwrap();
+        assert!(!archive.exists());
+        assert!(store.committed_history.as_ref().unwrap().matches(&std::fs::read(&p).unwrap(), &store.data));
+        // Independent writer replaced disk bytes and session membership. Never
+        // skip archival solely because our in-memory IDs are unchanged.
+        let mut external = StoreData::default();
+        external.sessions.push(SessionRecord::new("outside", "a", "b"));
+        write_atomic(&p, &external).unwrap();
+        store.data.settings.api_port = 8139;
+        store.mark_dirty();
+        store.save().unwrap();
+        assert_eq!(read_supported_history(&archive).unwrap().sessions[0].id, "outside");
+        assert_eq!(Store::load(&p).data.sessions[0].id, "original");
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(&archive).unwrap();
+    }
+    #[test]
+    fn curve_vault_legacy_backup_keeps_missing_scratch_provenance() {
+        let raw = r#"{"curve_id":"legacy","slot":3,"original_slot":0,"leaves":[],"created_at":"old"}"#;
+        let mut backup: CurveVaultBackup = serde_json::from_str(raw).unwrap();
+        assert!(backup.owner.is_none());
+        assert!(backup.expected_scratch.is_none());
+        assert!(!serde_json::to_value(&backup).unwrap().as_object().unwrap().contains_key("expected_scratch"));
+        backup.expected_scratch = Some(vec![("name".to_string(), b"Dewpoint Curve".to_vec())]);
+        let serialized = serde_json::to_vec(&backup).unwrap();
+        assert_eq!(serde_json::from_slice::<CurveVaultBackup>(&serialized).unwrap(), backup);
     }
 
     #[test]
@@ -779,6 +930,93 @@ mod tests {
         assert!(!path.with_extension("recover").exists());
         let _ = std::fs::remove_file(path.with_extension("history.json"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn interrupted_legacy_copy_never_publishes_partial_destination() {
+        let root = std::env::temp_dir().join(format!("dewpoint-migrate-test-{}", uuid::Uuid::new_v4()));
+        let legacy = root.join("DabAI");
+        let modern = root.join("Dewpoint");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("store.json"), b"existing history").unwrap();
+        std::fs::write(legacy.join("voice.json"), b"voice preferences").unwrap();
+        let chosen = migrate_legacy_dir_with(modern.clone(), legacy.clone(), |from, to| {
+            if from.file_name().unwrap() == "voice.json" {
+                std::fs::write(to, b"partial")?;
+                return Err(std::io::Error::other("copy interrupted"));
+            }
+            std::fs::copy(from, to)
+        });
+        assert_eq!(chosen, legacy);
+        assert!(!modern.exists());
+        assert_eq!(std::fs::read(legacy.join("store.json")).unwrap(), b"existing history");
+        assert_eq!(std::fs::read(legacy.join("voice.json")).unwrap(), b"voice preferences");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(migrate_legacy_dir(modern.clone(), legacy.clone()), modern);
+        assert_eq!(std::fs::read(modern.join("voice.json")).unwrap(), b"voice preferences");
+        assert_eq!(std::fs::read(legacy.join("store.json")).unwrap(), b"existing history");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn future_history_archive_is_never_restored_or_overwritten() {
+        let path = temp_path("future-history");
+        let archive = path.with_extension("history.json");
+        let marker = path.with_extension("recover");
+        let mut store = Store::load(&path);
+        store.data.sessions.push(crate::session::SessionRecord::new("old", "a", "b"));
+        store.save().unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut future = StoreData::default();
+        future.version = STORE_VERSION + 1;
+        future.sessions.push(crate::session::SessionRecord::new("future", "c", "d"));
+        write_atomic(&archive, &future).unwrap();
+        let archive_bytes = std::fs::read(&archive).unwrap();
+        assert_eq!(Store::request_history_recovery(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert!(!marker.exists());
+        // Archive may change after a prior request was queued.
+        std::fs::write(&marker, b"").unwrap();
+        let mut reopened = Store::load(&path);
+        reopened.recover_history();
+        assert_eq!(reopened.data.sessions.len(), 1);
+        assert!(reopened.load_warning().unwrap().contains("newer"));
+        assert!(marker.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+        std::fs::remove_file(&marker).unwrap();
+        store.mutate(|data| data.sessions.clear());
+        assert!(store.save_if_dirty().is_err());
+        assert!(store.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn recovery_over_capacity_does_not_mutate_or_commit_history() {
+        let path = temp_path("history-capacity");
+        let archive = path.with_extension("history.json");
+        let marker = path.with_extension("recover");
+        let mut data = StoreData::default();
+        for n in 0..MAX_STORED_SESSIONS {
+            data.sessions.push(crate::session::SessionRecord::new(format!("{n}"), "a", "b"));
+        }
+        write_atomic(&path, &data).unwrap();
+        let mut backup = StoreData::default();
+        backup.sessions.push(crate::session::SessionRecord::new("missing", "a", "b"));
+        write_atomic(&archive, &backup).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        Store::request_history_recovery(&path).unwrap();
+        let mut store = Store::load(&path);
+        store.recover_history();
+        assert_eq!(store.data.sessions.len(), MAX_STORED_SESSIONS);
+        assert!(store.load_warning().unwrap().contains("capacity"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(marker.exists());
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_file(archive).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

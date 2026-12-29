@@ -36,7 +36,8 @@ pub enum Tab {
 #[derive(Debug, Default)]
 pub struct Lab {
     pub tab: Tab,
-    library: Vec<Entry>,
+    library: Library,
+    replay_analysis: session_replay::ReplayAnalysisCache,
     query: Option<TextEdit>,
     question: Option<TextEdit>,
     page: usize,
@@ -62,6 +63,10 @@ pub struct Lab {
 }
 
 impl Lab {
+    pub(crate) fn replay_analysis(&self, record: &SessionRecord) -> Option<std::sync::Arc<session_replay::ReplayAnalysis>> {
+        self.replay_analysis.get(record)
+    }
+    pub(crate) fn clear_replay_analysis(&self) { self.replay_analysis.clear(); }
     fn clear_filters(&mut self) {
         self.filters_open = false;
         self.kind = 0;
@@ -118,6 +123,106 @@ impl Entry {
         }
     }
 }
+/// One immutable projection of history. The cache belongs to this exact set
+/// of entries and is dropped on replacement, including edits that leave count
+/// and first ID unchanged. No mutable slice is exposed to child views.
+#[derive(Debug, Default)]
+struct Library {
+    entries: Vec<Entry>,
+    cache: std::cell::RefCell<Option<FilterCache>>,
+}
+impl std::iter::FromIterator<Entry> for Library {
+    fn from_iter<I: IntoIterator<Item = Entry>>(iter: I) -> Self {
+        Self { entries: iter.into_iter().collect(), cache: Default::default() }
+    }
+}
+impl std::ops::Deref for Library {
+    type Target = [Entry];
+    fn deref(&self) -> &[Entry] { &self.entries }
+}
+impl<'a> IntoIterator for &'a Library {
+    type Item = &'a Entry;
+    type IntoIter = std::slice::Iter<'a,Entry>;
+    fn into_iter(self) -> Self::IntoIter { self.entries.iter() }
+}
+
+#[derive(Clone, Copy)]
+struct FilterQuery<'a> {
+    text: &'a str,
+    kind: usize,
+    device: &'a str,
+    chamber: &'a str,
+    rating: u64,
+    period: usize,
+    date: Option<NaiveDate>,
+    today: NaiveDate,
+}
+#[derive(Debug)]
+struct FilterKey {
+    text: String,
+    kind: usize,
+    device: String,
+    chamber: String,
+    period: usize,
+    date: Option<NaiveDate>,
+    today: NaiveDate,
+}
+impl FilterKey {
+    fn new(q: FilterQuery<'_>) -> Self {
+        Self { text: q.text.to_owned(), kind: q.kind, device: q.device.to_owned(),
+            chamber: q.chamber.to_owned(), period: q.period, date: q.date, today: q.today }
+    }
+    fn matches(&self, q: FilterQuery<'_>) -> bool {
+        self.text == q.text && self.kind == q.kind && self.device == q.device
+            && self.chamber == q.chamber && self.period == q.period && self.date == q.date
+            && self.today == q.today
+    }
+}
+#[derive(Debug)]
+struct FilterCache {
+    key: FilterKey,
+    indices: std::sync::Arc<[usize]>,
+}
+const MAX_CACHED_LIBRARY_ROWS: usize = 16_384;
+const MAX_CACHED_FILTER_BYTES: usize = 4096;
+
+fn filter_indices(entries: &[Entry], q: FilterQuery<'_>, mut overall_rating: impl FnMut(&str) -> Option<u64>) -> Vec<usize> {
+    let words = q.text.to_lowercase();
+    let terms: Vec<_> = words.split_whitespace().collect();
+    let start = match q.period {
+        1 => q.today.checked_sub_days(Days::new(6)),
+        2 => q.today.checked_sub_days(Days::new(29)),
+        _ => None,
+    };
+    entries.iter().enumerate().filter_map(|(index,e)| {
+        let r = e.row();
+        ((q.kind == 0 || (q.kind == 1) == (r.kind == dewpoint_core::scoring::SessionKind::Profile))
+            && (q.device.is_empty() || q.device == e.device)
+            && (q.chamber.is_empty() || q.chamber == e.chamber())
+            && (q.rating == 0 || overall_rating(&r.id) == Some(q.rating))
+            && (q.date.is_none() || q.date == e.day)
+            && start.is_none_or(|a| e.day.is_some_and(|d| d >= a && d <= q.today))
+            && terms.iter().all(|w| e.search.contains(w))).then_some(index)
+    }).collect()
+}
+impl Library {
+    fn filtered(&self, q: FilterQuery<'_>, overall_rating: impl FnMut(&str) -> Option<u64>) -> std::sync::Arc<[usize]> {
+        // Ratings can be edited directly in Experience preferences without a
+        // Library revision. Never reuse those results across calls; retain the
+        // existing query/filter semantics for oversized projections as well.
+        let cacheable = q.rating == 0 && self.len() <= MAX_CACHED_LIBRARY_ROWS
+            && q.text.len().saturating_add(q.device.len()).saturating_add(q.chamber.len()) <= MAX_CACHED_FILTER_BYTES;
+        if !cacheable { return filter_indices(&self.entries, q, overall_rating).into(); }
+        let mut cache = self.cache.borrow_mut();
+        if let Some(cached) = cache.as_ref().filter(|cache| cache.key.matches(q)) {
+            return cached.indices.clone();
+        }
+        let indices: std::sync::Arc<[usize]> = filter_indices(&self.entries, q, overall_rating).into();
+        *cache = Some(FilterCache { key: FilterKey::new(q), indices: indices.clone() });
+        indices
+    }
+}
+
 pub fn fixture(s: &mut State, tab: Tab) {
     let mut snap = dewpoint_core::snapshot::Snapshot::default();
     let mut records = Vec::new();
@@ -248,7 +353,7 @@ fn refresh(s: &mut State) {
             .collect()
     };
     let x = &mut s.experience;
-    let library: Vec<_> = index.into_iter().map(|i| Entry::new(i, x)).collect();
+    let library: Library = index.into_iter().map(|i| Entry::new(i, x)).collect();
     let lab = &mut x.lab;
     lab.pins.retain(|r| {
         library
@@ -541,29 +646,10 @@ fn library(p: Palette, s: &State) -> El {
     let lab = &x.lab;
     let empty = TextEdit::new("");
     let q = lab.query.as_ref().unwrap_or(&empty);
-    let words = q.text.to_lowercase();
-    let terms: Vec<_> = words.split_whitespace().collect();
     let today = Local::now().date_naive();
-    let start = match lab.period {
-        1 => today.checked_sub_days(Days::new(6)),
-        2 => today.checked_sub_days(Days::new(29)),
-        _ => None,
-    };
-    let found: Vec<_> = lab
-        .library
-        .iter()
-        .filter(|e| {
-            let r = e.row();
-            (lab.kind == 0
-                || (lab.kind == 1) == (r.kind == dewpoint_core::scoring::SessionKind::Profile))
-                && (lab.device.is_empty() || lab.device == e.device)
-                && (lab.chamber.is_empty() || lab.chamber == e.chamber())
-                && (lab.rating == 0 || overall(x, &r.id) == Some(lab.rating))
-                && (lab.date.is_none() || lab.date == e.day)
-                && start.is_none_or(|a| e.day.is_some_and(|d| d >= a && d <= today))
-                && terms.iter().all(|w| e.search.contains(w))
-        })
-        .collect();
+    let found = lab.library.filtered(FilterQuery { text: &q.text, kind: lab.kind,
+        device: &lab.device, chamber: &lab.chamber, rating: lab.rating,
+        period: lab.period, date: lab.date, today }, |id| overall(x,id));
     let filters = || {
         line()
             .child(
@@ -708,8 +794,8 @@ fn library(p: Palette, s: &State) -> El {
             "No matching sessions. Clear filters to show all records."
         }));
     }
-    for e in found.iter().skip(n * 12).take(12) {
-        page = page.child(session_link(p, x, e));
+    for &index in found.iter().skip(n * 12).take(12) {
+        page = page.child(session_link(p, x, &lab.library[index]));
     }
     page
 }

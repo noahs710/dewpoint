@@ -17,7 +17,42 @@ fn test_engine() -> Engine {
 }
 
 fn test_app(engine: Engine) -> axum::Router {
-    dewpoint_api::router(engine)
+    dewpoint_api::server::router_with_writes(engine, true)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_api_policy_denies_rest_and_websocket_mutations() {
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+    let engine = test_engine();
+    let before = engine.snapshot();
+    let app = dewpoint_api::router(engine.clone());
+    assert_eq!(call(&app, Method::GET, "/api/snapshot", None).await.0, StatusCode::OK);
+    for (method, path, body) in [
+        (Method::POST, "/api/session/start", json!({"slot": 0})),
+        (Method::POST, "/api/device/connect-demo", json!({"family": "peak"})),
+        (Method::PATCH, "/api/settings", json!({"emergency_cutoff": false})),
+        (Method::DELETE, "/api/sessions", json!({})),
+    ] {
+        let (status, result) = call(&app, method, path, Some(body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {result}");
+        assert!(result["error"].as_str().unwrap().contains("read-only"));
+    }
+    let server = dewpoint_api::ApiServer::start(engine.clone(), 0).await.unwrap();
+    let url = format!("ws://127.0.0.1:{}/api/ws", server.port());
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let _initial = socket.next().await.unwrap().unwrap();
+    socket.send(WsMsg::text(r#"{"cmd":"settings.patch","id":7,"settings":{"emergency_cutoff":false}}"#)).await.unwrap();
+    let denied = reply(&next_ws_text(&mut socket).await);
+    assert_eq!(denied["id"], 7);
+    assert_eq!(denied["ok"], false);
+    assert!(denied["error"].as_str().unwrap().contains("read-only"));
+    socket.send(WsMsg::text(r#"{"cmd":"device.scan_status","id":8}"#)).await.unwrap();
+    let permitted = reply(&next_ws_text(&mut socket).await);
+    assert_eq!(permitted["ok"], true);
+    assert_eq!(engine.snapshot().settings.emergency_cutoff, before.settings.emergency_cutoff);
+    assert_eq!(engine.snapshot().connection.status, before.connection.status);
+    let _ = socket.close(None).await;
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1169,7 +1204,7 @@ async fn websocket_socket_roundtrip_and_origin_guard() {
     use tokio_tungstenite::tungstenite::Message as WsMsg;
 
     let engine = test_engine();
-    let server = dewpoint_api::ApiServer::start(engine, 0).await.unwrap();
+    let server = dewpoint_api::ApiServer::start_with_writes(engine, 0, true).await.unwrap();
     let port = server.port();
     let url = format!("ws://127.0.0.1:{port}/api/ws");
 

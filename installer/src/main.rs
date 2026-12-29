@@ -511,6 +511,7 @@ fn resolve_startup_choice(opts: &Options, exe: &Path) -> Option<bool> {
         ).then_some(true),
         Ok(Status::Enabled) => Some(confirm_box("Keep starting Dewpoint with Windows?", APP_NAME)),
         Ok(Status::Disabled) => Some(confirm_box("Start Dewpoint automatically when Windows starts?", APP_NAME)),
+        Ok(Status::Isolated) => None, // Never alter the normal installation startup from an isolated launch.
         Err(error) => {
             eprintln!("Could not check Windows startup. Leaving it unchanged. {error}");
             None

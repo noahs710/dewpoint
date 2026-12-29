@@ -29,7 +29,7 @@ impl State {
         let mut opts = rune::FileDialogOptions::new()
             .filter("JSON", &["json"])
             .add_to_recent(false);
-        opts.title = "Export Dewpoint data".into();
+        opts.title = "Export full local data (includes history and private identifiers)".into();
         opts.file_name = Some("dewpoint-export.json".into());
         tx.save_file(opts, |state: &mut State, result, _| {
             let path = match result {
@@ -147,14 +147,14 @@ pub fn confirmation_view(p: crate::palette::Palette, s: &State) -> rune::El {
     let token = confirmation.token();
     let message = match confirmation {
         crate::history_scoped_actions::ConfirmationView::Record { title, .. } => {
-            format!("Permanently delete '{}' from owned history?", title)
+            format!("Remove '{}' from active history?", title)
         }
         crate::history_scoped_actions::ConfirmationView::Clear {
             count,
             not_in_snapshot,
             ..
         } => format!(
-            "Permanently clear {} stored sessions ({} outside the visible history list)?",
+            "Remove {} stored sessions ({} outside the visible history list) from active history?",
             count, not_in_snapshot
         ),
     };
@@ -167,6 +167,7 @@ pub fn confirmation_view(p: crate::palette::Palette, s: &State) -> rune::El {
         .border(1., ca(0xffffff, 0.14))
         .child(label("Confirm history deletion", 21., 600., TEXT))
         .child(label(message, 13., 400., MUTED))
+        .child(label("History recovery files, other backups and exports may retain copies. This is not secure erasure.", 13., 400., MUTED))
         .child(
             row()
                 .gap(8.)
@@ -180,7 +181,7 @@ pub fn confirmation_view(p: crate::palette::Palette, s: &State) -> rune::El {
                         .radius(10.)
                         .fill(ca(0xff6b7d, 0.22))
                         .on_press(move |s: &mut State| s.confirm_history_action(token))
-                        .child(label("Delete permanently", 13., 600., TEXT)),
+                        .child(label("Remove from history", 13., 600., TEXT)),
                 )
                 .child(
                     el().key("history-cancel-delete")

@@ -1272,57 +1272,12 @@ pub fn preview_backup(raw: &str) -> Result<BackupPreview, String> {
         raw: raw.to_string(),
     })
 }
+mod restore_transaction;
 pub fn apply_pending_restore(dir: &std::path::Path) -> Result<(), String> {
-    let path = dir.join("restore-pending.json");
-    if !path.try_exists().map_err(|e| e.to_string())? {
-        return Ok(());
-    }
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let preview = preview_backup(&raw)?;
-    if let Err(reason) = backups::guard_store(dir, &preview) {
-        let cancelled = dir.join(format!("restore-cancelled-{}.json", chrono::Utc::now().timestamp_millis()));
-        std::fs::rename(path, cancelled).map_err(|e| e.to_string())?;
-        return Err(format!("Restore cancelled: {reason} Reopen Dewpoint to continue."));
-    }
-    let recovery = dir.join("backups").join(format!(
-        "before-restore-{}.json",
-        chrono::Utc::now().timestamp_millis()
-    ));
-    if BACKUP_FILES.iter().any(|name| dir.join(name).exists()) {
-        write_backup(dir, &recovery)?;
-    }
-    restore_backup(&raw, dir)?;
-    std::fs::remove_file(path).map_err(|e| e.to_string())
+    restore_transaction::apply(dir)
 }
 fn queue_restore(raw: &str, dir: &std::path::Path) -> Result<(), String> {
-    use std::io::Write;
-    backups::guard_store(dir, &preview_backup(raw)?)?;
-    let path = dir.join("restore-pending.json");
-    if path.exists() {
-        return Err("A restore is already scheduled.".into());
-    }
-    let tmp = path.with_extension("tmp");
-    let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(raw.as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|e| e.to_string())?;
-    drop(file);
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())
-}
-pub fn restore_backup(raw: &str, dir: &std::path::Path) -> Result<usize, String> {
-    let preview = preview_backup(raw)?;
-    let v: Value = serde_json::from_str(&preview.raw).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut count = 0;
-    for name in preview.files {
-        let text = serde_json::to_string_pretty(&v["files"][&name]).map_err(|e| e.to_string())?;
-        let path = dir.join(&name);
-        let tmp = path.with_extension("json.restore.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-        count += 1;
-    }
-    Ok(count)
+    restore_transaction::queue(raw, dir)
 }
 
 pub fn diagnostic_snapshot(
@@ -3046,10 +3001,10 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             voice_state, another_caption);
         card = card
             .child(head(p, "HOW TO USE VOICE COACH", "coach-how-to"))
-            .child(line("Voice coach is an optional automatic status announcer, separate from voice commands. It uses device readings for short prewritten prompts around warm-up, target reached and session transitions. It never listens to you, starts a session or changes the device."))
+            .child(line("Voice coach is an optional automatic status announcer, separate from Hands-Free requests. It uses device readings for short prewritten prompts around warm-up, target reached and session transitions. It never listens to you, starts a session or changes the device."))
             .child(line("1. Connect your device first; these preferences are saved separately per device. 2. Set Voice coach to On above. 3. Open the HUD and watch for the Voice coach caption during a session."))
             .child(label(status, 12., 650., if enabled { p.primary } else { MUTED }).w_full().wrap().key("coach-status").role("status"))
-            .child(line("You can leave the microphone listening for voice commands; coach captions still appear between your own phrases and replies. Coach audio requires the microphone to be fully stopped, not just muted. Prompts pause during microphone mute, push-to-talk, other captions or replies, and errors."))
+            .child(line("You can leave the microphone listening for Hands-Free requests; coach captions still appear between your own phrases and replies. Coach audio requires the microphone to be fully stopped, not just muted. Prompts pause during microphone mute, push-to-talk, other captions or replies, and errors."))
             .child(line("Coach captions are device status only. The retired timed breathing option is no longer used; existing saved preferences are preserved. The coach does not measure breathing or provide breathing instructions or safety warnings. Keep using the device's own indicators."));
         card = card.child(coach_pace_slider(p, x))
             .child(crate::experience::choice(p, x, "coach_style", "Coach style", &COACH_STYLES))
@@ -3063,11 +3018,11 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         ));
         let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
             else if !s.live_launch { "Coach audio: Preview only." }
-            else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Coach audio: Install the selected local voice in Voice & AI. Captions only until ready." }
+            else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Coach audio: Install the selected local voice in Hands-Free & AI. Captions only until ready." }
             else if coach_can_speak(s) { "Coach audio: Local voice files present; verified before speaking." }
             else { "Coach audio: Paused until the microphone is confirmed stopped. Captions can still appear while listening." };
         card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
-            .child(line("Spoken replies Off means HUD captions only. Other modes also affect voice-command replies. Install or select the offline voice in Settings > Voice & AI > Spoken replies."));
+            .child(line("Spoken replies Off means HUD captions only. Other modes also affect Hands-Free replies. Install or select the offline voice in Settings > Hands-Free & AI > Spoken replies."));
         if enabled && let Some((text, _)) = &x.last_coach {
             card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }

@@ -269,14 +269,14 @@ pub fn total_reward_xp(completed_dates: &[String], state: &DailyState, today: Na
     xp
 }
 
-fn progress_by_challenge(sessions: &[SessionRecord], date: &str) -> [f64; CHALLENGES.len()] {
+fn progress_by_challenge(sessions: &[SessionRecord], date: NaiveDate) -> [f64; CHALLENGES.len()] {
     // Parse each record's date only once, even when considering alternates for
     // the frequently published dashboard. Duplicate IDs cannot add progress.
     let mut ids = BTreeSet::new();
     let mut progress = [0.0; CHALLENGES.len()];
     for r in sessions {
         if r.id.trim().is_empty() || r.trace.is_empty() || r.score.is_none()
-            || session_local_date(&r.started_at).as_deref() != Some(date) || !ids.insert(r.id.trim()) {
+            || DateTime::parse_from_rfc3339(&r.started_at).ok().map(|d| d.with_timezone(&Local).date_naive()) != Some(date) || !ids.insert(r.id.trim()) {
             continue;
         }
         for (index, def) in CHALLENGES.iter().enumerate() {
@@ -328,7 +328,7 @@ pub fn evaluate_with_state(sessions: &[SessionRecord], today: NaiveDate, complet
     let credited = credited_today(completed_dates, state, today);
     let index = current_index(state, today, &credited);
     let def = &CHALLENGES[index];
-    let all_progress = progress_by_challenge(sessions, &date);
+    let all_progress = progress_by_challenge(sessions, today);
     let progress = all_progress[index];
     let completed = credited.contains(&index) || (index == base_index && progress >= def.goal);
     let streak = streak_ending(today, completed || credited.contains(&base_index), completed_dates);
@@ -367,7 +367,7 @@ pub fn record_base_completion(sessions: &[SessionRecord], today: NaiveDate, comp
     if completed_dates.iter().filter_map(|d| parse_completed_date(d)).any(|d| d == today) { return false; }
     let (base, index) = challenge_for_date(today);
     let date = today.format("%Y-%m-%d").to_string();
-    if progress_by_challenge(sessions, &date)[index] < base.goal { return false; }
+    if progress_by_challenge(sessions, today)[index] < base.goal { return false; }
     completed_dates.push(date);
     true
 }
@@ -379,7 +379,7 @@ pub fn reroll(sessions: &[SessionRecord], today: NaiveDate, completed_dates: &[S
     let current = current_index(state, today, &credited);
     if !credited.contains(&current) { return None; }
     let date = today.format("%Y-%m-%d").to_string();
-    let progress = progress_by_challenge(sessions, &date);
+    let progress = progress_by_challenge(sessions, today);
     let index = next_eligible(&progress, current, &credited)?;
     let id = CHALLENGES[index].id.to_string();
     state.bonus_claims.push(DailyClaim { date: date.clone(), id: id.clone() });
@@ -533,7 +533,7 @@ mod tests {
             xp += info.reward_xp;
             assert_eq!(info.earned_xp_today, xp);
             let index = challenge_index(&info.id).unwrap();
-            assert!(progress_by_challenge(&sessions, &fmt_date(day))[index] >= CHALLENGES[index].goal);
+            assert!(progress_by_challenge(&sessions, day)[index] >= CHALLENGES[index].goal);
         }
         assert!(seen.len() > 1 && seen.len() <= CHALLENGES.len());
         let exhausted = state.clone();

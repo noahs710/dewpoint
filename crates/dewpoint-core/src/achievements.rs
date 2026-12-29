@@ -1,7 +1,7 @@
 use crate::session::SessionRecord;
 use chrono::{DateTime, Local, Timelike};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,13 +138,14 @@ fn unique_dates(values: &[String], today: chrono::NaiveDate) -> u32 {
     days.len() as u32
 }
 
-fn parse_hour(ts: &str) -> Option<u32> {
-    DateTime::parse_from_rfc3339(ts).ok().map(|d| d.with_timezone(&Local).hour())
+fn parse_local(ts: &str) -> Option<DateTime<Local>> {
+    DateTime::parse_from_rfc3339(ts).ok().map(|d| d.with_timezone(&Local))
 }
+#[cfg(test)]
+fn parse_hour(ts: &str) -> Option<u32> { parse_local(ts).map(|d| d.hour()) }
+#[cfg(test)]
+fn parse_day(ts: &str) -> Option<chrono::NaiveDate> { parse_local(ts).map(|d| d.date_naive()) }
 
-fn parse_day(ts: &str) -> Option<chrono::NaiveDate> {
-    DateTime::parse_from_rfc3339(ts).ok().map(|d| d.with_timezone(&Local).date_naive())
-}
 
 pub fn compute_stats(sessions: &[SessionRecord], custom_curves: u32, counters: &Counters) -> Stats {
     let today = Local::now().date_naive();
@@ -160,7 +161,7 @@ pub fn compute_stats(sessions: &[SessionRecord], custom_curves: u32, counters: &
         challenges_completed: unique_dates(&counters.challenges_completed, today),
         ..Default::default()
     };
-    let mut days: Vec<chrono::NaiveDate> = Vec::new();
+    let mut days = BTreeSet::new();
     for r in sessions {
         s.sessions += 1;
         // New v3 telemetry records are still counted in the library, but
@@ -228,32 +229,23 @@ pub fn compute_stats(sessions: &[SessionRecord], custom_curves: u32, counters: &
                 }
             }
         }
-        if let Some(h) = parse_hour(&r.started_at) {
+        if let Some(local) = parse_local(&r.started_at) {
+            let h = local.hour();
             if h >= 22 || h < 5 {
                 s.night_sessions += 1;
             } else if (5..9).contains(&h) {
                 s.early_sessions += 1;
             }
-        }
-        if let Some(d) = parse_day(&r.started_at) {
-            if !days.contains(&d) {
-                days.push(d);
-            }
+            days.insert(local.date_naive());
         }
     }
-    days.sort();
     s.active_days = days.len() as u32;
-    s.streak_days = if days.is_empty() { 0 } else { 1 };
-    let mut streak = 1u32;
-    let mut i = 1;
-    while i < days.len() {
-        if (days[i] - days[i - 1]).num_days() == 1 {
-            streak += 1;
-            s.streak_days = s.streak_days.max(streak);
-        } else {
-            streak = 1;
-        }
-        i += 1;
+    let mut streak = 0u32;
+    let mut previous: Option<chrono::NaiveDate> = None;
+    for day in days {
+        streak = if previous.is_some_and(|prev| (day - prev).num_days() == 1) { streak + 1 } else { 1 };
+        s.streak_days = s.streak_days.max(streak);
+        previous = Some(day);
     }
     s.s_plus_or_s_streak = s.grade_s_plus + s.grade_s;
     s

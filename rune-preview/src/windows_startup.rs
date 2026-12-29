@@ -2,7 +2,23 @@
 use std::{io, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status { Disabled, Enabled, OtherCommand }
+pub enum Status { Disabled, Enabled, OtherCommand, Isolated }
+
+// The HKCU Run command has no inherited per-launch environment. A test or
+// custom-data executable must not accidentally register an ordinary --live
+// startup into the user's real Store or silently replace that installation.
+fn startup_scope(isolated: bool, data_override: bool, ai_override: bool) -> io::Result<()> {
+    if isolated || data_override || ai_override {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+            "Windows startup is unavailable in isolated or custom-data launches. Use your normal installation."));
+    }
+    Ok(())
+}
+fn ensure_normal_launch() -> io::Result<()> {
+    startup_scope(std::env::var_os("DEWPOINT_ISOLATED_LAUNCH").is_some(),
+        std::env::var_os("DEWPOINT_DATA_DIR").is_some(),
+        std::env::var_os("DEWPOINT_AI_DIR").is_some())
+}
 
 fn command(path: &Path) -> io::Result<String> {
     let text = path.to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Executable path is not valid Unicode"))?;
@@ -124,11 +140,13 @@ mod windows {
 }
 
 pub fn status(path: &Path) -> io::Result<Status> {
+    if ensure_normal_launch().is_err() { return Ok(Status::Isolated); }
     let expected = command(path)?;
     #[cfg(windows)] { inspect(&windows::Entry, &expected) }
     #[cfg(not(windows))] { let _ = expected; Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only")) }
 }
 pub fn set(path: &Path, enabled: bool) -> io::Result<Status> {
+    ensure_normal_launch()?;
     let expected = command(path)?;
     #[cfg(windows)] { change(&windows::Entry, &expected, enabled) }
     #[cfg(not(windows))] { let _ = (expected, enabled); Err(io::Error::new(io::ErrorKind::Unsupported, "Windows only")) }
@@ -156,6 +174,16 @@ mod tests {
         assert_eq!(command(path).unwrap(), "\"C:\\Users\\名前\\My Program\\dewpoint.exe\" --live");
         assert!(command(Path::new("dewpoint.exe")).is_err());
         assert!(command(&Path::new(r"C:\").join("a".repeat(260))).is_err());
+    }
+    #[test]
+    fn isolated_or_custom_store_cannot_admit_windows_startup_change() {
+        assert!(startup_scope(false, false, false).is_ok());
+        for (isolated, data, ai) in [(true,false,false),(false,true,false),(false,false,true),(true,true,true)] {
+            let entry = Mock::default();
+            let result = startup_scope(isolated, data, ai).and_then(|()| change(&entry, "expected", true));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(entry.writes.get(), 0);
+        }
     }
     #[test]
     fn explicit_toggle_and_idempotent_no_writes() {

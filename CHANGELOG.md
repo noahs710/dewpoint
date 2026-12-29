@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.5.0] - Unreleased
 
+- Adversarial remediation: exact device/session/temperature admission across producers, bounded normal command mailbox and reserved Stop, default-read-only loopback API with explicit per-listener write mode.
+- Separate staged download from explicit safe restart; retain and precisely validate curve recovery journals, preserve independently edited device profiles, and resume interrupted local backup restoration without silently replacing unknown edits.
+- Hands-Free guide, bounded navigation history, spoken settings lookup, safe repeat, keyboard access, precise captions and pause/recovery; no automatic microphone or device action from setup or help.
+- Faster history projection, durable no-op saves, bounded exact-byte store witness and memoized replay/history filtering, with measured device-free safeguards and limited memory use.
+- Keep discovery generation-safe and bounded, prevent isolated startup registration, redact and cap CARTA reports, and preserve recoverable history on schema/read errors.
+
 - Dewpoint Connect: improve Bluetooth host responsiveness, model detection and recovery, HUD presentation, local voice handling and connection diagnostics.
 - Remove passive-card hover movement and bright flashes; unify single-line vertical alignment and multiline editor spacing; simplify picker model labels while retaining verification evidence.
 - Heat Curve Studio v2: five generic shape starters, responsive custom-first chart editing and keyframe dragging, duration rescaling, and one-click code sharing. Preserve existing edited/custom curves and legacy share-code compatibility.

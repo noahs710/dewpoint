@@ -272,7 +272,7 @@ impl AiService {
         (!self.busy() && !self.confirm_uninstall && self.status.feature_available(Feature::Speech))
             .then_some(self.status.speech_model)
     }
-    /// Called only by an explicit, currently permitted Enable voice action.
+    /// Called only by an explicit, currently permitted Enable Hands-Free action.
     /// This worker prepares speech files/preferences, not microphone capture.
     pub(crate) fn request_voice_auto_setup(&mut self) -> Result<u64,String> {
         self.request_voice_auto_setup_with(setup_voice)
@@ -301,7 +301,7 @@ impl AiService {
         if self.voice_setup_result.as_ref().is_some_and(|(id,_)| *id == ticket) {
             self.voice_setup_result.take().map(|(_,result)|result.and_then(|model| {
                 if self.confirm_uninstall || self.busy() || self.status.speech_model!=model || !self.status.feature_available(Feature::Speech) {
-                    Err("Local Whisper readiness changed after setup; retry Enable voice.".into())
+                    Err("Local Whisper readiness changed after setup; retry Enable Hands-Free.".into())
                 } else { Ok(model) }
             }))
         } else { None }
@@ -321,7 +321,7 @@ impl AiService {
             self.install_progress()
         } else { None })
     }
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.running.is_some()
     }
     fn cancelling(&self) -> bool {
@@ -656,11 +656,11 @@ impl AiService {
         let dir = self.status.dir.clone();
         self.spawn_job(kind, move |updates, cancel, waker| {
             let notice = match kind {
-                JobKind::VoiceAutoSetup { .. } => Notice::failure("Voice setup requires an explicit Enable voice request."),
+                JobKind::VoiceAutoSetup { .. } => Notice::failure("Voice setup requires an explicit Enable Hands-Free request."),
                 JobKind::InstallFeature(feature) => install(&dir, Some(feature), None, None, None, updates, cancel, waker),
                 JobKind::InstallSpeechModel(model) => install(&dir, Some(Feature::Speech), Some(model), None, None, updates, cancel, waker),
                 JobKind::SelectSpeechAcceleration(preference) => match dewpoint_ai::store::set_speech_acceleration_in(&dir, preference) {
-                    Ok(_) => Notice::success(format!("{} saved. The backend is checked on the next explicit Enable voice request; no microphone was opened.", preference.label())),
+                    Ok(_) => Notice::success(format!("{} saved. The backend is checked on the next explicit Enable Hands-Free request; no microphone was opened.", preference.label())),
                     Err(err) => Notice::failure(err),
                 },
                 JobKind::SelectSpeechModel(model) => match dewpoint_ai::store::set_speech_model_in(&dir, model) {
@@ -835,7 +835,7 @@ fn setup_voice(
     let result=(|| -> Result<(),String> {
         if cancelled() { return Err("Local Whisper setup cancelled.".into()); }
         let current=dewpoint_ai::status_in(dir);
-        if current.speech_model!=model { return Err("Selected speech tier changed; retry Enable voice.".into()); }
+        if current.speech_model!=model { return Err("Selected speech tier changed; retry Enable Hands-Free.".into()); }
         if !current.feature_ready(Feature::Speech) {
             let mut progress=|p:&InstallProgress| {
                 lock_updates(updates).progress=Some(p.clone());
@@ -849,7 +849,7 @@ fn setup_voice(
         // hash every model twice for the same explicit Enable request.
         let current=dewpoint_ai::status_in(dir);
         if current.speech_model!=model || !current.feature_ready(Feature::Speech) {
-            return Err("Selected Whisper tier changed or is incomplete; retry Enable voice.".into());
+            return Err("Selected Whisper tier changed or is incomplete; retry Enable Hands-Free.".into());
         }
         if !current.feature_available(Feature::Speech) {
             dewpoint_ai::store::set_feature_enabled_in(dir,Feature::Speech,true)?;
@@ -980,7 +980,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         .child(copy("OPTIONAL LOCAL AI COMPONENTS", 11., 600., MUTED))
         .child(copy(format!("{state_text} | {} cached components | {} total on disk", status.ok_count, mib(status.installed_bytes)), 11., 450., TEXT))
         .child(copy(format!("Selected tier + vision remaining: {} (full selected bundle: {})", mib(status.missing_bytes), mib(status.download_bytes_total)), 11., 400., MUTED))
-        .child(copy("Whisper and SmolVLM run locally. Installing or enabling components does not start capture. Use Enable voice for live Whisper; Record/Finish and file transcription are explicit review tools. Vision uses only the image you choose.", 11., 400., MUTED));
+        .child(copy("Whisper and SmolVLM run locally. Installing or enabling components does not start capture. Use Enable Hands-Free for live Whisper; Record/Finish and file transcription are explicit review tools. Vision uses only the image you choose.", 11., 400., MUTED));
     if s.local_whisper_voice_owned() {
         return card.child(copy("Local Whisper voice owns the selected speech model. Stop the microphone and verify release before changing, removing or running separate AI components.", 11.5, 550., MUTED).role("status").key("local-ai-live-voice-lock"));
     }

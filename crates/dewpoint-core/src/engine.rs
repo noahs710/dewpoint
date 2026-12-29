@@ -7,7 +7,7 @@ use crate::device::PuffcoDevice;
 use crate::display_temp::DisplayTemperatureState;
 use crate::carta_transport::{CartaMonitor, CartaMonitorState};
 use crate::error::{CoreError, StartStage};
-use crate::fields::{Family, OpState, ChamberType, START_MIN_BATTERY_PCT, SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F, UI_TEMP_MIN_F, UI_DURATION_MIN_S, UI_DURATION_MAX_S, EMERGENCY_TEMP_F};
+use crate::fields::{Family, OpState, ChamberType, START_MIN_BATTERY_PCT, SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F, UI_TEMP_MIN_F, UI_DURATION_MIN_S, UI_DURATION_MAX_S, validated_emergency_cutoff_f};
 use crate::lantern::{self, LanternFrame, LanternKind, LedParams};
 use crate::led_show::{self, LedShow};
 use crate::profile::{Profile, SLOT_COUNT};
@@ -16,10 +16,11 @@ use crate::session::SessionRecord;
 use crate::snapshot::*;
 use crate::store::{LedPrefs, LedSchedule, Store, StoreData};
 use crate::virtual_dev::virtual_link;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 const CURVE_SLOT: u8 = 3;
 const CURVE_VAULT_LEAVES: [&str; 7] = ["name", "temp", "time", "colr", "btmp", "btim", "intn"];
@@ -262,11 +263,32 @@ impl PhysicalDeviceScope {
     }
 }
 
+/// Operations that require a currently connected device even before dispatch.
+/// Never carry power, ready-mode or other exact-device commands into a new owner.
+fn requires_current_device(op: &Op) -> bool {
+    matches!(op, Op::PowerOff | Op::Sleep | Op::Wake | Op::SetReadySlot { .. }
+        | Op::SetDeviceName { .. } | Op::SetBrightness { .. } | Op::SetStealth { .. }
+        | Op::LanternStart { .. } | Op::LanternStartWith { .. } | Op::LanternStop | Op::RunLedShow { .. })
+}
+/// These can be purely local when disconnected, but may issue lighting writes
+/// if a connected owner exists. Capture either that owner or the absence of one.
+fn requires_device_or_local_scope(op: &Op) -> bool {
+    matches!(op, Op::SetLedParams { .. } | Op::SetLedSchedule { .. }
+        | Op::StopLedShow | Op::DeleteLedShow { .. })
+}
+/// Operations whose queued intent requires a captured connection, including
+/// an exact profile/session guard for a heater-affecting request.
+fn requires_observed_scope(op: &Op) -> bool {
+    requires_current_device(op) || requires_device_or_local_scope(op) || matches!(op, Op::Start { .. } | Op::StartTimed { .. } | Op::Stop | Op::StopCurve
+        | Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. } | Op::QuickTemp { .. }
+        | Op::SelectSlot { .. } | Op::SaveProfile { .. } | Op::RunCurve { .. })
+}
+
 fn scoped_current_device_action(op: &Op) -> bool {
-    matches!(
+    requires_current_device(op) || matches!(
         op,
-        Op::Disconnect | Op::RememberDevice(_) | Op::SaveProfile { .. }
-            | Op::SaveProfileIfCurrent { .. } | Op::SelectSlot { .. }
+        Op::Disconnect | Op::RememberDevice(_)
+            | Op::SaveProfileIfCurrent { .. }
             | Op::LanternSelect { .. } | Op::LanternStart { .. }
             | Op::LanternStartWith { .. } | Op::LanternStop
             | Op::SetLedParams { .. } | Op::SetBrightness { .. } | Op::SetStealth { .. }
@@ -300,9 +322,10 @@ impl PhysicalControlScope {
     pub fn new(device: PhysicalDeviceScope, guard: PhysicalControlGuard, observed_live_updated_ms: u64) -> Self {
         Self { device, guard, observed_live_updated_ms }
     }
+    pub fn device_scope(&self) -> &PhysicalDeviceScope { &self.device }
     fn matches_operation(&self, op: &Op) -> bool {
         match (&self.guard, op) {
-            (PhysicalControlGuard::EmergencyStop, Op::Stop) => true,
+            (PhysicalControlGuard::EmergencyStop, Op::Stop | Op::StopCurve) => true,
             (PhysicalControlGuard::Idle { expected_active_slot, expected_profile }, Op::SelectSlot { slot }) =>
                 *slot == expected_profile.slot && *expected_active_slot != Some(*slot),
             (PhysicalControlGuard::Idle { expected_active_slot, expected_profile }, Op::Start { slot }) =>
@@ -448,6 +471,7 @@ pub struct CurveRunScope {
     emergency_cutoff_f: f64,
 }
 impl CurveRunScope {
+    pub fn device_scope(&self) -> &PhysicalDeviceScope { &self.device }
     fn matches_operation(&self, op: &Op) -> bool {
         matches!(op, Op::RunCurve { id } if id == &self.curve.id)
     }
@@ -537,6 +561,11 @@ enum ScopedAdmission {
     Control(PhysicalControlScope),
     History(HistoryScope),
     Curve(CurveRunScope),
+    // Disconnected-only local intent must not acquire a new device at dispatch.
+    LocalWithoutDevice,
+    // Test/simulator compatibility is explicitly tied to the observed demo
+    // epoch, never an unscoped request that can later target physical hardware.
+    Simulator { family: Family, epoch: u64 },
 }
 
 struct ControlObservation<'a> {
@@ -581,9 +610,9 @@ fn control_fresh(updated: u64, now: u64) -> bool {
 }
 fn control_cutoff(settings: &crate::store::Settings) -> Result<Option<f64>, CoreError> {
     if !settings.emergency_cutoff { return Ok(None); }
-    let limit = settings.emergency_cutoff_f;
-    if !limit.is_finite() { return Err(control_denied("invalid thermal limit")); }
-    Ok(Some(if limit > 400.0 { limit } else { EMERGENCY_TEMP_F }))
+    let limit = validated_emergency_cutoff_f(settings.emergency_cutoff_f)
+        .ok_or_else(|| control_denied("invalid thermal limit"))?;
+    Ok(Some(limit))
 }
 fn control_target(settings: &crate::store::Settings, value: f64, min: f64) -> Result<(), CoreError> {
     if !value.is_finite() || !(min..=SAFE_TEMP_MAX_F).contains(&value)
@@ -595,7 +624,7 @@ fn control_thermal(
     settings: &crate::store::Settings, family: Family, temp: f64,
     heater: Option<f64>, status: HeaterRawStatus, start: bool,
 ) -> Result<(), CoreError> {
-    if !temp.is_finite() || (start && temp >= 580.0) {
+    if !temp.is_finite() || temp <= 0.0 || (start && temp >= 580.0) {
         return Err(control_denied("chamber temperature unavailable or too high"));
     }
     if let Some(limit) = control_cutoff(settings)? {
@@ -603,7 +632,7 @@ fn control_thermal(
             return Err(control_denied("chamber reached emergency thermal limit"));
         }
         match (family, heater, status) {
-            (_, Some(value), HeaterRawStatus::Measured) if value.is_finite() => {
+            (_, Some(value), HeaterRawStatus::Measured) if value.is_finite() && value > 0.0 => {
                 if value >= limit {
                     return Err(control_denied("secondary heater reached emergency thermal limit"));
                 }
@@ -745,6 +774,188 @@ impl Cmd {
     }
 }
 
+// Every producer shares this bounded command mailbox. One current-owner Stop
+// remains independently admissible even when regular slots are exhausted.
+const NORMAL_COMMAND_LIMIT: usize = 64;
+fn priority_stop(op: &Op) -> bool { matches!(op, Op::Stop | Op::StopCurve) }
+fn stop_supersedes(op: &Op) -> bool {
+    matches!(op, Op::Start { .. } | Op::StartTimed { .. } | Op::RunCurve { .. }
+        | Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. })
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CommandOwner {
+    Physical(PhysicalDeviceScope),
+    Simulator { family: Family, epoch: u64 },
+}
+impl CommandOwner {
+    fn from_scope(scope: Option<&ScopedAdmission>) -> Option<Self> {
+        match scope? {
+            ScopedAdmission::Device(scope) => Some(Self::Physical(scope.clone())),
+            ScopedAdmission::Control(scope) => Some(Self::Physical(scope.device.clone())),
+            ScopedAdmission::Curve(scope) => Some(Self::Physical(scope.device.clone())),
+            ScopedAdmission::Simulator { family, epoch } => Some(Self::Simulator {
+                family: *family, epoch: *epoch,
+            }),
+            ScopedAdmission::History(_) | ScopedAdmission::LocalWithoutDevice => None,
+        }
+    }
+    fn matches_snapshot(&self, snapshot: &Snapshot) -> bool {
+        match self {
+            Self::Physical(scope) => scope.matches_snapshot(snapshot),
+            Self::Simulator { family, epoch } => *epoch != 0
+                && snapshot.live.temp_display_epoch == Some(*epoch)
+                && snapshot.connection.status == ConnStatus::Connected
+                && snapshot.carta.is_none()
+                && snapshot.device.as_ref().is_some_and(|device| device.is_demo && device.family == *family),
+        }
+    }
+}
+fn reject_superseded(cmd: Cmd, reason: &'static str) {
+    tracing::debug!(target: "dewpoint_core::command_latency", kind = command_latency_kind(&cmd.op),
+        host_queue_ms = host_duration_ms(Instant::now(), cmd.queued_at),
+        "Host command cancelled before dispatch");
+    if let Some(reply) = cmd.reply {
+        let _ = reply.send(Err(control_denied(reason)));
+    }
+}
+#[derive(Default)]
+struct CommandQueueState {
+    normal: VecDeque<Cmd>,
+    urgent: Option<Cmd>,
+    stopping: Option<CommandOwner>,
+    closed: bool,
+}
+#[derive(Default)]
+struct CommandQueue {
+    state: StdMutex<CommandQueueState>,
+    wake: Notify,
+}
+impl CommandQueue {
+    /// The same lock protects admission, cancellation, and dequeue. No queued
+    /// same-owner heating intent can survive an admitted Stop just because an
+    /// independent HTTP/WS request or bridge producer won a scheduling race.
+    fn submit(&self, cmd: Cmd, snapshot: impl FnOnce() -> Arc<Snapshot>) -> Result<(), CoreError> {
+        let owner = CommandOwner::from_scope(cmd.scope.as_ref());
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed { return Err(CoreError::Other("engine is not running".into())); }
+        let mut superseded = Vec::new();
+        let mut replaced_stop = None;
+        if priority_stop(&cmd.op) {
+            // Re-evaluate current published identity inside the queue lock.
+            // The actor still performs authoritative admission before writing.
+            let owner = owner.ok_or_else(|| control_denied("missing captured Stop owner"))?;
+            if !owner.matches_snapshot(&snapshot()) {
+                return Err(control_denied("Stop device changed before queue admission"));
+            }
+            if state.urgent.as_ref().is_some_and(|pending|
+                CommandOwner::from_scope(pending.scope.as_ref()).as_ref() == Some(&owner)) {
+                return Err(control_denied("Stop already pending for this device"));
+            }
+            // A stale Stop for an old connection cannot occupy the sole urgent
+            // slot and block Stop on the newly verified current connection.
+            replaced_stop = state.urgent.take();
+            let mut retained = VecDeque::with_capacity(state.normal.len());
+            while let Some(queued) = state.normal.pop_front() {
+                if stop_supersedes(&queued.op)
+                    && CommandOwner::from_scope(queued.scope.as_ref()).as_ref() == Some(&owner)
+                {
+                    superseded.push(queued);
+                } else {
+                    retained.push_back(queued);
+                }
+            }
+            state.normal = retained;
+            state.urgent = Some(cmd);
+        } else {
+            if stop_supersedes(&cmd.op) && owner.as_ref().is_some_and(|pending_owner|
+                state.stopping.as_ref() == Some(pending_owner)
+                    || state.urgent.as_ref().is_some_and(|stop|
+                        CommandOwner::from_scope(stop.scope.as_ref()).as_ref() == Some(pending_owner))) {
+                return Err(control_denied("Stop pending for this device"));
+            }
+            if state.normal.len() >= NORMAL_COMMAND_LIMIT {
+                return Err(CoreError::Invalid("Engine command queue full; try again after pending actions finish. Nothing was applied.".into()));
+            }
+            state.normal.push_back(cmd);
+        }
+        drop(state);
+        self.wake.notify_one();
+        for cmd in superseded { reject_superseded(cmd, "operation superseded by Stop before dispatch"); }
+        if let Some(old) = replaced_stop {
+            reject_superseded(old, "Stop superseded for a different current device");
+        }
+        Ok(())
+    }
+    fn take_urgent_locked(state: &mut CommandQueueState) -> Option<Cmd> {
+        let cmd = state.urgent.take()?;
+        state.stopping = CommandOwner::from_scope(cmd.scope.as_ref());
+        Some(cmd)
+    }
+    fn take_urgent(&self) -> Option<Cmd> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed { return None; }
+        Self::take_urgent_locked(&mut state)
+    }
+    async fn next(&self) -> Option<Cmd> {
+        loop {
+            let notified = self.wake.notified();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.closed { return None; }
+                if let Some(cmd) = Self::take_urgent_locked(&mut state).or_else(|| state.normal.pop_front()) {
+                    return Some(cmd);
+                }
+            }
+            notified.await;
+        }
+    }
+    fn stop_pending_for(&self, owner: &CommandOwner) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.urgent.as_ref().is_some_and(|stop|
+            CommandOwner::from_scope(stop.scope.as_ref()).as_ref() == Some(owner))
+    }
+    fn finish_stop(&self) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).stopping = None;
+    }
+    fn is_empty(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.normal.is_empty() && state.urgent.is_none()
+    }
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed
+    }
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        state.normal.clear();
+        state.urgent = None;
+        drop(state);
+        self.wake.notify_one();
+    }
+}
+struct CommandSenderInner(Arc<CommandQueue>);
+impl Drop for CommandSenderInner {
+    fn drop(&mut self) { self.0.close(); }
+}
+#[derive(Clone)]
+struct CommandSender(Arc<CommandSenderInner>);
+struct CommandReceiver(Arc<CommandQueue>);
+impl Drop for CommandReceiver {
+    fn drop(&mut self) { self.0.close(); }
+}
+impl CommandReceiver {
+    fn take_urgent(&self) -> Option<Cmd> { self.0.take_urgent() }
+    async fn next(&self) -> Option<Cmd> { self.0.next().await }
+    fn stop_pending_for(&self, owner: &CommandOwner) -> bool { self.0.stop_pending_for(owner) }
+    fn finish_stop(&self) { self.0.finish_stop(); }
+    fn is_empty(&self) -> bool { self.0.is_empty() }
+    fn is_closed(&self) -> bool { self.0.is_closed() }
+}
+fn command_channel() -> (CommandSender, CommandReceiver) {
+    let queue = Arc::new(CommandQueue::default());
+    (CommandSender(Arc::new(CommandSenderInner(queue.clone()))), CommandReceiver(queue))
+}
+
 /// Labels contain no arguments, names, identifiers or other user data. This
 /// measures host receipt/queue and service time, never physical heater onset.
 fn command_latency_kind(op: &Op) -> &'static str {
@@ -774,7 +985,7 @@ enum Internal {
 /// Cloneable handle to the engine task.
 #[derive(Clone)]
 pub struct Engine {
-    tx: mpsc::UnboundedSender<Cmd>,
+    tx: CommandSender,
     snap_rx: watch::Receiver<Arc<Snapshot>>,
     temp_display_rx: watch::Receiver<DisplayTemperatureState>,
     store: Arc<StdMutex<Store>>,
@@ -782,7 +993,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn spawn(store: Store) -> Engine {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = command_channel();
         let store = Arc::new(StdMutex::new(store));
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let initial = Arc::new(base_snapshot(&store.lock().unwrap_or_else(|p| p.into_inner())));
@@ -795,37 +1006,115 @@ impl Engine {
         Engine { tx, snap_rx, temp_display_rx, store }
     }
 
+    /// Every producer, including HTTP/WS and convenience callers, captures
+    /// the real engine snapshot at submission. Claimed request payloads never
+    /// substitute for identity, readback profile, or heating/session evidence.
+    fn capture_command(&self, mut op: Op) -> Result<(Option<ScopedAdmission>, Op), CoreError> {
+        if !requires_observed_scope(&op) { return Ok((None, op)); }
+        let snapshot = self.snapshot();
+        if requires_device_or_local_scope(&op) && snapshot.device.is_none() && snapshot.carta.is_none() {
+            return Ok((Some(ScopedAdmission::LocalWithoutDevice), op));
+        }
+        let info = snapshot.device.as_ref().ok_or(CoreError::NotConnected)?;
+        if snapshot.connection.status != ConnStatus::Connected || snapshot.carta.is_some() {
+            return Err(CoreError::NotConnected);
+        }
+        if info.is_demo {
+            let epoch = snapshot.live.temp_display_epoch.filter(|epoch| *epoch != 0)
+                .ok_or_else(|| control_denied("simulator identity unavailable"))?;
+            return Ok((Some(ScopedAdmission::Simulator { family: info.family, epoch }), op));
+        }
+        let device = PhysicalDeviceScope::from_snapshot(&snapshot)
+            .ok_or_else(|| control_denied("physical identity unavailable"))?;
+        if let Op::RunCurve { id } = &op {
+            let mut matches = snapshot.curves.iter().filter(|curve| &curve.id == id);
+            let curve = matches.next().ok_or_else(|| curve_scope_error("stored curve unavailable"))?;
+            if matches.next().is_some() { return Err(curve_scope_error("ambiguous curve")); }
+            let scope = self.curve_run_scope(&snapshot, curve)?;
+            return Ok((Some(ScopedAdmission::Curve(scope)), op));
+        }
+        if let Op::SaveProfile { profile } = &op {
+            let expected = unique_control_profile(&snapshot.profiles, profile.slot)?.clone();
+            op = Op::SaveProfileIfCurrent { profile: profile.clone(), expected };
+            return Ok((Some(ScopedAdmission::Device(device)), op));
+        }
+        if requires_current_device(&op) || requires_device_or_local_scope(&op) {
+            return Ok((Some(ScopedAdmission::Device(device)), op));
+        }
+        // Normalize a missing explicit start slot to the exact *observed*
+        // active slot, never to an invented slot 0 or an out-of-range clamp.
+        match &mut op {
+            Op::Start { slot } | Op::StartTimed { slot, .. } if slot.is_none() =>
+                *slot = snapshot.active_slot,
+            _ => {}
+        }
+        let guard = match &op {
+            Op::Stop | Op::StopCurve => PhysicalControlGuard::EmergencyStop,
+            Op::Start { slot } | Op::StartTimed { slot, .. } => {
+                let slot = slot.ok_or_else(|| control_denied("active slot unavailable"))?;
+                let profile = unique_control_profile(&snapshot.profiles, slot)?.clone();
+                PhysicalControlGuard::Idle { expected_active_slot: snapshot.active_slot, expected_profile: profile }
+            }
+            Op::SelectSlot { slot } => PhysicalControlGuard::Idle {
+                expected_active_slot: snapshot.active_slot,
+                expected_profile: unique_control_profile(&snapshot.profiles, *slot)?.clone(),
+            },
+            Op::QuickTemp { .. } => {
+                let slot = snapshot.active_slot.ok_or_else(|| control_denied("active slot unavailable"))?;
+                PhysicalControlGuard::Idle { expected_active_slot: Some(slot),
+                    expected_profile: unique_control_profile(&snapshot.profiles, slot)?.clone() }
+            }
+            Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. } => {
+                let slot = snapshot.active_slot.ok_or_else(|| control_denied("active slot unavailable"))?;
+                let started = snapshot.session.started_at.clone().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| control_denied("session identity unavailable"))?;
+                PhysicalControlGuard::ProfileHeating { expected_active_slot: slot,
+                    expected_profile: unique_control_profile(&snapshot.profiles, slot)?.clone(),
+                    expected_session_started_at: started, expected_target_f: snapshot.live.target_f,
+                    expected_total_s: snapshot.live.total_s }
+            }
+            _ => return Err(control_denied("unexpected control operation")),
+        };
+        let scope = PhysicalControlScope::new(device, guard, snapshot.live.updated_ms);
+        if !scope.matches_operation(&op) { return Err(control_denied("operation/guard mismatch")); }
+        Ok((Some(ScopedAdmission::Control(scope)), op))
+    }
+
+    fn submit_command(&self, cmd: Cmd) -> Result<(), CoreError> {
+        self.tx.0.0.submit(cmd, || self.snapshot())
+    }
+
     pub fn post(&self, op: Op) {
-        let _ = self.tx.send(Cmd::new(None, op, None));
+        if let Err(error) = self.capture_command(op)
+            .and_then(|(scope, op)| self.submit_command(Cmd::new(scope, op, None))) {
+            tracing::warn!("posted control denied: {error}");
+        }
     }
 
     pub async fn call(&self, op: Op) -> Result<(), CoreError> {
+        let (scope, op) = self.capture_command(op)?;
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Cmd::new(None, op, Some(tx)))
-            .map_err(|_| CoreError::Other("engine is not running".into()))?;
+        self.submit_command(Cmd::new(scope, op, Some(tx)))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
 
-    /// Explicit, single-operation physical profile/lighting or current-device teardown/remember admission. Existing
-    /// unscoped callers and API behavior are unchanged. The supplied scope is
+    /// Explicit, single-operation physical profile/lighting or current-device teardown/remember admission.
+    /// The supplied scope is
     /// rechecked in the Host, not trusted simply because it was once observed.
     pub async fn call_scoped(&self, scope: PhysicalDeviceScope, op: Op) -> Result<(), CoreError> {
         if !scoped_current_device_action(&op) {
             return Err(CoreError::Invalid("Operation is not admitted by current physical device scope.".into()));
         }
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Cmd::new(Some(ScopedAdmission::Device(scope)), op, Some(tx)))
-            .map_err(|_| CoreError::Other("engine is not running".into()))?;
+        self.submit_command(Cmd::new(Some(ScopedAdmission::Device(scope)), op, Some(tx)))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
-    /// Explicit optional operation-specific physical control admission. The
-    /// existing unscoped API and profile/LED scope are unchanged.
+    /// Explicit operation-specific physical control admission. Other producers
+    /// also capture a fresh trusted snapshot through `capture_command`.
     pub async fn call_control_scoped(&self, scope: PhysicalControlScope, op: Op) -> Result<(), CoreError> {
         if !scope.matches_operation(&op) { return Err(control_denied("operation/guard mismatch")); }
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Cmd::new(Some(ScopedAdmission::Control(scope)), op, Some(tx)))
-            .map_err(|_| CoreError::Other("engine is not running".into()))?;
+        self.submit_command(Cmd::new(Some(ScopedAdmission::Control(scope)), op, Some(tx)))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
 
@@ -865,8 +1154,7 @@ impl Engine {
             return Err(history_error());
         }
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Cmd::new(Some(ScopedAdmission::History(scope)), op, Some(tx)))
-            .map_err(|_| CoreError::Other("engine is not running".into()))?;
+        self.submit_command(Cmd::new(Some(ScopedAdmission::History(scope)), op, Some(tx)))?;
         rx.await.map_err(|_| CoreError::Other("engine dropped the request".into()))?
     }
 
@@ -892,12 +1180,11 @@ impl Engine {
         canonical_curve(&guard.data,curve)?;
         Ok(scope)
     }
-    /// Opt-in single-use admission. Legacy API remains unchanged.
+    /// Single-use admission for the exact observed curve and device.
     pub async fn call_curve_scoped(&self,scope:CurveRunScope,op:Op)->Result<(),CoreError>{
         if !scope.matches_operation(&op)||!scope.belongs_to(&self.store){return Err(curve_scope_error("wrong operation or owner"));}
         let(tx,rx)=oneshot::channel();
-        self.tx.send(Cmd::new(Some(ScopedAdmission::Curve(scope)),op,Some(tx)))
-            .map_err(|_|CoreError::Other("engine is not running".into()))?;
+        self.submit_command(Cmd::new(Some(ScopedAdmission::Curve(scope)),op,Some(tx)))?;
         rx.await.map_err(|_|CoreError::Other("engine dropped the request".into()))?
     }
 
@@ -928,6 +1215,18 @@ impl Engine {
         guard.data.sessions.iter().find(|s| s.id == id).cloned()
     }
 
+    /// Update restart must not trust the default data of a store whose load
+    /// or recovery failed. Lock poisoning is also not a clean recovery receipt.
+    /// Restart is refused if a prior persistent save could not be committed.
+    /// An in-memory fixture has no on-disk store to preserve.
+    pub fn update_store_durable(&self) -> bool {
+        self.store.lock().ok().is_some_and(|store| store.path().as_os_str().is_empty() || !store.is_dirty())
+    }
+
+    pub fn update_store_recovery_clear(&self) -> bool {
+        self.store.lock().ok().is_some_and(|store| store.load_warning().is_none() && store.data.curve_vault.is_none())
+    }
+
     pub fn store_data(&self) -> StoreData {
         self.store.lock().unwrap_or_else(|p| p.into_inner()).data.clone()
     }
@@ -942,12 +1241,19 @@ fn stats_and_lists(store: &Store) -> (Vec<Curve>, Vec<SessionSummary>, Vec<Achie
     let st = d.stats();
     let ach = achievement_views(&st, &d.unlocked);
     let unlocked_count = ach.iter().filter(|v| v.unlocked).count() as u32;
-    let ranked = d.sessions.iter().filter(|r| r.grade() != "-");
-    let avg_score = ranked.clone().map(|r| r.total()).sum::<f64>() / ranked.clone().count().max(1) as f64;
-    let best_grade = ranked
-        .max_by(|a, b| a.total().partial_cmp(&b.total()).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|r| r.grade().to_string())
-        .unwrap_or_default();
+    // Preserve the original sum order and max_by's last-equal-record tie rule.
+    let mut sum = 0.;
+    let mut count = 0usize;
+    let mut best: Option<&SessionRecord> = None;
+    for r in d.sessions.iter().filter(|r| r.grade() != "-") {
+        sum += r.total();
+        count += 1;
+        if best.is_none_or(|old| old.total().partial_cmp(&r.total()).unwrap_or(std::cmp::Ordering::Equal) != std::cmp::Ordering::Greater) {
+            best = Some(r);
+        }
+    }
+    let avg_score = sum / count.max(1) as f64;
+    let best_grade = best.map(|r| r.grade().to_string()).unwrap_or_default();
     let stats = StatsView {
         total_sessions: d.sessions.len() as u32,
         completed_sessions: st.completed_sessions,
@@ -1314,10 +1620,12 @@ impl Host {
         let now = now_rfc3339();
         let fresh = self.with_store(|s| {
             let fresh = s.data.refresh_unlocks(&now);
-            s.mark_dirty();
             if fresh.is_empty() {
                 return Vec::new();
             }
+            // No new unlock means no Store mutation. Preserve unrelated dirty
+            // work, but don't force a full durable save on routine no-op polls.
+            s.mark_dirty();
             let stats = s.data.stats();
             let all = achievement_views(&stats, &s.data.unlocked);
             fresh
@@ -1511,70 +1819,164 @@ impl Host {
         }
     }
 
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, mut ev: mpsc::UnboundedReceiver<Internal>) {
+    async fn handle_command(&mut self, cmd: Cmd, rx: &CommandReceiver) {
+        let started = Instant::now();
+        let queued_at = cmd.queued_at;
+        let kind = command_latency_kind(&cmd.op);
+        let urgent = priority_stop(&cmd.op);
+        let owner = CommandOwner::from_scope(cmd.scope.as_ref());
+        let stop_can_supersede = stop_supersedes(&cmd.op);
+        let stopped = || stop_can_supersede && owner.as_ref().is_some_and(|owner| rx.stop_pending_for(owner));
+        let denied = || control_denied("operation superseded by Stop before mutation");
+        let res = if stopped() { Err(denied()) } else { match cmd.scope {
+            Some(ScopedAdmission::Device(scope)) => match self.admit_physical_scope(&scope, &cmd.op) {
+                Ok(()) => match cmd.op {
+                    Op::SaveProfileIfCurrent { profile, expected } =>
+                        self.op_save_profile_checked(profile, Some(expected)).await,
+                    op => self.handle_op(op).await,
+                },
+                Err(e) => Err(e),
+            },
+            Some(ScopedAdmission::Control(scope)) => match self.admit_control_scope(&scope, &cmd.op).await {
+                // A Stop arriving during the read-only physical preflight
+                // prevents its now-obsolete operation from entering mutation.
+                Ok(()) if stopped() => Err(denied()),
+                Ok(()) => self.handle_op(cmd.op).await,
+                Err(e) => Err(e),
+            },
+            Some(ScopedAdmission::LocalWithoutDevice) => {
+                if requires_device_or_local_scope(&cmd.op) && self.dev.is_none()
+                    && self.carta_monitor.is_none() && self.carta_identity.is_none() {
+                    self.handle_op(cmd.op).await
+                } else { Err(control_denied("device owner changed before local operation")) }
+            },
+            Some(ScopedAdmission::History(scope)) => self.handle_history_scoped(scope, cmd.op),
+            Some(ScopedAdmission::Curve(scope)) => match self.admit_curve_scope(&scope,&cmd.op).await {
+                Ok(_) if stopped() => Err(denied()),
+                Ok(backup) => self.op_run_curve_with_backup(&scope.curve.id,Some(backup)).await,
+                Err(e) => Err(e),
+            },
+            Some(ScopedAdmission::Simulator { family, epoch }) => {
+                if self.device_info.as_ref().is_some_and(|info| info.is_demo && info.family == family)
+                    && self.dev.is_some() && self.live.temp_display_epoch == Some(epoch)
+                    && self.temp_display_tx.borrow().epoch() == Some(epoch)
+                    && self.connection.status == ConnStatus::Connected {
+                    self.handle_op(cmd.op).await
+                } else { Err(control_denied("simulator ownership changed")) }
+            }
+            None if requires_observed_scope(&cmd.op) => Err(control_denied("missing captured ownership")),
+            None => self.handle_op(cmd.op).await,
+        }};
+        let succeeded = res.is_ok();
+        if cmd.reply.is_some() {
+            if succeeded {
+                // Publish before replying so callers observing the snapshot see the effect.
+                self.publish();
+            }
+        } else {
+            if let Err(e) = &res {
+                self.activity("error", friendly_error(e));
+            }
+            self.publish();
+        }
+        let finished = Instant::now();
+        tracing::debug!(target: "dewpoint_core::command_latency", kind, succeeded,
+            host_queue_ms = host_duration_ms(started, queued_at),
+            host_service_ms = host_duration_ms(finished, started),
+            host_total_ms = host_duration_ms(finished, queued_at),
+            "Host command completed (not physical completion)");
+        if urgent { rx.finish_stop(); }
+        if let Some(reply) = cmd.reply {
+            let _ = reply.send(res);
+        }
+    }
+
+    async fn service_due(&mut self, rx: &CommandReceiver, ev: &mpsc::UnboundedReceiver<Internal>) -> bool {
+        // poll_tick publishes accepted telemetry itself; publish
+        // again here only if a later tick may have changed state.
+        let mut published = false;
+        let mut did_poll = false;
+        if self.dev.is_some() && Instant::now() >= self.poll_due {
+            let started = Instant::now();
+            let idle_before = rx.is_empty() && ev.is_empty() && self.quiescent_idle_poll(started);
+            self.poll_tick(&|| !rx.is_empty()).await;
+            did_poll = true;
+            published = true;
+            let finished = Instant::now();
+            let interval = self.poll_interval();
+            let idle_after = idle_before && rx.is_empty() && ev.is_empty()
+                && self.quiescent_idle_poll(finished)
+                && self.poll_fails == 0 && !self.live.stale;
+            self.poll_due = finished + idle_poll_delay(interval, finished.saturating_duration_since(started), idle_after);
+        }
+        // A user action can arrive during the complete, serialized
+        // telemetry batch. Yield at this safe boundary rather
+        // than putting optional lighting work ahead of it. Due
+        // times stay unchanged, so the next idle turn services
+        // them; no in-flight BLE transaction is cancelled.
+        if rx.is_empty() && self.lantern_active && self.dev.is_some() && Instant::now() >= self.lantern_due {
+            self.lantern_tick().await;
+            published = false;
+        }
+        if rx.is_empty() && self.dev.is_some() && Instant::now() >= self.led_sched_due {
+            self.led_sched_due = Instant::now() + Duration::from_secs(10);
+            self.led_schedule_tick().await;
+            published = false;
+        }
+        if self.curve_run.is_some() {
+            self.poll_due = self.poll_due.min(Instant::now() + Duration::from_millis(150));
+        }
+        if !published {
+            self.publish();
+        }
+        did_poll
+    }
+
+    async fn run(mut self, rx: CommandReceiver, mut ev: mpsc::UnboundedReceiver<Internal>) {
         self.evaluate_daily(chrono::Local::now());
         self.publish();
         let far = Duration::from_secs(3600);
+        let mut urgent_since_poll = false;
         loop {
+            if rx.is_closed() { break; }
             let poll_due = if self.dev.is_some() { self.poll_due } else { Instant::now() + far };
             let lantern_due = if self.lantern_active && self.dev.is_some() { self.lantern_due } else { Instant::now() + far };
             let sched_due = if self.dev.is_some() { self.led_sched_due } else { Instant::now() + far };
             let carta_due = self.carta_expiry()
                 .filter(|_| self.carta_monitor.is_some() && !self.snap_tx.borrow().carta.as_ref().is_some_and(|c| c.stale))
                 .unwrap_or_else(|| Instant::now() + far);
-            let due = poll_due.min(lantern_due).min(sched_due).min(carta_due);
+            let mandatory_due = poll_due.min(carta_due);
+            // Optional work never holds up a queued command. Due safety polling
+            // cannot itself be starved by sustained ordinary command arrivals.
+            let due = if rx.is_empty() { mandatory_due.min(lantern_due).min(sched_due) }
+                else { mandatory_due };
+            // An already queued Stop gets first turn. After one Stop, service
+            // due safety telemetry before another command; an in-flight BLE
+            // transaction is never interrupted or replayed.
+            if !urgent_since_poll || Instant::now() < mandatory_due {
+                if let Some(cmd) = rx.take_urgent() {
+                    self.handle_command(cmd, &rx).await;
+                    urgent_since_poll = true;
+                    continue;
+                }
+            }
+            // A Tokio timer can still return Pending for an already elapsed
+            // Instant on its first poll (timer-wheel granularity). Do not
+            // let a ready normal command win that small but repeatable race.
+            if Instant::now() >= due {
+                if self.service_due(&rx, &ev).await { urgent_since_poll = false; }
+                continue;
+            }
             tokio::select! {
                 biased;
-                cmd = rx.recv() => {
-                    match cmd {
-                        Some(cmd) => {
-                            let started = Instant::now();
-                            let queued_at = cmd.queued_at;
-                            let kind = command_latency_kind(&cmd.op);
-                            let res = match cmd.scope {
-                                Some(ScopedAdmission::Device(scope)) => match self.admit_physical_scope(&scope, &cmd.op) {
-                                    Ok(()) => match cmd.op {
-                                        Op::SaveProfileIfCurrent { profile, expected } =>
-                                            self.op_save_profile_checked(profile, Some(expected)).await,
-                                        op => self.handle_op(op).await,
-                                    },
-                                    Err(e) => Err(e),
-                                },
-                                Some(ScopedAdmission::Control(scope)) => match self.admit_control_scope(&scope, &cmd.op).await {
-                                    Ok(()) => self.handle_op(cmd.op).await,
-                                    Err(e) => Err(e),
-                                },
-                                Some(ScopedAdmission::History(scope)) => self.handle_history_scoped(scope, cmd.op),
-                                Some(ScopedAdmission::Curve(scope)) => match self.admit_curve_scope(&scope,&cmd.op).await {
-                                    Ok(backup) => self.op_run_curve_with_backup(&scope.curve.id,Some(backup)).await,
-                                    Err(e) => Err(e),
-                                },
-                                None => self.handle_op(cmd.op).await,
-                            };
-                            let succeeded = res.is_ok();
-                            if cmd.reply.is_some() {
-                                if succeeded {
-                                    // Publish before replying so callers observing the snapshot see the effect.
-                                    self.publish();
-                                }
-                            } else {
-                                if let Err(e) = &res {
-                                    self.activity("error", friendly_error(e));
-                                }
-                                self.publish();
-                            }
-                            let finished = Instant::now();
-                            tracing::debug!(target: "dewpoint_core::command_latency", kind, succeeded,
-                                host_queue_ms = host_duration_ms(started, queued_at),
-                                host_service_ms = host_duration_ms(finished, started),
-                                host_total_ms = host_duration_ms(finished, queued_at),
-                                "Host command completed (not physical completion)");
-                            if let Some(reply) = cmd.reply {
-                                let _ = reply.send(res);
-                            }
-                        }
-                        None => break,
-                    }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {
+                    if self.service_due(&rx, &ev).await { urgent_since_poll = false; }
+                }
+                cmd = rx.next() => {
+                    let Some(cmd) = cmd else { break };
+                    let urgent = priority_stop(&cmd.op);
+                    self.handle_command(cmd, &rx).await;
+                    if urgent { urgent_since_poll = true; }
                 }
                 evt = ev.recv() => {
                     match evt {
@@ -1631,43 +2033,7 @@ impl Host {
                         None => {}
                     }
                 }
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due)) => {
-                    // poll_tick publishes accepted telemetry itself; publish
-                    // again here only if a later tick may have changed state.
-                    let mut published = false;
-                    if self.dev.is_some() && Instant::now() >= self.poll_due {
-                        let started = Instant::now();
-                        let idle_before = rx.is_empty() && ev.is_empty() && self.quiescent_idle_poll(started);
-                        self.poll_tick(&|| !rx.is_empty()).await;
-                        published = true;
-                        let finished = Instant::now();
-                        let interval = self.poll_interval();
-                        let idle_after = idle_before && rx.is_empty() && ev.is_empty()
-                            && self.quiescent_idle_poll(finished)
-                            && self.poll_fails == 0 && !self.live.stale;
-                        self.poll_due = finished + idle_poll_delay(interval, finished.saturating_duration_since(started), idle_after);
-                    }
-                    // A user action can arrive during the complete, serialized
-                    // telemetry batch. Yield at this safe boundary rather
-                    // than putting optional lighting work ahead of it. Due
-                    // times stay unchanged, so the next idle turn services
-                    // them; no in-flight BLE transaction is cancelled.
-                    if rx.is_empty() && self.lantern_active && self.dev.is_some() && Instant::now() >= self.lantern_due {
-                        self.lantern_tick().await;
-                        published = false;
-                    }
-                    if rx.is_empty() && self.dev.is_some() && Instant::now() >= self.led_sched_due {
-                        self.led_sched_due = Instant::now() + Duration::from_secs(10);
-                        self.led_schedule_tick().await;
-                        published = false;
-                    }
-                    if self.curve_run.is_some() {
-                        self.poll_due = self.poll_due.min(Instant::now() + Duration::from_millis(150));
-                    }
-                    if !published {
-                        self.publish();
-                    }
-                }
+
             }
         }
         let _ = self.retire_scan().await;
@@ -1820,11 +2186,14 @@ impl Host {
         // Disconnect is a same-device explicit teardown, not an idle-only write.
         // Existing handler owns cleanup even if session/curve/telemetry is active.
         // Identity, live epoch, and current transport must still match above.
-        if matches!(op, Op::Disconnect) {
+        if matches!(op, Op::Disconnect | Op::PowerOff | Op::Sleep | Op::Wake) {
             return Ok(());
         }
         // Profile/lighting and Remember remain intentionally conservative.
         // Never transfer an idle-time action into an active/unknown session.
+        if matches!(op, Op::SaveProfileIfCurrent { .. }) && !control_fresh(self.live.updated_ms, now_ms()) {
+            return Err(control_denied("stale or unverified profile telemetry"));
+        }
         if self.live.stale
             || self.scan.scanning
             || self.rec.is_some()
@@ -2390,6 +2759,9 @@ impl Host {
                 Ok(())
             }
             Op::UpdateSettings(patch) => {
+                if patch.emergency_cutoff_f.is_some_and(|v| validated_emergency_cutoff_f(v).is_none()) {
+                    return Err(control_denied("invalid thermal limit"));
+                }
                 let mut changed_port = None;
                 if let Some(v) = patch.api_enabled {
                     self.settings.api_enabled = v;
@@ -2408,9 +2780,9 @@ impl Host {
                     self.settings.emergency_cutoff = v;
                 }
                 if let Some(v) = patch.emergency_cutoff_f {
-                    if v.is_finite() {
-                        self.settings.emergency_cutoff_f = v.clamp(400.0, 644.0);
-                    }
+                    // Reject malformed thresholds rather than changing them.
+                    self.settings.emergency_cutoff_f = validated_emergency_cutoff_f(v)
+                        .ok_or_else(|| control_denied("invalid thermal limit"))?;
                 }
                 if let Some(v) = patch.notify_unlocks {
                     self.settings.notify_unlocks = v;
@@ -2523,7 +2895,7 @@ impl Host {
                 self.scan.error = None;
                 self.scan.last_scan = Some(now_rfc3339());
             }
-            Err(e) => self.scan.error = Some(friendly_error(&e)),
+            Err(e) => { self.scan.devices.clear(); self.scan.last_scan = None; self.scan.error = Some(friendly_error(&e)); },
         }
     }
 
@@ -2619,18 +2991,21 @@ impl Host {
             return Ok(());
         }
         self.scan.devices.clear();
+        self.scan.last_scan = None;
+        ble::clear_registry();
         self.scan.scanning = true;
         self.scan.error = None;
         crate::carta_log::record(crate::carta_log::Event::ScanRequested);
-        self.scan.bluetooth_on = ble::bluetooth_enabled().await;
+        let adapter = ble::powered_adapter().await;
+        self.scan.bluetooth_on = adapter.is_ok();
         self.publish();
-        if !self.scan.bluetooth_on {
+        let Ok(adapter) = adapter else {
             self.scan.scanning = false;
             self.scan.error = Some("Bluetooth is turned off or no adapter was found.".into());
             crate::carta_log::record(crate::carta_log::Event::AdapterUnavailable);
             self.publish();
             return Err(CoreError::Ble("Bluetooth is turned off or no adapter was found.".into()));
-        }
+        };
         let target = self.auto_connect_target().map(str::to_owned);
         let show_all = std::env::var("DEWPOINT_SHOW_ALL_BLE").map(|v| v != "0").unwrap_or(false);
         let mode = if show_all { ble::ScanMode::All } else { ble::ScanMode::PuffcoOnly };
@@ -2640,7 +3015,8 @@ impl Host {
         let (cancel, rx) = watch::channel(false);
         let join = tokio::spawn(async move {
             let stream_tx = ev_tx.clone();
-            let res = ble::scan_until(
+            let res = ble::scan_until_with_adapter(
+                Some(adapter),
                 Duration::from_secs(6),
                 mode,
                 Duration::from_secs(6),
@@ -2914,8 +3290,8 @@ impl Host {
         if pending {
             let idle = dev.read_state().await.map(|st| !st.is_heating()).unwrap_or(false);
             if idle {
-                if self.recover_pending_vault(&dev).await.is_err() {
-                    self.activity("error", "A curve backup is still pending: could not restore slot 4, will retry automatically");
+                if let Err(error) = self.recover_pending_vault(&dev).await {
+                    self.activity("error", format!("Curve backup retained: {}. Confirm idle and original/scratch slot ownership; no independent edits are auto-overwritten.", friendly_error(&error)));
                 }
             } else {
                 self.activity("profile", "A curve backup is pending and will be restored once the device is idle");
@@ -2940,10 +3316,7 @@ impl Host {
         let Some(v) = self.with_store(|s| s.data.curve_vault.clone()) else {
             return Ok(false);
         };
-        let idle = dev.read_state().await.map(|st| !st.is_heating()).unwrap_or(false);
-        if !idle {
-            return Err(CoreError::Invalid("The device is still heating. The curve backup will be restored once it is idle.".into()));
-        }
+        vault_require_idle(dev).await?;
         restore_vault(dev, &v, v.original_slot, self.device_info.as_ref().map(|info| info.is_demo)).await?;
         self.clear_vault_if_match(&v.created_at);
         if let Some(p) = self.profiles.get_mut(v.slot as usize) {
@@ -3021,8 +3394,8 @@ impl Host {
         if self.live.temp_f >= 580.0 {
             return Err(CoreError::Invalid("Chamber is too hot to start. Let it cool down.".into()));
         }
-        let slot = slot.or(self.active_slot).unwrap_or(0).min((SLOT_COUNT - 1) as u8);
-        let profile = self.profiles.get(slot as usize).cloned().unwrap_or_else(|| Profile::default_slot(slot));
+        let slot = slot.or(self.active_slot).ok_or_else(|| control_denied("active slot unavailable"))?;
+        let profile = unique_control_profile(&self.profiles, slot)?.clone();
         let override_delta = match duration_override_s {
             Some(target) => {
                 let delta = target - profile.duration_s;
@@ -3079,9 +3452,10 @@ impl Host {
         if !self.live.heating {
             return Err(CoreError::Invalid("Boost is only available while a session is heating.".into()));
         }
-        let slot = self.rec.as_ref().and_then(|r| r.profile_slot).or(self.active_slot).unwrap_or(0) as usize;
-        let profile = self.profiles.get(slot).cloned().unwrap_or_else(|| Profile::default_slot(slot as u8));
-        self.verify_peak_activation_intensity(&dev, slot as u8).await?;
+        let slot = self.rec.as_ref().and_then(|r| r.profile_slot).or(self.active_slot)
+            .ok_or_else(|| control_denied("active slot unavailable"))?;
+        let profile = unique_control_profile(&self.profiles, slot)?.clone();
+        self.verify_peak_activation_intensity(&dev, slot).await?;
         dev.boost(profile.boost_temp_f * 5.0 / 9.0, profile.boost_time_s).await?;
         self.activity("session", format!("Boosted +{:.0}°F for +{:.0}s", profile.boost_temp_f, profile.boost_time_s));
         self.wake_poll();
@@ -3093,8 +3467,10 @@ impl Host {
         if self.live.heating {
             return Err(CoreError::Invalid("Stop the session before changing the setpoint. Use Boost during a session.".into()));
         }
-        let slot = self.active_slot.unwrap_or(0).min((SLOT_COUNT - 1) as u8);
-        let temp = temp_f.clamp(SAFE_TEMP_MIN_F, SAFE_TEMP_MAX_F);
+        let slot = self.active_slot.ok_or_else(|| control_denied("active slot unavailable"))?;
+        unique_control_profile(&self.profiles, slot)?;
+        control_target(&self.settings, temp_f, UI_TEMP_MIN_F)?;
+        let temp = temp_f;
         let written = dev.write_leaf_f(slot, "temp", temp).await;
         let observed = dev.verify_profile_number(slot, "temp", temp).await;
         self.wake_poll();
@@ -3127,6 +3503,9 @@ impl Host {
         if profile.slot as usize >= SLOT_COUNT {
             return Err(CoreError::Invalid("profile slot must be 0..3".into()));
         }
+        // A draft's sanitized display bounds are not physical write bounds.
+        // Reject rather than silently clamp a requested temperature upward.
+        control_target(&self.settings, profile.temp_f, UI_TEMP_MIN_F)?;
         let profile = profile.sanitized();
         if dev.family == Family::Peak && profile.intensity == crate::fields::PEAK_XL_INTENSITY {
             profile.validate_selection(dev.family)?;
@@ -3343,7 +3722,9 @@ impl Host {
             (original_slot,leaves)
         };
         let owner = curve_vault_owner(&dev, self.device_info.as_ref().map(|info| info.is_demo))?;
-        let backup = VaultBackup { owner: Some(owner), curve_id: curve.id.clone(), slot: CURVE_SLOT, original_slot, leaves, created_at: fresh_vault_stamp() };
+        let expected_scratch = curve_scratch_bytes(dev.family, &leaves, initial_temp_f, duration)?;
+        let backup = VaultBackup { owner: Some(owner), curve_id: curve.id.clone(), slot: CURVE_SLOT, original_slot, leaves,
+            expected_scratch: Some(expected_scratch), created_at: fresh_vault_stamp() };
         validate_vault_shape(&backup)?;
         // Persist the vault before touching the device so an interrupted run can always be undone.
         let backup_saved = backup.clone();
@@ -3362,20 +3743,27 @@ impl Host {
             Ok(())
         })?;
 
-        // Scratch profile written leaf by leaf: Profile::validate enforces the 400 F UI floor for
-        // user profiles, but valid curves may start anywhere in 350..590 F.
-        let scratch_color = Rgb { r: 255, g: 107, b: 44, anim: crate::codec::ANIM_CIRCLING };
-
-        // Write + verify the curve slot, then start.
+        // Use precisely the journaled scratch plan, including unchanged Proxy
+        // fields. This prevents setup/recovery from drifting to different bytes.
+        let mut start_attempted = false;
         let setup: Result<(), CoreError> = async {
-            dev.write_leaf_raw(CURVE_SLOT, "name", b"Dewpoint Curve").await?;
-            dev.write_leaf_f(CURVE_SLOT, "temp", initial_temp_f).await?;
-            dev.write_leaf_f(CURVE_SLOT, "time", duration).await?;
-            if dev.family != Family::Proxy {
-                dev.write_leaf_raw(CURVE_SLOT, "colr", &encode_rgb_for(dev.family, &scratch_color)).await?;
-                let _ = dev.write_leaf_f(CURVE_SLOT, "btmp", 10.0).await;
-                let _ = dev.write_leaf_f(CURVE_SLOT, "btim", 15.0).await;
-                let _ = dev.write_leaf_f(CURVE_SLOT, "intn", 0.5).await;
+            let planned = backup.expected_scratch.as_ref()
+                .ok_or_else(|| CoreError::Invalid("Missing exact scratch plan".into()))?;
+            for (leaf, raw) in planned {
+                let original = backup.leaves.iter().find(|(name, _)| name == leaf)
+                    .ok_or_else(|| CoreError::Invalid("Missing original scratch leaf".into()))?;
+                if original.1 == *raw { continue; }
+                vault_require_idle(&dev).await?;
+                if dev.read_f("active_slot").await? != f64::from(original_slot) {
+                    return Err(CoreError::Invalid("Active slot changed during curve setup; backup retained".into()));
+                }
+                if dev.read_scoped_backup_leaf(CURVE_SLOT, leaf).await? != original.1 {
+                    return Err(CoreError::Invalid("Scratch profile changed before setup; backup retained".into()));
+                }
+                let result = dev.write_leaf_raw(CURVE_SLOT, leaf, raw).await;
+                // Preserve existing optional Peak boost/intensity handling; a
+                // rejected leaf remains original, which recovery accepts.
+                if !matches!(leaf.as_str(), "btmp" | "btim" | "intn") { result?; }
             }
             // Proxy scratch keeps its exact original LED projector, boost and
             // intensity bytes. No compact LED encoding or unrelated writes.
@@ -3386,21 +3774,39 @@ impl Host {
             if (readback.duration_s - duration).abs() > duration.max(10.0) * 0.12 {
                 return Err(CoreError::Invalid("Device did not accept the curve duration.".into()));
             }
+            vault_require_idle(&dev).await?;
+            if dev.read_f("active_slot").await? != f64::from(original_slot) {
+                return Err(CoreError::Invalid("Active slot changed before selecting the curve scratch".into()));
+            }
             dev.select_slot(CURVE_SLOT).await?;
             tokio::time::sleep(Duration::from_millis(40)).await;
             self.verify_peak_activation_intensity(&dev, CURVE_SLOT).await?;
+            vault_require_idle(&dev).await?;
+            if dev.read_f("active_slot").await? != f64::from(CURVE_SLOT) {
+                return Err(CoreError::Invalid("Curve scratch slot was not confirmed before Start".into()));
+            }
+            start_attempted = true;
             dev.start_session(CURVE_SLOT).await?;
             Ok(())
         }
         .await;
         if let Err(e) = setup {
-            let _ = dev.stop_session().await;
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // A failed pre-Start profile/slot comparison is not authority to
+            // stop an unrelated session. Only clean up a possibly applied Start
+            // on the exact scratch owner which is observed heating right now.
+            if start_attempted
+                && curve_vault_owner(&dev, self.device_info.as_ref().map(|info| info.is_demo)).ok().as_ref() == backup.owner.as_ref()
+                && dev.read_f("active_slot").await.is_ok_and(|slot| slot == f64::from(CURVE_SLOT))
+                && dev.read_state().await.is_ok_and(OpState::is_heating)
+            {
+                let _ = dev.stop_session().await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
             match restore_vault(&dev, &backup, original_slot, self.device_info.as_ref().map(|info| info.is_demo)).await {
                 Ok(()) => self.clear_vault_if_match(&backup.created_at),
                 Err(re) => {
                     tracing::warn!("vault restore after failed curve start failed: {re}");
-                    self.activity("error", "A curve backup is still pending: could not restore slot 4, will retry automatically");
+                    self.activity("error", format!("Curve backup retained: {}. Confirm the device is idle, and export your data before manually recovering any independently edited profile.", friendly_error(&re)));
                 }
             }
             self.activity("error", format!("Curve could not start: {}", friendly_error(&e)));
@@ -5136,17 +5542,44 @@ fn curve_vault_owner(dev: &PuffcoDevice, simulator: Option<bool>) -> Result<crat
     })
 }
 
+fn curve_scratch_bytes(family: Family, originals: &[(String, Vec<u8>)], temp_f: f64, duration_s: f64)
+    -> Result<Vec<(String, Vec<u8>)>, CoreError> {
+    let scratch_color = Rgb { r: 255, g: 107, b: 44, anim: crate::codec::ANIM_CIRCLING };
+    let encode_number = |leaf: &str, value| {
+        let kind = crate::fields::profile_kind(leaf, family)
+            .ok_or_else(|| CoreError::Invalid(format!("Unknown scratch leaf {leaf}")))?;
+        crate::codec::encode(kind, family, &Value::F(value))
+    };
+    originals.iter().map(|(leaf, raw)| {
+        let planned = match leaf.as_str() {
+            "name" => b"Dewpoint Curve".to_vec(),
+            "temp" => encode_number(leaf, temp_f)?,
+            "time" => encode_number(leaf, duration_s)?,
+            "colr" if family != Family::Proxy => encode_rgb_for(family, &scratch_color),
+            "btmp" if family != Family::Proxy => encode_number(leaf, 10.0)?,
+            "btim" if family != Family::Proxy => encode_number(leaf, 15.0)?,
+            "intn" if family != Family::Proxy => encode_number(leaf, 0.5)?,
+            _ => raw.clone(),
+        };
+        Ok((leaf.clone(), planned))
+    }).collect()
+}
+
+fn complete_vault_leaves(leaves: &[(String, Vec<u8>)]) -> bool {
+    leaves.len() == CURVE_VAULT_LEAVES.len() && !CURVE_VAULT_LEAVES.iter().any(|leaf| {
+        let mut entries = leaves.iter().filter(|(name, _)| name.as_str() == *leaf);
+        entries.next().is_none_or(|(_, raw)| match *leaf {
+            "name" => raw.is_empty() || raw.len() > 120 || std::str::from_utf8(raw).is_err(),
+            "colr" => raw.is_empty() || raw.len() > 4096,
+            _ => raw.len() != 4,
+        }) || entries.next().is_some()
+    })
+}
+
 fn validate_vault_shape(backup: &VaultBackup) -> Result<(), CoreError> {
     if backup.slot != CURVE_SLOT || backup.original_slot as usize >= SLOT_COUNT
-        || backup.leaves.len() != CURVE_VAULT_LEAVES.len()
-        || CURVE_VAULT_LEAVES.iter().any(|leaf| {
-            let mut entries = backup.leaves.iter().filter(|(name, _)| name.as_str() == *leaf);
-            entries.next().is_none_or(|(_, raw)| match *leaf {
-                "name" => raw.is_empty() || raw.len() > 120 || std::str::from_utf8(raw).is_err(),
-                "colr" => raw.is_empty() || raw.len() > 4096,
-                _ => raw.len() != 4,
-            }) || entries.next().is_some()
-        })
+        || !complete_vault_leaves(&backup.leaves)
+        || backup.expected_scratch.as_ref().is_some_and(|leaves| !complete_vault_leaves(leaves))
     {
         return Err(CoreError::Invalid("Curve backup is incomplete or invalid; retained without writing".into()));
     }
@@ -5158,6 +5591,20 @@ async fn vault_require_idle(dev: &PuffcoDevice) -> Result<(), CoreError> {
         return Err(CoreError::Invalid("Curve backup awaits a verified idle device".into()));
     }
     Ok(())
+}
+
+async fn vault_active_slot(dev: &PuffcoDevice, backup: &VaultBackup) -> Result<u8, CoreError> {
+    vault_require_idle(dev).await?;
+    let slot = dev.read_f("active_slot").await?;
+    if slot == f64::from(backup.original_slot) { return Ok(backup.original_slot); }
+    if backup.expected_scratch.is_some() && slot == f64::from(backup.slot) { return Ok(backup.slot); }
+    Err(CoreError::Invalid("Active slot changed or recovery ownership is unknown; retained without writing".into()))
+}
+
+fn matches_vault_leaf(backup: &VaultBackup, leaf: &str, original: &[u8], observed: &[u8]) -> bool {
+    observed == original || backup.expected_scratch.as_ref().is_some_and(|leaves| {
+        leaves.iter().any(|(name, scratch)| name == leaf && scratch == observed)
+    })
 }
 
 async fn restore_vault(dev: &PuffcoDevice, backup: &VaultBackup, original_slot: u8, simulator: Option<bool>) -> Result<(), CoreError> {
@@ -5182,11 +5629,27 @@ async fn restore_vault(dev: &PuffcoDevice, backup: &VaultBackup, original_slot: 
             }
         }
     }
-    // Each write requires a fresh known idle read, and the backup stays
-    // persisted on *any* partial write, readback mismatch, or slot failure.
+    // Compare the whole slot before the first write so independent edits are
+    // not partially overwritten. A partially restored journal can contain a
+    // mix of exact original and exact attempted scratch bytes, never guesses.
+    vault_active_slot(dev, backup).await?;
     for (leaf, raw) in &backup.leaves {
         vault_require_idle(dev).await?;
-        if dev.read_scoped_backup_leaf(backup.slot, leaf).await? != *raw {
+        let observed = dev.read_scoped_backup_leaf(backup.slot, leaf).await?;
+        if !matches_vault_leaf(backup, leaf, raw, &observed) {
+            return Err(CoreError::Invalid("Scratch profile was edited or exact recovery evidence is missing; backup retained without writing".into()));
+        }
+    }
+    // Recheck both active slot and the target leaf immediately before writes.
+    // Firmware provides no atomic compare-and-swap; any observed conflict
+    // retains the journal, including interruption after earlier writes.
+    for (leaf, raw) in &backup.leaves {
+        vault_active_slot(dev, backup).await?;
+        let observed = dev.read_scoped_backup_leaf(backup.slot, leaf).await?;
+        if !matches_vault_leaf(backup, leaf, raw, &observed) {
+            return Err(CoreError::Invalid("Scratch profile changed during recovery; backup retained".into()));
+        }
+        if observed != *raw {
             vault_require_idle(dev).await?;
             dev.write_leaf_raw(backup.slot, leaf, raw).await?;
         }
@@ -5197,8 +5660,9 @@ async fn restore_vault(dev: &PuffcoDevice, backup: &VaultBackup, original_slot: 
             return Err(CoreError::Protocol("Curve backup byte readback mismatch".into()));
         }
     }
-    vault_require_idle(dev).await?;
-    dev.select_slot(original_slot).await?;
+    if vault_active_slot(dev, backup).await? != original_slot {
+        dev.select_slot(original_slot).await?;
+    }
     if dev.read_f("active_slot").await? != f64::from(original_slot) {
         return Err(CoreError::Protocol("Restored active flash slot was not confirmed".into()));
     }
@@ -5243,7 +5707,7 @@ mod physical_control_scope_tests {
         }
         VaultBackup {
             owner: Some(curve_vault_owner(dev, Some(true)).unwrap()), curve_id: "fixture".into(),
-            slot: CURVE_SLOT, original_slot: 0, leaves, created_at: "fixture-vault".into(),
+            slot: CURVE_SLOT, original_slot: 0, expected_scratch: Some(leaves.clone()), leaves, created_at: "fixture-vault".into(),
         }
     }
 
@@ -5265,6 +5729,40 @@ mod physical_control_scope_tests {
     }
 
     #[tokio::test]
+    async fn vault_restore_rejects_independent_edit_or_legacy_before_any_write() {
+        let dev = PuffcoDevice::open(virtual_link(Family::Peak, "vault conflict fixture")).await.unwrap();
+        let mut backup = synthetic_vault(&dev).await;
+        dev.write_leaf_raw(CURVE_SLOT, "name", b"Dewpoint Curve").await.unwrap();
+        dev.write_leaf_f(CURVE_SLOT, "time", 37.0).await.unwrap();
+        backup.expected_scratch = Some(synthetic_vault(&dev).await.leaves);
+        dev.select_slot(CURVE_SLOT).await.unwrap();
+        // A conflicting duration edit must not restore the earlier name leaf.
+        dev.write_leaf_f(CURVE_SLOT, "time", 65.0).await.unwrap();
+        let before = synthetic_vault(&dev).await.leaves;
+        assert!(restore_vault(&dev, &backup, backup.original_slot, Some(true)).await.is_err());
+        assert_eq!(synthetic_vault(&dev).await.leaves, before);
+        assert_eq!(dev.read_f("active_slot").await.unwrap(), CURVE_SLOT as f64);
+        // Even with exact scratch bytes a changed active slot refuses recovery.
+        dev.write_leaf_f(CURVE_SLOT, "time", 37.0).await.unwrap();
+        let restored_scratch = synthetic_vault(&dev).await.leaves;
+        dev.select_slot(1).await.unwrap();
+        assert!(restore_vault(&dev, &backup, backup.original_slot, Some(true)).await.is_err());
+        assert_eq!(synthetic_vault(&dev).await.leaves, restored_scratch);
+        assert_eq!(dev.read_f("active_slot").await.unwrap(), 1.0);
+        // Owner identity alone is not evidence of the temporary write.
+        dev.select_slot(backup.original_slot).await.unwrap();
+        let mut legacy = backup.clone();
+        legacy.expected_scratch = None;
+        assert!(restore_vault(&dev, &legacy, legacy.original_slot, Some(true)).await.is_err());
+        assert_eq!(synthetic_vault(&dev).await.leaves, restored_scratch);
+        assert!(restore_vault(&dev, &backup, backup.original_slot, Some(true)).await.is_ok());
+        assert_eq!(synthetic_vault(&dev).await.leaves, backup.leaves);
+        // With all originals already present a legacy journal is safe to clear
+        // without issuing any writes or selecting a different slot.
+        assert!(restore_vault(&dev, &legacy, legacy.original_slot, Some(true)).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn proxy_vault_incompatible_compact_retained_before_any_persistent_write() {
         let dev = PuffcoDevice::open(virtual_link(Family::Proxy, "vault toad synthetic")).await.unwrap();
         let backup = synthetic_vault(&dev).await;
@@ -5275,6 +5773,9 @@ mod physical_control_scope_tests {
         dev.write_leaf_f(CURVE_SLOT, "time", 37.0).await.unwrap();
         dev.select_slot(CURVE_SLOT).await.unwrap();
         let current = synthetic_vault(&dev).await;
+        let mut backup = backup;
+        backup.expected_scratch = Some(current.leaves.clone());
+        incompatible.expected_scratch = Some(current.leaves.clone());
         let mut host = start_hint_host();
         host.device_info = Some(DeviceInfo { is_demo: true, ..Default::default() });
         host.with_store(|store| { store.data.curve_vault = Some(incompatible.clone()); });
@@ -5305,6 +5806,8 @@ mod physical_control_scope_tests {
         dev.write_leaf_raw(CURVE_SLOT, "name", b"changed").await.unwrap();
         dev.write_leaf_f(CURVE_SLOT, "time", 37.0).await.unwrap();
         dev.select_slot(CURVE_SLOT).await.unwrap();
+        let mut backup = backup;
+        backup.expected_scratch = Some(synthetic_vault(&dev).await.leaves);
         let mut host = start_hint_host();
         host.device_info = Some(DeviceInfo { is_demo: true, ..Default::default() });
         host.with_store(|store| { store.data.curve_vault = Some(backup.clone()); });
@@ -5417,6 +5920,92 @@ mod physical_control_scope_tests {
             recording:s.session.started_at.as_deref().filter(|_|s.session.active).map(|start|(start,s.active_slot,s.session.curve_run)),
             pending_start:false,curve:s.curve_run.is_some(),scanning:s.scan.scanning}
     }
+    fn captured_engine(snapshot: Snapshot) -> Engine {
+        Engine { tx: command_channel().0,
+            snap_rx: watch::channel(Arc::new(snapshot)).1,
+            temp_display_rx: watch::channel(DisplayTemperatureState::default()).1,
+            store: Arc::new(StdMutex::new(Store::load_in_memory())) }
+    }
+
+    #[tokio::test]
+    async fn power_and_optional_device_writes_capture_exact_owner_or_absence() {
+        let snapshot = fixture();
+        let engine = captured_engine(snapshot.clone());
+        for op in [Op::PowerOff, Op::Sleep, Op::Wake, Op::SetReadySlot { slot: Some(0) },
+            Op::SetBrightness { value: 100 }, Op::LanternStop, Op::StopLedShow] {
+            let (scope, _) = engine.capture_command(op).unwrap();
+            let Some(ScopedAdmission::Device(scope)) = scope else { panic!("device scope required") };
+            assert!(scope.matches_snapshot(&snapshot));
+        }
+        let disconnected = captured_engine(Snapshot::default());
+        assert!(disconnected.capture_command(Op::PowerOff).is_err());
+        let (scope, op) = disconnected.capture_command(Op::StopLedShow).unwrap();
+        assert!(matches!(scope, Some(ScopedAdmission::LocalWithoutDevice)));
+        let store = Arc::new(StdMutex::new(Store::load_in_memory()));
+        let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(store, snap_tx, mpsc::unbounded_channel().0);
+        host.dev = Some(PuffcoDevice::open(virtual_link(Family::Peak, "owner transition fixture")).await.unwrap());
+        let (_sender, receiver) = command_channel();
+        let (reply, response) = oneshot::channel();
+        host.handle_command(Cmd::new(scope, op, Some(reply)), &receiver).await;
+        assert!(response.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn ordinary_producers_capture_safety_scope_and_do_not_invent_profile() {
+        let mut s = fixture();
+        s.live.updated_ms = now_ms();
+        let engine = captured_engine(s.clone());
+        let (scope, op) = engine.capture_command(Op::Start { slot: None }).unwrap();
+        let Some(ScopedAdmission::Control(scope)) = scope else { panic!("ordinary start must be scoped") };
+        assert!(matches!(op, Op::Start { slot: Some(0) }));
+        assert!(scope.device_scope().matches_snapshot(&s));
+        assert!(check_control_observation(&scope, &op, observation(&s), s.live.updated_ms).is_ok());
+        // Request-supplied slot and unknown device state cannot create permission.
+        assert!(engine.capture_command(Op::Start { slot: Some(1) }).is_err());
+        assert!(engine.capture_command(Op::Start { slot: Some(4) }).is_err());
+        assert!(engine.capture_command(Op::Boost).is_err());
+        let (captured, _) = engine.capture_command(Op::Stop).unwrap();
+        assert!(matches!(captured, Some(ScopedAdmission::Control(_))));
+        let mut changed = s.clone();
+        changed.active_slot = None;
+        assert!(captured_engine(changed.clone()).capture_command(Op::Start { slot: None }).is_err());
+        changed.active_slot = Some(0);
+        changed.profiles.clear();
+        assert!(captured_engine(changed.clone()).capture_command(Op::Start { slot: Some(0) }).is_err());
+        for invalid in [0.0, f64::NAN, 101.0, START_MIN_BATTERY_PCT - 0.1] {
+            let mut bad = s.clone(); bad.live.battery_pct = invalid;
+            assert!(check_control_observation(&scope, &op, observation(&bad), s.live.updated_ms).is_err());
+        }
+        let mut bad = s.clone(); bad.live.temp_f = 0.0;
+        assert!(check_control_observation(&scope, &op, observation(&bad), s.live.updated_ms).is_err());
+        let mut bad = s.clone(); bad.live.heater_raw_f = Some(0.0);
+        assert!(check_control_observation(&scope, &op, observation(&bad), s.live.updated_ms).is_err());
+        assert!(check_control_observation(&scope, &op, observation(&s), s.live.updated_ms + TELEMETRY_STALE_MS + 1).is_err());
+        let mut replacement = s.clone(); replacement.live.temp_display_epoch = Some(2);
+        assert!(!scope.device_scope().matches_snapshot(&replacement));
+        let mut demo = s.clone(); demo.device.as_mut().unwrap().is_demo = true;
+        assert!(matches!(captured_engine(demo).capture_command(Op::Start { slot: None }).unwrap().0,
+            Some(ScopedAdmission::Simulator { family: Family::Peak, epoch: 1 })));
+        assert!(captured_engine(Snapshot::default()).capture_command(Op::Start { slot: None }).is_err());
+    }
+
+    #[test]
+    fn exact_cutoff_boundary_never_raises_explicit_threshold() {
+        let mut settings = crate::store::Settings::default();
+        settings.emergency_cutoff = true;
+        settings.emergency_cutoff_f = 400.0;
+        assert_eq!(control_cutoff(&settings).unwrap(), Some(400.0));
+        assert!(control_target(&settings, 399.0, SAFE_TEMP_MIN_F).is_ok());
+        assert!(control_target(&settings, 400.0, SAFE_TEMP_MIN_F).is_err());
+        assert!(control_target(&settings, 480.0, SAFE_TEMP_MIN_F).is_err());
+        for invalid in [399.999, 0.0, 644.001, f64::NAN, f64::INFINITY] {
+            settings.emergency_cutoff_f = invalid;
+            assert!(control_cutoff(&settings).is_err());
+            assert!(control_target(&settings, 480.0, SAFE_TEMP_MIN_F).is_err());
+        }
+    }
+
     #[test]
     fn idle_expected_profile_active_slot_fresh_and_thermal_gates(){
         let s=fixture();
@@ -5877,6 +6466,7 @@ mod physical_scope_tests {
         host.connection = observed.connection.clone();
         host.device_info = observed.device.clone();
         host.live = observed.live.clone();
+        host.live.updated_ms = now_ms();
         let epoch = (*host.temp_display_tx.borrow()).cut();
         host.temp_display_tx.send_replace(epoch);
         assert!(host.admit_physical_scope(&scope, &Op::Disconnect).is_ok());
@@ -5892,6 +6482,15 @@ mod physical_scope_tests {
         host.live.state = OpState::Active;
         host.live.stale = true;
         assert!(host.admit_physical_scope(&scope, &Op::Disconnect).is_ok());
+        // Exact-owner teardown remains available even during heating/stale telemetry.
+        for op in [Op::PowerOff, Op::Sleep, Op::Wake] {
+            assert!(requires_observed_scope(&op));
+            assert!(host.admit_physical_scope(&scope, &op).is_ok());
+        }
+        for op in [Op::SetReadySlot { slot: Some(0) }, Op::SetBrightness { value: 100 }, Op::SetDeviceName { name: "fixture".into() }] {
+            assert!(requires_observed_scope(&op));
+            assert!(host.admit_physical_scope(&scope, &op).is_err());
+        }
         assert!(host.admit_physical_scope(&scope, &Op::RememberDevice(true)).is_err());
         assert!(host.admit_physical_scope(&scope, &Op::RememberDevice(false)).is_err());
         assert!(host.admit_physical_scope(&scope, &Op::LanternStop).is_err());
@@ -5908,6 +6507,9 @@ mod physical_scope_tests {
         // remembered by a delayed click intended for its predecessor.
         host.connection.device_id = Some("different".into());
         assert!(host.admit_physical_scope(&scope, &Op::Disconnect).is_err());
+        for op in [Op::PowerOff, Op::Sleep, Op::Wake, Op::SetReadySlot { slot: None }, Op::SetBrightness { value: 100 }] {
+            assert!(host.admit_physical_scope(&scope, &op).is_err());
+        }
         assert!(host.admit_physical_scope(&scope, &Op::RememberDevice(true)).is_err());
         host.connection = observed.connection.clone();
         host.device_info.as_mut().unwrap().serial = "different".into();
@@ -6072,6 +6674,43 @@ mod tests {
         std::fs::remove_dir(&p).unwrap();
     }
 
+    #[test]
+    fn no_op_unlock_refresh_never_dirties_store_but_new_unlock_does() {
+        let mut initial = test_store();
+        initial.save().unwrap();
+        let path = initial.path().to_path_buf();
+        let mut untouched = std::fs::read(&path).unwrap();
+        // A valid but noncanonical serialization is a deterministic witness:
+        // an unnecessary save would erase the harmless trailing whitespace.
+        untouched.extend_from_slice(b"  \n");
+        std::fs::write(&path, &untouched).unwrap();
+        let store = Arc::new(StdMutex::new(initial));
+        let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(store.clone(), snap_tx, mpsc::unbounded_channel().0);
+        assert!(host.refresh_unlocks().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), untouched);
+
+        // A preexisting dirty mutation must still be flushed by with_store,
+        // not lost just because achievement refresh is itself a no-op.
+        store.lock().unwrap().mutate(|data| data.settings.theme = "fixture-p2".into());
+        assert!(host.refresh_unlocks().is_empty());
+        assert_eq!(Store::load(&path).data.settings.theme, "fixture-p2");
+        assert!(!store.lock().unwrap().is_dirty());
+
+        // Emulate a loaded pre-unlock state without manufacturing a dirty flag.
+        store.lock().unwrap().data.counters.profiles_saved = 1;
+        assert!(host.refresh_unlocks().iter().any(|a| a.id == "tinkerer"));
+        let persisted = Store::load(&path);
+        assert!(persisted.data.unlocked.contains_key("tinkerer"));
+        assert_eq!(persisted.data.counters.profiles_saved, 1);
+        let mut after_unlock = std::fs::read(&path).unwrap();
+        after_unlock.extend_from_slice(b"  \n");
+        std::fs::write(&path, &after_unlock).unwrap();
+        assert!(host.refresh_unlocks().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), after_unlock);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[tokio::test]
     async fn daily_commands_credit_and_persist_without_device() {
         let today = chrono::Local::now().date_naive();
@@ -6147,7 +6786,7 @@ mod tests {
         assert_eq!(dev.read_profile_verified(2).await.unwrap().name, before.name);
         host.live.heating = false;
         host.with_store(|s| {
-            s.data.curve_vault = Some(VaultBackup { owner: None, curve_id: "fixture".into(), slot: 3, original_slot: 0, leaves: vec![], created_at: "fixture".into() });
+            s.data.curve_vault = Some(VaultBackup { owner: None, curve_id: "fixture".into(), slot: 3, original_slot: 0, leaves: vec![], expected_scratch: None, created_at: "fixture".into() });
             s.mark_dirty();
         });
         let profile = dev.read_profile_verified(3).await.unwrap();
@@ -7626,7 +8265,7 @@ mod tests {
         let curve = Curve::builtin_presets().into_iter().next().unwrap();
         let mut leaves = vec![];
         for leaf in CURVE_VAULT_LEAVES { leaves.push((leaf.to_string(), dev.read_scoped_backup_leaf(CURVE_SLOT, leaf).await.unwrap())); }
-        let backup = VaultBackup { owner: Some(curve_vault_owner(&dev, Some(true)).unwrap()), curve_id: curve.id.clone(), slot: CURVE_SLOT, original_slot: 0, leaves, created_at: "disconnect-ownership-test".into() };
+        let backup = VaultBackup { owner: Some(curve_vault_owner(&dev, Some(true)).unwrap()), curve_id: curve.id.clone(), slot: CURVE_SLOT, original_slot: 0, expected_scratch: Some(leaves.clone()), leaves, created_at: "disconnect-ownership-test".into() };
         store.lock().unwrap().data.curve_vault = Some(backup.clone());
         host.curve_run = Some(CurveRun {
             info: CurveRunInfo { curve_id: curve.id.clone(), curve_name: curve.name.clone(), phase: CurvePhase::Running,
@@ -7945,13 +8584,20 @@ mod tests {
             ("btim".to_string(), enc("btim", 15.0)),
             ("intn".to_string(), enc("intn", 0.5)),
         ];
+        let probe = PuffcoDevice::open(virtual_link(family, "recovery scratch fixture")).await.unwrap();
+        let mut expected_scratch = Vec::new();
+        for leaf in CURVE_VAULT_LEAVES {
+            expected_scratch.push((leaf.to_string(), probe.read_scoped_backup_leaf(CURVE_SLOT, leaf).await.unwrap()));
+        }
+        let original_slot = probe.read_f("active_slot").await.unwrap() as u8;
         let mut store = test_store();
         store.data.curve_vault = Some(crate::store::CurveVaultBackup {
             owner: Some(crate::store::CurveVaultOwner { serial: "PRX-02105-9F3C".into(), family, simulator: true }),
             curve_id: "crashed-curve".into(),
             slot: 3,
-            original_slot: 2,
+            original_slot,
             leaves,
+            expected_scratch: Some(expected_scratch),
             created_at: "stamp-pending".into(),
         });
         let engine = Engine::spawn(store);
@@ -7961,7 +8607,7 @@ mod tests {
         assert_eq!(s.profiles[3].name, "Vaulted Slot");
         assert!((s.profiles[3].temp_f - 525.0).abs() < 0.5);
         assert!((s.profiles[3].duration_s - 70.0).abs() < 0.05);
-        assert_eq!(s.active_slot, Some(2), "original slot is selected again after restore");
+        assert_eq!(s.active_slot, Some(original_slot), "the journaled original slot remains selected after restore");
         assert!(engine.store_data().curve_vault.is_none(), "vault cleared after successful restore");
         let msgs: Vec<String> = s.activity.iter().map(|a| a.message.clone()).collect();
         assert!(
@@ -7981,7 +8627,7 @@ mod tests {
         let s = wait_for(&engine, 10, |s| s.curve_run.is_none()).await;
         assert_eq!(s.profiles[3].name, "Vaulted Slot");
         assert!((s.profiles[3].temp_f - 525.0).abs() < 0.5);
-        assert_eq!(s.active_slot, Some(2));
+        assert_eq!(s.active_slot, Some(original_slot));
         assert!(engine.store_data().curve_vault.is_none());
     }
 
@@ -8576,7 +9222,7 @@ mod history_scope_tests {
             info: CurveRunInfo {curve_id: curve.id.clone(), curve_name: curve.name.clone(), phase: CurvePhase::Preheat,
                 elapsed_s: 0., duration_s: 45., remaining_s: 45., setpoint_f: 490., actual_f: 0., peak_f: 0.,
                 driver: "fixture".into(), message: "fixture".into(), slot: 3 },
-            backup: VaultBackup { owner: None, curve_id: curve.id.clone(), slot: 3, original_slot: 0, leaves: vec![], created_at: "fixture".into() },
+            backup: VaultBackup { owner: None, curve_id: curve.id.clone(), slot: 3, original_slot: 0, leaves: vec![], expected_scratch: None, created_at: "fixture".into() },
             curve, started_ms: 0, curve_start_ms: None, original_slot: 0, stop_requested: false, stop_issued: false,
             stop_started_ms: 0, idle_reads: 0, live_fail_streak: 0, verify_misses: 0, extended_s: 0., initial_temp_f: 0.,
             peak_f: 0., natural_end: false, aborted: false,
@@ -8640,7 +9286,7 @@ mod curve_scope_tests {
         let (_,mut data,curve)=fixture();let mut changed=curve.clone();changed.description.push_str(" stale");
         assert!(canonical_curve(&data,&changed).is_err());
         data.curves.push(curve.clone());assert!(canonical_curve(&data,&curve).is_err());data.curves.clear();
-        data.curve_vault=Some(VaultBackup{owner:None,curve_id:curve.id.clone(),slot:3,original_slot:0,leaves:vec![],created_at:"fixture".into()});
+        data.curve_vault=Some(VaultBackup{owner:None,curve_id:curve.id.clone(),slot:3,original_slot:0,leaves:vec![],expected_scratch:None,created_at:"fixture".into()});
         assert!(canonical_curve(&data,&curve).is_err());
     }
     #[test]fn busy_telemetry_profile_and_settings_denied(){

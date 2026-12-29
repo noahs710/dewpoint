@@ -394,6 +394,18 @@ pub const UI_BRIGHTNESS_MAX: f64 = 255.0;
 pub const SAFE_TEMP_MIN_F: f64 = 350.0;
 pub const SAFE_TEMP_MAX_F: f64 = 590.0;
 pub const EMERGENCY_TEMP_F: f64 = 600.0;
+/// Authored/read-back profile values can differ from the physical safety range.
+/// Never use the display range as a heater-command bound.
+pub const PROFILE_AUTHOR_TEMP_MAX_F: f64 = SAFE_TEMP_MAX_F;
+pub const EMERGENCY_CUTOFF_MIN_F: f64 = 400.0;
+pub const EMERGENCY_CUTOFF_MAX_F: f64 = 644.0;
+
+/// The persisted cutoff is an explicit threshold, not a sentinel. A missing
+/// old field is handled by Store deserialization; an invalid present value
+/// must not be substituted with a higher threshold.
+pub fn validated_emergency_cutoff_f(value: f64) -> Option<f64> {
+    (EMERGENCY_CUTOFF_MIN_F..=EMERGENCY_CUTOFF_MAX_F).contains(&value).then_some(value)
+}
 
 #[cfg(test)]
 mod tests {

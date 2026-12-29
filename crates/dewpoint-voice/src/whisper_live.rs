@@ -352,12 +352,21 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
     if body.len() >= 2 && body[body.len()-2] == "thank" && body[body.len()-1] == "you" { body = &body[..body.len()-2]; }
     if body.is_empty() { return LocalIntent::Unsupported; }
     let phrase = body.join(" ");
+    let hands_free = crate::HandsFree::parse(&phrase);
+    // Recovery words keep their exact meaning even if an old custom alias
+    // used the same phrase. Other old safe aliases retain their precedence.
+    if matches!(hands_free, Some(crate::HandsFree::Pause | crate::HandsFree::Resume | crate::HandsFree::Cancel)) {
+        return LocalIntent::Ui(VoiceCommand::HandsFree(hands_free.expect("matched Some")));
+    }
     if let Some(target)=prefs.aliases.get(&phrase).filter(|t|VoicePrefs::valid_alias(&phrase,t)){
         if let Some(i)=["slot one","slot two","slot three","slot four"].iter().position(|s|s==target){
             return LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::SavedSlot(i as u8)))
         }
         if let Some(cmd @ (VoiceCommand::ReadStatus(_)|VoiceCommand::OpenTab(_)|VoiceCommand::OpenHud))=crate::parse_command(target){return LocalIntent::Ui(cmd)}
         return LocalIntent::Unsupported;
+    }
+    if let Some(action) = hands_free {
+        return LocalIntent::Ui(VoiceCommand::HandsFree(action));
     }
     let mut command_words = body.iter().map(|s| if s == "sesh" { "session" } else { s.as_str() }).collect::<Vec<_>>();
     // Natural spoken profile selection, without broadening unrelated "switch"
@@ -1270,4 +1279,50 @@ fn custom_shortcuts_and_history_are_read_only(){
     }
     assert!(!VoicePrefs::valid_alias("stop","battery"));
     assert!(!VoicePrefs::valid_alias("power report","start"));
+}
+
+#[cfg(test)]
+mod hands_free_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_words_cannot_be_shadowed_by_a_legacy_alias() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_word = "puffco".into();
+        assert!(!VoicePrefs::valid_alias("pause hands free", "battery"));
+        assert!(!VoicePrefs::valid_alias("resume hands free", "temperature"));
+        assert_eq!(crate::command_label(&VoiceCommand::HandsFree(crate::HandsFree::Pause)), "Pause Hands-Free");
+        prefs.aliases.insert("pause hands free".into(), "battery".into());
+        prefs.aliases.insert("resume hands free".into(), "temperature".into());
+        assert!(VoicePrefs::valid_alias("read this screen", "battery"));
+        prefs.aliases.insert("read this screen".into(), "battery".into());
+        assert_eq!(local_intent("Puffco pause hands free", &prefs), LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Pause)));
+        assert_eq!(local_intent("Puffco resume hands free", &prefs), LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Resume)));
+        assert!(matches!(local_intent("Puffco read this screen", &prefs), LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Battery))));
+    }
+
+    #[test]
+    fn navigation_and_help_are_wake_scoped_ui_only() {
+        let mut prefs = VoicePrefs::default();
+        prefs.wake_enabled = true;
+        prefs.wake_word = "puffco".into();
+        for phrase in [
+            "what can I say", "where am I", "read this page", "repeat that",
+            "page eight", "next page", "previous page", "go back", "scroll down",
+            "scroll up", "scroll to top", "scroll to bottom", "open hands free",
+            "open local AI", "open spoken replies", "open connection diagnostics", "hands-free help",
+            "read this screen", "open hands-free settings", "find setting gpu",
+            "pause hands free", "resume hands free", "cancel", "show numbers",
+        ] {
+            assert!(matches!(local_intent(&format!("Puffco, {phrase}."), &prefs),
+                LocalIntent::Ui(VoiceCommand::HandsFree(_))), "{phrase}");
+            assert!(!matches!(local_intent(phrase, &prefs), LocalIntent::Ui(_)), "{phrase}");
+        }
+        for phrase in ["page nine", "not page two", "scroll down or start", "go back and confirm start",
+            "page 1 then start", "find setting start session", "find setting GPU then heat"] {
+            assert!(!matches!(local_intent(&format!("Puffco, {phrase}."), &prefs),
+                LocalIntent::Ui(VoiceCommand::HandsFree(_))), "{phrase}");
+        }
+        assert_eq!(local_intent("Puffco, stop session", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+    }
 }

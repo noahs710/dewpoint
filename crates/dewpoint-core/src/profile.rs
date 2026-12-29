@@ -202,6 +202,7 @@ impl Profile {
     /// alone establishes no chamber eligibility for a heater operation.
     pub fn validate_activation(&self, family: Family, chamber: ChamberType) -> Result<(), CoreError> {
         self.validate_fields(true, family == Family::Peak)?;
+        self.validate_authored_temperature()?;
         if self.intensity == PEAK_XL_INTENSITY && chamber != ChamberType::Xl {
             return Err(CoreError::Invalid("Peak XL intensity requires a verified 3DXL chamber".into()));
         }
@@ -217,11 +218,22 @@ impl Profile {
         &self, family: Family, chamber: ChamberType, observed_previous: Option<&Profile>,
     ) -> Result<(), CoreError> {
         self.validate_fields(true, family == Family::Peak)?;
+        self.validate_authored_temperature()?;
         if self.intensity == PEAK_XL_INTENSITY && chamber != ChamberType::Xl
             && !observed_previous.is_some_and(|previous| previous.slot == self.slot
                 && previous.intensity == PEAK_XL_INTENSITY)
         {
             return Err(CoreError::Invalid("New Peak XL intensity requires a verified 3DXL chamber".into()));
+        }
+        Ok(())
+    }
+
+    /// Device readback may contain a valid stored profile above the app's
+    /// control cap. Selecting or displaying that slot is not heat admission;
+    /// authoring or activating it must satisfy the stricter app range.
+    pub fn validate_authored_temperature(&self) -> Result<(), CoreError> {
+        if !(UI_TEMP_MIN_F..=PROFILE_AUTHOR_TEMP_MAX_F).contains(&self.temp_f) {
+            return Err(CoreError::Invalid(format!("authored temperature must be {UI_TEMP_MIN_F:.0}..{PROFILE_AUTHOR_TEMP_MAX_F:.0} F")));
         }
         Ok(())
     }
@@ -260,6 +272,27 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_profile_bounds_do_not_authorize_active_or_authored_heat() {
+        let mut p = Profile::default_slot(0);
+        for target in [400.0, 590.0] {
+            p.temp_f = target;
+            assert!(p.validate_selection(Family::Peak).is_ok());
+            assert!(p.validate_activation(Family::Peak, ChamberType::Xl).is_ok());
+            assert!(p.validate_save(Family::Peak, ChamberType::Xl, None).is_ok());
+        }
+        for target in [590.001, 644.0] {
+            p.temp_f = target;
+            assert!(p.validate_selection(Family::Peak).is_ok());
+            assert!(p.validate_activation(Family::Peak, ChamberType::Xl).is_err());
+            assert!(p.validate_save(Family::Peak, ChamberType::Xl, None).is_err());
+        }
+        for target in [f64::NAN, f64::INFINITY, 399.999, 0.0] {
+            p.temp_f = target;
+            assert!(p.validate_authored_temperature().is_err());
+        }
+    }
 
     #[test]
     fn sanitize_normalizes_other_fields_without_coercing_invalid_intensity() {

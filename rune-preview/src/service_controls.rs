@@ -1,8 +1,9 @@
 //! Explicit native service controls. Runtime observations are separate from persisted preferences.
+pub(crate) mod hands_free;
 use crate::hud_native::{HudPlacement, HudPlacementAnchor};
 use crate::live_service_host_candidate::{HostReply, HostRequest, HostStatus};
 use crate::physical_control_render::{RenderControl, now_ms};
-use crate::service_lifecycle::{LocalPage, LocalVoiceReview, Phase, Ticket, TimedVoiceScope, VoiceStartScope, VoiceConfig, VoiceProvider, VoiceRoute};
+use crate::service_lifecycle::{ApiConfig, LocalPage, LocalVoiceReview, Phase, Ticket, TimedVoiceScope, VoiceStartScope, VoiceConfig, VoiceProvider, VoiceRoute};
 use crate::{
     DIM, MUTED, State, TEXT, ca, interactive_feedback, label as base_label, palette::Palette,
     pill,
@@ -90,7 +91,8 @@ fn action_lane(action: &HostRequest) -> Option<ServiceLane> {
 }
 fn pending_label(action: &HostRequest) -> &'static str {
     match action {
-        HostRequest::Api(Some(_)) => "Starting local API...",
+        HostRequest::Api(Some(config)) if config.writes_enabled => "Starting local API with writes...",
+        HostRequest::Api(Some(_)) => "Starting read-only local API...",
         HostRequest::Api(None) => "Stopping local API...",
         HostRequest::Voice(Some(_)) => "Starting microphone...",
         HostRequest::Voice(None) => "Stopping microphone...",
@@ -111,8 +113,8 @@ fn service_receipt(action: &HostRequest, reply: &HostReply) -> ServiceFeedback {
     let status = &reply.status;
     let exact = !status.closing
         && match action {
-            HostRequest::Api(Some(port)) => {
-                matches!(&status.api, Phase::Running { config, .. } if config == port)
+            HostRequest::Api(Some(wanted)) => {
+                matches!(&status.api, Phase::Running { config, .. } if config == wanted)
                     && reply.api_publication_errors.is_empty()
             }
             HostRequest::Api(None) => {
@@ -252,6 +254,7 @@ impl VoiceStopGrace {
 }
 #[derive(Debug, Default)]
 pub struct ServiceUi {
+    pub(crate) navigator: hands_free::Navigator,
     pub status: Option<HostStatus>,
     pub(crate) toggle_feedback: crate::settings_view_model::ToggleFeedback,
     pending_control: Option<HostRequest>,
@@ -343,7 +346,7 @@ impl State {
     fn start_default_voice_setup(&mut self) {
         if !local_voice_can_begin(self) { return; }
         let Some(ai) = self.ai.as_mut() else {
-            self.voice_setup_feedback("Local Whisper setup is unavailable. Restart Dewpoint and retry Enable voice.".into(), FeedbackState::Denied);
+            self.voice_setup_feedback("Local Whisper setup is unavailable. Restart Dewpoint and retry Enable Hands-Free.".into(), FeedbackState::Denied);
             return;
         };
         let endpoint = self.bridge.snapshot().settings.voice_input.as_ref().map(|v| v.id.clone());
@@ -370,7 +373,7 @@ impl State {
             || !self.service_ui.status.as_ref().is_some_and(|h| !h.closing && matches!(h.voice,Phase::Off) && h.voice_status.is_none())
             || !setup.matches_endpoint(snapshot.settings.voice_input.as_ref().map(|v|v.id.as_str())) {
             self.cancel_default_voice_setup();
-            self.voice_setup_feedback("Voice setup stopped because the microphone selection or service changed. Enable voice again to retry.".into(),FeedbackState::Denied);
+            self.voice_setup_feedback("Voice setup stopped because the microphone selection or service changed. Enable Hands-Free again to retry.".into(),FeedbackState::Denied);
             return true;
         }
         if self.bridge.service_pending() { return false; }
@@ -382,7 +385,7 @@ impl State {
                 if let Some(config) = local_whisper_start_config(self).filter(|c| c.provider==VoiceProvider::LocalWhisper(model)) {
                     self.request_live_service(HostRequest::Voice(Some(config)));
                 } else {
-                    self.voice_setup_feedback("Whisper setup changed before capture; microphone stayed off. Enable voice again.".into(),FeedbackState::Denied);
+                    self.voice_setup_feedback("Whisper setup changed before capture; microphone stayed off. Enable Hands-Free again.".into(),FeedbackState::Denied);
                 }
             }
             Err(error) => self.voice_setup_feedback(format!("Whisper setup failed: {error}. Microphone stayed off."),FeedbackState::Denied),
@@ -524,6 +527,20 @@ impl State {
                     self.hud_lifecycle
                         .set_placement(HudPlacement::from_prefs(&reply.status.voice_prefs));
                 }
+                let generation = |host: &HostStatus| match &host.voice {
+                    Phase::Running { generation, .. } if !host.closing => Some(*generation),
+                    _ => None,
+                };
+                let old_generation = self.service_ui.status.as_ref().and_then(generation);
+                let new_generation = generation(&reply.status);
+                let old_listening = self.service_ui.status.as_ref().and_then(|h| h.voice_status.as_ref())
+                    .is_some_and(|v| v.state == VoiceState::Listening);
+                let new_listening = reply.status.voice_status.as_ref().is_some_and(|v| v.state == VoiceState::Listening);
+                // A denied mute must not reset pause or stale a readback while
+                // capture is still confirmed active. Reset only on observation.
+                if old_generation != new_generation || (old_listening && !new_listening) {
+                    self.service_ui.navigator.reset_voice_session();
+                }
                 self.service_ui.observe_voice_provider(&reply.status.voice, reply.status.voice_status.is_some());
                 self.service_ui.status = Some(reply.status);
                 if let Err(e) = reply.result {
@@ -591,16 +608,38 @@ impl State {
         for route in std::mem::take(&mut self.service_ui.routes) {
             // Any other accepted voice command consumes the old confirmation.
             // A repeated proposal cannot silently extend or re-arm the same lease.
+            if self.service_ui.navigator.paused && !hands_free::allowed_while_paused(&route) {
+                self.cancel_pending_voice_start("Hands-Free is paused.");
+                let message = "Hands-Free paused. Say resume hands free to continue.";
+                self.service_ui.voice_route_note = Some(message.into());
+                if let Some(generation) = voice_generation {
+                    self.hud_subtitle.set_voice_result(generation, message, now);
+                }
+                self.speak_navigation(message);
+                changed = true;
+                continue;
+            }
+            let repeating = matches!(&route, VoiceRoute::HandsFree(dewpoint_voice::HandsFree::Repeat));
+            let cancelling = matches!(&route, VoiceRoute::HandsFree(dewpoint_voice::HandsFree::Cancel));
+            let narrate = matches!(&route, VoiceRoute::HandsFree(_) | VoiceRoute::OpenPage(_)
+                | VoiceRoute::OpenDevicePicker | VoiceRoute::ShowShortcuts | VoiceRoute::CloseDialog
+                | VoiceRoute::OpenCommandPalette | VoiceRoute::OpenHud | VoiceRoute::CloseHud
+                | VoiceRoute::NextTheme | VoiceRoute::PreviousTheme | VoiceRoute::SetPreference { .. }
+                | VoiceRoute::SetTextSize(_) | VoiceRoute::SetReplyLength(_) | VoiceRoute::ShowScores
+                | VoiceRoute::OpenLastSession | VoiceRoute::FilterHistory(_) | VoiceRoute::UnknownPage);
             let followup_stop=matches!(&route,VoiceRoute::LocalPhysicalReview(r) if r.is_stop_followup());
             let other=!followup_stop&&!matches!(&route,VoiceRoute::LocalStartDecision{..}|VoiceRoute::LocalStartInvalidated(_));
             let repeat=self.service_ui.voice_start_pending.is_some() && matches!(&route,VoiceRoute::LocalPhysicalReview(r) if r.command==dewpoint_voice::VoiceCommand::StartSession);
-            if other {self.cancel_pending_voice_start("An intervening voice command cancelled the prior start.");}
-            let disposition = if repeat {
+            let cancelled_start = other && self.cancel_pending_voice_start("An intervening voice command cancelled the prior start.");
+            let disposition = if cancelling && cancelled_start {
+                "Start confirmation cancelled. Nothing was started.".into()
+            } else if repeat {
                 if let VoiceRoute::LocalPhysicalReview(r)=&route {
                     self.service_ui.last_voice_start_proposal=Some((r.generation,r.emitted_at()));
                 }
                 "Repeated start cancelled the earlier confirmation. Repeat a new start request only if you still intend to start.".into()
             } else {match route {
+                VoiceRoute::HandsFree(action) => self.hands_free_action(action, tx),
                 VoiceRoute::OpenPage(p) => {
                     let (page, label) = voice_page(p);
                     self.page(page);
@@ -614,12 +653,9 @@ impl State {
                     } else {
                         crate::insights::history_answer(&mut self.experience,&snapshot.sessions,query,Instant::now()).unwrap_or_else(||voice_status_summary(query,&snapshot,now_ms()))
                     };
-                    #[cfg(windows)]
-                    if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature|VoiceStatusQuery::WeekBest|VoiceStatusQuery::LatestScore|VoiceStatusQuery::PreviousProfile|VoiceStatusQuery::Theme) {
-                        if let Some(text)=crate::experience::spoken(self.experience.setting("voice"),&answer){
-                            dewpoint_rune_preview::local_tts::speak_for(self.experience.tts_provider(true),self.experience.reply(text),self.experience.tts_speaker(true));
-                        }
-                    }
+                    let spoken = status_speech(query, &snapshot, &answer, self.experience.setting("voice"))
+                        .map(|text| self.experience.reply(text));
+                    self.remember_and_speak(&answer, spoken);
                     answer
                 },
                 route @ (VoiceRoute::SetTheme(_) | VoiceRoute::NextTheme | VoiceRoute::PreviousTheme
@@ -696,6 +732,11 @@ impl State {
             if let Some(generation)=voice_generation {
                 self.hud_subtitle.set_voice_result(generation,&disposition,now);
             }
+            if repeating {
+                self.speak_repeat();
+            } else if narrate {
+                self.speak_navigation(&disposition);
+            }
             self.service_ui.voice_route_note = Some(disposition);
             changed = true;
         }
@@ -743,17 +784,28 @@ impl State {
         }
         changed
     }
-    fn toggle_api_service(&mut self) {
-        let stop = self
-            .service_ui
-            .status
-            .as_ref()
-            .is_some_and(|s| matches!(s.api, Phase::Running { .. }));
-        if !stop && self.service_ui.preferences.pending() {
+    /// The API mode is chosen only by an explicit local start button when the
+    /// previously observed owner is Off/Failed. Never persist or infer it.
+    fn start_api_service(&mut self, writes_enabled: bool) {
+        if !self.can_live_services() { return; }
+        if !self.service_ui.status.as_ref().is_some_and(|status|
+            !status.closing && matches!(status.api, Phase::Off | Phase::Failed { .. }))
+            || self.service_ui.preferences.pending() || self.bridge.service_pending()
+        {
+            let label = "Stop the API and verify release before choosing its mode.".to_string();
+            self.service_ui.put_feedback(ServiceLane::Api, ServiceFeedback { label, state: FeedbackState::Denied });
             return;
         }
         let port = self.bridge.snapshot().settings.api_port;
-        self.request_live_service(HostRequest::Api(if stop { None } else { Some(port) }));
+        let config = if writes_enabled { ApiConfig::with_writes(port) } else { ApiConfig::read_only(port) };
+        self.request_live_service(HostRequest::Api(Some(config)));
+    }
+    fn stop_api_service(&mut self) {
+        if self.service_ui.status.as_ref().is_some_and(|status|
+            !status.closing && matches!(status.api, Phase::Running { .. }))
+        {
+            self.request_live_service(HostRequest::Api(None));
+        }
     }
     fn toggle_voice_service(&mut self) {
         let stop = self
@@ -783,6 +835,7 @@ fn button(p: Palette, key: &'static str, title: &str, enabled: bool) -> El {
     interactive_feedback(
         el().key(key)
             .role("button")
+            .label(title.to_owned())
             .disabled(!enabled)
             .focusable(enabled)
             .aria_disabled(!enabled)
@@ -800,17 +853,27 @@ fn button(p: Palette, key: &'static str, title: &str, enabled: bool) -> El {
 pub fn api_controls(p: Palette, s: &State) -> El {
     let phase_ref = s.service_ui.status.as_ref().map(|v| &v.api);
     let running = matches!(phase_ref, Some(Phase::Running { .. }));
-    let enabled = s.can_live_services()
-        && !s.bridge.service_pending()
-        && (running || !s.service_ui.preferences.pending())
-        && !matches!(
-            phase_ref,
-            Some(Phase::Unconfirmed { .. } | Phase::Starting { .. } | Phase::Stopping { .. })
-        );
+    let can_start = matches!(phase_ref, Some(Phase::Off | Phase::Failed { .. }))
+        && !s.service_ui.preferences.pending();
+    let enabled = s.can_live_services() && !s.bridge.service_pending()
+        && s.service_ui.status.as_ref().is_some_and(|status| !status.closing);
+    let status_label = match phase_ref {
+        Some(Phase::Starting { config, .. } | Phase::Running { config, .. } | Phase::Stopping { config, .. }) =>
+            format!("Service: {} ({})", phase(phase_ref), config.mode_label()),
+        _ => format!("Service: {}", phase(phase_ref)),
+    };
     let mut body = col().gap(6.)
-        .child(pill(format!("Service: {}",phase(phase_ref)),if running{p.primary}else{DIM}))
-        .child(label("Starting the local API allows localhost programs to send control commands. Off until explicitly started.",11.5,400.,MUTED))
-        .child(button(p,"service-api-toggle",if running{"Stop local API"}else{"Start local API"},enabled).on_press(|s:&mut State|s.toggle_api_service()));
+        .child(pill(status_label,if running{p.primary}else{DIM}))
+        .child(label("Off until explicitly started. Read-only lets localhost programs inspect available app data. Writes also allow app-data changes and verified device controls. Stop the listener to switch mode.",11.5,400.,MUTED));
+    if running {
+        body = body.child(button(p,"service-api-toggle","Stop local API",enabled)
+            .on_press(|s:&mut State|s.stop_api_service()));
+    } else {
+        body = body.child(button(p,"service-api-toggle","Start local API (read-only)",enabled && can_start)
+            .on_press(|s:&mut State|s.start_api_service(false)))
+            .child(button(p,"service-api-writes-start","Start API with writes and device controls",enabled && can_start)
+                .on_press(|s:&mut State|s.start_api_service(true)));
+    }
     if let Some(feedback) = &s.service_ui.api_feedback {
         body = body.child(feedback_view(p, "service-api-feedback", feedback));
     }
@@ -886,6 +949,43 @@ fn voice_status_summary(query:VoiceStatusQuery,s:&dewpoint_core::snapshot::Snaps
             format!("Slot {}: {name}, {:.0} F for {:.0} seconds.",u16::from(slot)+1,profile.temp_f,profile.duration_s)
         }
         _=>unavailable,
+    }
+}
+/// A readback's visible text may contain device/profile names. Only use known
+/// app text or typed numbers for spoken output; never voice arbitrary names.
+fn status_speech(query: VoiceStatusQuery, snapshot: &dewpoint_core::snapshot::Snapshot, answer: &str, style: u64) -> Option<String> {
+    use VoiceStatusQuery::*;
+    if style == 0 { return None; }
+    match query {
+        Session | Theme => Some(answer.to_owned()),
+        Device => {
+            use dewpoint_core::snapshot::ConnStatus;
+            if snapshot.connection.status != ConnStatus::Connected {
+                return Some("No device connected.".into());
+            }
+            if let Some(carta) = &snapshot.carta {
+                if !carta.connected { return Some("No CARTA connected.".into()); }
+                return Some(if carta.stale { "CARTA connected. Readings are stale." } else { "CARTA connected. Telemetry-only monitoring." }.into());
+            }
+            if snapshot.device.is_some() {
+                return Some(format!("{} connected.{}", snapshot.device_family().label(),
+                    if answer.ends_with("Fresh readings unavailable.") {" Fresh readings unavailable."}else{""}));
+            }
+            Some("No device connected.".into())
+        }
+        Profile | SavedSlot(_) if answer.starts_with("Slot ") => {
+            let slot = match query { SavedSlot(i) => Some(i), _ => snapshot.active_slot }?;
+            let mut profiles = snapshot.profiles.iter().filter(|p| p.slot == slot);
+            let profile = profiles.next().filter(|_| profiles.next().is_none())?;
+            if !profile.temp_f.is_finite() || !profile.duration_s.is_finite() { return None; }
+            // Avoid standalone "slot N" (it is also a recognized device
+            // selection command), particularly when the owner uses optional wake.
+            let kind = if matches!(query, SavedSlot(_)) { "Saved entry" } else { "Active entry" };
+            Some(format!("{kind} number {} reports {:.0} degrees Fahrenheit for {:.0} seconds.", u16::from(slot)+1, profile.temp_f, profile.duration_s))
+        }
+        Profile | SavedSlot(_) if answer.starts_with("No active flash profile") || answer.starts_with("Active flash profile") => Some(answer.to_owned()),
+        Profile | SavedSlot(_) if snapshot.carta.is_some() && answer.starts_with("CARTA reports") => Some("CARTA reports a preset. Flash-profile details are unavailable.".into()),
+        _ => crate::experience::spoken(style, answer),
     }
 }
 fn manual_voice_review(command: &dewpoint_voice::VoiceCommand) -> (usize, String) {
@@ -1038,14 +1138,17 @@ impl State {
             }
             VoiceRoute::OpenDevicePicker => {
                 self.overlay(Overlay::DevicePicker);
+                self.voice_open_primary();
                 "Device picker opened.".into()
             }
             VoiceRoute::ShowShortcuts => {
                 self.overlay(Overlay::Shortcuts);
+                self.voice_open_primary();
                 "Shortcuts shown.".into()
             }
             VoiceRoute::OpenCommandPalette => {
                 self.overlay(Overlay::Palette);
+                self.voice_open_primary();
                 "Command palette opened.".into()
             }
             VoiceRoute::CloseDialog => {
@@ -1462,7 +1565,7 @@ fn voice_next_step(
     wake_enabled: bool,
 ) -> (String, GuidanceTone) {
     if !live {
-        return ("Voice controls need the live service. Preview and simulator never open a microphone.".into(), GuidanceTone::Note);
+        return ("Hands-Free needs the live service. Preview and simulator never open a microphone.".into(), GuidanceTone::Note);
     }
     if setting_up {
         return ("Preparing Whisper. Setup is not listening yet; the microphone stays off until it finishes.".into(), GuidanceTone::Attention);
@@ -1507,12 +1610,12 @@ fn voice_next_step(
         return ("The previous voice worker is still releasing the microphone. Wait or verify release before enabling voice again.".into(), GuidanceTone::Attention);
     }
     if !ai_present {
-        return ("Whisper is not ready. Wait for local AI components to load, then select Enable voice.".into(), GuidanceTone::Attention);
+        return ("Whisper is not ready. Wait for local AI components to load, then select Enable Hands-Free.".into(), GuidanceTone::Attention);
     }
     if !eligible {
-        return ("Finishing the current change. Enable voice becomes available when it completes.".into(), GuidanceTone::Attention);
+        return ("Finishing the current change. Enable Hands-Free becomes available when it completes.".into(), GuidanceTone::Attention);
     }
-    ("Turn on voice control to set up recognition. The microphone opens after setup.".into(), GuidanceTone::Note)
+    ("Turn on Hands-Free to set up recognition. The microphone opens after setup.".into(), GuidanceTone::Note)
 }
 /// Exact phrase examples use the active wake label and saved Start mode.
 fn voice_examples(wake_label: &str, mode: VoiceStartMode, wake_enabled: bool) -> String {
@@ -1604,11 +1707,16 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let mut body = col()
         .gap(6.)
         .child(pill(format!("Microphone: {input_label}"), input_color))
+        .child(label(if s.service_ui.navigator.paused {
+            "Paused. Listening for resume and stop. Say resume hands free."
+        } else {
+            "Say what can I say for help, where am I for context, or repeat that for the last reply."
+        }, 12., 500., TEXT).wrap().key("hands-free-hint"))
         .child(label(next_step, 11.5, 550., next_color).role("status").key("service-voice-next-step"))
         .child(if local_owned {
-            label("Speech stays on this PC. Stop voice control before changing models.",11.5,400.,MUTED).wrap()
+            label("Speech stays on this PC. Stop Hands-Free before changing models.",11.5,400.,MUTED).wrap()
         } else if running {
-            label("Restart voice control to use the local model.",11.5,400.,MUTED).wrap()
+            label("Restart Hands-Free to use the local model.",11.5,400.,MUTED).wrap()
         } else {el().h(0.)})
         .child(
             row()
@@ -1617,7 +1725,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                     button(
                         p,
                         "service-voice-toggle",
-                        if running && capture_failed { "Stop and choose input" } else if running { "Stop microphone" } else if setting_up { "Preparing Whisper..." } else { "Turn on voice control" },
+                        if running && capture_failed { "Stop and choose input" } else if running { "Stop microphone" } else if setting_up { "Preparing Whisper..." } else { "Turn on Hands-Free" },
                         (enabled && running) || (default_eligible && s.ai.is_some()),
                     )
                     .on_press(|s: &mut State| s.toggle_voice_service()),
@@ -1903,7 +2011,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             .child(label("How long Dewpoint waits after the wake phrase for a command. Start and Stop still need the wake phrase in the same sentence.", 11., 400., MUTED).grow(1.)),
     );
     if let Some(disposition) = &s.service_ui.voice_route_note {
-        body = body.child(label(format!("Last voice result: {disposition}"), 12., 550., TEXT).role("status").key("service-voice-route-result"));
+        body = body.child(label(format!("Last voice result: {disposition}"), 12., 550., TEXT).wrap_anywhere().role("status").key("service-voice-route-result"));
     }
     if let Some(feedback) = &s.service_ui.voice_feedback {
         body = body.child(feedback_view(p, "service-voice-feedback", feedback));
@@ -2469,6 +2577,33 @@ mod tests {
     }
 
     #[test]
+    fn spoken_status_is_scoped_and_does_not_read_arbitrary_profile_names() {
+        use dewpoint_core::snapshot::{Snapshot, ConnStatus, DeviceInfo};
+        use VoiceStatusQuery::*;
+        let mut snap=Snapshot::default();
+        snap.device=Some(DeviceInfo {name:"Do not speak this device name".into(),..Default::default()});
+        let now=20_000;
+        let answer=voice_status_summary(Device,&snap,now);
+        assert_eq!(status_speech(Device,&snap,&answer,1).as_deref(),Some("No device connected."));
+        snap.connection.status=ConnStatus::Connected;
+        snap.live.updated_ms=now;
+        snap.active_slot=Some(0);
+        let profile=snap.profiles.iter_mut().find(|p|p.slot==0).unwrap();
+        profile.name="Do not speak this profile name".into();
+        profile.temp_f=505.;
+        profile.duration_s=60.;
+        let answer=voice_status_summary(Profile,&snap,now);
+        assert!(answer.contains("Do not speak this profile name"));
+        assert_eq!(status_speech(Profile,&snap,&answer,1).as_deref(),Some("Active entry number 1 reports 505 degrees Fahrenheit for 60 seconds."));
+        snap.live.stale=true;
+        let answer=voice_status_summary(Profile,&snap,now);
+        assert_eq!(status_speech(Profile,&snap,&answer,1).as_deref(),Some("Device readings are stale. Waiting for fresh data."));
+        let answer=voice_status_summary(Device,&snap,now);
+        let spoken=status_speech(Device,&snap,&answer,1).unwrap();
+        assert!(spoken.contains("Fresh readings unavailable") && !spoken.contains("Do not speak"));
+    }
+
+    #[test]
     fn read_only_voice_queries_reject_disconnected_stale_and_incomplete_snapshots() {
         use dewpoint_core::snapshot::{Snapshot,ConnStatus,DeviceInfo};
         use VoiceStatusQuery::*;
@@ -2516,7 +2651,7 @@ mod tests {
         assert!(rt.find("service-voice-windows-fallback").is_none());
         assert!(rt.find("service-voice-wake-toggle").is_none());
         assert!(rt.find("service-voice-window-inc").is_some());
-        assert!(rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t=="Turn on voice control"));
+        assert!(rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t=="Turn on Hands-Free"));
         assert!(!rt.elements().iter().filter_map(|e|e.text.as_deref()).any(|t|t.contains("Windows offline")));
     }
 
@@ -2930,6 +3065,67 @@ mod tests {
         assert_eq!(reconnected.bridge.pending_count(), 0);
     }
     #[test]
+    fn api_ui_modes_are_explicit_and_never_persist_or_promote_readonly() {
+        use crate::engine_session::{EngineSession, ServiceShutdown};
+        use rune::{Env, Runtime};
+        fn render(state: &State, _: &mut rune::Cx<State>) -> El {
+            api_controls(crate::palette::THEMES[0], state).w(620.)
+        }
+        let wait = |state: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while state.bridge.service_pending() {
+                state.poll_service_receipt();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let mut preview = Runtime::new(State::default(), render, (620., 500.), Env::new(true, 1.));
+        preview.frame(0.);
+        preview.click("service-api-writes-start");
+        assert!(!preview.state.bridge.service_pending());
+        assert!(preview.state.service_ui.status.is_none());
+        let (session, observed) = EngineSession::fake_service_fixture().unwrap();
+        let (mut state, owner) = State::from_owned_session(session);
+        state.live_launch = true;
+        state.request_live_service(HostRequest::Poll);
+        wait(&mut state);
+        let port = state.bridge.snapshot().settings.api_port;
+        let enabled_pref = state.bridge.snapshot().settings.api_enabled;
+        let mut rt = Runtime::new(state, render, (620., 500.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("service-api-toggle");
+        rt.update(|s,_| wait(s));
+        rt.frame(0.);
+        assert!(matches!(rt.state.service_ui.status.as_ref().unwrap().api,
+            Phase::Running { config, .. } if config == ApiConfig::read_only(port)));
+        assert!(rt.find("service-api-writes-start").is_none());
+        rt.update(|s,_| s.start_api_service(true)); // stale click, not a new start
+        assert!(!rt.state.bridge.service_pending());
+        rt.click("service-api-toggle");
+        rt.update(|s,_| wait(s));
+        rt.frame(0.);
+        assert!(matches!(rt.state.service_ui.status.as_ref().unwrap().api, Phase::Off));
+        rt.click("service-api-writes-start");
+        rt.update(|s,_| wait(s));
+        rt.frame(0.);
+        assert!(matches!(rt.state.service_ui.status.as_ref().unwrap().api,
+            Phase::Running { config, .. } if config == ApiConfig::with_writes(port)));
+        rt.click("service-api-toggle");
+        rt.update(|s,_| wait(s));
+        rt.frame(0.);
+        rt.click("service-api-toggle");
+        rt.update(|s,_| wait(s));
+        assert!(matches!(rt.state.service_ui.status.as_ref().unwrap().api,
+            Phase::Running { config, .. } if config == ApiConfig::read_only(port)));
+        assert_eq!(rt.state.bridge.snapshot().settings.api_enabled, enabled_pref);
+        assert_eq!(rt.state.bridge.snapshot().settings.api_port, port);
+        assert_eq!(observed().iter().filter(|event| **event == "api-start").count(), 3);
+        assert!(observed().iter().all(|event| !event.contains("voice-start")));
+        drop(rt);
+        assert_eq!(owner.shutdown(Duration::from_secs(2)).unwrap().services, ServiceShutdown::Verified);
+    }
+
+    #[test]
     fn service_feedback_does_not_confirm_ok_without_matching_state_or_publication() {
         let mut reply = HostReply {
             status: HostStatus {
@@ -2946,9 +3142,20 @@ mod tests {
             api_publication_errors: vec![],
         };
         assert_eq!(
-            service_receipt(&HostRequest::Api(Some(8137)), &reply).state,
+            service_receipt(&HostRequest::Api(Some(ApiConfig::read_only(8137))), &reply).state,
             FeedbackState::Unconfirmed
         );
+        let mut lifecycle = crate::service_lifecycle::ServiceLifecycle::for_explicitly_owned_host(
+            crate::service_lifecycle::ServiceAdmission { loopback_control_api: true, ..Default::default() });
+        let ro = ApiConfig::read_only(8137);
+        let rw = ApiConfig::with_writes(8137);
+        let effects = lifecycle.request_api(Some(ro)).unwrap();
+        let crate::service_lifecycle::Effect::StartApi { ticket, .. } = effects[0] else { panic!("missing start") };
+        lifecycle.complete_api_start(ticket, Ok(ro)).unwrap();
+        reply.status.api = lifecycle.phase_api().clone();
+        assert_eq!(service_receipt(&HostRequest::Api(Some(rw)), &reply).state, FeedbackState::Unconfirmed);
+        assert_eq!(service_receipt(&HostRequest::Api(Some(ro)), &reply).state, FeedbackState::Confirmed);
+        reply.status.api = Phase::Off;
         assert_eq!(
             service_receipt(&HostRequest::Api(None), &reply).state,
             FeedbackState::Confirmed
@@ -2985,7 +3192,7 @@ mod tests {
         let loading = voice_next_step(true, false, false, false, None, false, None, true, false, true);
         assert!(loading.0.contains("Checking saved voice options") && loading.1 == Attention, "{loading:?}");
         let off = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, true, true, true);
-        assert!(off.0.contains("Turn on voice control") && off.1 == Note, "{off:?}");
+        assert!(off.0.contains("Turn on Hands-Free") && off.1 == Note, "{off:?}");
         let no_ai = voice_next_step(true, true, false, false, Some(&Phase::Off), false, None, false, true, true);
         assert!(no_ai.0.contains("Whisper is not ready") && no_ai.1 == Attention, "{no_ai:?}");
         let held = voice_next_step(true, true, false, true, Some(&Phase::Off), false, None, true, false, true);

@@ -480,3 +480,100 @@ fn known_library_links_ratings_maintenance_filters_and_evidence() {
     drop(rt);
     owner.shutdown(Duration::from_secs(3)).unwrap();
 }
+
+
+fn memo_library(rows: usize) -> Library {
+    let x = Experience::default();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+    (0..rows).map(|i| {
+        let mut r = SessionRecord::new(format!("cache-{i}"), "2026-12-29T12:00:00Z", "fixture");
+        r.profile_name = if i % 3 == 0 { "Fresh Glacier" } else { "Opaque Sunset" }.into();
+        r.device_name = if i % 2 == 0 { "Fixture A" } else { "Fixture B" }.into();
+        if i % 5 == 0 { r.kind = dewpoint_core::scoring::SessionKind::Curve; }
+        let mut entry = Entry::new((&r).into(), &x);
+        entry.day = today.checked_sub_days(Days::new((i % 40) as u64));
+        entry
+    }).collect()
+}
+
+// Deliberately retains the pre-cache filter expression as a separate oracle.
+fn reference_filter(entries: &[Entry], q: FilterQuery<'_>, rating: impl Fn(&str) -> Option<u64>) -> Vec<usize> {
+    let words = q.text.to_lowercase();
+    let terms: Vec<_> = words.split_whitespace().collect();
+    let start = match q.period {
+        1 => q.today.checked_sub_days(Days::new(6)),
+        2 => q.today.checked_sub_days(Days::new(29)),
+        _ => None,
+    };
+    entries.iter().enumerate().filter(|(_,e)| { let r = e.row();
+        (q.kind == 0 || (q.kind == 1) == (r.kind == dewpoint_core::scoring::SessionKind::Profile))
+        && (q.device.is_empty() || q.device == e.device)
+        && (q.chamber.is_empty() || q.chamber == e.chamber())
+        && (q.rating == 0 || rating(&r.id) == Some(q.rating))
+        && (q.date.is_none() || q.date == e.day)
+        && start.is_none_or(|a| e.day.is_some_and(|d| d >= a && d <= q.today))
+        && terms.iter().all(|w| e.search.contains(w))
+    }).map(|(i,_)|i).collect()
+}
+
+#[test]
+fn library_memoization_matches_filters_and_never_reuses_changed_projection() {
+    let today = NaiveDate::from_ymd_opt(2026,12,29).unwrap();
+    let base = FilterQuery { text:"", kind:0, device:"", chamber:"", rating:0,
+        period:0, date:None, today };
+    for rows in [20,300,2000] {
+        let lib = memo_library(rows);
+        let device = lib[0].device.clone();
+        let q = [base, FilterQuery{text:"FRESH glacier",..base}, FilterQuery{kind:1,..base},
+            FilterQuery{kind:2,..base}, FilterQuery{device:&device,..base},
+            FilterQuery{chamber:"Unrecorded",..base}, FilterQuery{period:1,..base},
+            FilterQuery{period:2,..base}, FilterQuery{period:1,today:today.succ_opt().unwrap(),..base},
+            FilterQuery{date:Some(today),..base}, FilterQuery{text:"fresh glacier",kind:1,period:1,..base}];
+        for query in q {
+            let result = lib.filtered(query, |_|None);
+            assert_eq!(result.as_ref(), reference_filter(&lib,query,|_|None));
+            assert!(std::sync::Arc::ptr_eq(&result,&lib.filtered(query,|_|None)));
+        }
+        let filtered = FilterQuery {rating:5,..base};
+        let current = lib.filtered(filtered, |id| (id=="cache-0").then_some(5));
+        assert_eq!(current.as_ref(), &[0]);
+        let changed = lib.filtered(filtered, |id| (id=="cache-1").then_some(5));
+        assert_eq!(changed.as_ref(), &[1]);
+        // Identical entry count and first ID, revised indexed journal/search text.
+        let query = FilterQuery{text:"uniquely revised",..base};
+        let old = lib.filtered(query,|_|None);
+        assert!(old.is_empty());
+        let mut new_entries = memo_library(rows).entries;
+        new_entries[1].search.push_str(" uniquely revised");
+        let replaced: Library = new_entries.into_iter().collect();
+        let now = replaced.filtered(query,|_|None);
+        assert_eq!(now.as_ref(), &[1]);
+        assert!(!std::sync::Arc::ptr_eq(&old,&now));
+    }
+    let too_long = "x".repeat(MAX_CACHED_FILTER_BYTES+1);
+    let lib = memo_library(20);
+    assert!(lib.filtered(FilterQuery{text:&too_long,..base},|_|None).is_empty());
+    assert!(lib.cache.borrow().is_none());
+}
+
+#[test]
+#[ignore = "explicit device-free microbenchmark; timings are not assertions"]
+fn library_memoization_cpu_receipt() {
+    use std::hint::black_box;
+    let today = NaiveDate::from_ymd_opt(2026,12,29).unwrap();
+    let q = FilterQuery { text:"fresh glacier", kind:1, device:"", chamber:"", rating:0,
+        period:1, date:None, today };
+    for rows in [20,300,2000] {
+        let lib = memo_library(rows);
+        assert_eq!(lib.filtered(q,|_|None).as_ref(),reference_filter(&lib,q,|_|None));
+        let iterations = 4000;
+        let start = Instant::now();
+        for _ in 0..iterations { black_box(filter_indices(black_box(&lib),black_box(q),|_|None)); }
+        let baseline = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..iterations { black_box(lib.filtered(black_box(q),|_|None)); }
+        let warm = start.elapsed();
+        println!("library rows={rows} n={iterations} baseline_ns={} memoized_ns={}",
+            baseline.as_nanos()/iterations,warm.as_nanos()/iterations);
+    }
+}

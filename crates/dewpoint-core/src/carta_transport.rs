@@ -1,6 +1,7 @@
-//! Read-only CARTA monitor transport. The only write is the documented UTC handshake
-//! (0xdd) that every known working client sends after subscribing; no heater controls,
-//! settings, LED, pairing probe, session or firmware commands.
+//! Telemetry-only CARTA control surface, not a zero-write BLE link. Subscription
+//! changes CCCD state; the only application command is the existing UTC clock-sync
+//! handshake (0xdd) after subscription. No heater, settings, LED, pairing probe,
+//! session or firmware commands are exposed.
 use crate::{
     ble::map_ble_error,
     carta_log::{brief, record, Event},

@@ -37,10 +37,69 @@ const POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// RSSI change (dB) that counts as a visible update worth streaming.
 const RSSI_REPORT_DELTA: i16 = 6;
 
-/// Devices found by the last scan, keyed by platform peripheral id.
-fn registry() -> &'static StdMutex<HashMap<String, Peripheral>> {
-    static REG: OnceLock<StdMutex<HashMap<String, Peripheral>>> = OnceLock::new();
-    REG.get_or_init(|| StdMutex::new(HashMap::new()))
+/// Discovery lookup and radio cleanup have separate budgets. Cleanup is not
+/// skipped just because the discovery interval elapsed.
+const ADAPTER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const SCAN_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A completed picker result is a short-lived observation, not a permanent
+/// authorization to connect. An established Link independently owns its handle.
+const SCAN_RESULT_LIFETIME: Duration = Duration::from_secs(120);
+
+struct DiscoveryRegistry<T> {
+    generation: u64,
+    completed: Option<(Instant, HashMap<String, T>)>,
+}
+impl<T> Default for DiscoveryRegistry<T> {
+    fn default() -> Self { Self { generation: 0, completed: None } }
+}
+impl<T> DiscoveryRegistry<T> {
+    fn begin(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.completed = None;
+        self.generation
+    }
+    fn complete(&mut self, generation: u64, now: Instant, devices: HashMap<String, T>) -> bool {
+        if generation != self.generation { return false; }
+        self.completed = Some((now + SCAN_RESULT_LIFETIME, devices));
+        true
+    }
+    fn lookup(&mut self, id: &str, now: Instant) -> Option<&T> {
+        if self.completed.as_ref().is_some_and(|(expires, _)| now >= *expires) {
+            self.completed = None;
+        }
+        self.completed.as_ref()?.1.get(id)
+    }
+}
+fn registry() -> &'static StdMutex<DiscoveryRegistry<Peripheral>> {
+    static REG: OnceLock<StdMutex<DiscoveryRegistry<Peripheral>>> = OnceLock::new();
+    REG.get_or_init(|| StdMutex::new(DiscoveryRegistry::default()))
+}
+
+/// Public scan callers share one discovery owner and one registry. A concurrent
+/// caller may wait only within its own deadline, never replace an in-flight scan.
+fn scan_serial() -> &'static AsyncMutex<()> {
+    static SERIAL: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    SERIAL.get_or_init(|| AsyncMutex::new(()))
+}
+fn registry_error() -> CoreError { CoreError::Other("registry lock poisoned".into()) }
+
+async fn bounded_until<T>(deadline: Instant, f: impl std::future::Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
+    if Instant::now() >= deadline { return Err(CoreError::Timeout); }
+    let result = tokio::time::timeout_at(deadline, f).await.map_err(|_| CoreError::Timeout)?;
+    // Some Windows backend calls perform synchronous work inside the future.
+    // A late ready result must not be admitted as meeting the deadline.
+    if Instant::now() >= deadline { return Err(CoreError::Timeout); }
+    result
+}
+
+async fn confirm_scan_stop<T>(reg: &StdMutex<DiscoveryRegistry<T>>, generation: u64,
+    handles: HashMap<String, T>, deadline: Instant,
+    stop: impl std::future::Future<Output = Result<(), CoreError>>) -> Result<(), CoreError> {
+    bounded_until(deadline, stop).await?;
+    if !reg.lock().map_err(|_| registry_error())?.complete(generation, Instant::now(), handles) {
+        return Err(CoreError::Invalid("Bluetooth discovery was superseded. Scan again.".into()));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -83,7 +142,7 @@ impl DeviceCandidateSupport {
         match self {
             Self::LoraxCandidate => "Lorax advertised; verify family on connect",
             Self::PuffcoCandidate => "Puffco candidate; verify protocol on connect",
-            Self::CartaMonitorCandidate => "Read-only monitor; verify service on connect",
+            Self::CartaMonitorCandidate => "Telemetry monitor; clock-sync handshake on connect",
             Self::LegacyFirmware => "Legacy firmware; official update required",
             Self::Unrecognized => "Not identified as a supported device",
         }
@@ -107,12 +166,17 @@ pub async fn adapter() -> Result<Adapter, CoreError> {
         .ok_or_else(|| CoreError::Ble("no Bluetooth adapter found".into()))
 }
 
-pub async fn bluetooth_enabled() -> bool {
-    match adapter().await {
-        Ok(a) => matches!(a.adapter_state().await, Ok(CentralState::PoweredOn)),
-        Err(_) => false,
-    }
+pub(crate) async fn powered_adapter() -> Result<Adapter, CoreError> {
+    bounded_until(Instant::now() + ADAPTER_PROBE_TIMEOUT, async {
+        let a = adapter().await?;
+        if !matches!(a.adapter_state().await.map_err(map_ble_error)?, CentralState::PoweredOn) {
+            return Err(CoreError::Ble("Bluetooth is turned off or no adapter was found.".into()));
+        }
+        Ok(a)
+    }).await
 }
+
+pub async fn bluetooth_enabled() -> bool { powered_adapter().await.is_ok() }
 
 pub fn classify(name: &str, manufacturer: &HashMap<u16, Vec<u8>>, services: &[Uuid]) -> (bool, String) {
     let has = |u: &str| services.iter().any(|s| *s == crate::protocol::uuid(u));
@@ -284,9 +348,9 @@ fn advertisement_id(event: &CentralEvent) -> Option<&PeripheralId> {
     }
 }
 
-#[derive(Default)]
-struct ScanState {
+struct ScanState<H = Peripheral> {
     found: HashMap<String, ScannedDevice>,
+    handles: HashMap<String, H>,
     /// A compatible candidate appeared or changed its visible identity; emit without waiting for the throttle.
     compatible_changed: bool,
     /// Anything visible changed (new device, name/hint/services, notable RSSI move).
@@ -298,13 +362,24 @@ struct ScanState {
     saw_carta: bool,
 }
 
-impl ScanState {
+impl<H> Default for ScanState<H> {
+    fn default() -> Self {
+        Self { found: HashMap::new(), handles: HashMap::new(), compatible_changed: false,
+            dirty: false, compatible_count: 0, saw_advertisement: false,
+            saw_vendor: false, vendor_rejected: false, saw_carta: false }
+    }
+}
+
+impl<H> ScanState<H> {
     fn snapshot(&self) -> Vec<ScannedDevice> {
         let mut out: Vec<ScannedDevice> = self.found.values().cloned().collect();
         sort_devices(&mut out);
         out
     }
 
+}
+
+impl ScanState<Peripheral> {
     /// Fold one peripheral's cached advertisement into the scan state.
     /// Returns true when this is the first compatible candidate seen in this scan.
     async fn consider(&mut self, p: &Peripheral, mode: ScanMode) -> bool {
@@ -326,12 +401,32 @@ impl ScanState {
             record(Event::CartaAdvertisement);
             self.saw_carta = true;
         }
+        self.fold(dev, p.clone(), mode)
+    }
+}
+
+impl<H> ScanState<H> {
+    /// Shared pure observation fold: display and selectable transport provenance
+    /// always come from the same observation, including identity loss.
+    fn fold(&mut self, dev: ScannedDevice, handle: H, mode: ScanMode) -> bool {
+        let id = dev.id.clone();
         if mode == ScanMode::PuffcoOnly && !dev.is_compatible_candidate() {
+            // A row that loses its supported identity is not a valid stale picker
+            // target. Remove both its visible evidence and its transport handle.
+            if let Some(prev) = self.found.remove(&id) {
+                if prev.is_compatible_candidate() {
+                    self.compatible_count = self.compatible_count.saturating_sub(1);
+                    self.compatible_changed = true;
+                }
+                self.handles.remove(&id);
+                self.dirty = true;
+            }
             return false;
         }
-        let id = dev.id.clone();
-        if let Ok(mut reg) = registry().lock() {
-            reg.insert(id.clone(), p.clone());
+        if dev.candidate_support().can_attempt_connection() {
+            self.handles.insert(id.clone(), handle);
+        } else {
+            self.handles.remove(&id);
         }
         let first_compatible = dev.is_compatible_candidate() && self.compatible_count == 0;
         let Some(prev) = self.found.get(&id) else {
@@ -348,7 +443,7 @@ impl ScanState {
             || prev.model_label != dev.model_label;
         let services_changed = prev.services != dev.services;
         let rssi_moved = match (prev.rssi, dev.rssi) {
-            (Some(a), Some(b)) => (a - b).abs() >= RSSI_REPORT_DELTA,
+            (Some(a), Some(b)) => a.abs_diff(b) >= RSSI_REPORT_DELTA as u16,
             (a, b) => a != b,
         };
         if !identity_changed && !services_changed && !rssi_moved {
@@ -420,14 +515,47 @@ pub(crate) async fn scan_until(
     mode: ScanMode,
     settle: Duration,
     target: Option<&str>,
+    cancel: Option<watch::Receiver<bool>>,
+    on_update: impl FnMut(Vec<ScannedDevice>) + Send,
+) -> Result<Vec<ScannedDevice>, CoreError> {
+    scan_until_with_adapter(None, timeout, mode, settle, target, cancel, on_update).await
+}
+
+/// Reuse the adapter that was already probed by the owning engine. None is the
+/// public scan entry point, which acquires an adapter within its own deadline.
+pub(crate) async fn scan_until_with_adapter(
+    supplied: Option<Adapter>,
+    timeout: Duration,
+    mode: ScanMode,
+    settle: Duration,
+    target: Option<&str>,
     mut cancel: Option<watch::Receiver<bool>>,
     mut on_update: impl FnMut(Vec<ScannedDevice>) + Send,
 ) -> Result<Vec<ScannedDevice>, CoreError> {
-    let adapter = adapter().await?;
-    let mut events = adapter.events().await.map_err(map_ble_error)?;
-    adapter.start_scan(ScanFilter::default()).await.map_err(map_ble_error)?;
-
     let deadline = Instant::now() + timeout;
+    let _owner = tokio::select! {
+        biased;
+        _ = wait_scan_cancel(&mut cancel) => return Err(CoreError::Invalid("Bluetooth discovery was cancelled before ownership. Scan again.".into())),
+        owner = tokio::time::timeout_at(deadline, scan_serial().lock()) => owner.map_err(|_| CoreError::Timeout)?,
+    };
+    let generation = registry().lock().map_err(|_| registry_error())?.begin();
+    let setup = async {
+        let adapter = match supplied { Some(a) => a, None => adapter().await? };
+        let events = adapter.events().await.map_err(map_ble_error)?;
+        Ok((adapter, events))
+    };
+    let (adapter, mut events) = tokio::select! {
+        biased;
+        _ = wait_scan_cancel(&mut cancel) => return Ok(Vec::new()),
+        result = bounded_until(deadline, setup) => result?,
+    };
+    // Start and stop are owned operations. Even a failed/timed-out start may
+    // have changed the adapter state; make a bounded stop attempt before exit.
+    if let Err(start_error) = bounded_until(deadline, async { adapter.start_scan(ScanFilter::default()).await.map_err(map_ble_error) }).await {
+        bounded_until(Instant::now() + SCAN_STOP_TIMEOUT, async { adapter.stop_scan().await.map_err(map_ble_error) }).await?;
+        return Err(start_error);
+    }
+
     let mut settle_deadline: Option<Instant> = None;
     let mut state = ScanState::default();
     let mut last_emitted: Vec<ScannedDevice> = Vec::new();
@@ -498,10 +626,17 @@ pub(crate) async fn scan_until(
     tokio::select! {
         biased;
         _ = wait_scan_cancel(&mut cancel) => {}
+        // A lookup or an event-stream poll can stall inside scan_work. This
+        // outer deadline covers the entire discovery future, not just waiting
+        // for the next advertisement.
+        _ = tokio::time::sleep_until(deadline) => {}
         _ = scan_work => {}
     }
-    // A failed stop is not evidence that the radio is released.
-    adapter.stop_scan().await.map_err(map_ble_error)?;
+    // A failed or timed-out stop is not evidence that the radio is released;
+    // the generation remains unsealed and cannot authorize any connection.
+    confirm_scan_stop(registry(), generation, std::mem::take(&mut state.handles),
+        Instant::now() + SCAN_STOP_TIMEOUT,
+        async { adapter.stop_scan().await.map_err(map_ble_error) }).await?;
     drop(events);
     emit_if_changed(&state, &mut last_emitted, &mut on_update);
     if !state.saw_carta {
@@ -528,7 +663,7 @@ pub async fn scan(timeout: Duration) -> Result<Vec<ScannedDevice>, CoreError> {
 /// Forget previously scanned peripheral handles (call when the UI closes or rescans).
 pub fn clear_registry() {
     if let Ok(mut reg) = registry().lock() {
-        reg.clear();
+        reg.begin();
     }
 }
 
@@ -834,8 +969,8 @@ impl Link for BleLink {
 }
 
 fn registered_device(id: &str) -> Result<Peripheral, CoreError> {
-    let reg = registry().lock().map_err(|_| CoreError::Other("registry lock poisoned".into()))?;
-    reg.get(id).cloned().ok_or(CoreError::NotConnected)
+    let mut reg = registry().lock().map_err(|_| registry_error())?;
+    reg.lookup(id, Instant::now()).cloned().ok_or_else(|| CoreError::Invalid("Device discovery expired or was not completed. Scan again.".into()))
 }
 
 /// CARTA classification is only a discovery hint; no BLE connection is made here.
@@ -1024,10 +1159,7 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
 
 /// Read the Lorax version characteristic (2 bytes) from a connected device for diagnostics.
 pub async fn read_version_char(id: &str) -> Result<Vec<u8>, CoreError> {
-    let peripheral = {
-        let reg = registry().lock().map_err(|_| CoreError::Other("registry lock poisoned".into()))?;
-        reg.get(id).cloned().ok_or(CoreError::NotConnected)?
-    };
+    let peripheral = registered_device(id)?;
     let chars: Vec<Characteristic> = peripheral.characteristics().into_iter().collect();
     let v = find_char(&chars, CHAR_VERSION).ok_or_else(|| CoreError::Ble("version characteristic missing".into()))?;
     peripheral.read(&v).await.map_err(map_ble_error)
@@ -1036,6 +1168,72 @@ pub async fn read_version_char(id: &str) -> Result<Vec<u8>, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_registry_seals_only_current_generation_and_retires_expired_rows() {
+        let mut r = DiscoveryRegistry::<&str>::default();
+        let now = Instant::now();
+        let first = r.begin();
+        assert_eq!(r.lookup("a", now), None); // discovery not sealed
+        assert!(r.complete(first, now, HashMap::from([("a".into(), "old handle")])));
+        let established = *r.lookup("a", now).unwrap();
+        let second = r.begin();
+        assert_eq!(r.lookup("a", now), None);
+        // Failed stop never seals a generation and an old task cannot reinsert.
+        assert!(!r.complete(first, now, HashMap::from([("a".into(), "old handle")])));
+        assert_eq!(r.lookup("a", now), None);
+        assert!(r.complete(second, now, HashMap::from([("b".into(), "new handle")])));
+        assert_eq!(r.lookup("a", now), None);
+        assert_eq!(r.lookup("b", now + SCAN_RESULT_LIFETIME - Duration::from_millis(1)), Some(&"new handle"));
+        assert_eq!(r.lookup("b", now + SCAN_RESULT_LIFETIME), None);
+        assert_eq!(established, "old handle"); // already-owned clone remains valid
+    }
+
+    #[test]
+    fn discovery_identity_loss_removes_selectable_handle_and_row() {
+        let fixture = |id: &str, hint: &str, rssi| ScannedDevice {
+            id:id.into(), name: "Fixture".into(), address:String::new(),
+            rssi: Some(rssi), is_puffco: hint != "ble", hint: hint.into(),
+            model_label: None, services: vec![],
+        };
+        let mut state = ScanState::<u32>::default();
+        assert!(state.fold(fixture("unit", "lorax", i16::MIN), 1, ScanMode::PuffcoOnly));
+        assert_eq!(state.handles.get("unit"), Some(&1));
+        state.fold(fixture("unit", "lorax", i16::MAX), 2, ScanMode::PuffcoOnly);
+        assert_eq!(state.handles.get("unit"), Some(&2));
+        state.fold(fixture("unit", "ble", -20), 3, ScanMode::PuffcoOnly);
+        assert_eq!(state.compatible_count, 0);
+        assert!(state.snapshot().is_empty() && state.handles.is_empty());
+        assert!(state.dirty && state.compatible_changed);
+        // Listing every advertisement still must not create a selectable handle
+        // for an unrecognized/legacy device, even if the row is kept as advice.
+        state.fold(fixture("unit", "legacy", -20), 4, ScanMode::All);
+        assert_eq!(state.snapshot().len(), 1);
+        assert!(!state.handles.contains_key("unit"));
+    }
+
+    #[tokio::test]
+    async fn failed_and_timed_out_stop_cannot_seal_scan_handles() {
+        let reg = StdMutex::new(DiscoveryRegistry::<u32>::default());
+        let generation = reg.lock().unwrap().begin();
+        let handles = || HashMap::from([("unit".into(), 7)]);
+        assert!(confirm_scan_stop(&reg, generation, handles(), Instant::now() + Duration::from_secs(1),
+            async { Err(CoreError::Ble("fixture stop rejected".into())) }).await.is_err());
+        assert!(reg.lock().unwrap().lookup("unit", Instant::now()).is_none());
+        let timed_out = confirm_scan_stop(&reg, generation, handles(), Instant::now(),
+            std::future::pending::<Result<(), CoreError>>()).await;
+        assert!(matches!(timed_out, Err(CoreError::Timeout)));
+        assert!(reg.lock().unwrap().lookup("unit", Instant::now()).is_none());
+        assert!(confirm_scan_stop(&reg, generation, handles(), Instant::now() + Duration::from_secs(1),
+            async { Ok(()) }).await.is_ok());
+        assert_eq!(reg.lock().unwrap().lookup("unit", Instant::now()), Some(&7));
+    }
+
+    #[tokio::test]
+    async fn discovery_deadline_interrupts_a_stalled_lookup() {
+        let result = bounded_until(Instant::now() + Duration::from_millis(1), std::future::pending::<Result<(), CoreError>>()).await;
+        assert!(matches!(result, Err(CoreError::Timeout)));
+    }
 
     #[test]
     fn notification_source_not_payload_determines_transaction_reply() {

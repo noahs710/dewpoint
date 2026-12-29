@@ -386,6 +386,7 @@ impl PuffcoDevice {
     }
 
     pub async fn write_profile(&self, p: &Profile) -> Result<(), CoreError> {
+        p.validate_authored_temperature()?;
         let slot = p.slot;
         let preserve_xl = if p.intensity == PEAK_XL_INTENSITY && self.family == Family::Peak {
             // Validate all ordinary flash fields first. The draft itself is not

@@ -101,6 +101,9 @@ class PackageContractTest(unittest.TestCase):
                           zip_.read("Dewpoint/Dewpoint-Isolated-Data.cmd").decode())
             self.assertIn(r'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\ai"',
                           zip_.read("Dewpoint/Dewpoint-Isolated-Data.cmd").decode())
+            self.assertIn('set "DEWPOINT_ISOLATED_LAUNCH=1"',
+                          zip_.read("Dewpoint/Dewpoint-Isolated-Data.cmd").decode())
+            self.assertNotIn(b'DEWPOINT_ISOLATED_LAUNCH', zip_.read("Dewpoint/Dewpoint.cmd"))
             self.assertNotIn(b'DEWPOINT_AI_DIR', zip_.read("Dewpoint/Dewpoint.cmd"))
             self.assertNotIn("Dewpoint/Experimental-Live-Existing-Data.cmd", zip_.namelist())
 
@@ -112,9 +115,11 @@ class PackageContractTest(unittest.TestCase):
             self.assertIn(r'set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\Dewpoint-CARTA-Test"', route)
             self.assertIn(r'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\ai"', route)
             self.assertIn('set "DEWPOINT_SHOW_ALL_BLE=1"', route)
+            self.assertIn('set "DEWPOINT_ISOLATED_LAUNCH=1"', route)
             self.assertIn(r'set "DEWPOINT_CARTA_LOG=%DEWPOINT_DATA_DIR%\CARTA-report.txt"', route)
             self.assertNotIn('set "DEWPOINT_CARTA_LOG=%~dp0', route)
-            self.assertIn('echo Dewpoint CARTA monitor report - run started %DATE% %TIME%', route)
+            self.assertIn('type nul >>"%DEWPOINT_CARTA_LOG%"', route)
+            self.assertNotIn('echo Dewpoint CARTA monitor report - run started', route)
             self.assertNotIn("R6", route)
             self.assertIn('"%~dp0dewpoint.exe" --live', route)
             self.assertNotIn(b'DEWPOINT_CARTA_LOG', z.read("Dewpoint/Dewpoint.cmd"))

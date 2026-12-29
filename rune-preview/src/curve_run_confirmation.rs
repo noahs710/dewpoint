@@ -60,10 +60,9 @@ pub fn snapshot_run_denial(s: &Snapshot) -> Option<&'static str> {
     }
     if s.active_slot.is_none() { return Some("Run unavailable: current flash slot is unconfirmed."); }
     if s.settings.emergency_cutoff {
-        let cutoff = s.settings.emergency_cutoff_f;
-        if !cutoff.is_finite() { return Some("Run unavailable: invalid emergency cutoff."); }
-        let limit = if cutoff > 400.0 { cutoff } else { dewpoint_core::fields::EMERGENCY_TEMP_F };
-        if !s.live.temp_f.is_finite() || s.live.temp_f >= limit ||
+        let Some(limit) = dewpoint_core::fields::validated_emergency_cutoff_f(s.settings.emergency_cutoff_f)
+            else { return Some("Run unavailable: invalid emergency cutoff."); };
+        if !s.live.temp_f.is_finite() || s.live.temp_f <= 0.0 || s.live.temp_f >= limit ||
             crate::control_intents::secondary_thermal_guard(s, limit).is_err() {
             return Some("Run unavailable: safe thermal readings not verified.");
         }

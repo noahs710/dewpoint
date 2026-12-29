@@ -149,9 +149,39 @@ fn automatic(dir: &Path, now: i64, days: i64, keep: usize) -> Result<String, Str
     Ok(format!("Automatic backup saved. {cleanup}"))
 }
 
+/// Explicit, non-restorable export of the retained curve journal only. Unlike
+/// ordinary backup preview this must preserve provenance even if a conflict
+/// makes it ineligible to be imported or applied to a device.
+fn save_recovery_record(dir: &Path, backup: &dewpoint_core::store::CurveVaultBackup) -> Result<PathBuf, String> {
+    let folder = dir.join("backups");
+    let _ = files(dir)?;
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return Err("Unsafe backup directory.".into());
+    }
+    let raw = serde_json::to_vec_pretty(&json!({
+        "schema": "dewpoint-curve-recovery-v1", "version": 1, "backup": backup,
+    })).map_err(|e| e.to_string())?;
+    if raw.len() > 32 * 1024 * 1024 {
+        return Err("Recovery record exceeds 32 MiB.".into());
+    }
+    let path = folder.join(format!("dewpoint-curve-recovery-{}-{}.json",
+        chrono::Utc::now().timestamp_millis(), std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
+        .map_err(|e| format!("Cannot create new recovery record: {e}"))?;
+    use std::io::Write;
+    if let Err(e) = file.write_all(&raw).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e.to_string());
+    }
+    Ok(path)
+}
+
 enum Action {
     Auto(i64, usize),
     Save,
+    SaveRecovery(dewpoint_core::store::CurveVaultBackup),
     Preview(bool),
     Restore(BackupPreview),
     Storage,
@@ -174,6 +204,10 @@ fn execute(dir: &Path, action: Action) -> Result<Outcome, String> {
             ));
             let count = write_backup(dir, &path)?;
             format!("Saved {count} files to {}.", path.display())
+        }
+        Action::SaveRecovery(backup) => {
+            let path = save_recovery_record(dir, &backup)?;
+            format!("Saved curve recovery evidence to {}. It cannot be imported or applied automatically.", path.display())
         }
         Action::Preview(auto) => return latest(dir, auto).map(Outcome::Preview),
         Action::Restore(preview) => {
@@ -223,6 +257,8 @@ pub(crate) struct Backups {
 }
 
 impl Backups {
+    pub(crate) fn busy(&self) -> bool { self.result.is_some() }
+
     fn start(&mut self, action: Action) {
         if self.result.is_some() {
             return;
@@ -302,7 +338,22 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
     let x = &s.experience;
     let state = &x.backups;
     let (days, keep) = settings(x);
-    let disabled = !s.live_launch || state.result.is_some();
+    let disabled = !s.live_launch || s.bridge.is_closed() || state.result.is_some();
+    let recovery = s.bridge.unresolved_store_recovery();
+    if recovery {
+        card = card.child(crate::label("Unresolved recovery", 12., 700., 0xffbd71).w_full().key("backup-recovery-warning"))
+            .child(line("A curve backup or store recovery needs attention. Confirm the same device is safely idle. Dewpoint restores only journaled scratch bytes; independent profile edits are preserved. Save the retained record for manual recovery, not automatic import. If the store could not open, preserve the original data before repair."))
+            .child(chip(p, "Save recovery record").key("backup-recovery-save").disabled(disabled)
+                .on_press(|s: &mut State| {
+                    if !s.live_launch || s.bridge.is_closed() || s.experience.backups.busy() { return; }
+                    let pending = s.bridge.owned_store_copy().and_then(|store| store.curve_vault);
+                    if let Some(backup) = pending {
+                        s.experience.backups.start(Action::SaveRecovery(backup));
+                    } else {
+                        s.experience.backups.status = "No opened curve journal to export. Keep the original store and backups before repairing access.".into();
+                    }
+                }));
+    }
     let mut controls = row().gap(6.).flex_wrap();
     for (key, title) in [
         ("backup-now", "Backup now"),
@@ -446,8 +497,9 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
                 .child(
                     chip(p, "Restore selected")
                         .key("backup-restore")
-                        .disabled(disabled || v.selected.is_empty())
+                        .disabled(disabled || recovery || v.selected.is_empty())
                         .on_press(|s: &mut State| {
+                            if s.bridge.is_closed() || s.bridge.unresolved_store_recovery() { return; }
                             let b = &mut s.experience.backups;
                             if s.live_launch
                                 && let Some(v) = b.preview.take()

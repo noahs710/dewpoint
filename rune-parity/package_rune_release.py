@@ -79,9 +79,11 @@ isolated_name="Dewpoint-Isolated-Data.cmd"
 isolated_store="Dewpoint-Rune-Release-Test"
 
 def launcher(flag, data_dir=None):
+    local = 'setlocal DisableDelayedExpansion\r\n' if data_dir else ''
     isolated = (f'set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\\{data_dir}"\r\n'
-                'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\\ai"\r\n') if data_dir else ""
-    return f'@echo off\r\ncd /d "%~dp0"\r\n{isolated}start "" "%~dp0{program}"{flag}\r\n'
+                'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\\ai"\r\n'
+                'set "DEWPOINT_ISOLATED_LAUNCH=1"\r\n') if data_dir else ""
+    return f'@echo off\r\n{local}cd /d "%~dp0"\r\n{isolated}start "" "%~dp0{program}"{flag}\r\n'
 
 def carta_launcher():
     return "\r\n".join([
@@ -90,10 +92,11 @@ def carta_launcher():
         'cd /d "%~dp0"',
         r'set "DEWPOINT_DATA_DIR=%LOCALAPPDATA%\Dewpoint-CARTA-Test"',
         r'set "DEWPOINT_AI_DIR=%DEWPOINT_DATA_DIR%\ai"',
+        'set "DEWPOINT_ISOLATED_LAUNCH=1"',
         'set "DEWPOINT_SHOW_ALL_BLE=1"',
         r'set "DEWPOINT_CARTA_LOG=%DEWPOINT_DATA_DIR%\CARTA-report.txt"',
         r'if not exist "%DEWPOINT_DATA_DIR%\." mkdir "%DEWPOINT_DATA_DIR%"',
-        '>>"%DEWPOINT_CARTA_LOG%" echo Dewpoint CARTA monitor report - run started %DATE% %TIME%',
+        'type nul >>"%DEWPOINT_CARTA_LOG%"',
         'if errorlevel 1 (',
         '  echo Could not open the CARTA report in local app data. Check that the folder is writable.',
         '  pause',

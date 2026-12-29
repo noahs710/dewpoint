@@ -20,7 +20,10 @@ async fn main() {
     let _ = store.save();
     let engine = Engine::spawn(store);
 
-    let server = match ApiServer::start(engine.clone(), port).await {
+    // This is a local process-launch choice, never a persisted preference or
+    // network request. The ordinary CLI invocation is read-only.
+    let writes = std::env::args_os().skip(1).any(|arg| arg == "--allow-writes");
+    let server = match ApiServer::start_with_writes(engine.clone(), port, writes).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Dewpoint API failed to start: {e}");
@@ -30,6 +33,7 @@ async fn main() {
     engine.post(Op::SetApiStatus { running: true, port: server.port() });
     println!("Dewpoint API listening on http://127.0.0.1:{}  (store: {})", server.port(), store_path.display());
     println!("REST under /api/* | live stream at ws://127.0.0.1:{}/api/ws | press Ctrl+C to stop", server.port());
+    println!("API writes: {}", if writes { "explicitly enabled for this process" } else { "disabled (read-only); restart locally with --allow-writes to opt in" });
 
     let _ = tokio::signal::ctrl_c().await;
     server.stop().await;

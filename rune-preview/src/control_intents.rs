@@ -5,7 +5,7 @@
 use dewpoint_core::{
     engine::Op,
     fields::{
-        ChamberType, EMERGENCY_TEMP_F, Family, OpState, SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F,
+        ChamberType, validated_emergency_cutoff_f, Family, OpState, SAFE_TEMP_MAX_F, SAFE_TEMP_MIN_F,
         UI_DURATION_MAX_S, UI_DURATION_MIN_S, UI_TEMP_MAX_F, UI_TEMP_MIN_F,
     },
     profile::{Profile, SLOT_COUNT},
@@ -327,14 +327,8 @@ fn valid_target(s: &Snapshot, value: f64, min: f64) -> Result<(), Denied> {
         return Err(Denied::TemperatureOutsideBounds);
     }
     if s.settings.emergency_cutoff {
-        if !s.settings.emergency_cutoff_f.is_finite() {
-            return Err(Denied::InvalidThermalLimit);
-        }
-        let cutoff = if s.settings.emergency_cutoff_f > 400.0 {
-            s.settings.emergency_cutoff_f
-        } else {
-            EMERGENCY_TEMP_F
-        };
+        let cutoff = validated_emergency_cutoff_f(s.settings.emergency_cutoff_f)
+            .ok_or(Denied::InvalidThermalLimit)?;
         if value >= cutoff {
             return Err(Denied::TemperatureOutsideBounds);
         }
@@ -346,7 +340,7 @@ fn valid_target(s: &Snapshot, value: f64, min: f64) -> Result<(), Denied> {
 /// failure as valid, and never substitute another temperature for it.
 pub(crate) fn secondary_thermal_guard(s: &Snapshot, limit: f64) -> Result<(), Denied> {
     match (s.live.heater_raw_status, s.live.heater_raw_f) {
-        (HeaterRawStatus::Measured, Some(value)) if value.is_finite() => {
+        (HeaterRawStatus::Measured, Some(value)) if value.is_finite() && value > 0.0 => {
             if value >= limit { Err(Denied::ChamberTooHot) } else { Ok(()) }
         }
         (HeaterRawStatus::Unavailable, None) if s.device.as_ref().is_some_and(|d| d.family == Family::Proxy) => Ok(()),
@@ -366,15 +360,12 @@ fn start_guard(s: &Snapshot, p: &Profile) -> Result<(), Denied> {
     if matches!(chamber, ChamberType::Unknown | ChamberType::None) {
         return Err(Denied::ChamberUnavailable);
     }
-    if !s.live.temp_f.is_finite() || s.live.temp_f >= 580.0 {
+    if !s.live.temp_f.is_finite() || s.live.temp_f <= 0.0 || s.live.temp_f >= 580.0 {
         return Err(Denied::ChamberTooHot);
     }
     if s.settings.emergency_cutoff {
-        let cutoff = if s.settings.emergency_cutoff_f > 400.0 {
-            s.settings.emergency_cutoff_f
-        } else {
-            EMERGENCY_TEMP_F
-        };
+        let cutoff = validated_emergency_cutoff_f(s.settings.emergency_cutoff_f)
+            .ok_or(Denied::InvalidThermalLimit)?;
         if s.live.temp_f >= cutoff { return Err(Denied::ChamberTooHot); }
         secondary_thermal_guard(s, cutoff)?;
     }

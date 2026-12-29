@@ -6,7 +6,7 @@ use rune_update::{
     feed::GitHubReleasesFeed,
     model::BuildChannel,
     platform::Platform,
-    service::{MakePlatform, QuitDecision, UpdaterService},
+    service::{Answer, MakePlatform, QuitDecision, Ticket, UpdaterService},
     store::FileUpdateStore,
     trust::{SignatureMode, TrustPolicy},
     windows::{WindowsOptions, WindowsPlatform},
@@ -22,18 +22,120 @@ const RELEASE_PUBLIC_KEY: [u8; 32] = [
     0xa0, 0x80, 0x71, 0x51, 0xd8, 0xd4, 0x98, 0x45, 0x30, 0xb0, 0x7c, 0x59, 0x82, 0x47, 0x6f, 0xbe,
 ];
 
-/// Test-only knob: DEWPOINT_UPDATE_E2E=1 shortens the first check delay to 1s and installs
-/// as soon as a verified update is staged. Production defaults are unchanged.
+/// Test-only knob: DEWPOINT_UPDATE_E2E=1 shortens the first check delay and
+/// requests an install when staging finishes. It never bypasses owner admission.
 fn e2e_update_test() -> bool {
     std::env::var("DEWPOINT_UPDATE_E2E").is_ok_and(|v| v == "1")
+}
+
+type QuitConsent = Box<dyn FnOnce(QuitDecision) + Send>;
+type PendingQuit = Arc<Mutex<Option<QuitConsent>>>;
+const OWNER_RELEASE_BUDGET: Duration = Duration::from_secs(3);
+
+fn data_restore_pending() -> bool {
+    // Only checked on an actual install request or approval, not every frame.
+    dewpoint_core::store::data_dir().join("restore-pending.json").try_exists().unwrap_or(true)
+}
+
+fn approve_owner_release(
+    bridge: &mut crate::ui_backend::UiBackend,
+    authorized: bool,
+    local_work_pending: bool,
+    owner_released: bool,
+) -> Result<(), String> {
+    if !authorized {
+        return Err("No explicit install request; restart was not approved.".into());
+    }
+    if owner_released {
+        return Err("The previous app owner is closed; reopen Dewpoint normally before retrying.".into());
+    }
+    if local_work_pending {
+        return Err("Local jobs or recovery work still pending; restart deferred.".into());
+    }
+    bridge.release_for_update(OWNER_RELEASE_BUDGET)
+}
+
+pub(crate) struct UpdatePoll {
+    pub(crate) changed: bool,
+    pub(crate) quit: bool,
+    pub(crate) note: Option<String>,
 }
 
 pub(crate) struct Updater {
     pub(crate) service: UpdaterService,
     source: Arc<download::ReleaseSource>,
     blocked: Arc<Mutex<Option<String>>>,
+    pending_quit: PendingQuit,
+    install_ticket: Option<Ticket>,
+    owner_released: bool,
+    e2e: bool,
 }
 impl Updater {
+    pub(crate) fn request_install(&mut self, bridge: &crate::ui_backend::UiBackend, local_work_pending: bool) -> Result<(), String> {
+        if self.owner_released {
+            return Err("The app owner is closed; reopen Dewpoint normally before retrying.".into());
+        }
+        if self.install_ticket.is_some() {
+            return Err("An update restart is already pending; no second request was sent.".into());
+        }
+        if !matches!(self.service.snapshot().state, rune_update::machine::View::Ready(_)) {
+            return Err("No verified staged update to install. Check for updates first.".into());
+        }
+        if local_work_pending || data_restore_pending() {
+            return Err("Wait for local jobs or recovery work to finish before restarting.".into());
+        }
+        bridge.update_restart_available()?;
+        self.install_ticket = Some(self.service.install());
+        Ok(())
+    }
+
+    /// SDK download/check can run while a device is connected. Only the UI owns
+    /// the engine; the SDK's quit callback must not spawn its helper until this
+    /// owner has actually closed. Never approve based on file readiness alone.
+    pub(crate) fn poll_update(&mut self, bridge: &mut crate::ui_backend::UiBackend, local_work_pending: bool) -> UpdatePoll {
+        let revision = self.service.progress_revision();
+        let mut changed = self.service.poll() || revision != self.service.progress_revision();
+        let mut note = None;
+        let pending = self.pending_quit.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(done) = pending {
+            changed = true;
+            let admitted = approve_owner_release(bridge, self.e2e || self.install_ticket.is_some(),
+                local_work_pending || data_restore_pending(), self.owner_released);
+            match admitted {
+                Ok(()) => {
+                    self.owner_released = true;
+                    done(QuitDecision::Approved);
+                }
+                Err(reason) => {
+                    note = Some(reason);
+                    done(QuitDecision::Deferred);
+                }
+            }
+        }
+        if let Some(ticket) = self.install_ticket {
+            if let Some(answer) = self.service.take_answer(ticket) {
+                self.install_ticket = None;
+                changed = true;
+                if let Answer::Installed(Err(reason)) = answer {
+                    // A denied handoff has already supplied its concrete reason;
+                    // only replace it here if the app is now closed and requires
+                    // a normal relaunch after a failed SDK install.
+                    if self.owner_released {
+                        note = Some(format!("Update did not restart: {reason}. Reopen Dewpoint normally before retrying."));
+                    } else if reason != "Update cancelled" && note.is_none() {
+                        note = Some(format!("Update not installed: {reason}"));
+                    }
+                }
+            }
+        }
+        let handoff = self.service.take_handoff_quit();
+        if handoff && !self.owner_released {
+            note = Some("Unexpected update quit request was refused; no verified app-owner release.".into());
+            changed = true;
+        }
+        UpdatePoll { changed, quit: handoff && self.owner_released, note }
+    }
+
     pub(crate) fn blocked_reason(&self) -> Option<String> {
         self.blocked.lock().ok().and_then(|v| v.clone())
     }
@@ -54,7 +156,7 @@ impl Updater {
             UpToDate => "Up to date".into(),
             Installed(version) => format!("Installed {version}; waiting for restart"),
             Ready(version) => format!("Update {version} verified and ready to install"),
-            DownloadRequired(version) => format!("Update {version} available to download"),
+            DownloadRequired(version) => format!("Update {version} not staged; retry download or use verified Setup"),
             Installing(version) => format!("Installing {version}; restart pending"),
             Error(error) => format!("Last check failed: {error}"),
         }
@@ -165,12 +267,19 @@ pub(crate) fn start(waker: rune::Waker) -> Option<Updater> {
             WindowsOptions { preferred_targets: vec!["windows-x86_64".into()], force_owned: true, ..Default::default() },
         ).map(|platform| platform as Arc<dyn Platform>)
     });
+    let pending_quit: PendingQuit = Arc::new(Mutex::new(None));
+    let enqueue_quit = pending_quit.clone();
     let quit_blocked = blocked.clone();
-    let quit = Arc::new(move |_attempt, done: Box<dyn FnOnce(QuitDecision) + Send>| {
+    let quit = Arc::new(move |_attempt, done: QuitConsent| {
         match admit_executable(&exe) {
             Ok(()) => {
                 record_root_error(&quit_blocked, None);
-                done(QuitDecision::Approved);
+                // Transfer the approval callback to UI owner poll. The SDK
+                // itself has no access to device/session/recovery state.
+                match enqueue_quit.lock() {
+                    Ok(mut slot) if slot.is_none() => *slot = Some(done),
+                    _ => done(QuitDecision::Deferred),
+                }
             }
             Err(error) => {
                 eprintln!("Dewpoint rejected update handoff: {error}");
@@ -179,7 +288,10 @@ pub(crate) fn start(waker: rune::Waker) -> Option<Updater> {
             }
         }
     });
-    Some(Updater { source, service: UpdaterService::start(&config, make, None, None, Some(quit), Some(waker)), blocked })
+    Some(Updater {
+        source, service: UpdaterService::start(&config, make, None, None, Some(quit), Some(waker)),
+        blocked, pending_quit, install_ticket: None, owner_released: false, e2e,
+    })
 }
 
 const UPDATE_DOWNLOAD: Icon = Icon {
@@ -284,8 +396,8 @@ pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
     let snapshot = updater.service.snapshot();
     let progress = download_label(snapshot.progress);
     let (icon, title, help, color, active, enabled, motion) = match snapshot.state {
-        rune_update::machine::View::Ready(_) => (&UPDATE_DOWNLOAD, "Update", "Install verified update and restart".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
-        rune_update::machine::View::DownloadRequired(_) => (&UPDATE_DOWNLOAD, "Update", "Download available update".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
+        rune_update::machine::View::Ready(_) => (&UPDATE_DOWNLOAD, "Install & restart", "Install staged and verified update. Disconnect your idle device and stop the API first.".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
+        rune_update::machine::View::DownloadRequired(_) => (&UPDATE_REFRESH, "Retry staging", "No verified in-app package yet. Check and retry staging; does not restart.".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
         rune_update::machine::View::Installing(_) => (&UPDATE_REFRESH, "Updating", "Applying update and restarting".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
         rune_update::machine::View::Checking => (&UPDATE_REFRESH, "Checking", "Checking for updates".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
         rune_update::machine::View::Downloading(_) => (&UPDATE_DOWNLOAD, progress.as_str(), "Preparing update".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
@@ -298,11 +410,27 @@ pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
             if let Some(updater) = &s.updater {
                 let snapshot = updater.service.snapshot();
                 match snapshot.state {
-                    rune_update::machine::View::Ready(_) | rune_update::machine::View::DownloadRequired(_) => s.request_update_install(),
+                    rune_update::machine::View::Ready(_) => s.request_update_install(),
                     _ => s.request_update_check(),
                 }
             }
         })
+}
+
+#[test]
+fn update_quit_consent_never_releases_owner_without_explicit_ready_intent() {
+    use crate::{engine_session::EngineSession, ui_backend::UiBackend};
+    use dewpoint_core::store::Store;
+    let (mut backend, owner) = UiBackend::owned(EngineSession::from_caller_store(Store::load_in_memory()).unwrap());
+    assert!(approve_owner_release(&mut backend, false, false, false).is_err());
+    assert!(!backend.is_closed());
+    assert!(approve_owner_release(&mut backend, true, true, false).is_err());
+    assert!(!backend.is_closed());
+    assert!(approve_owner_release(&mut backend, true, false, true).is_err());
+    assert!(!backend.is_closed());
+    assert!(approve_owner_release(&mut backend, true, false, false).is_ok());
+    assert!(backend.is_closed());
+    assert!(owner.shutdown(Duration::from_secs(1)).is_none());
 }
 
 #[test]

@@ -76,7 +76,7 @@ impl Field {
 }
 fn adjust(p: &mut Profile, field: Field, direction: f64) {
     match field {
-        Field::Temperature => p.temp_f = (p.temp_f + direction * 5.0).clamp(400.0, 644.0),
+        Field::Temperature => p.temp_f = (p.temp_f + direction * 5.0).clamp(dewpoint_core::fields::UI_TEMP_MIN_F, dewpoint_core::fields::PROFILE_AUTHOR_TEMP_MAX_F),
         Field::Duration => p.duration_s = (p.duration_s + direction * 5.0).clamp(15.0, 120.0),
         Field::Intensity => {
             // A stale click on a standard control cannot coerce an XL value
@@ -979,7 +979,7 @@ fn profile_card(
         .child(editable_field(
             "Temperature",
             format!("{temperature:.0}°F"),
-            (temperature as f32 - 400.0) / 244.0,
+            ((temperature - dewpoint_core::fields::UI_TEMP_MIN_F) / (dewpoint_core::fields::PROFILE_AUTHOR_TEMP_MAX_F - dewpoint_core::fields::UI_TEMP_MIN_F)).clamp(0.0, 1.0) as f32,
             p.primary,
             p,
             slot,

@@ -56,6 +56,7 @@ pub fn shortcuts(p: Palette) -> El {
     for (n, k) in [
         ("Command palette", &["Ctrl", "K"][..]),
         ("Switch pages", &["Ctrl", "1-8"]),
+        ("Hands-Free / mute", &["Ctrl", "Shift", "M"]),
         ("HUD overlay", &["Ctrl", "Alt", "H"]),
         ("Shortcuts sheet", &["?"]),
         ("Close overlay", &["Esc"]),

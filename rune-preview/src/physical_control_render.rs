@@ -10,7 +10,7 @@ use crate::{
 };
 use dewpoint_core::{
     engine::{Op, PhysicalControlGuard, PhysicalControlScope, PhysicalDeviceScope},
-    fields::EMERGENCY_TEMP_F,
+    fields::validated_emergency_cutoff_f,
     snapshot::Snapshot,
 };
 
@@ -125,19 +125,12 @@ impl RenderControl {
             &plan.op,
             Op::Start { .. } | Op::StartTimed { .. } | Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. }
         ) {
-            if !current.live.temp_f.is_finite() {
+            if !current.live.temp_f.is_finite() || current.live.temp_f <= 0.0 {
                 return Err(Denied::ChamberTooHot);
             }
             if current.settings.emergency_cutoff {
-                let limit = current.settings.emergency_cutoff_f;
-                if !limit.is_finite() {
-                    return Err(Denied::InvalidThermalLimit);
-                }
-                let limit = if limit > 400. {
-                    limit
-                } else {
-                    EMERGENCY_TEMP_F
-                };
+                let limit = validated_emergency_cutoff_f(current.settings.emergency_cutoff_f)
+                    .ok_or(Denied::InvalidThermalLimit)?;
                 if current.live.temp_f >= limit { return Err(Denied::ChamberTooHot); }
                 crate::control_intents::secondary_thermal_guard(current, limit)?;
             }

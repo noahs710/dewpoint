@@ -3,7 +3,7 @@ DEWPOINT  /  Windows x64  /  Native Rune release
 VERSION 1.5.0  /  CONNECT
 The pairing screen cycles through Peak Pro, Proxy, CARTA 2 and CARTA Sport.
 Open Pairing help to see every model together. Device selection stays manual.
-CARTA monitoring is experimental. It only writes the clock on connection.
+CARTA monitoring is experimental. Its application command is UTC clock sync after BLE subscription.
 Status messages open at the top left. Hover to read or click to dismiss.
 
 Open Settings and search for a section. At narrow widths use the menu beside
@@ -54,7 +54,7 @@ CARTA 2 / CARTA SPORT (EXPERIMENTAL, READ-ONLY)
    The report records events such as HandshakeSent, HandshakeFailed, ReadFallback,
    ReadFailed, ReadNoStatus, FirstStatus, Streaming, StatusExpired and LinkLost so a
    failed attempt can be diagnosed from the log alone.
-3. Choose Device, then Scan. Wait six seconds, select Monitor beside your CARTA,
+3. Choose Device, then Scan. Select Monitor beside a uniquely identified CARTA when it appears,
    then Done. Open Control Deck.
 4. Leave it awake for 15 seconds. Compare the battery reading with the device.
    A connected message alone does not prove data is flowing.
@@ -62,8 +62,8 @@ CARTA 2 / CARTA SPORT (EXPERIMENTAL, READ-ONLY)
    choose Manage CARTA, disconnect and try once more.
 6. Close Dewpoint and report which model you tested and whether the battery
    reading matched. If an error appears, include its text.
-CARTA support is read-only telemetry. The only write is a UTC clock-sync handshake
-sent after subscribe to trigger the status dump; no CARTA heat, profile, preset or LED
+CARTA support is telemetry-only in the app. The only application command is a UTC
+clock-sync handshake after BLE subscription (subscription can change CCCD state); no CARTA heat, profile, preset or LED
 settings are changed.
 
 VOICE, HUD AND DEVICE FAMILY
@@ -104,7 +104,9 @@ HARDWARE & SERVICES
   acceptance. Check the device state and its own indicators before using controls.
 - CARTA 2/Sport support is read-only and experimental; physical hardware has not
   been verified. No CARTA heater or firmware support is claimed.
-- The local API and microphone are explicit owner choices, disabled unless started.
+- The local API and microphone are explicit owner choices, disabled unless started. The API starts read-only. Write mode requires a separate local start choice after verified stop of any prior listener; it is never a saved or voice-enabled setting.
+- Downloading an update does not authorize restart. Install and restart requires disconnected device, no pending controls/services or backup work, durable recovery state, and verified app-owner release.
+- Isolated/custom-data launches cannot change Windows startup registration.
   Online dictation is not part of this build.
 - Software cannot certify a heating appliance. The Dynamic Thermal Governor keeps
   curve runs within 350-590 F with a 600 F emergency cutoff; supervise any run.

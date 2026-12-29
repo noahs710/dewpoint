@@ -23,11 +23,11 @@ const TOPICS: &[Topic] = &[
         terms: "device bluetooth scan pairing picker connection reconnect battery firmware remember recording auto-record sessions safety live scoring overlay tray minimize close open launch startup start windows achievements celebrate unlocks notifications",
     },
     Topic {
-        title: "Voice & AI",
+        title: "Hands-Free & AI",
         key: "nav-voice",
         section: Some(VOICE),
         group: "",
-        terms: "microphone mic whisper gpu cpu vulkan hardware acceleration recognition quality backend wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio",
+        terms: "voice handsfree hands free microphone mic whisper gpu cpu vulkan hardware acceleration recognition quality backend wake word phrase optional required direct start confirm speech local models vision command input practice shortcut reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio",
     },
     Topic {
         title: "Voice coach & display",
@@ -103,9 +103,13 @@ fn words(value: &str) -> impl Iterator<Item = &str> {
 
 fn topic_matches(topic: &Topic, query: &str) -> bool {
     let terms = format!("{} {}", topic.title.to_lowercase(), topic.terms);
-    words(query)
+    // Empty search means all sections; a nonempty connective-only utterance
+    // is not a valid query and must not silently match everything.
+    let mut fragments = words(query)
         .filter(|w| !matches!(*w, "a" | "an" | "and" | "the" | "to" | "with" | "for" | "on" | "in" | "of"))
-        .all(|fragment| words(&terms).any(|term| term.starts_with(fragment)))
+        .peekable();
+    (query.trim().is_empty() || fragments.peek().is_some())
+        && fragments.all(|fragment| words(&terms).any(|term| term.starts_with(fragment)))
 }
 
 fn voice_panel_for_query(query: &str) -> usize {
@@ -123,6 +127,39 @@ fn voice_panel_for_query(query: &str) -> usize {
     } else {
         0
     }
+}
+
+pub(crate) fn current_title(s: &State) -> &'static str {
+    if s.experience.section == Some(VOICE) {
+        return match s.experience.voice_panel {
+            1 => "Spoken replies",
+            2 => "Local AI",
+            3 => "Hands-Free guide",
+            _ => "Hands-Free",
+        };
+    }
+    TOPICS.iter().find(|topic| topic.section == s.experience.section)
+        .map_or("General", |topic| topic.title)
+}
+
+pub(crate) fn find_spoken(s: &mut State, query: &str, tx: &mut Tx) -> String {
+    if matches!(query, "spoken replies" | "local ai" | "microphone") {
+        s.experience.search = Some(TextEdit::new(query));
+        open(s, Some(VOICE), tx);
+        return format!("Opened {}.", current_title(s));
+    }
+    let mut matches = TOPICS.iter().filter(|topic| topic_matches(topic, query));
+    let Some(topic) = matches.next() else {
+        s.experience.search = None;
+        return "No matching setting. Try a different topic.".into();
+    };
+    s.experience.search = Some(TextEdit::new(query));
+    if let Some(second) = matches.next() {
+        s.experience.settings_menu = true;
+        return format!("Several matches, including {} and {}. Say find setting with a more specific name.", topic.title, second.title);
+    }
+    open(s, topic.section, tx);
+    format!("Opened {}.", current_title(s))
 }
 
 pub fn voice_tab(s: &mut State, panel: usize, tx: &mut Tx) {

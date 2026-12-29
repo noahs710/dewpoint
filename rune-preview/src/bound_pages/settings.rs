@@ -263,13 +263,13 @@ fn snapshot_device_rows(snap: &Snapshot) -> Vec<(&'static str, String)> {
         } else if c.sample.is_none() {
             "Waiting for status"
         } else {
-            "Live · read only"
+            "Live · telemetry monitor"
         };
         let mut rows: Vec<(&'static str, String)> = vec![
             ("Device", nonempty(&c.name)),
             ("Model", c.model_hint.as_deref().map(nonempty).unwrap_or_else(|| "Unavailable".into())),
             ("Monitor", monitor.into()),
-            ("Clock sync", "UTC handshake on connect · read only".into()),
+            ("Clock sync", "UTC clock-sync handshake on connect".into()),
         ];
         let fresh = c.connected && !c.stale;
         if let Some(v) = c.sample.as_ref().filter(|_| fresh) {
@@ -500,7 +500,7 @@ pub fn view(
                     (false, _, _) => "CARTA · disconnected",
                     (_, true, _) => "CARTA · status paused",
                     (_, _, false) => "CARTA · waiting for status",
-                    _ => "CARTA · Bluetooth LE · read only",
+                    _ => "CARTA · Bluetooth LE · telemetry only",
                 }
                 .into(),
             )
@@ -519,7 +519,7 @@ pub fn view(
                 if live {
                     "Last connected: CARTA · open the device picker and choose Monitor.".into()
                 } else {
-                    "Last connected: CARTA · read-only monitor.".into()
+                    "Last connected: CARTA · telemetry monitor.".into()
                 },
             )
         } else if family == dewpoint_core::fields::DeviceFamily::Proxy {
@@ -576,7 +576,7 @@ pub fn view(
         }
         let mut safety = if carta_family {
             card(p, "MONITOR & APP")
-            .child(prose("CARTA monitoring is read only. Dewpoint does not control heating, provide a thermal cutoff or governor, record CARTA sessions, or calculate live scores.", 11.0, 400.0, DIM))
+            .child(prose("CARTA exposes telemetry-only controls. BLE subscription and the UTC clock-sync handshake may send transport setup writes; Dewpoint does not control heating, change profiles or device settings, provide a thermal cutoff or governor, record CARTA sessions, or calculate live scores.", 11.0, 400.0, DIM))
         } else {
             card(p, "SESSION & APP PREFERENCES")
                 .child(prose(
@@ -640,6 +640,7 @@ pub fn view(
                     true,
                     true,
                 ),
+                Some(Ok(Status::Isolated)) => ("Windows startup is unavailable in isolated or custom-data launches. Use your normal installation.".to_owned(), "Unavailable", false, false),
                 Some(Err(error)) => (error.clone(), "Retry status", true, false),
                 None => (
                     "Available in the live Windows application.".to_owned(),
@@ -682,7 +683,7 @@ pub fn view(
     if x.section == Some(5) {
         let storage = card(p, "DATA & STORAGE")
         .child(prose(
-            if carta_family { "Local app data and history saved from supported recording devices; CARTA is read only." } else { "Local session history, settings and stored profiles" },
+            if carta_family { "Local app data and history saved from supported recording devices; CARTA is telemetry only." } else { "Local session history, settings and stored profiles" },
             12.5,
             400.0,
             MUTED,
@@ -775,7 +776,7 @@ pub fn view(
     }
     debug_assert_eq!(x.section, Some(VOICE));
     let mut tabs=row().gap(6.).flex_wrap().w_full();
-    for (i,(key,title)) in [("input","Microphone & commands"),("replies","Spoken replies"),("ai","Local AI")].into_iter().enumerate(){
+    for (i,key,title) in [(0,"input","Hands-Free"),(3,"guide","Guide"),(1,"replies","Spoken replies"),(2,"ai","Local AI")]{
         let active=x.voice_panel==i;
         tabs=tabs.child(chip(p,title).key(format!("voice-tab-{key}")).checked(active)
             .fill(ca(if active{p.primary}else{p.tint},if active{0.17}else{0.07}))
@@ -785,6 +786,7 @@ pub fn view(
     let content=match x.voice_panel{
         1=>crate::experience::speech_preferences(p,state).key("voice-replies"),
         2=>crate::ai_controls::view(p,state),
+        3=>crate::service_controls::hands_free::guide(p,state),
         _=>col().w_full().gap(10.)
             .child(prose(model.confirmed.voice_input.as_ref().map(|v|v.name.as_str())
                 .unwrap_or("Auto microphone (active input)"),15.,600.,TEXT))

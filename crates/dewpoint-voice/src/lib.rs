@@ -45,6 +45,8 @@
 //! microphone); the UI un-mutes through [`VoiceEngine::set_muted`]`(false)`.
 
 pub mod engine;
+mod hands_free;
+pub use hands_free::HandsFree;
 pub mod capture_owner;
 #[cfg(any(windows, test))]
 mod auto_input;

@@ -73,6 +73,185 @@ fn host_command_latency_labels_do_not_include_arguments() {
     assert_eq!(host_duration_ms(finished, cmd.queued_at), 46);
 }
 
+#[tokio::test]
+async fn full_host_command_queue_reserves_stop_and_cancels_only_same_owner() {
+    let queue = CommandQueue::default();
+    let mut observed = fixture();
+    let active = PhysicalDeviceScope::from_snapshot(&observed).unwrap();
+    let guard = PhysicalControlGuard::EmergencyStop;
+    let mut old = observed.clone();
+    old.live.temp_display_epoch = Some(2);
+    let other = PhysicalDeviceScope::from_snapshot(&old).unwrap();
+    // Pure mailbox witness: no host or device writes.
+    let (reply, cancelled) = oneshot::channel();
+    let op = Op::Start { slot: Some(0) };
+    let first = Cmd::new(Some(ScopedAdmission::Control(idle_scope(&observed,
+        observed.profiles[0].clone()))), op, Some(reply));
+    queue.submit(first, || Arc::new(observed.clone())).unwrap();
+    // A different generation must be neither cancelled nor targeted by this Stop.
+    let (reply, mut other_reply) = oneshot::channel();
+    let next = Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+        other.clone(), PhysicalControlGuard::EmergencyStop, 0))),
+        Op::StartTimed { slot: Some(0), duration_s: 60. }, Some(reply));
+    queue.submit(next, || Arc::new(observed.clone())).unwrap();
+    for _ in 2..NORMAL_COMMAND_LIMIT {
+        queue.submit(Cmd::new(None, Op::DismissResult, None), || Arc::new(observed.clone())).unwrap();
+    }
+    assert!(queue.submit(Cmd::new(None, Op::DismissResult, None),
+        || Arc::new(observed.clone())).unwrap_err().to_string().contains("queue full"));
+    let stop = Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+        active.clone(), guard.clone(), 0))), Op::Stop, None);
+    queue.submit(stop, || Arc::new(observed.clone())).unwrap();
+    assert!(cancelled.await.unwrap().unwrap_err().to_string().contains("superseded by Stop"));
+    assert!(matches!(other_reply.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    // Additional same-owner heating intent is denied both before urgent pop
+    // and while the urgent control is in flight.
+    let start = || Cmd::new(Some(ScopedAdmission::Control(idle_scope(&observed,
+        observed.profiles[0].clone()))), Op::Start { slot: Some(0) }, None);
+    assert!(queue.submit(start(), || Arc::new(observed.clone())).is_err());
+    assert!(matches!(queue.next().await.unwrap().op, Op::Stop));
+    assert!(queue.submit(start(), || Arc::new(observed.clone())).is_err());
+    queue.finish_stop();
+    assert!(matches!(queue.next().await.unwrap().op, Op::StartTimed { .. }));
+    // Old-device Stops cannot occupy the reserved lane after a reconnect.
+    let stop = Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+        active, guard.clone(), 0))), Op::Stop, None);
+    observed.live.temp_display_epoch = Some(2);
+    assert!(queue.submit(stop, || Arc::new(observed.clone())).is_err());
+    let stop = Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+        other, guard, 0))), Op::StopCurve, None);
+    queue.submit(stop, || Arc::new(observed.clone())).unwrap();
+    assert!(matches!(queue.next().await.unwrap().op, Op::StopCurve));
+    queue.finish_stop();
+    for _ in 2..NORMAL_COMMAND_LIMIT {
+        assert!(matches!(queue.next().await.unwrap().op, Op::DismissResult));
+    }
+    assert!(queue.is_empty());
+}
+
+#[tokio::test]
+async fn host_command_queue_replaces_pending_old_owner_stop_without_cross_link() {
+    let queue = CommandQueue::default();
+    let mut observed = fixture();
+    let first = PhysicalDeviceScope::from_snapshot(&observed).unwrap();
+    let (reply, receipt) = oneshot::channel();
+    queue.submit(Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+        first, PhysicalControlGuard::EmergencyStop, 0))), Op::Stop, Some(reply)),
+        || Arc::new(observed.clone())).unwrap();
+    observed.live.temp_display_epoch = Some(2);
+    let current = PhysicalDeviceScope::from_snapshot(&observed).unwrap();
+    queue.submit(Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+        current.clone(), PhysicalControlGuard::EmergencyStop, 0))), Op::Stop, None),
+        || Arc::new(observed.clone())).unwrap();
+    assert!(receipt.await.unwrap().unwrap_err().to_string().contains("different current device"));
+    let cmd = queue.next().await.unwrap();
+    assert_eq!(CommandOwner::from_scope(cmd.scope.as_ref()), Some(CommandOwner::Physical(current)));
+}
+
+// Pause exactly two synthetic telemetry reads. This makes the in-flight
+// transaction and the post-Stop safety poll observable without timer races.
+struct StopQueueWitness {
+    inner: Arc<dyn crate::link::Link>,
+    enabled: AtomicBool,
+    gates: std::sync::atomic::AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    packets: StdMutex<Vec<Vec<u8>>>,
+}
+#[async_trait::async_trait]
+impl crate::link::Link for StopQueueWitness {
+    async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+        if self.enabled.load(SeqCst) {
+            self.packets.lock().unwrap().push(packet.clone());
+            if packet.get(2) == Some(&crate::protocol::OP_READ_SHORT)
+                && packet.get(7..) == Some(b"/p/app/htr/tcmd".as_slice())
+                && self.gates.fetch_add(1, SeqCst) < 2 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+        self.inner.send(packet).await
+    }
+    async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
+    async fn disconnect(&self) { self.inner.disconnect().await }
+}
+
+#[tokio::test]
+async fn reserved_stop_precedes_full_backlog_and_safety_poll_runs_before_normals() {
+    let link = Arc::new(StopQueueWitness {
+        inner: virtual_link(Family::Peak, "Stop priority fixture"),
+        enabled: AtomicBool::new(false), gates: Default::default(),
+        entered: Default::default(), release: Default::default(), packets: Default::default(),
+    });
+    let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+    let mut observed = fixture();
+    observed.device.as_mut().unwrap().serial = dev.identity.serial.clone();
+    observed.device.as_mut().unwrap().chamber = dev.read_chamber_type().await.unwrap();
+    let profile = dev.read_profile_verified(0).await.unwrap();
+    observed.profiles[0] = profile.clone();
+    observed.live.updated_ms = now_ms();
+
+    let store = Arc::new(StdMutex::new(Store::load_in_memory()));
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let (snap_tx, snap_rx) = watch::channel(Arc::new(observed.clone()));
+    let mut host = Host::new(store.clone(), snap_tx, ev_tx);
+    let epoch = (*host.temp_display_tx.borrow()).cut();
+    host.temp_display_tx.send_replace(epoch);
+    observed.live.temp_display_epoch = epoch.epoch();
+    host.dev = Some(dev.clone());
+    host.connection = observed.connection.clone();
+    host.device_info = observed.device.clone();
+    host.active_slot = observed.active_slot;
+    host.profiles = observed.profiles.clone();
+    host.live = observed.live.clone();
+    host.poll_due = Instant::now();
+    host.last_diag_ms = now_ms();
+    host.last_slow_ms = now_ms();
+    host.last_slot_observation_at = Some(Instant::now());
+    let (tx, rx) = command_channel();
+    let engine = Engine { tx, snap_rx, temp_display_rx: host.temp_display_tx.subscribe(), store };
+    link.enabled.store(true, SeqCst);
+    let actor = tokio::spawn(host.run(rx, ev_rx));
+
+    tokio::time::timeout(Duration::from_secs(2), link.entered.notified()).await.unwrap();
+    let (reply, cancelled) = oneshot::channel();
+    engine.submit_command(Cmd::new(Some(ScopedAdmission::Control(idle_scope(&observed, profile))),
+        Op::Start { slot: Some(0) }, Some(reply))).unwrap();
+    let (reply, mut first_normal) = oneshot::channel();
+    engine.submit_command(Cmd::new(None, Op::DismissResult, Some(reply))).unwrap();
+    for _ in 2..NORMAL_COMMAND_LIMIT {
+        engine.submit_command(Cmd::new(None, Op::DismissResult, None)).unwrap();
+    }
+    assert!(engine.submit_command(Cmd::new(None, Op::DismissResult, None)).is_err());
+    let (reply, stopped) = oneshot::channel();
+    engine.submit_command(Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+        PhysicalDeviceScope::from_snapshot(&observed).unwrap(), PhysicalControlGuard::EmergencyStop,
+        observed.live.updated_ms))), Op::Stop, Some(reply))).unwrap();
+    assert!(cancelled.await.unwrap().unwrap_err().to_string().contains("superseded by Stop"));
+
+    // Release the read-only poll which was already in flight. Stop must win
+    // ahead of the other 63 commands, then a fresh safety poll wins before all
+    // those ordinary commands, even though the normal queue is nonempty.
+    link.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), stopped).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), link.entered.notified()).await.unwrap();
+    assert!(matches!(first_normal.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    let packets = link.packets.lock().unwrap().clone();
+    let mode_writes: Vec<u8> = packets.iter().filter(|packet|
+        packet.get(2) == Some(&crate::protocol::OP_WRITE_SHORT)
+        && packet.get(6..).is_some_and(|raw| raw.starts_with(b"/p/app/mc\0")))
+        .map(|packet| *packet.last().unwrap()).collect();
+    assert_eq!(mode_writes, [8, 2]); // Stop + idle, never Start (7).
+
+    link.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), first_normal).await.unwrap().unwrap().unwrap();
+    link.enabled.store(false, SeqCst);
+    assert!(!dev.read_state().await.unwrap().is_heating());
+    drop(engine);
+    tokio::time::timeout(Duration::from_secs(2), actor).await.unwrap().unwrap();
+    dev.client.shutdown().await;
+}
+
 struct TimedLink {
     inner: Arc<dyn crate::link::Link>,
     trigger: &'static str,
@@ -130,7 +309,7 @@ async fn probe(trigger: &'static str) -> serde_json::Value {
     host.last_slot_observation_at = Some(Instant::now());
     if trigger != "/p/bat/soc" { host.last_diag_ms = now_ms(); }
     if trigger != "/p/app/info/dtot" { host.last_slow_ms = now_ms(); }
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = command_channel();
     let engine = Engine { tx, snap_rx, temp_display_rx: host.temp_display_tx.subscribe(), store };
     link.enabled.store(true, SeqCst);
     let actor = tokio::spawn(host.run(rx, ev_rx));

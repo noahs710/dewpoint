@@ -122,6 +122,51 @@ pub struct ShutdownReport {
     pub elapsed: Duration,
 }
 
+impl ShutdownReport {
+    /// A restart may proceed only after the already-disconnected app owner was
+    /// released cleanly. This is an application-lifecycle receipt, not proof
+    /// that any physical heater is idle.
+    pub(crate) fn permits_update_restart(&self, budget: Duration) -> bool {
+        matches!(self.services, ServiceShutdown::NotConfigured | ServiceShutdown::Verified)
+            && self.api_publication_error_count == 0
+            && matches!(self.disconnect, DisconnectReceipt::EngineAccepted {
+                snapshot_status: ConnStatus::Disconnected, ..
+            })
+            && self.host_snapshot_channel_closed
+            && self.runtime_release == RuntimeRelease::BoundedWaitRequested
+            && self.elapsed < budget
+    }
+}
+
+/// Do not infer idle from an unavailable/stale physical state. For automatic
+/// replacement we require an intentionally disconnected app and no live work.
+fn admit_update_restart(snapshot: &Snapshot, pending: bool, vault_clear: Option<bool>, store_durable: Option<bool>) -> Result<(), String> {
+    if pending {
+        return Err("Wait for pending app controls or service requests before restarting.".into());
+    }
+    if snapshot.connection.status != ConnStatus::Disconnected || snapshot.connection.device_id.is_some()
+        || snapshot.device.is_some() || snapshot.carta.is_some() {
+        return Err("Confirm your device is safely idle, then disconnect it before installing.".into());
+    }
+    if snapshot.scan.scanning || snapshot.scan.auto_connecting {
+        return Err("Wait for device discovery or automatic connection to finish.".into());
+    }
+    if snapshot.session.active || snapshot.session.curve_run || snapshot.curve_run.is_some()
+        || snapshot.live.heating || snapshot.live.state.is_heating() {
+        return Err("A session or curve is not confirmed stopped; restart deferred.".into());
+    }
+    if snapshot.api.running {
+        return Err("Stop the local API before installing the update.".into());
+    }
+    if vault_clear != Some(true) {
+        return Err("Resolve the pending curve backup or unavailable store before restarting.".into());
+    }
+    if store_durable != Some(true) {
+        return Err("Wait for local data to finish saving before restarting; unresolved saves block automatic replacement.".into());
+    }
+    Ok(())
+}
+
 /// UI/main-thread owner. No raw Engine clone or Runtime Handle is exposed:
 /// otherwise simulator-only callers could accidentally submit physical ops or
 /// keep the host alive past shutdown. All user actions use one ordered bridge.
@@ -471,7 +516,31 @@ impl EngineSession {
     ///
     /// Timeout does not prove the disconnect failed or succeeded and no retry
     /// is silently issued. Drop's fallback cannot fabricate an acknowledgment.
-    pub fn shutdown(mut self, budget: Duration) -> ShutdownReport {
+    pub fn shutdown(self, budget: Duration) -> ShutdownReport {
+        self.shutdown_impl(budget, false)
+    }
+
+    /// Called only by the update path before consenting to a replacement.
+    /// Recheck after draining services: a disconnect is never sent to a newly
+    /// acquired or uncertain device merely to satisfy updater admission.
+    pub(crate) fn unresolved_store_recovery(&self) -> bool {
+        self.bridge.as_ref().and_then(CoreBridge::update_store_recovery_clear) != Some(true)
+    }
+
+    pub(crate) fn update_restart_available(&self) -> Result<(), String> {
+        if self.mode != SessionMode::CallerOwnedStore {
+            return Err("Only the live app owner may install updates.".into());
+        }
+        let vault_clear = self.bridge.as_ref().and_then(CoreBridge::update_store_recovery_clear);
+        let durable = self.bridge.as_ref().and_then(CoreBridge::update_store_durable);
+        admit_update_restart(&self.snapshot(), self.pending_count() != 0 || self.service_pending(), vault_clear, durable)
+    }
+
+    pub(crate) fn shutdown_for_update(self, budget: Duration) -> ShutdownReport {
+        self.shutdown_impl(budget, true)
+    }
+
+    fn shutdown_impl(mut self, budget: Duration, for_update: bool) -> ShutdownReport {
         self.stop_wake();
         let started = Instant::now();
         let mut action_results = Vec::new();
@@ -521,6 +590,10 @@ impl EngineSession {
 
         let disconnect = if matches!(services, ServiceShutdown::Unconfirmed(_)) {
             DisconnectReceipt::NotSubmitted{reason:"Service release unconfirmed; no new engine operation submitted after failed service stop.".into()}
+        } else if for_update && self.update_restart_available().is_err() {
+            DisconnectReceipt::NotSubmitted {
+                reason: "Update restart admission changed during service release; no disconnect submitted.".into(),
+            }
         } else if self.pending_count() != 0 || started.elapsed() >= budget {
             DisconnectReceipt::NotSubmitted {
                 reason: "Shutdown budget expired before final disconnect could be submitted."
@@ -585,6 +658,51 @@ impl EngineSession {
             elapsed: started.elapsed(),
         }
     }
+}
+
+#[test]
+fn update_restart_rejects_connected_unknown_or_pending_owner_state() {
+    let idle = Snapshot::default();
+    assert!(admit_update_restart(&idle, false, Some(true), Some(true)).is_ok());
+    assert!(admit_update_restart(&idle, true, Some(true), Some(true)).is_err());
+    assert!(admit_update_restart(&idle, false, Some(false), Some(true)).is_err());
+    assert!(admit_update_restart(&idle, false, None, Some(true)).is_err());
+    assert!(admit_update_restart(&idle, false, Some(true), Some(false)).is_err());
+    assert!(admit_update_restart(&idle, false, Some(true), None).is_err());
+    let mut cases = Vec::new();
+    for status in [ConnStatus::Connecting, ConnStatus::Connected, ConnStatus::Error] {
+        let mut s = idle.clone(); s.connection.status = status; cases.push(s);
+    }
+    let mut s = idle.clone(); s.connection.device_id = Some("fixture".into()); cases.push(s);
+    let mut s = idle.clone(); s.device = Some(Default::default()); cases.push(s);
+    let mut s = idle.clone(); s.scan.scanning = true; cases.push(s);
+    let mut s = idle.clone(); s.scan.auto_connecting = true; cases.push(s);
+    let mut s = idle.clone(); s.session.active = true; cases.push(s);
+    let mut s = idle.clone(); s.session.curve_run = true; cases.push(s);
+    let mut s = idle.clone(); s.live.heating = true; cases.push(s);
+    let mut s = idle.clone(); s.live.state = dewpoint_core::fields::OpState::Preheat; cases.push(s);
+    let mut s = idle.clone(); s.api.running = true; cases.push(s);
+    for s in cases { assert!(admit_update_restart(&s, false, Some(true), Some(true)).is_err()); }
+}
+
+#[test]
+fn update_restart_rejects_every_unconfirmed_shutdown_receipt() {
+    let budget = Duration::from_secs(3);
+    let accepted = ShutdownReport {
+        services: ServiceShutdown::Verified, api_publication_error_count: 0,
+        disconnect: DisconnectReceipt::EngineAccepted { id: ActionId(1), snapshot_status: ConnStatus::Disconnected },
+        host_snapshot_channel_closed: true,
+        runtime_release: RuntimeRelease::BoundedWaitRequested,
+        action_results: Vec::new(), elapsed: Duration::from_millis(5),
+    };
+    assert!(accepted.permits_update_restart(budget));
+    let mut r = accepted.clone(); r.services = ServiceShutdown::Unconfirmed("timeout".into()); assert!(!r.permits_update_restart(budget));
+    let mut r = accepted.clone(); r.api_publication_error_count = 1; assert!(!r.permits_update_restart(budget));
+    let mut r = accepted.clone(); r.disconnect = DisconnectReceipt::UnknownAfterTimeout { id: ActionId(1) }; assert!(!r.permits_update_restart(budget));
+    let mut r = accepted.clone(); r.disconnect = DisconnectReceipt::EngineAccepted { id: ActionId(1), snapshot_status: ConnStatus::Connected }; assert!(!r.permits_update_restart(budget));
+    let mut r = accepted.clone(); r.host_snapshot_channel_closed = false; assert!(!r.permits_update_restart(budget));
+    let mut r = accepted.clone(); r.runtime_release = RuntimeRelease::BackgroundReleaseRequested; assert!(!r.permits_update_restart(budget));
+    let mut r = accepted; r.elapsed = budget; assert!(!r.permits_update_restart(budget));
 }
 
 fn sleep_until_budget(started: Instant, budget: Duration) {

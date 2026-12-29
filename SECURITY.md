@@ -3,7 +3,7 @@
 ## Design
 
 - Dewpoint is local-first: no accounts, no telemetry, no cloud services.
-- The local API server binds to `127.0.0.1` only and is meant for local clients. It stays off until enabled.
+- The local API server binds to `127.0.0.1` only and is meant for local clients. It stays off until explicitly enabled. Read-only is the default; writes require a separate local per-listener choice. A remote or voice request cannot upgrade that mode.
 - Bluetooth Low Energy traffic goes to supported devices. Experimental CARTA monitoring includes a UTC clock sync after subscribing.
 - Data is stored locally in `%APPDATA%\Dewpoint\store.json` (override with `DEWPOINT_DATA_DIR`).
 - Automatic updates are verified before install: the `latest.json` manifest must carry a valid Ed25519 signature from the public key compiled into the app, its sequence number must be newer than the last accepted manifest, and the downloaded package must match the manifest hash. Release assets are built and signed in GitHub Actions after a verified increase to [VERSION](VERSION) on `main`; the signing key exists only as the `DEWPOINT_UPDATE_SIGNING_KEY` Actions secret.

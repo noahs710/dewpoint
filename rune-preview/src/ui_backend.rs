@@ -191,6 +191,44 @@ impl UiBackend {
             _ => None,
         }
     }
+    /// Persistent, cheap recovery warning without cloning the session history.
+    pub(crate) fn unresolved_store_recovery(&self) -> bool {
+        match self {
+            Self::Owned(h) => h.slot.borrow().session.as_ref()
+                .is_some_and(EngineSession::unresolved_store_recovery),
+            Self::Preview(_) => false,
+        }
+    }
+
+    pub(crate) fn update_restart_available(&self) -> Result<(), String> {
+        match self {
+            Self::Owned(h) => h.slot.borrow().session.as_ref()
+                .ok_or("App owner already closed; reopen Dewpoint and retry the update.")?
+                .update_restart_available(),
+            Self::Preview(_) => Err("Preview cannot install updates.".into()),
+        }
+    }
+
+    /// Take the shared owner *before* telling the SDK it may spawn its restart
+    /// helper. Subsequent UI and voice actions cannot reach the closed engine.
+    /// On failed release, do not approve the handoff or retry automatically.
+    pub(crate) fn release_for_update(&mut self, budget: Duration) -> Result<(), String> {
+        self.update_restart_available()?;
+        let Self::Owned(h) = self else { return Err("Preview cannot install updates.".into()); };
+        let session = {
+            let mut slot = h.slot.borrow_mut();
+            let session = slot.session.take().ok_or("App owner already closed.")?;
+            slot.last_observed = session.snapshot();
+            session
+        };
+        let report = session.shutdown_for_update(budget);
+        if report.permits_update_restart(budget) {
+            Ok(())
+        } else {
+            Err("App shutdown was not verified. Nothing was handed off; reopen Dewpoint normally before retrying.".into())
+        }
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
         match self {
             Self::Preview(x) => x.snapshot(),
@@ -406,6 +444,68 @@ mod tests {
     use super::*;
     use crate::{core_bridge::ActionOutcome, engine_session::DisconnectReceipt};
     use dewpoint_core::engine::SettingsPatch;
+    #[test]
+    fn update_restart_consumes_only_verified_disconnected_owner() {
+        use dewpoint_core::store::Store;
+        let (mut backend, owner) = UiBackend::owned(EngineSession::from_caller_store(Store::load_in_memory()).unwrap());
+        assert!(backend.update_restart_available().is_ok());
+        assert!(backend.release_for_update(Duration::from_secs(3)).is_ok());
+        assert!(backend.is_closed());
+        assert!(matches!(backend.dispatch(Op::Disconnect), Err(UiDispatchError::OwnerClosed)));
+        assert!(owner.shutdown(Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn update_restart_blocks_preview_simulator_and_unconfirmed_release() {
+        use dewpoint_core::store::Store;
+        let mut preview = UiBackend::preview_with_snapshot(Snapshot::default());
+        assert!(preview.release_for_update(Duration::from_secs(3)).is_err());
+        let (mut simulator, owner) = UiBackend::owned(EngineSession::temporary_in_memory().unwrap());
+        assert!(simulator.release_for_update(Duration::from_secs(3)).is_err());
+        assert!(!simulator.is_closed());
+        let _ = owner.shutdown(Duration::from_secs(1));
+        let (mut backend, owner) = UiBackend::owned(EngineSession::from_caller_store(Store::load_in_memory()).unwrap());
+        assert!(backend.release_for_update(Duration::ZERO).is_err());
+        assert!(backend.is_closed());
+        assert!(owner.shutdown(Duration::from_secs(1)).is_none());
+    }
+
+    #[test]
+    fn update_restart_rejects_pending_vault_or_unreadable_store() {
+        use dewpoint_core::store::{Store, CurveVaultBackup};
+        let mut store = Store::load_in_memory();
+        store.data.curve_vault = Some(CurveVaultBackup { owner: None, curve_id: "fixture".into(),
+            slot: 3, original_slot: 0, leaves: Vec::new(), expected_scratch: None, created_at: "fixture".into() });
+        let (mut backend, owner) = UiBackend::owned(EngineSession::from_caller_store(store).unwrap());
+        assert!(backend.release_for_update(Duration::from_secs(3)).is_err());
+        assert!(!backend.is_closed());
+        let _ = owner.shutdown(Duration::from_secs(1));
+
+        let file = std::env::temp_dir().join(format!("dewpoint-update-blocked-{}-{}.json",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::write(&file, br#"{"version":4294967295}"#).unwrap();
+        let store = Store::load(&file);
+        // The store's default fallback contains no vault, but the load warning
+        // prevents unsafe automatic restart admission even so.
+        assert!(store.data.curve_vault.is_none());
+        let (mut backend, owner) = UiBackend::owned(EngineSession::from_caller_store(store).unwrap());
+        assert!(backend.release_for_update(Duration::from_secs(3)).is_err());
+        assert!(!backend.is_closed());
+        let _ = owner.shutdown(Duration::from_secs(1));
+        assert_eq!(std::fs::read(&file).unwrap(), br#"{"version":4294967295}"#);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn update_restart_verifies_release_of_owned_fake_services() {
+        let (session, observations) = EngineSession::fake_service_fixture().unwrap();
+        let (mut backend, owner) = UiBackend::owned(session);
+        assert!(backend.release_for_update(Duration::from_secs(3)).is_ok());
+        assert!(backend.is_closed());
+        assert!(owner.shutdown(Duration::from_secs(1)).is_none());
+        assert!(!observations().iter().any(|event| event.contains("bind") || event.contains("capture")));
+    }
+
     #[test]
     fn helper_owner_uses_only_in_memory_and_closes_admission() {
         let (mut backend, owner) = UiBackend::owned(EngineSession::temporary_in_memory().unwrap());

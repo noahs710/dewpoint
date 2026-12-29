@@ -22,6 +22,20 @@ impl Default for VoiceProvider {
 impl VoiceProvider {
     pub fn is_local(self) -> bool { matches!(self, Self::LocalWhisper(_)) }
 }
+/// Ephemeral listener authority. Neither port preferences, microphone setup,
+/// nor remote requests may implicitly promote a read-only listener to writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiConfig {
+    pub port: u16,
+    pub writes_enabled: bool,
+}
+impl ApiConfig {
+    pub const fn read_only(port: u16) -> Self { Self { port, writes_enabled: false } }
+    pub const fn with_writes(port: u16) -> Self { Self { port, writes_enabled: true } }
+    pub const fn mode_label(self) -> &'static str {
+        if self.writes_enabled { "writes enabled" } else { "read-only" }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceConfig {
     pub input_id: Option<String>,
@@ -52,7 +66,7 @@ pub enum Denied {
 pub enum Effect {
     StartApi {
         ticket: Ticket,
-        port: u16,
+        config: ApiConfig,
     },
     StopApi {
         ticket: Ticket,
@@ -133,19 +147,19 @@ pub enum InputReceipt {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiPublication {
-    Running(u16),
-    Stopped(u16),
+    Running(ApiConfig),
+    Stopped(ApiConfig),
 }
 impl ApiPublication {
     pub fn op(self) -> Op {
         match self {
-            Self::Running(port) => Op::SetApiStatus {
+            Self::Running(config) => Op::SetApiStatus {
                 running: true,
-                port,
+                port: config.port,
             },
-            Self::Stopped(port) => Op::SetApiStatus {
+            Self::Stopped(config) => Op::SetApiStatus {
                 running: false,
-                port,
+                port: config.port,
             },
         }
     }
@@ -161,7 +175,7 @@ pub struct ServiceLifecycle {
     admission: Option<ServiceAdmission>,
     closing: bool,
     next: u64,
-    api: Lane<u16>,
+    api: Lane<ApiConfig>,
     voice: Lane<VoiceConfig>,
     voice_status: Option<VoiceStatus>,
     voice_muted_requested: bool,
@@ -192,7 +206,7 @@ impl ServiceLifecycle {
         #[cfg(test)] {self.legacy_voice_fixture}
         #[cfg(not(test))] {false}
     }
-    pub fn phase_api(&self) -> &Phase<u16> {
+    pub fn phase_api(&self) -> &Phase<ApiConfig> {
         &self.api.phase
     }
     pub fn phase_voice(&self) -> &Phase<VoiceConfig> {
@@ -223,17 +237,27 @@ impl ServiceLifecycle {
         }
     }
     /// Explicit API change only. Persisted `settings.api_enabled` is not admission.
-    pub fn request_api(&mut self, port: Option<u16>) -> Result<Vec<Effect>, Denied> {
-        if let Some(p) = port {
+    pub fn request_api(&mut self, config: Option<ApiConfig>) -> Result<Vec<Effect>, Denied> {
+        if let Some(wanted) = config {
             self.admit(|a| a.loopback_control_api)?;
-            if p < 1024 {
+            if wanted.port < 1024 {
                 return Err(Denied::InvalidPort);
+            }
+            // A new write-enabled listener is a distinct deliberate start,
+            // never a rebind or an automatic completion after a prior mode.
+            // Keep read-only rebind behavior for existing callers only.
+            if matches!(&self.api.phase,
+                Phase::Starting { config, .. } | Phase::Running { config, .. } | Phase::Stopping { config, .. }
+                    if config.writes_enabled || wanted.writes_enabled)
+                || self.api.desired.is_some_and(|desired| desired.writes_enabled)
+            {
+                return Err(Denied::Busy);
             }
         }
         if matches!(self.api.phase, Phase::Unconfirmed { .. }) {
             return Err(Denied::Unavailable);
         }
-        self.api.desired = port;
+        self.api.desired = config;
         self.drive_api()
     }
     pub fn request_voice(&mut self, config: Option<VoiceConfig>) -> Result<Vec<Effect>, Denied> {
@@ -289,13 +313,10 @@ impl ServiceLifecycle {
     fn drive_api(&mut self) -> Result<Vec<Effect>, Denied> {
         match self.api.phase.clone() {
             Phase::Off | Phase::Failed { .. } => {
-                if let Some(port) = self.api.desired {
+                if let Some(config) = self.api.desired {
                     let ticket = self.ticket()?;
-                    self.api.phase = Phase::Starting {
-                        ticket,
-                        config: port,
-                    };
-                    Ok(vec![Effect::StartApi { ticket, port }])
+                    self.api.phase = Phase::Starting { ticket, config };
+                    Ok(vec![Effect::StartApi { ticket, config }])
                 } else {
                     Ok(vec![])
                 }
@@ -350,7 +371,7 @@ impl ServiceLifecycle {
     pub fn complete_api_start(
         &mut self,
         ticket: Ticket,
-        result: Result<u16, StartFailure>,
+        result: Result<ApiConfig, StartFailure>,
     ) -> Result<Transition, Denied> {
         let Phase::Starting {
             ticket: expected,
@@ -367,17 +388,17 @@ impl ServiceLifecycle {
             ..Default::default()
         };
         match result {
-            Ok(port) if port == config => {
+            Ok(actual) if actual == config => {
                 self.api.phase = Phase::Running {
                     generation: ticket,
                     config,
                 };
-                state.api_publication = Some(ApiPublication::Running(port));
+                state.api_publication = Some(ApiPublication::Running(config));
             }
             Ok(_) => {
                 self.api.desired = None;
                 self.api.phase = Phase::Unconfirmed {
-                    message: "Host returned a different API port; verify listener closure.".into(),
+                    message: "Host returned a different API port or write policy; verify listener closure.".into(),
                 };
             }
             Err(StartFailure::Absent(message)) => {
@@ -786,7 +807,7 @@ fn review_is_physical(command: &VoiceCommand) -> bool {
         | V::SetBrightness(_) | V::BrightnessUp | V::BrightnessDown | V::LedSpeedUp
         | V::LedSpeedDown | V::RunLedShow(_) | V::StopLedShow | V::AutoSessionGlow(_)
         | V::SetPalette(_) | V::Scan | V::Disconnect | V::PowerOff | V::Sleep => true,
-        V::OpenTab(_) | V::OpenHud | V::CloseHud | V::MoveHud(_) | V::NudgeHud { .. }
+        V::HandsFree(_) | V::OpenTab(_) | V::OpenHud | V::CloseHud | V::MoveHud(_) | V::NudgeHud { .. }
         | V::ResetHudPosition | V::ShowScores | V::ReadStatus(_) | V::Mute | V::Unmute
         | V::SetTheme(_) | V::NextTheme | V::PreviousTheme | V::SetPreference { .. } | V::SetTextSize(_)
         | V::SetReplyLength(_) | V::OpenDevicePicker | V::ShowShortcuts | V::OpenCommandPalette
@@ -984,6 +1005,7 @@ pub enum VoiceRoute {
     Ignored,
     UnknownPage,
     OpenPage(LocalPage),
+    HandsFree(dewpoint_voice::HandsFree),
     OpenHud,
     CloseHud,
     MoveHud(HudPosition),
@@ -1024,6 +1046,7 @@ fn plan_voice(cmd: &VoiceCommand, snap: &Snapshot) -> VoiceRoute {
     use LocalPage as P;
     use VoiceCommand as V;
     match cmd {
+        V::HandsFree(action) => VoiceRoute::HandsFree(action.clone()),
         V::OpenTab(name) => {
             let n = name.to_ascii_lowercase();
             let page = if ["dash", "control", "deck", "home"]
@@ -1220,6 +1243,9 @@ mod tests {
         assert_eq!(c.request_voice(Some(VoiceConfig {provider:VoiceProvider::LocalWhisper(SpeechModel::SmallAccuracy), ..local.clone()})), Err(Denied::Busy));
         let snap = Snapshot::default();
         assert_eq!(c.voice_event(g, &event(VoiceCommand::OpenHud), &snap), VoiceRoute::OpenHud);
+        let navigation = dewpoint_voice::HandsFree::Page(3);
+        assert_eq!(c.voice_event(g, &event(VoiceCommand::HandsFree(navigation.clone())), &snap),
+            VoiceRoute::HandsFree(navigation));
         for command in [VoiceCommand::StartSession, VoiceCommand::StartDabTimed {duration_s:45}, VoiceCommand::SelectSlot(2), VoiceCommand::StopSession] {
             assert_eq!(c.voice_event(g,&event(command.clone()),&snap), VoiceRoute::LocalVoiceNotApplied(command));
         }
@@ -1375,11 +1401,11 @@ mod tests {
     fn inert_default_and_separate_admission() {
         let mut c = ServiceLifecycle::detached();
         assert!(c.verified_quiescent());
-        assert_eq!(c.request_api(Some(8137)), Err(Denied::NotAdmitted));
+        assert_eq!(c.request_api(Some(ApiConfig::read_only(8137))), Err(Denied::NotAdmitted));
         assert_eq!(c.request_voice(Some(cfg())), Err(Denied::NotAdmitted));
         assert_eq!(c.request_inputs(), Err(Denied::NotAdmitted));
         let mut c = owner();
-        assert_eq!(c.request_api(Some(80)), Err(Denied::InvalidPort));
+        assert_eq!(c.request_api(Some(ApiConfig::read_only(80))), Err(Denied::InvalidPort));
         assert_eq!(
             c.request_voice(Some(VoiceConfig {
                 online_dictation: true,
@@ -1391,30 +1417,70 @@ mod tests {
     #[test]
     fn api_rebind_requires_verified_stop_and_exact_ticket() {
         let mut c = owner();
-        let e = c.request_api(Some(8137)).unwrap();
+        let e = c.request_api(Some(ApiConfig::read_only(8137))).unwrap();
         let t = ticket(&e[0]);
         assert!(
-            !c.complete_api_start(Ticket(t.0 + 1), Ok(8137))
+            !c.complete_api_start(Ticket(t.0 + 1), Ok(ApiConfig::read_only(8137)))
                 .unwrap()
                 .matched
         );
         assert_eq!(
-            c.complete_api_start(t, Ok(8137)).unwrap().api_publication,
-            Some(ApiPublication::Running(8137))
+            c.complete_api_start(t, Ok(ApiConfig::read_only(8137))).unwrap().api_publication,
+            Some(ApiPublication::Running(ApiConfig::read_only(8137)))
         );
-        let stop = c.request_api(Some(8138)).unwrap();
+        let stop = c.request_api(Some(ApiConfig::read_only(8138))).unwrap();
         assert!(matches!(stop[0], Effect::StopApi { .. }));
         let tr = c
             .complete_api_stop(ticket(&stop[0]), StopEvidence::VerifiedReleased)
             .unwrap();
-        assert_eq!(tr.api_publication, Some(ApiPublication::Stopped(8137)));
-        assert!(matches!(tr.effects[0], Effect::StartApi { port: 8138, .. }));
+        assert_eq!(tr.api_publication, Some(ApiPublication::Stopped(ApiConfig::read_only(8137))));
+        assert!(matches!(tr.effects[0], Effect::StartApi { config: ApiConfig { port: 8138, writes_enabled: false }, .. }));
+    }
+    #[test]
+    fn api_write_policy_requires_fresh_explicit_start_and_exact_receipt() {
+        let ro = ApiConfig::read_only(8137);
+        let rw = ApiConfig::with_writes(8137);
+        let mut lifecycle = owner();
+        let effects = lifecycle.request_api(Some(ro)).unwrap();
+        let start = ticket(&effects[0]);
+        assert_eq!(lifecycle.request_api(Some(rw)), Err(Denied::Busy));
+        let stale = lifecycle.complete_api_start(Ticket(start.0 + 1), Ok(rw)).unwrap();
+        assert!(!stale.matched && stale.api_publication.is_none());
+        assert_eq!(lifecycle.complete_api_start(start, Ok(ro)).unwrap().api_publication,
+            Some(ApiPublication::Running(ro)));
+        assert_eq!(lifecycle.request_api(Some(rw)), Err(Denied::Busy));
+        let stop = ticket(&lifecycle.request_api(None).unwrap()[0]);
+        assert_eq!(lifecycle.request_api(Some(rw)), Err(Denied::Busy));
+        let stopped = lifecycle.complete_api_stop(stop, StopEvidence::VerifiedReleased).unwrap();
+        assert_eq!(stopped.api_publication, Some(ApiPublication::Stopped(ro)));
+        assert!(stopped.effects.is_empty());
+        let start = ticket(&lifecycle.request_api(Some(rw)).unwrap()[0]);
+        assert_eq!(lifecycle.complete_api_start(start, Ok(rw)).unwrap().api_publication,
+            Some(ApiPublication::Running(rw)));
+        assert_eq!(lifecycle.request_api(Some(ro)), Err(Denied::Busy));
+        assert_eq!(lifecycle.request_api(Some(ApiConfig::with_writes(8138))), Err(Denied::Busy));
+        let stop = ticket(&lifecycle.request_api(None).unwrap()[0]);
+        assert_eq!(lifecycle.request_api(Some(ro)), Err(Denied::Busy));
+        let stopped = lifecycle.complete_api_stop(stop, StopEvidence::VerifiedReleased).unwrap();
+        assert!(stopped.effects.is_empty());
+        let start = ticket(&lifecycle.request_api(Some(ro)).unwrap()[0]);
+        let wrong = lifecycle.complete_api_start(start, Ok(rw)).unwrap();
+        assert!(wrong.matched && wrong.api_publication.is_none() && wrong.effects.is_empty());
+        assert!(matches!(lifecycle.phase_api(), Phase::Unconfirmed { .. }));
+        assert_eq!(lifecycle.request_api(Some(ro)), Err(Denied::Unavailable));
+        // Same port but a write-policy mismatch in the opposite direction is
+        // also not an accepted automatic read-only fallback.
+        let mut lifecycle = owner();
+        let start = ticket(&lifecycle.request_api(Some(rw)).unwrap()[0]);
+        let wrong = lifecycle.complete_api_start(start, Ok(ro)).unwrap();
+        assert!(wrong.api_publication.is_none() && wrong.effects.is_empty());
+        assert!(matches!(lifecycle.phase_api(), Phase::Unconfirmed { .. }));
     }
     #[test]
     fn timeout_stop_blocks_restart_no_false_off_status() {
         let mut c = owner();
-        let e = c.request_api(Some(8137)).unwrap();
-        c.complete_api_start(ticket(&e[0]), Ok(8137)).unwrap();
+        let e = c.request_api(Some(ApiConfig::read_only(8137))).unwrap();
+        c.complete_api_start(ticket(&e[0]), Ok(ApiConfig::read_only(8137))).unwrap();
         let e = c.request_api(None).unwrap();
         let t = c
             .complete_api_stop(
@@ -1425,14 +1491,14 @@ mod tests {
         assert!(t.api_publication.is_none());
         assert!(t.effects.is_empty());
         assert!(!c.verified_quiescent());
-        assert_eq!(c.request_api(Some(8138)), Err(Denied::Unavailable));
+        assert_eq!(c.request_api(Some(ApiConfig::read_only(8138))), Err(Denied::Unavailable));
         assert!(c.confirm_unknown_closed(ServiceKind::Api));
         assert!(c.verified_quiescent());
     }
     #[test]
     fn failure_absent_no_retry_and_wrong_port_unconfirmed() {
         let mut c = owner();
-        let e = c.request_api(Some(8137)).unwrap();
+        let e = c.request_api(Some(ApiConfig::read_only(8137))).unwrap();
         let t = c
             .complete_api_start(
                 ticket(&e[0]),
@@ -1441,8 +1507,8 @@ mod tests {
             .unwrap();
         assert!(t.effects.is_empty());
         assert!(c.verified_quiescent());
-        let e = c.request_api(Some(8137)).unwrap();
-        let t = c.complete_api_start(ticket(&e[0]), Ok(8138)).unwrap();
+        let e = c.request_api(Some(ApiConfig::read_only(8137))).unwrap();
+        let t = c.complete_api_start(ticket(&e[0]), Ok(ApiConfig::read_only(8138))).unwrap();
         assert!(t.api_publication.is_none());
         assert!(matches!(c.phase_api(), Phase::Unconfirmed { .. }));
     }

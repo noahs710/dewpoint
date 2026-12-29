@@ -293,6 +293,58 @@ pub fn analyze(record: &SessionRecord) -> Option<ReplayAnalysis> {
     Some(ReplayAnalysis { duration, phases, markers: draw_markers(record), has_power })
 }
 
+// Keep at most one selected trace's derived analysis. Exact bitwise checks
+// deliberately avoid pointer identity, weak hashes and NaN equality, so an
+// edited record with the same ID (or an invalid trace) never reuses stale data.
+// Very large records still use the existing analysis path without retention.
+const MAX_CACHED_REPLAY_POINTS: usize = 16_384;
+
+#[derive(Default, Debug)]
+pub(crate) struct ReplayAnalysisCache {
+    entry: std::cell::RefCell<Option<CachedAnalysis>>,
+}
+
+#[derive(Debug)]
+struct CachedAnalysis {
+    id: String,
+    trace: Vec<TracePoint>,
+    power: Vec<Option<f64>>,
+    result: Option<std::sync::Arc<ReplayAnalysis>>,
+}
+
+impl CachedAnalysis {
+    fn matches(&self, record: &SessionRecord) -> bool {
+        self.id == record.id && self.trace.len() == record.trace.len()
+            && self.power.len() == record.heater_power.len()
+            && self.trace.iter().zip(&record.trace).all(|(a,b)|
+                a.t.to_bits() == b.t.to_bits()
+                    && a.target_f.to_bits() == b.target_f.to_bits()
+                    && a.actual_f.to_bits() == b.actual_f.to_bits())
+            && self.power.iter().zip(&record.heater_power).all(|(a,b)|
+                a.map(f64::to_bits) == b.map(f64::to_bits))
+    }
+}
+
+impl ReplayAnalysisCache {
+    pub(crate) fn get(&self, record: &SessionRecord) -> Option<std::sync::Arc<ReplayAnalysis>> {
+        let mut entry = self.entry.borrow_mut();
+        if record.trace.len() > MAX_CACHED_REPLAY_POINTS || record.heater_power.len() > MAX_CACHED_REPLAY_POINTS
+            || record.id.len() > 4096
+        {
+            *entry = None;
+            return analyze(record).map(std::sync::Arc::new);
+        }
+        if let Some(cached) = entry.as_ref().filter(|cached| cached.matches(record)) {
+            return cached.result.clone();
+        }
+        let result = analyze(record).map(std::sync::Arc::new);
+        *entry = Some(CachedAnalysis { id: record.id.clone(), trace: record.trace.clone(),
+            power: record.heater_power.clone(), result: result.clone() });
+        result
+    }
+    pub(crate) fn clear(&self) { *self.entry.borrow_mut() = None; }
+}
+
 fn ensure_state<'a>(x: &'a mut Experience, id: &str) -> &'a mut ReplayState {
     if x.replay.as_ref().is_none_or(|s| s.id != id) {
         x.replay = Some(ReplayState::new(id));
@@ -301,6 +353,11 @@ fn ensure_state<'a>(x: &'a mut Experience, id: &str) -> &'a mut ReplayState {
 }
 
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
+    if s.page != 4 || !matches!(s.experience.lab.tab,crate::intelligence::Tab::Recent|crate::intelligence::Tab::Detail)
+        || s.selected_session_detail.is_none()
+    {
+        s.experience.lab.clear_replay_analysis();
+    }
     let duration = s.selected_session_detail.as_ref()
         .filter(|r| r.trace.len() >= 2)
         .and_then(|r| r.trace.last().map(|p| p.t));
@@ -539,7 +596,7 @@ fn meter(y: f32, h: f32) -> El {
 }
 
 pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> El {
-    let Some(analysis) = analyze(record) else {
+    let Some(analysis) = x.lab.replay_analysis(record) else {
         return label("Recorded temperature trace unavailable", 12.5, 400., DIM);
     };
     let id = record.id.clone();
@@ -723,6 +780,80 @@ mod tests {
             t += 0.5;
         }
         r
+    }
+
+    fn synthetic_long_replay(points: usize) -> SessionRecord {
+        let mut r = SessionRecord::new("memo-record", "fixture", "fixture");
+        for i in 0..points {
+            let position = i as f64;
+            let t = position * 0.25 + if i >= points / 2 { 2.0 } else { 0.0 };
+            let target = 500.0;
+            let actual = if i < 5 { 100.0 + position * 70.0 }
+                else if i % 37 >= 19 && i % 37 <= 22 { 493.0 }
+                else { 500.0 };
+            r.trace.push(TracePoint { t, actual_f: actual, target_f: target });
+            r.heater_power.push(if i % 91 == 0 { None }
+                else { Some(if i % 37 >= 19 && i % 37 <= 22 { 1.5 } else { 1.0 }) });
+        }
+        r
+    }
+
+    #[test]
+    fn replay_memoization_reuses_exact_analysis_and_invalidates_edited_records() {
+        let cache = ReplayAnalysisCache::default();
+        for points in [20, 300, 2000] {
+            let mut record = synthetic_long_replay(points);
+            let first = cache.get(&record).unwrap();
+            assert_eq!(*first, analyze(&record).unwrap());
+            let mut state = ReplayState::new(&record.id);
+            for position in [0., first.duration/2., first.duration] {
+                state.position_s = position;
+                state.playing = !state.playing;
+                let warm = cache.get(&record).unwrap();
+                assert!(std::sync::Arc::ptr_eq(&first,&warm));
+                assert_eq!(readout(&record,&warm,Some(&state)),
+                    readout(&record,&analyze(&record).unwrap(),Some(&state)));
+            }
+            // Same record ID, length and allocation, edited interior data.
+            record.trace[7].actual_f -= 3.0;
+            let edited = cache.get(&record).unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&first,&edited));
+            assert_eq!(*edited, analyze(&record).unwrap());
+            record.heater_power[7] = Some(2.5);
+            let edited_power = cache.get(&record).unwrap();
+            assert!(!std::sync::Arc::ptr_eq(&edited,&edited_power));
+            assert_eq!(*edited_power, analyze(&record).unwrap());
+            record.trace[7].t = record.trace[6].t;
+            assert!(cache.get(&record).is_none());
+            assert!(cache.get(&record).is_none());
+            record.trace[7].t += 0.25;
+            assert_eq!(*cache.get(&record).unwrap(),analyze(&record).unwrap());
+        }
+        cache.clear();
+        assert!(cache.entry.borrow().is_none());
+        let oversized = synthetic_long_replay(MAX_CACHED_REPLAY_POINTS + 1);
+        assert_eq!(*cache.get(&oversized).unwrap(), analyze(&oversized).unwrap());
+        assert!(cache.entry.borrow().is_none());
+    }
+
+    #[test]
+    #[ignore = "explicit device-free microbenchmark; timings are not assertions"]
+    fn replay_memoization_cpu_receipt() {
+        use std::hint::black_box;
+        for points in [20, 300, 2000] {
+            let r = synthetic_long_replay(points);
+            let cache = ReplayAnalysisCache::default();
+            assert_eq!(*cache.get(&r).unwrap(),analyze(&r).unwrap());
+            let iterations = 4000;
+            let start = Instant::now();
+            for _ in 0..iterations { black_box(analyze(black_box(&r))); }
+            let baseline = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..iterations { black_box(cache.get(black_box(&r))); }
+            let warm = start.elapsed();
+            println!("replay points={points} n={iterations} baseline_ns={} memoized_ns={}",
+                baseline.as_nanos()/iterations, warm.as_nanos()/iterations);
+        }
     }
 
     #[test]

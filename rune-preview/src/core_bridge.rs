@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc as async_mpsc, oneshot},
+    sync::{Notify, oneshot},
 };
 
 const NORMAL_PENDING_LIMIT: usize = 32;
@@ -60,7 +60,7 @@ pub struct ActionResult {
 
 /// Volatile, in-memory receipt evidence. The snapshot is read immediately
 /// after this bridge receives the successful Engine::call acknowledgment and
-/// before it submits its next queued action. The engine publishes its accepted
+/// before its next ordinary action; a concurrent reserved Stop may already be submitted. The engine publishes its accepted
 /// snapshot before replying, but another independent client or core telemetry
 /// update may publish a newer snapshot before this read. This is therefore an
 /// observed post-ack snapshot, not an atomic transaction/version receipt.
@@ -116,6 +116,7 @@ pub enum DispatchError {
     PhysicalScopeRequiresOwnedLive,
     Busy,
     DuplicateControl,
+    StopPending,
     Closed,
     SequenceExhausted,
 }
@@ -131,6 +132,7 @@ impl fmt::Display for DispatchError {
             }
             Self::Busy => "Too many pending actions; wait for the current operations.",
             Self::DuplicateControl => "This control action is already pending.",
+            Self::StopPending => "Wait for the pending Stop before requesting another session control.",
             Self::Closed => "The engine action bridge is closed.",
             Self::SequenceExhausted => "The bridge action sequence is exhausted.",
         };
@@ -162,7 +164,7 @@ impl PendingDevice {
             Op::SaveProfile { profile } | Op::SaveProfileIfCurrent { profile, .. } => Self::SaveSlot(profile.slot),
             Op::Start { .. } => Self::Start,
             Op::StartTimed { .. } => Self::StartTimed,
-            Op::Stop => Self::Stop,
+            Op::Stop | Op::StopCurve => Self::Stop,
             Op::Boost => Self::Boost,
             Op::AddTemp { delta_f } => Self::Temp(*delta_f > 0.0),
             Op::AddTime { delta_s } => Self::Time(*delta_s > 0.0),
@@ -200,7 +202,7 @@ impl PendingDevice {
 impl PendingKind {
     fn for_op(op: &Op) -> Self {
         match op {
-            Op::Stop => Self::Stop,
+            Op::Stop | Op::StopCurve => Self::Stop,
             Op::Disconnect | Op::DisconnectCarta { .. } => Self::Disconnect,
             _ => PendingDevice::from_op(op).map(Self::Device).unwrap_or(Self::Normal),
         }
@@ -269,17 +271,179 @@ impl PendingAckTiming {
     }
 }
 
+/// A Stop supersedes earlier not-yet-submitted heat-intent requests on the
+/// same observed link. Profile edits, navigation, teardown and other ordinary
+/// work retain their FIFO order. Never reissue a cancelled request.
+fn interrupted_by_stop(op: &Op) -> bool {
+    matches!(op, Op::Start { .. } | Op::StartTimed { .. } | Op::RunCurve { .. }
+        | Op::Boost | Op::AddTemp { .. } | Op::AddTime { .. })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RequestOwner {
+    Physical(PhysicalDeviceScope),
+    Demo {
+        epoch: u64,
+        transport: Option<String>,
+        serial: String,
+        family: dewpoint_core::fields::Family,
+    },
+}
+
+impl RequestOwner {
+    fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
+        if let Some(device) = PhysicalDeviceScope::from_snapshot(snapshot) {
+            return Some(Self::Physical(device));
+        }
+        if snapshot.connection.status != dewpoint_core::snapshot::ConnStatus::Connected
+            || snapshot.carta.is_some() {
+            return None;
+        }
+        let device = snapshot.device.as_ref().filter(|device| device.is_demo)?;
+        Some(Self::Demo {
+            epoch: snapshot.live.temp_display_epoch.filter(|e| *e != 0)?,
+            transport: snapshot.connection.device_id.clone(),
+            serial: device.serial.clone(),
+            family: device.family,
+        })
+    }
+
+    fn capture(scope: Option<&Scope>, snapshot: &Snapshot) -> Option<Self> {
+        match scope {
+            Some(Scope::Device(device)) => Some(Self::Physical(device.clone())),
+            Some(Scope::Control(control)) => Some(Self::Physical(control.device_scope().clone())),
+            Some(Scope::Curve(curve)) => Some(Self::Physical(curve.device_scope().clone())),
+            Some(Scope::History(_)) => None,
+            None => Self::from_snapshot(snapshot),
+        }
+    }
+
+    fn matches_snapshot(&self, snapshot: &Snapshot) -> bool {
+        Self::from_snapshot(snapshot).as_ref() == Some(self)
+    }
+}
+
 struct Request {
     id: ActionId,
     op: Op,
     scope: Option<Scope>,
     timing: Option<PendingAckTiming>,
+    owner: Option<RequestOwner>,
+}
+
+impl Request {
+    fn requires_owner(&self) -> bool {
+        matches!(self.op, Op::Stop | Op::StopCurve) || interrupted_by_stop(&self.op)
+    }
+}
+
+#[derive(Default)]
+struct MailboxState {
+    normal: VecDeque<Request>,
+    urgent_stop: Option<Request>,
+    closed: bool,
+}
+
+/// A single consumer, bounded mailbox with one dedicated Stop slot. Pop and
+/// Stop admission/cancellation share the same short synchronous lock: once
+/// Stop is admitted, a queued same-owner heat operation cannot be popped and
+/// submitted afterwards. An operation already popped remains in flight.
+#[derive(Default)]
+struct RequestMailbox {
+    state: Mutex<MailboxState>,
+    wake: Notify,
+    urgent_wake: Notify,
+}
+
+impl RequestMailbox {
+    fn submit(&self, request: Request) -> Result<Vec<ActionId>, DispatchError> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            return Err(DispatchError::Closed);
+        }
+        let urgent = matches!(request.op, Op::Stop | Op::StopCurve);
+        let cancelled = if urgent {
+            if state.urgent_stop.is_some() {
+                return Err(DispatchError::DuplicateControl);
+            }
+            let mut cancelled = Vec::new();
+            state.normal.retain(|queued| {
+                let superseded = interrupted_by_stop(&queued.op)
+                    && request.owner.is_some() && queued.owner == request.owner;
+                if superseded {
+                    cancelled.push(queued.id);
+                }
+                !superseded
+            });
+            state.urgent_stop = Some(request);
+            cancelled
+        } else {
+            // Keep one extra normal FIFO slot for explicit Disconnect. The
+            // bridge's pending-count gate includes the in-flight request.
+            if state.normal.len() >= NORMAL_PENDING_LIMIT + 1 {
+                return Err(DispatchError::Busy);
+            }
+            state.normal.push_back(request);
+            Vec::new()
+        };
+        drop(state);
+        self.wake.notify_one();
+        if urgent { self.urgent_wake.notify_one(); }
+        Ok(cancelled)
+    }
+
+    async fn next(&self) -> Option<Request> {
+        loop {
+            let notified = self.wake.notified();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.closed {
+                    return None;
+                }
+                if let Some(request) = state.urgent_stop.take().or_else(|| state.normal.pop_front()) {
+                    return Some(request);
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn next_urgent(&self) -> Option<Request> {
+        loop {
+            let notified = self.urgent_wake.notified();
+            {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.closed { return None; }
+                if let Some(request) = state.urgent_stop.take() { return Some(request); }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        state.normal.clear();
+        state.urgent_stop = None;
+        drop(state);
+        self.wake.notify_one();
+        self.urgent_wake.notify_one();
+    }
+}
+
+/// Also closes the shared mailbox if the worker unwinds or its runtime dies.
+struct MailboxWorker(Arc<RequestMailbox>);
+impl Drop for MailboxWorker {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 struct Attached {
     engine: Engine,
-    requests: async_mpsc::UnboundedSender<Request>,
+    requests: Arc<RequestMailbox>,
     completions: mpsc::Receiver<ActionEvidence>,
+    cancelled: VecDeque<ActionEvidence>,
     stop: Option<oneshot::Sender<()>>,
     completion_wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
@@ -323,6 +487,62 @@ impl Default for CoreBridge {
     }
 }
 
+async fn execute_request(worker_engine: &Engine, request: Request) -> ActionEvidence {
+    // The normal mailbox is ordered and Stop has a reserved route.
+    // The core serializes wire operations; Stop may enqueue through its
+    // dedicated lane while an ordinary bridge call awaits acknowledgment.
+    // An already-popped call cannot be retracted here. Recheck the exact captured owner before
+    // handing any heat/Stop intent to the core's own admission.
+    // Capture the serialized call's own connection epoch, not a UI snapshot
+    // which can lag the display stream or a later queued command.
+    let device_action = PendingDevice::from_op(&request.op);
+    let session_command = device_action.filter(|command|
+        matches!(command, PendingDevice::Start | PendingDevice::StartTimed | PendingDevice::Stop));
+    let before_epoch = device_action.and_then(|_| worker_engine.display_temperature_state().epoch());
+    let needs_owner = request.requires_owner();
+    let timing = request.timing.filter(|pending| pending.matches(
+        &worker_engine.snapshot(), before_epoch));
+    let accepted = if needs_owner
+        && !request.owner.as_ref().is_some_and(|owner| owner.matches_snapshot(&worker_engine.snapshot()))
+    {
+        Err(dewpoint_core::error::CoreError::Invalid(
+            "Session control cancelled because the captured device changed or is unavailable. Nothing was submitted.".into()))
+    } else {
+        match request.scope {
+            Some(Scope::Device(scope)) => worker_engine.call_scoped(scope, request.op).await,
+            Some(Scope::Control(scope)) => worker_engine.call_control_scoped(scope, request.op).await,
+            Some(Scope::History(scope)) => worker_engine.call_history_scoped(scope, request.op).await,
+            Some(Scope::Curve(scope)) => worker_engine.call_curve_scoped(scope, request.op).await,
+            None => worker_engine.call(request.op).await,
+        }
+    };
+    // Capture the return instant before snapshot/UI work; queue time is
+    // intentionally included, observation/rendering after ack is not.
+    let acknowledged_at = Instant::now();
+    let (outcome, snapshot_after_ack) = match accepted {
+        Ok(()) => (
+            Ok(ActionOutcome::EngineAccepted),
+            Some(worker_engine.snapshot()),
+        ),
+        Err(e) => (Err(friendly_error(&e)), None),
+    };
+    // A sample already present at acknowledgment may predate the command
+    // (a poll can run before Engine::call is handled). Require a newer pair.
+    let session_observation = session_command.zip(snapshot_after_ack.as_deref())
+        .map(|(command, snapshot)| SessionObservation::after_ack(command, before_epoch,
+            snapshot, worker_engine.display_temperature_state()));
+    let command_ack = timing.zip(snapshot_after_ack.as_deref())
+        .and_then(|(pending, snapshot)| pending.accepted(
+            acknowledged_at, snapshot, worker_engine.display_temperature_state().epoch()));
+    ActionEvidence {
+        result: ActionResult { id: request.id, outcome },
+        snapshot_after_ack,
+        session_observation,
+        device_action: device_action.map(|action| (action, before_epoch)),
+        command_ack,
+    }
+}
+
 impl CoreBridge {
     /// Inert preview. Uses only synthetic/default data, never the user's store.
     pub fn preview() -> Self {
@@ -345,7 +565,8 @@ impl CoreBridge {
     /// Attach to an engine already created by the application owner. Merely
     /// attaching does not execute any operation or inspect private StoreData.
     pub fn attach(engine: Engine, runtime: &Handle) -> Self {
-        let (requests, mut request_rx) = async_mpsc::unbounded_channel::<Request>();
+        let requests = Arc::new(RequestMailbox::default());
+        let mailbox = MailboxWorker(requests.clone());
         let (completed, completions) = mpsc::channel::<ActionEvidence>();
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let worker_engine = engine.clone();
@@ -353,82 +574,76 @@ impl CoreBridge {
             Arc::new(Mutex::new(None));
         let worker_wake = completion_wake.clone();
         runtime.spawn(async move {
-            loop {
+            let emit = |result| {
+                if completed.send(result).is_err() { return false; }
+                // Rejection doesn't necessarily publish a new snapshot.
+                let callback = worker_wake.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                if let Some(callback) = callback { callback(); }
+                true
+            };
+            'worker: loop {
                 // Check stop before taking a queued request so close does not
                 // accidentally drain queued actions after UI teardown.
                 let request = tokio::select! {
                     biased;
                     _ = &mut stop_rx => break,
-                    request = request_rx.recv() => match request {
+                    request = mailbox.0.next() => match request {
                         Some(request) => request,
                         None => break,
                     },
                 };
-                // Serialize through Engine::call. No retries, optimistic
-                // updates, delayed replays, or issuing parallel controls.
-                // Capture the serialized call's own connection epoch, not a UI snapshot
-                // which can lag the display stream or a later queued command.
-                let device_action = PendingDevice::from_op(&request.op);
-                let session_command = device_action.filter(|command|
-                    matches!(command, PendingDevice::Start | PendingDevice::StartTimed | PendingDevice::Stop));
-                let before_epoch = device_action.and_then(|_| worker_engine.display_temperature_state().epoch());
-                let timing = request.timing.filter(|pending| pending.matches(
-                    &worker_engine.snapshot(), before_epoch));
-                let accepted = match request.scope {
-                    Some(Scope::Device(scope)) => {
-                        worker_engine.call_scoped(scope, request.op).await
-                    }
-                    Some(Scope::Control(scope)) => {
-                        worker_engine.call_control_scoped(scope, request.op).await
-                    }
-                    Some(Scope::History(scope)) => {
-                        worker_engine.call_history_scoped(scope, request.op).await
-                    }
-                    Some(Scope::Curve(scope)) => {
-                        worker_engine.call_curve_scoped(scope, request.op).await
-                    }
-                    None => worker_engine.call(request.op).await,
-                };
-                // Capture the return instant before snapshot/UI work; queue time is
-                // intentionally included, observation/rendering after ack is not.
-                let acknowledged_at = Instant::now();
-                let (outcome, snapshot_after_ack) = match accepted {
-                    Ok(()) => (
-                        Ok(ActionOutcome::EngineAccepted),
-                        Some(worker_engine.snapshot()),
-                    ),
-                    Err(e) => (Err(friendly_error(&e)), None),
-                };
-                // A sample already present at acknowledgment may predate the command
-                // (a poll can run before Engine::call is handled). Require a newer pair.
-                let session_observation = session_command.zip(snapshot_after_ack.as_deref())
-                    .map(|(command, snapshot)| SessionObservation::after_ack(command, before_epoch,
-                        snapshot, worker_engine.display_temperature_state()));
-                let command_ack = timing.zip(snapshot_after_ack.as_deref())
-                    .and_then(|(pending, snapshot)| pending.accepted(
-                        acknowledged_at, snapshot, worker_engine.display_temperature_state().epoch()));
-                if completed
-                    .send(ActionEvidence {
-                        result: ActionResult {
-                            id: request.id,
-                            outcome,
-                        },
-                        snapshot_after_ack,
-                        session_observation,
-                        device_action: device_action.map(|action| (action, before_epoch)),
-                        command_ack,
-                    })
-                    .is_err()
-                {
-                    break;
+                let urgent = matches!(request.op, Op::Stop | Op::StopCurve);
+                let ordinary = execute_request(&worker_engine, request);
+                // An urgent request selected while the ordinary call waits
+                // goes straight to the core's reserved lane, rather than
+                // waiting behind external HTTP/WS queue traffic. Poll the
+                // already-popped normal future first: if it enqueues a heat
+                // control, the subsequent Stop can supersede it in core.
+                if urgent {
+                    if !emit(ordinary.await) { break; }
+                    continue;
                 }
-                // A rejected action may not publish a new engine snapshot; wake on receipt too.
-                let callback = worker_wake
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
-                if let Some(callback) = callback {
-                    callback();
+                tokio::pin!(ordinary);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut ordinary => {
+                            if !emit(result) { break 'worker; }
+                            break;
+                        }
+                        _ = &mut stop_rx => {
+                            let _ = emit(ordinary.await);
+                            break 'worker;
+                        }
+                        next = mailbox.0.next_urgent() => {
+                            let Some(request) = next else {
+                                let _ = emit(ordinary.await);
+                                break 'worker;
+                            };
+                            let stop = execute_request(&worker_engine, request);
+                            tokio::pin!(stop);
+                            tokio::select! {
+                                biased;
+                                // If both acknowledgments are ready, preserve
+                                // actor order so an old Start cannot supersede
+                                // the newer Stop's observation in presentation.
+                                result = &mut ordinary => {
+                                    if !emit(result) { break 'worker; }
+                                    if !emit(stop.await) { break 'worker; }
+                                    break;
+                                }
+                                result = &mut stop => {
+                                    if !emit(result) {
+                                        let _ = ordinary.await;
+                                        break 'worker;
+                                    }
+                                    // The ordinary receipt may still be behind
+                                    // other core work. Stay available for a
+                                    // subsequent explicit Stop while it waits.
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -437,6 +652,7 @@ impl CoreBridge {
                 engine,
                 requests,
                 completions,
+                cancelled: VecDeque::new(),
                 stop: Some(stop_tx),
                 completion_wake,
             }),
@@ -481,6 +697,18 @@ impl CoreBridge {
             _ => None,
         }
     }
+    pub(crate) fn update_store_recovery_clear(&self) -> Option<bool> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => Some(a.engine.update_store_recovery_clear()),
+            _ => None,
+        }
+    }
+    pub(crate) fn update_store_durable(&self) -> Option<bool> {
+        match &self.backend {
+            Backend::Attached(a) if !self.closed => Some(a.engine.update_store_durable()),
+            _ => None,
+        }
+    }
     pub(crate) fn session_index(&self) -> Vec<dewpoint_core::session::SessionIndex> {
         match &self.backend {
             Backend::Attached(a) if !self.closed => a.engine.session_index(),
@@ -520,8 +748,8 @@ impl CoreBridge {
     /// voice confirmation if any intervening UI operation was queued.
     pub(crate) fn action_revision(&self)->u64 { self.next_id }
     pub(crate) fn pending_device(&self) -> Option<(ActionId, PendingDevice)> {
-        // Stop remains visible if requested behind a normal action; this does
-        // not change the submission order or claim it has reached hardware.
+        // A pending Stop stays visible even while an earlier in-flight action
+        // finishes. Priority admission is not proof of physical completion.
         if let Some((&id, _)) = self.pending.iter().find(|(_, k)| **k == PendingKind::Stop) {
             return Some((id, PendingDevice::Stop));
         }
@@ -538,8 +766,9 @@ impl CoreBridge {
         self.closed
     }
 
-    /// Explicit user action only. Preserves dispatch order and correlates actual
-    /// core acknowledgment/errors. Existing engine owns validation and side
+    /// Explicit user action only. Preserves normal FIFO order, with Stop
+    /// prioritised over queued controls, and correlates actual core
+    /// acknowledgment/errors. Existing engine owns validation and side
     /// effects, including read-only Carta rejection. Dry run records but never
     /// pretends to have applied an operation. StartupScan is intentionally not
     /// dispatchable: it can automatically connect a remembered device.
@@ -649,9 +878,12 @@ impl CoreBridge {
             return Err(DispatchError::Closed);
         }
         let kind = PendingKind::for_op(&op);
-        // Keep normal backpressure bounded but never reject a distinct Stop or
-        // Disconnect solely because normal queue slots are full. These remain
-        // serialized in submission order, not a claimed emergency control path.
+        // Keep backpressure bounded. Stop is reserved and chosen before queued
+        // normal requests; Disconnect retains one extra FIFO slot so the owner
+        // can still close. New heating intents wait for the pending Stop receipt.
+        if interrupted_by_stop(&op) && self.pending.values().any(|kind| *kind == PendingKind::Stop) {
+            return Err(DispatchError::StopPending);
+        }
         if matches!(kind, PendingKind::Normal | PendingKind::Device(_)) {
             if self.pending.len() >= NORMAL_PENDING_LIMIT {
                 return Err(DispatchError::Busy);
@@ -680,10 +912,33 @@ impl CoreBridge {
                     PendingAckTiming::for_request(&op, scope.as_ref(),
                         &attached.engine.snapshot(), Instant::now())
                 } else { None };
-                if attached.requests.send(Request { id, op, scope, timing }).is_err() {
-                    self.closed = true;
-                    return Err(DispatchError::Closed);
+                let snapshot = attached.engine.snapshot();
+                let owner = if matches!(op, Op::Stop | Op::StopCurve) || interrupted_by_stop(&op) {
+                    let captured = RequestOwner::capture(scope.as_ref(), &snapshot)
+                        .ok_or(DispatchError::PhysicalScopeRequiresOwnedLive)?;
+                    // Physical controls are admitted only by the operation-
+                    // specific core scope; never derive a broader scope here.
+                    if matches!(captured, RequestOwner::Physical(_)) && scope.is_none() {
+                        return Err(DispatchError::PhysicalScopeRequiresOwnedLive);
+                    }
+                    Some(captured)
+                } else {
+                    None
+                };
+                match attached.requests.submit(Request { id, op, scope, timing, owner }) {
+                    Ok(cancelled) => attached.cancelled.extend(cancelled.into_iter().map(|id|
+                        ActionEvidence::without_snapshot(ActionResult {
+                            id,
+                            outcome: Err("Session control superseded by Stop before engine submission. Nothing was submitted.".into()),
+                        }))),
+                    Err(err) => {
+                        if err == DispatchError::Closed {
+                            self.closed = true;
+                        }
+                        return Err(err);
+                    }
                 }
+
             }
         }
         self.next_id = next;
@@ -711,13 +966,16 @@ impl CoreBridge {
         let mut out = Vec::new();
         match &mut self.backend {
             Backend::Preview { completions, .. } => out.extend(completions.drain(..)),
-            Backend::Attached(attached) => loop {
-                match attached.completions.try_recv() {
-                    Ok(result) => out.push(result),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        self.closed = true;
-                        break;
+            Backend::Attached(attached) => {
+                out.extend(attached.cancelled.drain(..));
+                loop {
+                    match attached.completions.try_recv() {
+                        Ok(result) => out.push(result),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.closed = true;
+                            break;
+                        }
                     }
                 }
             },
@@ -894,6 +1152,122 @@ mod tests {
         assert_eq!(bridge.poll_completions().len(), NORMAL_PENDING_LIMIT + 2);
         assert_eq!(bridge.pending_count(), 0);
         assert!(bridge.dispatch(Op::Scan).is_ok());
+    }
+
+    fn fixture_scope(epoch: u64, serial: &str) -> PhysicalDeviceScope {
+        let mut snapshot = Snapshot::default();
+        snapshot.connection.status = dewpoint_core::snapshot::ConnStatus::Connected;
+        snapshot.connection.device_id = Some("fixture transport".into());
+        snapshot.device = Some(dewpoint_core::snapshot::DeviceInfo {
+            serial: serial.into(), ..Default::default()
+        });
+        snapshot.live.temp_display_epoch = Some(epoch);
+        PhysicalDeviceScope::from_snapshot(&snapshot).unwrap()
+    }
+
+    fn control_scope(device: PhysicalDeviceScope, stop: bool) -> PhysicalControlScope {
+        let guard = if stop {
+            dewpoint_core::engine::PhysicalControlGuard::EmergencyStop
+        } else {
+            dewpoint_core::engine::PhysicalControlGuard::Idle {
+                expected_active_slot: Some(0),
+                expected_profile: dewpoint_core::profile::Profile::default_slot(0),
+            }
+        };
+        PhysicalControlScope::new(device, guard, 0)
+    }
+
+    fn fixture_request(id: u64, op: Op, owner: Option<PhysicalDeviceScope>) -> Request {
+        Request { id: ActionId(id), op, scope: None, timing: None,
+            owner: owner.map(RequestOwner::Physical) }
+    }
+
+    #[tokio::test]
+    async fn full_mailbox_reserves_stop_and_cancels_only_matching_queued_heat_intents() {
+        let queue = RequestMailbox::default();
+        let active = fixture_scope(1, "same device");
+        let next_link = fixture_scope(2, "same device");
+        // One previously popped operation may already be in flight. Stop
+        // cannot recall that operation, but needn't wait for the other 32.
+        queue.submit(fixture_request(1, Op::Start { slot: Some(0) }, Some(active.clone()))).unwrap();
+        assert_eq!(queue.next().await.unwrap().id, ActionId(1));
+        queue.submit(fixture_request(2, Op::StartTimed { slot: Some(0), duration_s: 60. }, Some(active.clone()))).unwrap();
+        queue.submit(fixture_request(3, Op::RunCurve { id: "fixture".into() }, Some(active.clone()))).unwrap();
+        queue.submit(fixture_request(4, Op::Boost, Some(active.clone()))).unwrap();
+        queue.submit(fixture_request(5, Op::AddTemp { delta_f: 10. }, Some(active.clone()))).unwrap();
+        queue.submit(fixture_request(6, Op::AddTime { delta_s: 10. }, Some(active.clone()))).unwrap();
+        // A different connection generation is not the same owner.
+        queue.submit(fixture_request(7, Op::Start { slot: Some(0) }, Some(next_link))).unwrap();
+        for id in 8..=33 {
+            queue.submit(fixture_request(id, Op::DismissResult, None)).unwrap();
+        }
+        // Owner close still has a FIFO slot even when normal work is full.
+        queue.submit(fixture_request(34, Op::Disconnect, None)).unwrap();
+        assert_eq!(queue.submit(fixture_request(35, Op::DismissResult, None)), Err(DispatchError::Busy));
+        let cancelled = queue.submit(fixture_request(35, Op::Stop, Some(active))).unwrap();
+        assert_eq!(cancelled, (2..=6).map(ActionId).collect::<Vec<_>>());
+        assert_eq!(queue.next().await.unwrap().id, ActionId(35));
+        for id in 7..=34 {
+            assert_eq!(queue.next().await.unwrap().id, ActionId(id));
+        }
+    }
+
+    #[tokio::test]
+    async fn attached_stop_supersedes_an_older_start_and_gets_first_engine_receipt() {
+        // In-memory engine: no scan, simulated connection or real device.
+        // Synthetic scopes let the bridge expose ordering without wire writes.
+        let engine = Engine::spawn(Store::load_in_memory());
+        let mut bridge = CoreBridge::attach(engine.clone(), &Handle::current());
+        let active = fixture_scope(1, "fixture");
+        let stale = fixture_scope(2, "fixture");
+        let settings = bridge.dispatch(Op::UpdateSettings(Box::new(SettingsPatch {
+            theme: Some("after-stop".into()), ..Default::default()
+        }))).unwrap();
+        let same_start = bridge.dispatch_control_scoped(control_scope(active.clone(), false),
+            Op::Start { slot: Some(0) }).unwrap();
+        let other_start = bridge.dispatch_control_scoped(control_scope(stale, false),
+            Op::Start { slot: Some(0) }).unwrap();
+        let stop = bridge.dispatch_control_scoped(control_scope(active.clone(), true), Op::Stop).unwrap();
+        assert_eq!(bridge.pending_device(), Some((stop, PendingDevice::Stop)));
+        assert_eq!(bridge.dispatch_control_scoped(control_scope(active.clone(), false),
+            Op::Start { slot: Some(0) }), Err(DispatchError::StopPending));
+        assert_eq!(bridge.dispatch_control_scoped(control_scope(active, true), Op::Stop),
+            Err(DispatchError::DuplicateControl));
+
+        let mut all = bridge.poll_evidence();
+        // A cancellation has its own receipt and no invented engine evidence.
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].result.id, same_start);
+        assert!(all[0].result.outcome.as_ref().unwrap_err().contains("superseded by Stop"));
+        assert!(all[0].snapshot_after_ack.is_none());
+        assert!(all[0].command_ack.is_none());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while all.len() < 4 {
+                all.extend(bridge.poll_evidence());
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(all.iter().map(|e| e.result.id).collect::<Vec<_>>(),
+            vec![same_start, stop, settings, other_start]);
+        // The stale Stop and other-generation Start never enter device I/O.
+        assert!(all[1].result.outcome.is_err());
+        assert!(all[1].snapshot_after_ack.is_none());
+        assert_eq!(all[2].result.outcome, Ok(ActionOutcome::EngineAccepted));
+        assert!(all[3].result.outcome.is_err());
+        assert!(all[3].snapshot_after_ack.is_none());
+        assert_eq!(bridge.snapshot().settings.theme, "after-stop");
+        assert!(bridge.poll_evidence().is_empty());
+        assert_eq!(bridge.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn unscoped_unverified_stop_never_waits_for_a_future_device() {
+        let engine = Engine::spawn(Store::load_in_memory());
+        let mut bridge = CoreBridge::attach(engine, &Handle::current());
+        assert_eq!(bridge.dispatch(Op::Stop), Err(DispatchError::PhysicalScopeRequiresOwnedLive));
+        assert_eq!(bridge.pending_count(), 0);
+        assert!(bridge.poll_evidence().is_empty());
     }
 
     /// Exercises the real engine command contract using only an in-memory settings
@@ -1103,7 +1477,7 @@ mod tests {
     async fn closed_worker_unknown_receipt_is_emitted_once_without_evidence() {
         let engine = Engine::spawn(Store::load_in_memory());
         // Deterministic channel failure fixture: no Engine operation is submitted.
-        let (requests, _request_rx) = async_mpsc::unbounded_channel();
+        let requests = Arc::new(RequestMailbox::default());
         let (completed, completions) = mpsc::channel();
         let pending_id = ActionId(17);
         drop(completed);
@@ -1112,6 +1486,7 @@ mod tests {
                 engine,
                 requests,
                 completions,
+                cancelled: VecDeque::new(),
                 stop: None,
                 completion_wake: Arc::new(Mutex::new(None)),
             }),

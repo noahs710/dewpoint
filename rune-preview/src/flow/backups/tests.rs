@@ -87,6 +87,56 @@ fn pending_device_recovery_blocks_store_replacement() {
     assert_eq!(fs::read(dir.join("store.json")).unwrap(), active);
 }
 
+fn recovery_fixture() -> dewpoint_core::store::CurveVaultBackup {
+    dewpoint_core::store::CurveVaultBackup {
+        owner: None, curve_id: "fixture".into(), slot: 3, original_slot: 0,
+        leaves: vec![("name".into(), b"Original profile".to_vec())],
+        expected_scratch: Some(vec![("name".into(), b"Dewpoint Curve".to_vec())]),
+        created_at: "fixture".into(),
+    }
+}
+
+#[test]
+fn explicit_recovery_record_preserves_exact_journal_and_cannot_be_imported() {
+    let Data(ref dir) = Data::new();
+    let before = fs::read(dir.join("store.json")).unwrap();
+    let backup = recovery_fixture();
+    let artifact = save_recovery_record(dir, &backup).unwrap();
+    let raw = fs::read_to_string(&artifact).unwrap();
+    let value: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(value["schema"], "dewpoint-curve-recovery-v1");
+    assert_eq!(serde_json::from_value::<dewpoint_core::store::CurveVaultBackup>(value["backup"].clone()).unwrap(), backup);
+    assert!(preview_backup(&raw).is_err());
+    assert!(queue_restore(&raw, dir).is_err());
+    assert_eq!(fs::read(dir.join("store.json")).unwrap(), before);
+    assert!(!dir.join("restore-pending.json").exists());
+    assert!(list_auto(dir).unwrap().is_empty());
+    assert!(prune(dir, 1).unwrap().contains("0"));
+    assert!(artifact.is_file());
+}
+
+#[test]
+fn recovery_panel_warns_only_for_unresolved_owned_store() {
+    use crate::engine_session::EngineSession;
+    use dewpoint_core::store::Store;
+    fn render(s: &State, _: &mut rune::Cx<State>) -> El {
+        panel(rune::col(), crate::palette::THEMES[0], s)
+    }
+    let mut store = Store::load_in_memory();
+    store.data.curve_vault = Some(recovery_fixture());
+    let (mut state, owner) = State::from_owned_session(EngineSession::from_caller_store(store).unwrap());
+    state.live_launch = true;
+    let mut rt = rune::Runtime::new(state, render, (720., 520.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("backup-recovery-warning").is_some());
+    assert!(rt.find("backup-recovery-save").is_some());
+    drop(rt);
+    let _ = owner.shutdown(Duration::from_secs(2));
+    let mut preview = rune::Runtime::new(State::default(), render, (720., 520.), rune::Env::new(true, 1.));
+    preview.frame(0.);
+    assert!(preview.find("backup-recovery-warning").is_none());
+}
+
 #[test]
 fn cleanup_preserves_latest_usable_backup_even_when_newest_is_corrupt() {
     let Data(ref dir) = Data::new();

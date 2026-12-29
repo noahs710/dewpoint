@@ -558,6 +558,11 @@ impl ProfileViewModel {
         let family = self.key.as_ref().ok_or(Denied::ConnectionUnverified)?.family;
         let chamber = if xl_authoring_available(s) { ChamberType::Xl } else { ChamberType::Unknown };
         draft.validate_save(family, chamber, Some(saved)).map_err(|_| Denied::InvalidProfile)?;
+        if s.settings.emergency_cutoff {
+            let cutoff = dewpoint_core::fields::validated_emergency_cutoff_f(s.settings.emergency_cutoff_f)
+                .ok_or(Denied::InvalidProfile)?;
+            if draft.temp_f >= cutoff { return Err(Denied::InvalidProfile); }
+        }
         Ok(())
     }
 

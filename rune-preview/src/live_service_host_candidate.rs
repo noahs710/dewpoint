@@ -6,7 +6,7 @@
 //! microphone or input enumeration is opened automatically. Unit tests use fake
 //! driver receipts and do not construct the actual driver.
 use crate::service_lifecycle::{
-    ApiPublication, Denied, Effect, InputReceipt, Phase, ServiceAdmission, ServiceKind,
+    ApiConfig, ApiPublication, Denied, Effect, InputReceipt, Phase, ServiceAdmission, ServiceKind,
     ServiceLifecycle, StartFailure, StopEvidence, Ticket, Transition, VoiceConfig, VoiceProvider, VoiceRoute,
 };
 use dewpoint_api::{ApiServer, server::ApiStopOutcome};
@@ -120,7 +120,7 @@ impl From<Denied> for HostError {
 }
 #[derive(Debug, Clone)]
 pub enum HostRequest {
-    Api(Option<u16>),
+    Api(Option<ApiConfig>),
     Voice(Option<VoiceConfig>),
     Mute(bool),
     /// Save and apply voice wake/phrase/HUD-offset options live without restarting the recognizer.
@@ -132,7 +132,7 @@ pub enum HostRequest {
 }
 #[derive(Debug, Clone)]
 pub struct HostStatus {
-    pub api: Phase<u16>,
+    pub api: Phase<ApiConfig>,
     pub voice: Phase<VoiceConfig>,
     pub voice_status: Option<VoiceStatus>,
     pub voice_prefs: VoicePrefs,
@@ -178,7 +178,7 @@ trait ServiceDriver: Send + 'static {
     /// driver and production build never declare this test capability.
     #[cfg(test)]
     fn legacy_voice_fixture(&self)->bool {false}
-    fn start_api(&mut self, port: u16) -> BoxFuture<'_, Result<u16, StartFailure>>;
+    fn start_api(&mut self, config: ApiConfig) -> BoxFuture<'_, Result<ApiConfig, StartFailure>>;
     fn stop_api(&mut self) -> BoxFuture<'_, StopEvidence>;
     fn start_voice(
         &mut self,
@@ -223,6 +223,10 @@ fn vocabulary_terms(snapshot: &Snapshot, prefs: &VoicePrefs) -> String {
             .take(4)
             .map(|p| p.name.chars().take(64).collect::<String>()),
     );
+    // Append only navigation nouns after owner vocabulary/profile words.
+    // Never add command examples or action verbs to model prompts.
+    terms.extend(["accessibility", "diagnostics", "hands free", "captions", "microphone", "navigation"]
+        .into_iter().map(str::to_owned));
     dewpoint_ai::speech::vocabulary_hint(terms.iter().map(String::as_str))
 }
 impl VoiceOwned {
@@ -298,30 +302,31 @@ impl LiveDriver {
     }
 }
 impl ServiceDriver for LiveDriver {
-    fn start_api(&mut self, port: u16) -> BoxFuture<'_, Result<u16, StartFailure>> {
+    fn start_api(&mut self, config: ApiConfig) -> BoxFuture<'_, Result<ApiConfig, StartFailure>> {
         Box::pin(async move {
             if self.api.is_some() {
                 return Err(StartFailure::Unconfirmed(
                     "API owner already holds a listener".into(),
                 ));
             }
-            let server = ApiServer::start(self.engine.clone(), port)
+            let server = ApiServer::start_with_writes(self.engine.clone(), config.port, config.writes_enabled)
                 .await
                 .map_err(|e| StartFailure::Absent(e.to_string()))?;
-            // The existing API is the entire control router, not a read-only port.
-            // Admit only the exact existing IPv4 loopback binding and desired port.
+            // Both mode and port are part of the local start intent. Deny a
+            // mismatched listener by closing it before reporting any success.
+            let actual = ApiConfig { port: server.port(), writes_enabled: server.writes_enabled() };
             if server.addr.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                || server.port() != port
+                || actual != config
             {
                 let result = server.stop_checked().await;
                 return Err(if result == ApiStopOutcome::Released {
-                    StartFailure::Absent("Unexpected API binding was closed".into())
+                    StartFailure::Absent("Unexpected API binding or write policy was closed".into())
                 } else {
                     StartFailure::Unconfirmed(format!("Unexpected API binding cleanup: {result:?}"))
                 });
             }
             self.api = Some(server);
-            Ok(port)
+            Ok(actual)
         })
     }
     fn stop_api(&mut self) -> BoxFuture<'_, StopEvidence> {
@@ -751,8 +756,8 @@ impl<D: ServiceDriver> Coordinator<D> {
         let mut queue = VecDeque::from(effects);
         while let Some(effect) = queue.pop_front() {
             let tr = match effect {
-                Effect::StartApi { ticket, port } => {
-                    let result = self.driver.start_api(port).await;
+                Effect::StartApi { ticket, config } => {
+                    let result = self.driver.start_api(config).await;
                     self.lifecycle.complete_api_start(ticket, result)?
                 }
                 Effect::StopApi { ticket } => {
@@ -794,7 +799,7 @@ impl<D: ServiceDriver> Coordinator<D> {
             return reply;
         }
         reply.result = match request {
-            HostRequest::Api(port) => match self.lifecycle.request_api(port) {
+            HostRequest::Api(config) => match self.lifecycle.request_api(config) {
                 Ok(e) => self.effects(e, &mut reply).await,
                 Err(e) => Err(e.into()),
             },
@@ -1079,6 +1084,22 @@ impl Drop for LiveServiceHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hands_free_vocabulary_is_bounded_and_has_no_command_examples() {
+        let mut prefs = VoicePrefs::default();
+        prefs.vocabulary.push("customterm".into());
+        let mut snapshot = Snapshot::default();
+        snapshot.profiles.clear();
+        let words = vocabulary_terms(&snapshot, &prefs);
+        assert!(words.starts_with("customterm "));
+        assert!(words.contains("accessibility") && words.contains("diagnostics"));
+        assert!(words.split_whitespace().count() <= 10);
+        assert!(!words.split_whitespace().any(|w| matches!(w, "start" | "stop" | "open" | "confirm")));
+        // Deliberately preserve all ten owner words when they fill the hint.
+        prefs.vocabulary = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"].into_iter().map(str::to_owned).collect();
+        assert_eq!(vocabulary_terms(&snapshot, &prefs), prefs.vocabulary.join(" "));
+    }
     use dewpoint_voice::{VoiceCommand, VoiceState};
     use std::sync::{Arc, Mutex};
     #[derive(Default)]
@@ -1122,12 +1143,12 @@ mod tests {
     }
     impl ServiceDriver for Fake {
         fn legacy_voice_fixture(&self)->bool {!self.inner.lock().unwrap().disable_legacy_voice_fixture}
-        fn start_api(&mut self, p: u16) -> BoxFuture<'_, Result<u16, StartFailure>> {
+        fn start_api(&mut self, config: ApiConfig) -> BoxFuture<'_, Result<ApiConfig, StartFailure>> {
             Box::pin(async move {
                 let mut s = self.inner.lock().unwrap();
                 s.events.push("api-start");
                 s.api = true;
-                Ok(p)
+                Ok(config)
             })
         }
         fn stop_api(&mut self) -> BoxFuture<'_, StopEvidence> {
@@ -1267,7 +1288,7 @@ mod tests {
     async fn shutdown_reports_publication_failure_without_faking_resource_failure() {
         let fake = Fake::default();
         let mut host = LiveServiceHost::spawn(fake.clone(), permissions(), &Handle::current());
-        host.request(HostRequest::Api(Some(8137))).await.unwrap().result.unwrap();
+        host.request(HostRequest::Api(Some(ApiConfig::read_only(8137)))).await.unwrap().result.unwrap();
         fake.inner.lock().unwrap().api_fail_publish = true;
         let report = host.shutdown_checked().await.unwrap();
         assert!(report.safe_to_drain_engine());
@@ -1280,12 +1301,12 @@ mod tests {
         let fake = Fake::default();
         let mut host = LiveServiceHost::spawn(fake.clone(), permissions(), &Handle::current());
         assert!(fake.inner.lock().unwrap().events.is_empty());
-        host.request(HostRequest::Api(Some(8137)))
+        host.request(HostRequest::Api(Some(ApiConfig::read_only(8137))))
             .await
             .unwrap()
             .result
             .unwrap();
-        host.request(HostRequest::Api(Some(8138)))
+        host.request(HostRequest::Api(Some(ApiConfig::read_only(8138))))
             .await
             .unwrap()
             .result
@@ -1312,10 +1333,10 @@ mod tests {
         assert_eq!(
             s.published,
             vec![
-                ApiPublication::Running(8137),
-                ApiPublication::Stopped(8137),
-                ApiPublication::Running(8138),
-                ApiPublication::Stopped(8138)
+                ApiPublication::Running(ApiConfig::read_only(8137)),
+                ApiPublication::Stopped(ApiConfig::read_only(8137)),
+                ApiPublication::Running(ApiConfig::read_only(8138)),
+                ApiPublication::Stopped(ApiConfig::read_only(8138))
             ]
         );
     }
@@ -1352,7 +1373,7 @@ mod tests {
     async fn cancelled_shutdown_reply_keeps_terminal_evidence_and_join() {
         let fake = Fake::default();
         let mut host = LiveServiceHost::spawn(fake, permissions(), &Handle::current());
-        host.request(HostRequest::Api(Some(8137))).await.unwrap();
+        host.request(HostRequest::Api(Some(ApiConfig::read_only(8137)))).await.unwrap();
         let (tx, rx) = oneshot::channel();
         host.tx.send(WorkerRequest::Shutdown(tx)).await.unwrap();
         drop(rx);
@@ -1377,13 +1398,13 @@ mod tests {
         let mut host = LiveServiceHost::spawn(fake.clone(), permissions(), &Handle::current());
         let a = host.client();
         let b = a.clone();
-        a.request(HostRequest::Api(Some(8137)))
+        a.request(HostRequest::Api(Some(ApiConfig::read_only(8137))))
             .await
             .unwrap()
             .result
             .unwrap();
         let r = b.request(HostRequest::Poll).await.unwrap();
-        assert!(matches!(r.status.api, Phase::Running { config: 8137, .. }));
+        assert!(matches!(r.status.api, Phase::Running { config: ApiConfig { port: 8137, writes_enabled: false }, .. }));
         assert!(
             host.shutdown_checked()
                 .await
@@ -1391,7 +1412,7 @@ mod tests {
                 .safe_to_drain_engine()
         );
         assert!(matches!(
-            a.request(HostRequest::Api(Some(8138))).await,
+            a.request(HostRequest::Api(Some(ApiConfig::read_only(8138)))).await,
             Err(HostError::WorkerClosed)
         ));
     }
@@ -1401,7 +1422,7 @@ mod tests {
         let host = LiveServiceHost::spawn(fake.clone(), permissions(), &Handle::current());
         let client = host.client();
         client
-            .request(HostRequest::Api(Some(8137)))
+            .request(HostRequest::Api(Some(ApiConfig::read_only(8137))))
             .await
             .unwrap()
             .result
@@ -1414,7 +1435,7 @@ mod tests {
             .unwrap();
         drop(host);
         assert!(matches!(
-            client.request(HostRequest::Api(Some(8138))).await,
+            client.request(HostRequest::Api(Some(ApiConfig::read_only(8138)))).await,
             Err(HostError::WorkerClosed)
         ));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -1465,12 +1486,12 @@ mod tests {
         let fake = Fake::default();
         fake.inner.lock().unwrap().api_fail_stop = true;
         let mut host = LiveServiceHost::spawn(fake.clone(), permissions(), &Handle::current());
-        host.request(HostRequest::Api(Some(8137))).await.unwrap();
+        host.request(HostRequest::Api(Some(ApiConfig::read_only(8137)))).await.unwrap();
         let report = host.shutdown_checked().await.unwrap();
         assert!(!report.safe_to_drain_engine());
         assert_eq!(
             fake.inner.lock().unwrap().published,
-            vec![ApiPublication::Running(8137)]
+            vec![ApiPublication::Running(ApiConfig::read_only(8137))]
         );
     }
     #[tokio::test]

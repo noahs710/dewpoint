@@ -736,18 +736,37 @@ impl State {
             updater.service.check();
         }
     }
+    fn update_local_work_pending(&self) -> bool {
+        !self.physical_pending.is_empty()
+            || self.service_ui.control_pending()
+            || self.experience.backups.busy()
+            || self.ai_loading.is_some()
+            || self.ai.as_ref().is_some_and(ai_controls::AiService::busy)
+            || self.voice_auto_setup_pending()
+    }
     pub(crate) fn request_update_install(&mut self) {
+        let pending = self.update_local_work_pending();
         if let Some(updater) = &mut self.updater {
-            updater.service.install();
+            if let Err(reason) = updater.request_install(&self.bridge, pending) {
+                self.action_note = Some(reason);
+            }
         }
     }
     fn refresh(&mut self) -> bool {
-        let update_changed = self.updater.as_mut().is_some_and(|updater| {
-            let revision = updater.service.progress_revision();
-            let changed = updater.service.poll() || revision != updater.service.progress_revision();
-            self.update_handoff |= updater.service.take_handoff_quit();
-            changed
-        });
+        let update_changed = if self.updater.is_some() {
+            let pending = self.update_local_work_pending();
+            let outcome = self.updater.as_mut().unwrap().poll_update(&mut self.bridge, pending);
+            self.update_handoff |= outcome.quit;
+            if self.bridge.is_closed() {
+                // The update owner has been consumed. Do not allow new local
+                // capture, backup or live controls while the helper is pending.
+                self.live_launch = false;
+            }
+            if let Some(note) = outcome.note {
+                self.action_note = Some(note);
+            }
+            outcome.changed
+        } else { false };
         if let Some(receive) = &self.ai_loading {
             match receive.try_recv() {
                 Ok((status, wake)) => {
@@ -1014,6 +1033,9 @@ impl State {
         self.curve_run_confirmation.dismiss();
         self.curve_review_last_seconds = None;
         self.history_actions.cancel();
+        if self.page != i {
+            self.remember_hands_free_location();
+        }
         self.page = i;
         self.navigation.page = i;
         self.navigation.open(navigation_model::Overlay::None);
@@ -1113,6 +1135,20 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         }
         return true;
     }
+    // An explicit microphone shortcut remains reachable even with a text field
+    // or modal focused. It never enables capture from the setup state and
+    // doesn't silently dismiss a pending modal just to navigate to settings.
+    if event.mods.cmd && event.mods.shift && !event.mods.alt && matches!(event.key, R::Command('m' | 'M')) {
+        if !tx.key_repeat() {
+            match voice_header(s, false).action {
+                VoiceHeaderAction::Setup if s.error_popup.is_none() && s.navigation.overlay == Overlay::None => s.open_hands_free(tx),
+                VoiceHeaderAction::Setup => {},
+                VoiceHeaderAction::Mute(mute) => s.request_live_service(live_service_host_candidate::HostRequest::Mute(mute)),
+                VoiceHeaderAction::Busy => {},
+            }
+        }
+        return true;
+    }
     if s.error_popup.is_some() {
         if matches!(&event.key, R::Escape) {
             s.dismiss_error_popup();
@@ -1200,6 +1236,10 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         s.history_actions.cancel();
     }
     let prior = s.page;
+    if prior != s.navigation.page {
+        s.cancel_pending_voice_start("The current page changed.");
+        s.remember_hands_free_location();
+    }
     s.page = s.navigation.page;
     if s.page!=6 {
         if let Some(ai)=&mut s.ai { ai.cancel_recording(); ai.discard_hud_caption(); }
@@ -1500,7 +1540,7 @@ struct VoiceHeader {
     color: u32,
     active: bool,
 }
-fn voice_header(s: &State, compact: bool) -> VoiceHeader {
+fn voice_header(s: &State, _compact: bool) -> VoiceHeader {
     use dewpoint_voice::VoiceState;
     use service_lifecycle::Phase;
     const OFF: &str = "\u{E328}";
@@ -1508,7 +1548,7 @@ fn voice_header(s: &State, compact: bool) -> VoiceHeader {
     let setup = |help| VoiceHeader {
         action: VoiceHeaderAction::Setup,
         glyph: OFF,
-        title: if compact { "Voice" } else { "Voice setup" },
+        title: "Hands-Free",
         help,
         color: DIM,
         active: false,
@@ -1516,32 +1556,36 @@ fn voice_header(s: &State, compact: bool) -> VoiceHeader {
     let busy = || VoiceHeader {
         action: VoiceHeaderAction::Busy,
         glyph: OFF,
-        title: "Voice",
-        help: "Voice request in progress; wait for the current microphone state.",
+        title: "Hands-Free",
+        help: "Hands-Free request in progress; wait for the current microphone state.",
         color: 0xffd36e,
         active: false,
     };
     if !s.can_live_services() {
-        return setup("Voice control: open Settings. Microphone is unavailable in this preview or simulator.");
+        return setup("Hands-Free: open Settings. Microphone is unavailable in this preview or simulator.");
     }
     if s.bridge.service_pending() {
         return busy();
     }
     let Some(host) = s.service_ui.status.as_ref() else {
-        return setup("Voice control: open Settings to choose and explicitly enable the microphone.");
+        return setup("Hands-Free: open Settings to choose and explicitly enable the microphone.");
     };
     if host.closing || matches!(host.voice, Phase::Starting { .. } | Phase::Stopping { .. }) {
         return busy();
     }
     if !matches!(host.voice, Phase::Running { .. }) {
-        return setup("Voice control: open Settings to configure or verify the microphone.");
+        return setup("Hands-Free: open Settings to configure or verify the microphone.");
     }
     match host.voice_status.as_ref().map(|status| status.state) {
         Some(VoiceState::Listening) => VoiceHeader {
             action: VoiceHeaderAction::Mute(true),
             glyph: ON,
-            title: "Mute",
-            help: "Voice control is listening. Click to mute the microphone.",
+            title: if s.service_ui.navigator.paused { "Paused" } else { "Mute" },
+            help: if s.service_ui.navigator.paused {
+                "Hands-Free paused. Microphone on. Say resume hands free, or press to mute."
+            } else {
+                "Hands-Free is listening. Press to mute the microphone or use Ctrl Shift M."
+            },
             color: 0x6ee7a0,
             active: true,
         },
@@ -1549,12 +1593,12 @@ fn voice_header(s: &State, compact: bool) -> VoiceHeader {
             action: VoiceHeaderAction::Mute(false),
             glyph: OFF,
             title: "Unmute",
-            help: "Voice control is muted. Click to listen again.",
+            help: "Hands-Free is muted. Click to listen again.",
             color: MUTED,
             active: false,
         },
         Some(VoiceState::Starting) => busy(),
-        _ => setup("Voice control is unavailable or unconfirmed. Open Settings to review its status."),
+        _ => setup("Hands-Free is unavailable or unconfirmed. Open Settings to review its status."),
     }
 }
 // Legacy Phosphor icon, 30pt height and rounded active/hover treatment, with a short
@@ -1600,6 +1644,12 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     } else {
         subtitle.to_string()
     };
+    // A navigation reply remains accessible on the main app even if the HUD
+    // is closed. Reuse the freshness/owner-scoped HUD subtitle state rather
+    // than adding a second caption timer or permanent layout element.
+    let voice_result = if s.experience.setting("a11y_captions") == 0 {
+        s.hud_subtitle.current(std::time::Instant::now()).filter(|line| line.kind == crate::hud_native::HudSubtitleKind::VoiceResult)
+    } else { None };
     let storage_warning = snap.activity.iter().any(|entry| entry.kind == "storage");
     let tight = content_width(cx.window_size().0) < 780.;
     let compact = content_width(cx.window_size().0) < 1100.0;
@@ -1634,12 +1684,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         let current = voice_header(s, compact).action;
         if current != voice.action { return; }
         match current {
-            VoiceHeaderAction::Setup => {
-                s.page(6);
-                s.experience.search=None;
-                settings_nav::open(s, Some(settings_nav::VOICE), tx);
-                tx.scroll_center_in_instant("settings-page", "service-mic-enumerate");
-            }
+            VoiceHeaderAction::Setup => s.open_hands_free(tx),
             VoiceHeaderAction::Mute(muted) => s.request_live_service(live_service_host_candidate::HostRequest::Mute(muted)),
             VoiceHeaderAction::Busy => {}
         }
@@ -1685,6 +1730,9 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                                     .key("storage-warning-header")
                                     .role("status")
                                     .truncate()
+                            } else if let Some(line) = voice_result {
+                                label(line.text.clone(), 12.0, 550.0, p.secondary)
+                                    .key("workspace-voice-result").label(line.text).role("status").truncate()
                             } else {
                                 if tight {el().h(0.)} else {label(subtitle, 12.0, 400.0, MUTED).truncate()}
                             }),
