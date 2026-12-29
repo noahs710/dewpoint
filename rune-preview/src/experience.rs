@@ -80,6 +80,32 @@ impl Experience {
     pub fn profile(&self) -> &Value {
         &self.prefs[&self.key]
     }
+    pub fn tts_provider(&self, live: bool) -> dewpoint_rune_preview::local_tts::Provider {
+        use dewpoint_rune_preview::local_tts::{Provider, provider_from_preference};
+        let saved = self.prefs["default"]["tts_provider"].as_str();
+        match saved {
+            Some("pocket") => Provider::Pocket,
+            Some("kokoro") => Provider::Kokoro,
+            _ if !live => Provider::Pocket,
+            _ => provider_from_preference(saved),
+        }
+    }
+    pub fn tts_speaker(&self, live: bool) -> u64 {
+        use dewpoint_rune_preview::local_tts::Provider;
+        match self.tts_provider(live) {
+            Provider::Pocket => 0,
+            Provider::Kokoro => self.setting("speaker"),
+        }
+    }
+    fn choose_tts(&mut self, provider: dewpoint_rune_preview::local_tts::Provider, live: bool) {
+        use dewpoint_rune_preview::local_tts::Provider;
+        self.prefs["default"]["tts_provider"] = json!(match provider {
+            Provider::Pocket => "pocket",
+            Provider::Kokoro => "kokoro",
+        });
+        if live { dewpoint_rune_preview::local_tts::interrupt(); }
+        self.save(live);
+    }
     pub fn setting(&self, name: &str) -> u64 {
         if name=="mini" && self.routine_mini_set{return 1;}
         if name == "atmosphere" {
@@ -462,25 +488,31 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     card.child(colors).child(widget)
 }
 pub fn speech_preferences(p: Palette, s: &State) -> El {
+    use dewpoint_rune_preview::local_tts::{self, Provider};
     let x=&s.experience;
+    let provider=x.tts_provider(s.live_launch);
     let mut body=col().w_full().gap(8.)
         .child(label("LOCAL VOICE OUTPUT",12.,700.,p.primary))
-        .child(line("Natural neural speech powered by Kokoro (offline, CPU). Separate from Whisper microphone recognition. No Microsoft synthesizer or cloud voice fallback."))
+        .child(line("Local neural speech is separate from Whisper microphone recognition. Pocket is the recommended fast voice. No Microsoft synthesizer or cloud voice fallback."))
+        .child(line("Voice acceleration: CPU in this build. GPU residency requires a verified compatible runtime; no silent GPU claim or fallback."))
+        .child(row().gap(6.).flex_wrap()
+            .child(chip(p,if provider==Provider::Pocket{"Pocket (selected)"}else{"Use Pocket"}).key("tts-provider-pocket").on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
+            .child(chip(p,if provider==Provider::Kokoro{"Kokoro (selected)"}else{"Use Kokoro"}).key("tts-provider-kokoro").on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
         .child(row().gap(6.).flex_wrap()
             .child(choice(p,x,"voice","Spoken replies",&["Off","Minimal","Friendly","Professional","Playful"]))
-            .child(choice(p,x,"speaker","Kokoro voice",dewpoint_ai::tts::VOICE_NAMES))
             .child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"]))
             .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();})))
         .child(line("Short replies are compact; other modes use the available actual response, without repeated canned lines. If the local voice is unavailable, captions remain."));
+    body=if provider==Provider::Kokoro {body.child(choice(p,x,"speaker","Kokoro voice",provider.voice_names()))} else {body.child(line(format!("Pocket voice: {}",provider.voice_names()[0])))};
     if s.live_launch {
-        let status=dewpoint_rune_preview::local_tts::status();
+        let status=local_tts::status_for(provider);
         body=body.child(label(status.text,12.,600.,if status.verified{p.primary}else{MUTED}).w_full().wrap().key("local-tts-status").role("status"))
-            .child(line("Optional install: approximately 143 MiB download / 181 MiB installed. Local-only synthesis; a short reply may take a few seconds. No microphone recording is needed."));
+            .child(line(format!("Optional install: approximately {} MiB download. Local-only synthesis. No microphone recording is needed.",provider.download_bytes().div_ceil(1024*1024))));
         if status.installing {
-            body=body.child(chip(p,"Cancel voice install").key("local-tts-cancel").on_press(|_:&mut State|dewpoint_rune_preview::local_tts::cancel_install()));
+            body=body.child(chip(p,"Cancel voice install").key("local-tts-cancel").on_press(|_:&mut State|local_tts::cancel_install()));
         } else {
-            body=body.child(chip(p,if status.present{"Verify / repair Kokoro voice"}else{"Install Kokoro voice"}).key("local-tts-install").on_press(|s:&mut State|{
-                if s.live_launch && let Err(error)=dewpoint_rune_preview::local_tts::request_install(){s.experience.note=error;}
+            body=body.child(chip(p,if status.present{format!("Verify / repair {} voice",provider.name())}else{format!("Install {} voice",provider.name())}).key("local-tts-install").on_press(move |s:&mut State|{
+                if s.live_launch && s.experience.tts_provider(true)==provider && let Err(error)=local_tts::request_install_for(provider){s.experience.note=error;}
             }));
         }
     } else {body=body.child(line("Preview only. Open the live app to install or use the local voice."));}
@@ -811,6 +843,26 @@ mod tests {
         assert_eq!(x.setting("voice"), 0);
         x.key = "device:A".into();
         assert_eq!(x.setting("voice"), 1);
+    }
+    #[test]
+    fn local_tts_provider_is_explicit_and_preserves_legacy_speaker() {
+        use dewpoint_rune_preview::local_tts::Provider;
+        let mut x=Experience::default();
+        x.key="device:one".into();
+        x.prefs["device:one"]["speaker"]=json!(3);
+        assert_eq!(x.tts_provider(false),Provider::Pocket);
+        assert_eq!(x.tts_speaker(false),0);
+        x.choose_tts(Provider::Kokoro,false);
+        assert_eq!(x.tts_provider(false),Provider::Kokoro);
+        assert_eq!(x.tts_speaker(false),3);
+        x.choose_tts(Provider::Pocket,false);
+        assert_eq!(x.tts_speaker(false),0);
+        assert_eq!(x.prefs["device:one"]["speaker"],json!(3));
+        x.key="device:two".into();
+        assert_eq!(x.tts_provider(false),Provider::Pocket);
+        x.choose_tts(Provider::Kokoro,false);
+        x.key="device:one".into();
+        assert_eq!(x.tts_speaker(false),3);
     }
     #[test]
     fn atmosphere_defaults_bounds_and_keeps_readable_palette_colors() {

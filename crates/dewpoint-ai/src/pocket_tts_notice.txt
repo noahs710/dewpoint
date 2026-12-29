@@ -1,0 +1,15 @@
+Dewpoint optional local voice components
+Runtime: Kyutai Pocket TTS, MIT, release v4.0.2 (binary identifies 4.0.1).
+https://github.com/kyutai-labs/pocket-tts/releases/tag/v4.0.2
+Original runtime license included as LICENSE.txt.
+Model and preset conditioning: Kyutai Pocket TTS without voice cloning, English 18M 2026-10.
+Authors: Kyutai Labs and contributors. License: Creative Commons Attribution 4.0.
+https://creativecommons.org/licenses/by/4.0/
+Revision: https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/tree/a7056f505a4a8ca72d8b5fb1440071d6f1a35739
+Tokenizer: same repository revision 08ffc58775e62aad9409511b9591c9af626270f3.
+Voice preset Michael is provided by Kyutai; source VCTK p360.
+https://huggingface.co/kyutai/tts-voices
+VCTK Corpus: Yamagishi, J., Veaux, C., and MacDonald, K. (2019). CSTR VCTK Corpus 0.92. CC BY 4.0.
+https://doi.org/10.7488/ds/2645
+Upstream model, voice embedding and tokenizer are unmodified. Dewpoint uses a local-path inference configuration and fixed preset, not a custom voice clone.
+No affiliation or endorsement is claimed.

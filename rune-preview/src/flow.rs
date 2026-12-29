@@ -3063,11 +3063,11 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         ));
         let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
             else if !s.live_launch { "Coach audio: Preview only." }
-            else if !dewpoint_rune_preview::local_tts::status().present { "Coach audio: Install the optional Kokoro voice in Voice & AI. Captions only until ready." }
+            else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Coach audio: Install the selected local voice in Voice & AI. Captions only until ready." }
             else if coach_can_speak(s) { "Coach audio: Local voice files present; verified before speaking." }
             else { "Coach audio: Paused until the microphone is confirmed stopped. Captions can still appear while listening." };
         card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
-            .child(line("Spoken replies Off means HUD captions only. Other modes also affect voice-command replies. Install/select the offline Kokoro voice in Settings > Voice & AI > Spoken replies."));
+            .child(line("Spoken replies Off means HUD captions only. Other modes also affect voice-command replies. Install or select the offline voice in Settings > Voice & AI > Spoken replies."));
         if enabled && let Some((text, _)) = &x.last_coach {
             card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }
@@ -4201,7 +4201,7 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
         s.hud_subtitle.set_coach(text, now);
         #[cfg(windows)]
         if live && enabled && !muted && audio_ready && s.experience.setting("voice") != 0 {
-            dewpoint_rune_preview::speak(reply, s.experience.setting("speaker"));
+            dewpoint_rune_preview::local_tts::speak_once_for(s.experience.tts_provider(true),reply,s.experience.tts_speaker(true));
         }
         changed = true;
     } else if enabled && live && !muted && (snap.live.heating || snap.session.active || pulse) {

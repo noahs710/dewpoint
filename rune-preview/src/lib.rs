@@ -155,5 +155,5 @@ pub fn shortcut(_:u64)->bool{false}
 
 pub mod local_tts;
 #[cfg(windows)]
-pub use local_tts::{speak, interrupt};
+pub use local_tts::{speak_for, interrupt};
 pub use local_tts::speaking;

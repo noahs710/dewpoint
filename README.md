@@ -16,6 +16,8 @@ Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   
 
 The next release focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. The 1.4.1 public release remains separate while 1.5 is developed and tested. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
 
+Optional spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or the existing [Kokoro](docs/local-kokoro-tts.md) provider. Pocket is recommended for fresh users; existing verified Kokoro installations remain selectable. Both use local CPU inference in this candidate. The spoken model is independent of microphone recognition and must be explicitly installed.
+
 ## Dewpoint 1.4.1 · Session Intelligence & visual polish
 
 **Settings** has ten searchable sections. The section menu stays beside the controls on wide windows and moves above them in a compact window. Use **General** for recording, startup and Bluetooth, **Voice & AI** for speech, **Data & updates** for backups and recovery, or **Progress** for usage summaries and optional break reminders.

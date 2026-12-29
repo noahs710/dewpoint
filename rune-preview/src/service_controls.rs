@@ -28,6 +28,17 @@ fn service_poll_interval(
     }
 }
 
+/// A resident voice-output model belongs only to an accepted live listening
+/// state and an enabled spoken-reply preference. An in-flight mute/stop wins
+/// over the previous listening snapshot, so stale status cannot rewarm it.
+fn tts_can_reside(live: bool, replies_enabled: bool, host: Option<&HostStatus>, pending: Option<&HostRequest>) -> bool {
+    live && replies_enabled
+        && !matches!(pending, Some(HostRequest::Mute(true)|HostRequest::Voice(None)|HostRequest::RetryVoiceRelease))
+        && host.is_some_and(|h| !h.closing
+            && matches!(&h.voice, Phase::Running { config,.. } if config.provider.is_local())
+            && h.voice_status.as_ref().is_some_and(|v|v.state==VoiceState::Listening))
+}
+
 fn current_voice_prefs(s: &State) -> VoicePrefs {
     s.service_ui
         .status
@@ -440,6 +451,10 @@ impl State {
         };
         match self.bridge.request_service(action.clone()) {
             Ok(()) => {
+                if self.live_launch && matches!(&action,HostRequest::Mute(true)|HostRequest::Voice(None)|HostRequest::RetryVoiceRelease) {
+                    dewpoint_rune_preview::local_tts::maintain_for(self.experience.tts_provider(true),false);
+                    dewpoint_rune_preview::local_tts::interrupt();
+                }
                 if matches!(&action, HostRequest::Poll) {
                     self.service_ui.status_bootstrap_attempted = true;
                     self.service_ui.last_poll = Some(Instant::now());
@@ -545,6 +560,10 @@ impl State {
     pub(crate) fn poll_service_runtime(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.poll_default_voice_setup();
         if self.voice_auto_setup_pending() { tx.wake_after(Duration::from_millis(100)); }
+        if self.live_launch {
+            let active=tts_can_reside(self.can_live_services(),self.experience.setting("voice")!=0,self.service_ui.status.as_ref(),self.service_ui.pending_control.as_ref());
+            dewpoint_rune_preview::local_tts::maintain_for(self.experience.tts_provider(true),active);
+        }
         let now = Instant::now();
         let voice_generation = self.service_ui.status.as_ref().and_then(|h| {
             match &h.voice {
@@ -598,7 +617,7 @@ impl State {
                     #[cfg(windows)]
                     if self.live_launch && matches!(query,VoiceStatusQuery::Battery|VoiceStatusQuery::Temperature|VoiceStatusQuery::WeekBest|VoiceStatusQuery::LatestScore|VoiceStatusQuery::PreviousProfile|VoiceStatusQuery::Theme) {
                         if let Some(text)=crate::experience::spoken(self.experience.setting("voice"),&answer){
-                            dewpoint_rune_preview::speak(self.experience.reply(text), self.experience.setting("speaker"));
+                            dewpoint_rune_preview::local_tts::speak_for(self.experience.tts_provider(true),self.experience.reply(text),self.experience.tts_speaker(true));
                         }
                     }
                     answer
@@ -2515,6 +2534,30 @@ mod tests {
         assert_eq!(service_poll_interval(true, false, Some(Listening), false), slow);
         assert_eq!(service_poll_interval(false, false, Some(Listening), false), None);
         assert_eq!(service_poll_interval(true, true, Some(Listening), true), None);
+    }
+
+    #[test]
+    fn spoken_model_lifecycle_obeys_confirmed_listening_and_pending_mute() {
+        use crate::service_lifecycle::{Effect,ServiceAdmission,ServiceLifecycle};
+        let config=VoiceConfig {input_id:Some("fixture-mic".into()),online_dictation:false,provider:VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::BaseBalanced)};
+        let mut life=ServiceLifecycle::for_explicitly_owned_host(ServiceAdmission {microphone:true,..Default::default()});
+        let effects=life.request_voice(Some(config.clone())).unwrap();
+        let Effect::StartVoice{ticket:g,..}=effects[0] else {panic!("voice fixture")};
+        let mut host=HostStatus{api:Phase::Off,voice:Phase::Running{generation:g,config},voice_status:Some(dewpoint_voice::VoiceStatus{
+            state:VoiceState::Listening,detail:String::new(),last_phrase:None,last_phrase_seq:0,last_command:None,last_command_at:None,input_level:0.,engine:"fixture".into(),partial_phrase:None,wake_enabled:true,wake_word:"fixture".into(),phrase_window_ms:3000,wake_armed:false,wake_armed_remaining_ms:0,
+        }),voice_prefs:Default::default(),closing:false,resources_verified_quiescent:false};
+        assert!(tts_can_reside(true,true,Some(&host),None));
+        assert!(!tts_can_reside(false,true,Some(&host),None));
+        assert!(!tts_can_reside(true,false,Some(&host),None));
+        assert!(!tts_can_reside(true,true,Some(&host),Some(&HostRequest::Mute(true))));
+        assert!(!tts_can_reside(true,true,Some(&host),Some(&HostRequest::Voice(None))));
+        host.voice_status.as_mut().unwrap().state=VoiceState::Muted;
+        assert!(!tts_can_reside(true,true,Some(&host),Some(&HostRequest::Mute(false))));
+        host.voice_status.as_mut().unwrap().state=VoiceState::Listening;
+        host.closing=true;
+        assert!(!tts_can_reside(true,true,Some(&host),None));
+        host.closing=false;host.voice_status=None;
+        assert!(!tts_can_reside(true,true,Some(&host),None));
     }
 
     #[test]
