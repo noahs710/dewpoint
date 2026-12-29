@@ -7,7 +7,9 @@ use std::{collections::BTreeSet, fs::{self,File}, io::{self,Read}, path::{Path,P
 
 pub const DOWNLOAD_BYTES:u64=149_844_968;
 pub const VOICE_NAMES:&[&str]=&["Heart (US)","Nova (US)","Adam (US)","Daniel (UK)","Fable (UK)"];
-const VOICE_IDS:[u8;5]=[3,7,11,24,25];
+// Kokoro speaker embeddings do not select the phonemizer locale. Its runtime
+// passes --kokoro-lang directly to eSpeak, so use the speaker's dialect explicitly.
+const VOICES:[(u8,&str);5]=[(3,"en-us"),(7,"en-us"),(11,"en-us"),(24,"en-gb"),(25,"en-gb")];
 const MAX_TEXT:usize=180;
 const MAX_WAV:usize=30*24000*2+4096;
 const MANIFEST:&str=include_str!("tts_manifest.tsv");
@@ -126,18 +128,19 @@ pub fn install_in(dir:&Path,progress:&mut dyn FnMut(u64),cancel:&dyn Fn()->bool)
     if fs::rename(&stage,&dest).is_err(){if let Some(old)=prior{let _=fs::rename(old,&dest);}return Err("Could not place verified local voice bundle.".into());}
     progress(DOWNLOAD_BYTES);Ok(())
 }
-pub fn voice_id(index:u64)->Option<u8>{usize::try_from(index).ok().and_then(|v|VOICE_IDS.get(v)).copied()}
+pub fn voice_id(index:u64)->Option<u8>{voice_spec(index).map(|(id,_)|id)}
+fn voice_spec(index:u64)->Option<(u8,&'static str)>{usize::try_from(index).ok().and_then(|v|VOICES.get(v)).copied()}
 fn valid_text(text:&str)->bool{let t=text.trim();!t.is_empty()&&!t.starts_with('-')&&!t.chars().any(char::is_control)&&t.chars().count()<=MAX_TEXT}
 /// Synthesize a bounded local WAV with CPU-only inference; no fallback voice.
 pub fn synthesize_wav(bundle:&VerifiedBundle,text:&str,index:u64,out:&Path,cancel:&dyn Fn()->bool)->Result<Duration,String>{
     if cancel(){return Err("Local voice output cancelled.".into());}
     if !valid_text(text){return Err("Local voice text is empty, invalid or too long.".into());}
-    let sid=voice_id(index).ok_or("Unknown local voice selection.")?;
+    let (sid,locale)=voice_spec(index).ok_or("Unknown local voice selection.")?;
     if out.exists(){return Err("Local voice WAV destination must be new.".into());}
     let base=std::path::absolute(&bundle.base).map_err(|_|"Invalid local voice directory.")?;
     let m=base.join("model");let output=std::path::absolute(out).map_err(|_|"Invalid local voice WAV path.")?;
     let mut command=Command::new(base.join("bin/sherpa-onnx-offline-tts.exe"));
-    command.current_dir(base.join("bin")).args(["--debug=0","--provider=cpu","--num-threads=4","--kokoro-lang=en"]);
+    command.current_dir(base.join("bin")).args(["--debug=0","--provider=cpu","--num-threads=4"]).arg(format!("--kokoro-lang={locale}"));
     for (flag,path) in [("--kokoro-model=",m.join("model.int8.onnx")),("--kokoro-voices=",m.join("voices.bin")),("--kokoro-tokens=",m.join("tokens.txt")),("--kokoro-data-dir=",m.join("espeak-ng-data")),("--output-filename=",output.clone())]{
         let mut arg=std::ffi::OsString::from(flag);arg.push(path);command.arg(arg);
     }
@@ -160,7 +163,7 @@ fn wave_duration(data:&[u8])->Result<Duration,String>{
     samples.map(|n|Duration::from_secs_f64(n as f64/24000.)).ok_or_else(e)
 }
 #[cfg(test)]mod tests{use super::*;
-    #[test]fn pins_are_complete_and_speakers_bounded(){let p=pins().unwrap();assert_eq!(p.len(),365);assert_eq!(DOWNLOAD_BYTES,RUNTIME.size+MODEL.size);assert_eq!(p.iter().map(|v|v.size).sum::<u64>(),189_607_617);assert_eq!((0..5).map(|i|voice_id(i).unwrap()).collect::<Vec<_>>(),[3,7,11,24,25]);assert_eq!(voice_id(5),None);assert!(!safe_path("../x"));assert!(!safe_path("C:/x"));assert!(!safe_path("a\\b"));}
+    #[test]fn pins_are_complete_and_speakers_bounded(){let p=pins().unwrap();assert_eq!(p.len(),365);assert_eq!(DOWNLOAD_BYTES,RUNTIME.size+MODEL.size);assert_eq!(p.iter().map(|v|v.size).sum::<u64>(),189_607_617);assert_eq!((0..5).map(|i|voice_id(i).unwrap()).collect::<Vec<_>>(),[3,7,11,24,25]);assert_eq!(voice_id(5),None);assert_eq!((0..5).map(|i|voice_spec(i).unwrap().1).collect::<Vec<_>>(),["en-us","en-us","en-us","en-gb","en-gb"]);assert_eq!(voice_spec(5),None);assert!(!safe_path("../x"));assert!(!safe_path("C:/x"));assert!(!safe_path("a\\b"));}
     #[test]fn invalid_and_cancelled_inputs_are_rejected(){assert!(!valid_text("--help"));assert!(!valid_text("\n"));assert!(!valid_text(&"x".repeat(181)));assert!(valid_text("Battery is available."));assert!(!wave_duration(b"RIFF").is_ok());assert_eq!(install_in(Path::new("unused"),&mut |_|{},&||true).unwrap_err(),"Local voice installation cancelled.");}
     #[test]
     #[ignore="requires explicitly staged pinned local Kokoro bundle and output path; WAV only, never playback"]

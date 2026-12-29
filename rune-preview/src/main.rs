@@ -1422,7 +1422,8 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     let pairing_here = s.page == 0 && !connected;
     if !pairing_here { sidebar = sidebar.child(device_button); }
     if snap.daily.completed && snap.daily.dismissed && !snap.daily.id.is_empty() {
-            let title = if snap.daily.title.trim().is_empty() { "Daily challenge".to_string() } else { snap.daily.title.clone() };
+            let title = if snap.daily.title.trim().is_empty() { if snap.daily.retired { "Legacy challenge".into() } else { "Daily challenge".into() } } else { snap.daily.title.clone() };
+            let retired=snap.daily.retired;
             let date = snap.daily.date.clone();
             let id = snap.daily.id.clone();
             let round = snap.daily.round;
@@ -1441,8 +1442,8 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
                     .child(label("+", 14.0, 700.0, p.secondary)))
                 .key("sidebar-daily-challenge")
                 .role("button")
-                .label(format!("Daily challenge: {title}, {streak} day streak"))
-                .help("Open the minimized daily challenge")
+                .label(format!("{}: {title}, {streak} day streak",if retired {"Legacy challenge"} else {"Daily challenge"}))
+                .help(if retired {"Open the minimized historical challenge"} else {"Open the minimized daily challenge"})
                 .focusable(true), p.secondary, true)
                 .on_press(move |state: &mut State| {
                     if state.bridge.pending_count() != 0 { return; }

@@ -191,8 +191,10 @@ async fn rest_api_full_demo_flow() {
     assert_eq!(s, StatusCode::OK);
     let snap = wait_snapshot(&app, 8, |s| s["sessions"].as_array().map(|a| !a.is_empty()).unwrap_or(false)).await;
     let score = &snap["last_result"]["score"];
-    assert!(score["total"].as_f64().unwrap() > 0.0);
-    assert_eq!(score["xp"].as_u64().unwrap(), score["total"].as_f64().unwrap().round() as u64);
+    assert_eq!(score["scoring_version"], 3);
+    assert_eq!(score["total"], 0.0);
+    assert!(score["measurement"]["valid_samples"].as_u64().unwrap() > 0);
+    assert_eq!(score["xp"], 0);
     assert!(snap["last_result"]["heater_power"].as_array().unwrap().iter().any(|p| p.is_number()));
     let sessions = snap["sessions"].as_array().unwrap().clone();
     assert_eq!(sessions.len(), 1);
@@ -211,11 +213,21 @@ async fn rest_api_full_demo_flow() {
     let text = csv["raw"].as_str().unwrap_or("");
     assert!(text.starts_with("id,started_at,ended_at,device,kind,title,grade,score"), "{text}");
     assert!(text.contains("Low & Slow"), "{text}");
+    let mut lines = text.lines();
+    let columns = lines.next().unwrap().split(',').collect::<Vec<_>>();
+    let row = lines.next().unwrap().split(',').collect::<Vec<_>>();
+    assert_eq!(columns.len(), row.len());
+    let value = |name: &str| row[columns.iter().position(|c| *c == name).unwrap()];
+    for field in ["grade", "score", "xp", "extraction_pct", "tags"] {
+        assert_eq!(value(field), "", "legacy field: {field}");
+    }
+    assert_eq!(value("scoring_version"), "3");
+    assert!(value("valid_samples").parse::<u32>().unwrap() > 0);
     let (_, ach) = call(&app, Method::GET, "/api/achievements", None).await;
     let first = ach["achievements"].as_array().unwrap().iter().find(|a| a["id"] == "first_dab").unwrap();
-    assert_eq!(first["unlocked"], true);
+    assert_eq!(first["unlocked"], false);
     assert!(ach["level"]["level"].as_u64().unwrap() >= 1);
-    assert!(ach["stats"]["total_xp"].as_u64().unwrap() > 0);
+    assert_eq!(ach["stats"]["total_xp"], 0);
 
     // Dismiss the result modal.
     let (s, _) = call(&app, Method::POST, "/api/result/dismiss", Some(json!({}))).await;
@@ -370,7 +382,7 @@ async fn daily_challenge_endpoint_and_snapshot() {
 
     let (s, d) = call(&app, Method::GET, "/api/daily", None).await;
     assert_eq!(s, StatusCode::OK, "{d}");
-    for key in ["date", "id", "title", "description", "icon", "unit"] {
+    for key in ["date", "id", "title", "description", "icon"] {
         let val = d[key].as_str().unwrap_or_else(|| panic!("missing string field {key}: {d}"));
         assert!(!val.is_empty(), "empty field {key}: {d}");
         assert!(val.is_ascii(), "non-ASCII field {key}: {val}");
@@ -378,11 +390,13 @@ async fn daily_challenge_endpoint_and_snapshot() {
     assert_eq!(d["date"].as_str().unwrap().len(), 10, "{d}");
     assert_eq!(d["date"].as_str().unwrap().chars().nth(4), Some('-'));
     let goal = d["goal"].as_f64().expect("goal number");
-    assert!(goal > 0.0, "{d}");
+    assert_eq!(goal, 0.0, "{d}");
+    assert_eq!(d["retired"], true);
+    assert_eq!(d["unit"], "");
     assert_eq!(d["progress"].as_f64().unwrap(), 0.0);
     assert_eq!(d["completed"], false);
     assert_eq!(d["streak"].as_u64().unwrap(), 0);
-    assert!(d["reward_xp"].as_u64().unwrap() > 0, "{d}");
+    assert_eq!(d["reward_xp"].as_u64().unwrap(), 0, "{d}");
     assert!(d["icon"].as_str().unwrap().chars().all(|c| c.is_ascii_uppercase() || c == '_'));
 
     // Snapshot carries the same challenge, and /api/stats includes daily + completed dates.
@@ -746,7 +760,8 @@ async fn completed_daily_reroll_dismiss_show_preserves_unique_rewards() {
         record.planned_duration_s = 60.0;
         record.target_temp_f = 450.0;
         record.trace = (0..=60).map(|i| TracePoint { t: i as f64, target_f: 450.0, actual_f: 450.0 }).collect();
-        record.finalize();
+        // This deliberately represents a previously scored legacy record.
+        record.score = Some(dewpoint_core::scoring::score_session(&record.trace, record.planned_duration_s, record.kind));
         store.data.sessions.push(record);
     }
     let engine = Engine::spawn(store);

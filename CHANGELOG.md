@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remove passive-card hover movement and bright flashes; unify single-line vertical alignment and multiline editor spacing; simplify picker model labels while retaining verification evidence.
 - Heat Curve Studio v2: five generic shape starters, responsive custom-first chart editing and keyframe dragging, duration rescaling, and one-click code sharing. Preserve existing edited/custom curves and legacy share-code compatibility.
 - Improve explicit addressed voice command punctuation, Coach setup/status, and visual cue priority. Keep Coach captions compatible with listening while requiring confirmed mic-off for spoken Coach output.
+- Replace unsupported consumption, draw and elapsed-time scores for new recordings with measured telemetry and explicit missing-data status. Preserve legacy values/rewards and retire non-verifiable challenges. CSV exports distinguish measured values from absent legacy scores.
+- Add automatic exact input selection, fresh-setup Base Balanced, bounded Tiny search-width improvement and optional pinned offline Kokoro voice with voice-specific English pronunciation. No model bundled; real human recognition and voice quality remain separate acceptance gates.
 - Local-only development candidate; physical-device, microphone and installed-update acceptance tracked separately.
 
 ## [1.4.1] - 2026-12-29

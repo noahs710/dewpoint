@@ -319,7 +319,7 @@ impl<'a> HudModel<'a> {
             }
         }
         d.score = if s.session.active && s.settings.live_scoring {
-            s.live_score.as_ref().filter(|sc| sc.total.is_finite())
+            s.live_score.as_ref().filter(|sc| sc.total.is_finite() && (sc.scoring_version < 3 || !s.live.stale))
         } else {
             None
         };
@@ -474,6 +474,13 @@ fn score_color(p: Palette, g: &str) -> u32 {
     }
 }
 fn score_cluster(p: Palette, sc: &LiveScore, large: bool) -> El {
+    if sc.scoring_version >= 3 {
+        let tracking=crate::intelligence::measured_value(sc.measurement.filter(|_|sc.scoring_version==3).and_then(|q|q.target_tracking_pct),0,"%");
+        let readable=if tracking=="Unavailable" { "—".into() } else {tracking};
+        let reading=mono(readable,if large {26.}else{22.},p.secondary)
+            .help("Observed target tracking: valid samples within ±10°F; not material or airflow.");
+        return if large {col().gap(1.).child(label("TARGET TRACKING",9.,500.,DIM)).child(reading)}else{reading};
+    }
     let g = score_color(p, &sc.grade);
     let n = mono(
         format!("{:.0}", sc.total.clamp(0., 100.)),
@@ -508,7 +515,7 @@ fn score_cluster(p: Palette, sc: &LiveScore, large: bool) -> El {
     if large {
         col()
             .gap(1.)
-            .child(label("LIVE SCORE", 9., 500., DIM))
+            .child(label("THERMAL SCORE", 9., 500., DIM))
             .child(r)
     } else {
         r
@@ -516,22 +523,38 @@ fn score_cluster(p: Palette, sc: &LiveScore, large: bool) -> El {
 }
 fn score_bars(p: Palette, sc: &LiveScore) -> El {
     let mut block = col().w(104.).gap(0.);
-    let v2 = sc.scoring_version >= 2;
+    if sc.scoring_version >= 3 {
+        let Some(q)=sc.measurement.filter(|_|sc.scoring_version==3) else {
+            return block.child(label("No telemetry",9.,500.,DIM));
+        };
+        for (key, detail, raw, color) in [
+            ("TR","Target tracking (valid samples within ±10°F)",q.target_tracking_pct,p.primary),
+            ("CV","Telemetry coverage (gaps excluded)",q.coverage_pct,p.secondary),
+            ("EL","Observed time vs plan (not material completion)",q.planned_elapsed_pct,p.iris),
+        ] {
+            let f=raw.filter(|v|v.is_finite()&&(0.0..=100.).contains(v)).map(|v|(v/100.) as f32);
+            block=block.child(row().w(104.).h(10.).gap(5.).center_y()
+                .help(format!("{detail}: {}",crate::intelligence::measured_value(raw,0,"%")))
+                .child(label(key,8.5,500.,DIM).w(17.)).child(track(f,color,3.)));
+        }
+        return block;
+    }
+    let v2 = sc.scoring_version == 2;
     let rows: &[(&str, &str, f64, f64, u32)] = if v2 {
         &[
-            ("CN", if sc.draw_estimate.is_some() { "Consistency (draw estimate)" } else { "Thermal consistency" }, sc.consistency, 45., p.primary),
-            ("PL", "Cloud pull (under-target dip)", sc.pull, 25., 0x67e4ae),
+            ("CN", if sc.draw_estimate.is_some() { "Legacy thermal event consistency" } else { "Thermal consistency" }, sc.consistency, 45., p.primary),
+            ("TD", "Under-target temperature deficit (legacy)", sc.pull, 25., 0x67e4ae),
             ("ST", "Stability", sc.stability, 5., p.secondary),
-            ("IN", "In range", sc.extraction, 10., PINK),
-            ("CO", "Completion", sc.completion, 10., p.iris),
+            ("RG", "Legacy temperature range points", sc.extraction, 10., PINK),
+            ("EL", "Legacy elapsed-time points", sc.completion, 10., p.iris),
             ("SM", "Smoothness", sc.smoothness, 5., GOLD),
         ]
     } else {
         &[
             ("ST", "Stability", sc.stability, 30., p.secondary),
-            ("PR", "Precision", sc.precision, 30., p.primary),
-            ("IN", "In range", sc.extraction, 15., PINK),
-            ("CO", "Completion", sc.completion, 15., p.iris),
+            ("TR", "Target tracking", sc.precision, 30., p.primary),
+            ("RG", "Legacy temperature range points", sc.extraction, 15., PINK),
+            ("EL", "Legacy elapsed-time points", sc.completion, 15., p.iris),
             ("SM", "Smoothness", sc.smoothness, 10., GOLD),
         ]
     };
@@ -560,7 +583,7 @@ fn score_bars(p: Palette, sc: &LiveScore) -> El {
         if let Some(draw) = sc.draw_estimate {
             block = block.child(append(
                 "DR",
-                "Estimated draw consistency",
+                "Legacy inferred thermal event consistency",
                 draw.consistency_pct,
                 100.,
                 p.secondary,
@@ -1896,7 +1919,7 @@ mod tests {
         let elements = rt.elements();
         let tele = elements.iter().find(|e| e.key.as_deref() == Some("hud-telemetry")).expect("telemetry");
         let bottom = tele.rect[1] + tele.rect[3];
-        for tag in ["CN", "PL", "ST", "IN", "CO", "SM"] {
+        for tag in ["CN", "TD", "ST", "RG", "EL", "SM"] {
             let row = elements.iter().find(|e| e.text.as_deref() == Some(tag)).unwrap_or_else(|| panic!("missing score bar {tag}"));
             assert!(row.rect[0] >= tele.rect[0], "bar {tag} outside left: {:?} vs {:?}", row.rect, tele.rect);
             assert!(row.rect[0] + row.rect[2] <= tele.rect[0] + tele.rect[2] + 0.5, "bar {tag} outside right: {:?} vs {:?}", row.rect, tele.rect);

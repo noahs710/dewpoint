@@ -385,11 +385,11 @@ pub fn records(rows: &[SessionSummary], selected: Option<&SessionRecord>) -> Rec
         .min_by(|a, b| a.stability_f.total_cmp(&b.stability_f));
     let extraction = rows
         .iter()
-        .filter(|r| r.extraction_pct > 0.)
+        .filter(|r| r.trace_len >= 2 && r.grade != "-" && r.extraction_pct.is_finite() && r.extraction_pct > 0.)
         .max_by(|a, b| a.extraction_pct.total_cmp(&b.extraction_pct));
     let longest = rows
         .iter()
-        .filter(|r| r.stability_f <= 5.0 && r.duration_s > 0.)
+        .filter(|r| r.trace_len >= 2 && r.grade != "-" && r.stability_f.is_finite() && r.stability_f <= 5.0 && r.duration_s > 0.)
         .max_by(|a, b| a.duration_s.total_cmp(&b.duration_s));
     let heat = selected.and_then(heat_up_seconds);
     Records {
@@ -400,11 +400,11 @@ pub fn records(rows: &[SessionSummary], selected: Option<&SessionRecord>) -> Rec
                 r.stability_f, r.title
             )
         }),
-        best_extraction: extraction.map_or("Best extraction: no data".into(), |r| {
-            format!("Best extraction: {:.0}% · {}", r.extraction_pct, r.title)
+        best_extraction: extraction.map_or("Legacy range share: no data".into(), |r| {
+            format!("Legacy 430–590°F range estimate: {:.0}% · {}", r.extraction_pct, r.title)
         }),
-        longest_steady: longest.map_or("Longest steady pull: no data".into(), |r| {
-            format!("Longest steady pull: {:.0} s · {}", r.duration_s, r.title)
+        longest_steady: longest.map_or("Longest recorded steady session: no data".into(), |r| {
+            format!("Longest recorded steady session: {:.0} s · {}", r.duration_s, r.title)
         }),
     }
 }
@@ -421,7 +421,7 @@ pub fn record_personal_best(x: &mut crate::experience::Experience, r: &SessionRe
         x.prefs["personal_records"]["fastest_heat_id"] = json!(r.id);
     }
     let best_score = x.prefs["personal_records"]["best_total"].as_f64();
-    if best_score.is_none_or(|b| r.total() > b) {
+    if r.score.as_ref().is_some_and(|sc|sc.scoring_version<3 && sc.grade!="-") && best_score.is_none_or(|b| r.total() > b) {
         x.prefs["personal_records"]["best_total"] = json!(r.total());
         x.prefs["personal_records"]["best_grade"] = json!(r.grade());
     }
@@ -1433,26 +1433,32 @@ pub fn cloud_lab_lines(record: &SessionRecord, rows: &[SessionSummary]) -> Vec<S
         record.trace.len()
     ));
     if let Some(score) = &record.score {
+        if score.scoring_version>=3 {
+            if let Some(q)=score.measurement.as_ref().filter(|_|score.scoring_version==3) {
+                for (name,value) in crate::intelligence::measurement_lines(q) { out.push(format!("{name}: {value}")); }
+            } else { out.push("Measured telemetry unavailable.".into()); }
+        } else if score.metrics.samples>=2 {
         if let Some(draw) = &score.draw_estimate {
             out.push(format!(
-                "Estimated draws: {} events · {:.0}% rhythm consistency",
+                "Legacy thermal event estimate: {} events · {:.0}% pattern consistency",
                 draw.events, draw.consistency_pct
             ));
         } else {
-            out.push("Estimated draws: no repeated dip pattern detected.".into());
+            out.push("Legacy thermal event estimate unavailable.".into());
         }
         out.push(format!(
-            "Cloud pull: {:.1} F mean pull dip · extraction {:.0}% · {} estimated-draw samples",
+            "Legacy thermal record: {:.1} F mean deficit · {:.0}% estimated temperature-range share · {} trace samples",
             score.metrics.pull_f, score.metrics.extraction_pct, score.metrics.samples
         ));
+        } else { out.push("Historical telemetry unavailable.".into()); }
     } else {
-        out.push("Cloud pull: unscored session; no draw estimate yet.".into());
+        out.push("Thermal score unavailable.".into());
     }
     if temps.len() >= 2 {
         let step = (temps.len() / 24).max(1);
         let sampled = temps.iter().step_by(step).copied().collect::<Vec<_>>();
         out.push(format!(
-            "Estimated draw rhythm graph (temperature trace): {}",
+            "Recorded temperature graph: {}",
             sparkline(&sampled)
         ));
     }
@@ -1480,10 +1486,10 @@ pub fn cloud_lab_lines(record: &SessionRecord, rows: &[SessionSummary]) -> Vec<S
         let (plo, phi) = peer_temps.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });
-        out.push(format!("Peer average: stability {:.2} F · extraction {:.0}% · duration {:.0} s · target range {:.0}-{:.0} F", avg(&|r| r.stability_f), avg(&|r| r.extraction_pct), avg(&|r| r.duration_s), if plo.is_finite(){plo}else{0.}, if phi.is_finite(){phi}else{0.}));
+        out.push(format!("Peer records: average duration {:.0} s · target range {:.0}-{:.0} F", avg(&|r| r.duration_s), if plo.is_finite(){plo}else{0.}, if phi.is_finite(){phi}else{0.}));
     }
     out.push(
-        "Uses recorded temperature, heater power and estimated draws only; never microphone audio."
+        "Uses recorded temperature and heater power; never microphone audio. No material or airflow measurement."
             .into(),
     );
     out
@@ -1623,10 +1629,10 @@ pub fn taste_guide(
     x: &crate::experience::Experience,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<String> {
-    let mut bands: std::collections::BTreeMap<i64, (Vec<f64>, usize, f64)> =
+    let mut bands: std::collections::BTreeMap<i64, (Vec<f64>, usize)> =
         std::collections::BTreeMap::new();
     for r in rows.iter().filter(|r| {
-        r.grade != "-" && r.total.is_finite() && r.target_temp_f > 1. && within(r, now, 180)
+        r.trace_len >= 2 && r.target_temp_f > 1. && within(r, now, 180)
     }) {
         let Some(rating) = x.prefs["ratings"][&r.id]["Overall"]
             .as_u64()
@@ -1635,27 +1641,26 @@ pub fn taste_guide(
             continue;
         };
         let band = (r.target_temp_f / 25.0).floor() as i64;
-        let entry = bands.entry(band).or_insert((Vec::new(), 0, 0.));
+        let entry = bands.entry(band).or_insert((Vec::new(), 0));
         entry.0.push(rating as f64);
         entry.1 += r.trace_len;
-        entry.2 = entry.2.max(r.extraction_pct);
     }
     let best = bands
         .into_iter()
-        .filter(|(_, (scores, _, _))| scores.len() >= 2)
+        .filter(|(_, (scores, _))| scores.len() >= 2)
         .max_by(|a, b| {
             let av = a.1.0.iter().sum::<f64>() / a.1.0.len() as f64;
             let bv = b.1.0.iter().sum::<f64>() / b.1.0.len() as f64;
             av.total_cmp(&bv)
         });
-    let Some((band, (scores, samples, extraction))) = best else {
+    let Some((band, (scores, samples))) = best else {
         return vec!["Taste guide: rate at least two sessions in a temperature band to learn your golden range.".into()];
     };
     let avg = scores.iter().sum::<f64>() / scores.len() as f64;
     let tags = rows
         .iter()
         .filter(|r| r.grade != "-" && (r.target_temp_f / 25.0).floor() as i64 == band)
-        .flat_map(|r| r.tags.iter().cloned())
+        .flat_map(|r| r.tags.iter().map(|t| crate::intelligence::display_score_tag(t).to_owned()))
         .filter(|t| !t.trim().is_empty())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -1663,7 +1668,7 @@ pub fn taste_guide(
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = vec![format!(
-        "Golden range: {}-{} F · average rating {avg:.1}/5 across {} sessions ({} trace samples, up to {extraction:.0}% extraction).",
+        "Golden range: {}-{} F · average rating {avg:.1}/5 across {} sessions ({} trace samples).",
         band * 25,
         band * 25 + 24,
         scores.len(),
@@ -1973,11 +1978,11 @@ pub fn share_preview(
     let (width, height) = opts.size.dims();
     let mut lines = vec![
         format!("Size: {} ({} x {})", opts.size.label(), width, height),
-        format!("Session: {} · {} · {:.1} points · +{} XP", record.display_title(), record.grade(), record.total(), record.xp()),
+        format!("Session: {} · {}", record.display_title(), crate::intelligence::share_score_text(record)),
         format!("Graph: {}", if opts.show_graph { format!("{} trace samples", record.trace.len()) } else { "off".into() }),
-        format!("Tags: {}", if opts.show_tags { if record.tags().is_empty() { "none".into() } else { record.tags().join(", ") } } else { "off".into() }),
+        format!("Tags: {}", if opts.show_tags { if record.tags().is_empty() { "none".into() } else { record.tags().iter().map(|t| crate::intelligence::display_score_tag(t)).collect::<Vec<_>>().join(", ") } } else { "off".into() }),
         format!("Background: {}", opts.background.as_ref().map_or("theme palette".into(), |p| format!("local image {}", p.file_name().and_then(|f| f.to_str()).unwrap_or("image")))),
-        "Contents: title, grade, score, XP, date and optional graph/tags. Journal notes and transcripts are never included.".into(),
+        "Contents: title, measured tracking or historical score, date and optional graph/tags. Journal notes and transcripts are never included.".into(),
     ];
     let mut warnings = Vec::new();
     if personal_like(&record.display_title()) || personal_like(&record.device_name) {
@@ -2067,7 +2072,8 @@ pub fn share_svg(
     let (w, h) = opts.size.dims();
     let bg = share_background_data(opts)?;
     let title = xml_escape(&bounded_text(&record.display_title(), 42));
-    let grade = xml_escape(record.grade());
+    let grade = xml_escape(if record.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) { "—" } else {record.grade()});
+    let score_text=xml_escape(&crate::intelligence::share_score_text(record));
     let date = xml_escape(&record.started_at.chars().take(10).collect::<String>());
     let pad = 70;
     let title_size =
@@ -2103,7 +2109,7 @@ pub fn share_svg(
     } else {
         svg.push_str(&format!(r##"<text x="{tx}" y="{ty}" fill="{accent}" font-family="Segoe UI,Arial,sans-serif" font-size="{grade_size}" font-weight="800"><animate attributeName="opacity" values="0;1;1" dur="0.9s" fill="freeze"/>{grade}</text>"##, accent=rgba_hex(p.primary)));
     }
-    svg.push_str(&format!(r##"<text x="{tx}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="46" font-weight="600"><animate attributeName="opacity" values="0;1" dur="0.9s" fill="freeze"/>{score:.1} points · +{xp} XP</text>"##, ty2=ty+54, score=record.total(), xp=record.xp()));
+    svg.push_str(&format!(r##"<text x="{tx}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="46" font-weight="600"><animate attributeName="opacity" values="0;1" dur="0.9s" fill="freeze"/>{score_text}</text>"##, ty2=ty+54));
     ty += 115;
     if opts.show_graph && record.trace.len() >= 2 {
         let gw = w - 2 * pad - 96;
@@ -2131,7 +2137,7 @@ pub fn share_svg(
     }
     if opts.show_tags && !record.tags().is_empty() {
         let mut x = tx;
-        for tag in record.tags().iter().take(6) {
+        for tag in record.tags().iter().take(6).map(|t| crate::intelligence::display_score_tag(t)) {
             let label = xml_escape(&bounded_text(tag, 10));
             svg.push_str(&format!(r##"<rect x="{x}" y="{ty}" width="170" height="48" rx="24" fill="{tint}" fill-opacity="0.25"/><text x="{x2}" y="{ty2}" fill="#f7f7fc" font-family="Segoe UI,Arial,sans-serif" font-size="16" text-anchor="middle">{label}</text>"##, tint=rgba_hex(p.tint), x2=x+85, ty2=ty+32));
             x += 185;
@@ -2477,7 +2483,7 @@ pub fn share_png(
         h,
         tx,
         pad + 110 + 9 * scale,
-        record.grade(),
+        if record.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) { "-" } else {record.grade()},
         18,
         accent,
         4,
@@ -2488,7 +2494,7 @@ pub fn share_png(
         h,
         tx + 390.min(w as i32 / 4),
         pad + 225,
-        &format!("{:.1} PTS  +{} XP", record.total(), record.xp()),
+        &crate::intelligence::share_score_text(record),
         6,
         white,
         24,
@@ -2516,7 +2522,7 @@ pub fn share_png(
     }
     if opts.show_tags && !record.tags().is_empty() {
         let mut x = tx;
-        for tag in record.tags().iter().take(5) {
+        for tag in record.tags().iter().take(5).map(|t| crate::intelligence::display_score_tag(t)) {
             draw_text(&mut buf, w, h, x, ty, tag, 3, white, 10);
             x += 220;
             if x + 180 > w as i32 - pad {
@@ -4258,7 +4264,9 @@ mod tests {
             });
         }
         r.heater_power = vec![Some(0.8), Some(0.7)];
-        r.finalize();
+        // These regression fixtures exercise historical score/achievement views.
+        // Real newly finalized records remain measured v3, without points.
+        r.score = Some(dewpoint_core::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
         if let Some(score) = &mut r.score {
             score.total = total;
         }
@@ -4523,7 +4531,7 @@ mod tests {
                 && all.contains("trace samples")
                 && all.contains("recorded range")
         );
-        assert!(all.contains("Estimated draws") && all.contains("rhythm"));
+        assert!(all.contains("thermal event estimate") && all.contains("Recorded temperature graph"));
         assert!(all.contains("Heater power average") && all.contains("never microphone audio"));
     }
 

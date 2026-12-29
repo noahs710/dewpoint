@@ -660,6 +660,15 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
     use crate::dashboard_view_model::DailyAction;
     let d = &m.daily;
     let present = !d.id.is_empty();
+    if d.retired && !d.completed {
+        return panel(p).key("dashboard-daily-challenge").w_full().min_w(0.)
+            .padding(14.).gap(9.).border(1.,ca(p.secondary,0.18))
+            .child(row().w_full().min_w(0.).gap(8.).center_y().flex_wrap()
+                .child(label("LEGACY CHALLENGES",11.,700.,MUTED).grow(1.).min_w(0.).wrap())
+                .child(pill("RETIRED",p.secondary).key("dashboard-daily-status")))
+            .child(label("Legacy challenges retired",16.,600.,TEXT).w_full().min_w(0.).wrap())
+            .child(label("New recordings show measured telemetry only. Previously earned XP is retained.",11.,400.,MUTED).w_full().min_w(0.).wrap().key("dashboard-daily-description"));
+    }
     if present && d.dismissed {
         // Minimized challenges live in the sidebar under Manage Puffco instead of
         // taking a full-width dashboard card.
@@ -682,7 +691,7 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
     } else if d.dismissed {
         "DISMISSED"
     } else if d.completed {
-        "COMPLETED"
+        if d.retired { "HISTORICALLY EARNED" } else { "COMPLETED" }
     } else {
         "IN PROGRESS"
     };
@@ -697,12 +706,12 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
         "-- / --".into()
     };
     let compact = width < 520.0;
-    let streak = pill(if present { format!("{} day streak", d.streak) } else { "No data".into() },p.secondary)
+    let streak = pill(if present { if d.retired { format!("Legacy {} day streak",d.streak) } else { format!("{} day streak", d.streak) } } else { "No data".into() },p.secondary)
         .key("dashboard-daily-streak");
     let mut header = row().w_full().min_w(0.0).gap(10.0).center_y()
         .child(tile("+",p.secondary,38.0))
         .child(col().grow(1.0).min_w(0.0).gap(5.0)
-            .child(label("DAILY CHALLENGE",11.0,700.0,p.secondary).w_full().min_w(0.0).wrap_anywhere())
+            .child(label(if d.retired { "LEGACY CHALLENGE" } else { "DAILY CHALLENGE" },11.0,700.0,p.secondary).w_full().min_w(0.0).wrap_anywhere())
             .child(label(title,16.0,600.0,TEXT).w_full().min_w(0.0).wrap_anywhere())
             .child(label(desc,11.0,400.0,MUTED).w_full().min_w(0.0).wrap_anywhere().key("dashboard-daily-description")));
     // When the description and badge do not comfortably fit in one row,
@@ -716,10 +725,14 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
         header = header.child(streak);
         card = card.child(header);
     }
+    if !d.retired {
     card = card.child(progress(p,pct,p.secondary))
         .child(row().w_full().min_w(0.0).gap(6.0).center_y().flex_wrap().justify_between()
             .child(mono(progress_value,11.0,DIM).min_w(0.0).shrink().wrap_anywhere().key("dashboard-daily-progress-text"))
             .child(pill(status,p.secondary).key("dashboard-daily-status")));
+    } else {
+        card=card.child(row().w_full().min_w(0.).justify_end().child(pill(status,p.secondary).key("dashboard-daily-status")));
+    }
     if present && d.completed {
         let mut actions = row().gap(6.0).min_w(0.0).flex_wrap();
         for (action, title) in [
@@ -768,7 +781,7 @@ fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
             row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y()
                 .justify_between()
                 .child(label(
-                    format!("{} XP earned today", d.earned_xp_today),
+                    if d.retired {format!("Previously earned {} XP",d.earned_xp_today)}else{format!("{} XP earned today", d.earned_xp_today)},
                     11.0,
                     500.0,
                     MUTED,
@@ -1710,6 +1723,27 @@ mod interaction_tests {
                 "hover rim crosses page clip at {size:?}: {:?} vs {:?}",card.rect,page.visible);
             assert!(card.visible[2]+0.5>=card.rect[2],"hover rim clipped at {size:?}");
             assert_eq!(rt.state.bridge.pending_count(),0);
+        }
+    }
+    #[test]
+    fn retired_incomplete_daily_has_no_progress_or_reward_controls() {
+        let mut snap=Snapshot::default();
+        snap.daily=dewpoint_core::daily::DailyInfo {retired:true,id:"retired".into(),title:"Old task".into(),description:"Old instructions".into(),progress:1.,goal:2.,..Default::default()};
+        fn render(state:&State,cx:&mut rune::Cx<State>)->El {
+            let snap=state.bridge.snapshot();
+            let model=DeckView::from_snapshot(&snap,&Default::default(),std::time::Instant::now());
+            let width=cx.window_size().0;
+            daily_card(crate::palette::THEMES[0],&model,width).w(width)
+        }
+        for (width,scale) in [(310.,1.25),(650.,1.)] {
+            let mut rt=Runtime::new(State::from_preview_snapshot(snap.clone()),render,(width,480.),rune::Env::new(true,scale));
+            rt.frame(0.);
+            let elements=rt.elements();
+            assert!(elements.iter().any(|e|e.text.as_deref()==Some("RETIRED")));
+            assert!(!elements.iter().any(|e|e.text.as_deref()==Some("IN PROGRESS")||e.text.as_deref()==Some("Old instructions")));
+            for key in ["dashboard-daily-progress-text","daily-Reroll","daily-Dismiss","dashboard-daily-streak"] {
+                assert!(!elements.iter().any(|e|e.key.as_deref()==Some(key)),"unexpected retired control {key}");
+            }
         }
     }
     #[test]

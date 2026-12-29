@@ -11,7 +11,7 @@ use crate::fields::{Family, OpState, ChamberType, START_MIN_BATTERY_PCT, SAFE_TE
 use crate::lantern::{self, LanternFrame, LanternKind, LedParams};
 use crate::led_show::{self, LedShow};
 use crate::profile::{Profile, SLOT_COUNT};
-use crate::scoring::{estimate_draw, live_with_draw, SessionKind, TracePoint};
+use crate::scoring::{live_measurement, SessionKind, TracePoint};
 use crate::session::SessionRecord;
 use crate::snapshot::*;
 use crate::store::{LedPrefs, LedSchedule, Store, StoreData};
@@ -385,12 +385,13 @@ fn history_record_is_finite(record: &SessionRecord) -> bool {
         || heater_power.iter().flatten().any(|v| !v.is_finite())
     { return false; }
     let Some(score) = score else { return true; };
-    let ScoreBreakdown { draw_estimate, total, grade: _, xp: _, stability, precision,
+    let ScoreBreakdown { draw_estimate, measurement, total, grade: _, xp: _, stability, precision,
         extraction, completion, smoothness, consistency, pull, scoring_version: _,
         tags: _, summary: _, metrics } = score;
     if ![total, stability, precision, extraction, completion, smoothness, consistency, pull]
         .into_iter().all(|v| v.is_finite())
         || draw_estimate.as_ref().is_some_and(|DrawEstimate { events: _, consistency_pct }| !consistency_pct.is_finite())
+        || measurement.as_ref().is_some_and(|m| !m.finite())
     { return false; }
     let SessionMetrics { duration_s, planned_duration_s, avg_temp_f, min_temp_f, max_temp_f,
         avg_target_f, start_temp_f, end_temp_f, mean_abs_error_f, stability_f, overshoot_f,
@@ -1189,7 +1190,6 @@ struct Host {
     api_running: bool,
     api_port: u16,
     emergency_tripped_ms: u64,
-    live_prev: Option<(String, f64)>,
     vault_retry_ms: u64,
 }
 
@@ -1266,7 +1266,6 @@ impl Host {
             settings,
             api_running: false,
             emergency_tripped_ms: 0,
-            live_prev: None,
             vault_retry_ms: 0,
         }
     }
@@ -1322,7 +1321,7 @@ impl Host {
         });
         if let Some(info) = &info {
             self.refresh_unlocks();
-            self.activity("achievement", format!("Daily challenge complete: {} (+{} XP)", info.title, info.reward_xp));
+            self.activity("achievement", format!("Historical daily reward credited: {} (+{} XP)", info.title, info.reward_xp));
         }
         info
     }
@@ -1346,7 +1345,7 @@ impl Host {
             Ok(info)
         })?;
         self.refresh_unlocks();
-        self.activity("achievement", format!("Daily challenge bonus credited: {} (+{} XP)", info.title, info.reward_xp));
+        self.activity("achievement", format!("Historical daily bonus credited: {} (+{} XP)", info.title, info.reward_xp));
         Ok(())
     }
 
@@ -1382,7 +1381,7 @@ impl Host {
     fn build_snapshot(&mut self) -> Snapshot {
         let (curves, sessions, achievements, level, stats, _, daily) = {
             let guard = self.store.lock().unwrap_or_else(|p| p.into_inner());
-            let daily = daily::evaluate_with_state(&guard.data.sessions, chrono::Local::now().date_naive(), &guard.data.counters.challenges_completed, &guard.data.counters.daily);
+            let daily = daily::evaluate_with_state(&guard.data.sessions, chrono::Local::now().date_naive(), &guard.data.counters.challenges_completed, &guard.data.counters.daily).retired_presentation();
             let (curves, sessions, achievements, level, stats, n) = stats_and_lists(&guard);
             (curves, sessions, achievements, level, stats, n, daily)
         };
@@ -1406,22 +1405,8 @@ impl Host {
             (SessionInfo::default(), Vec::new())
         };
         let live_score = match (&self.rec, self.settings.live_scoring) {
-            (Some(rec), true) => {
-                let mut ls = live_with_draw(&rec.trace, rec.planned_s, self.live.elapsed_s, rec.kind, estimate_draw(&rec.trace, &rec.power));
-                if let Some(l) = ls.as_mut() {
-                    if let Some((key, prev)) = &self.live_prev {
-                        if key == &rec.started_at {
-                            l.trend = (l.total - prev).clamp(-9.9, 9.9);
-                        }
-                    }
-                    self.live_prev = Some((rec.started_at.clone(), l.total));
-                }
-                ls
-            }
-            _ => {
-                self.live_prev = None;
-                None
-            }
+            (Some(rec), true) => Some(live_measurement(&rec.trace, &rec.power, rec.planned_s, rec.active_s)),
+            _ => None,
         };
         let _ = now;
         let (prefs, custom_shows) = {
@@ -4922,10 +4907,10 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             }
             if let Some(rec) = self.rec.as_mut() {
                 if self.live.charging() { rec.battery_start = None; }
-                if self.live.state == OpState::Active {
-                    rec.active_s = Some(rec.active_s.unwrap_or_default().max(self.live.elapsed_s));
+                if fresh && self.live.state == OpState::Active && self.live.elapsed_s.is_finite() && self.live.elapsed_s >= 0. {
+                    rec.active_s = Some(rec.active_s.map_or(self.live.elapsed_s, |previous| previous.max(self.live.elapsed_s)));
                 }
-                if now.saturating_sub(rec.last_sample_ms) >= TRACE_MIN_DT_MS {
+                if fresh && now.saturating_sub(rec.last_sample_ms) >= TRACE_MIN_DT_MS {
                     let t = now.saturating_sub(rec.started_ms) as f64 / 1000.0;
                     let target = self.live.target_f.max(1.0);
                     let actual = self.live.temp_f;
@@ -5942,7 +5927,7 @@ mod tests {
             for t in 0..=60 {
                 record.trace.push(TracePoint { t: t as f64, target_f: 450.0, actual_f: 450.0 });
             }
-            record.finalize();
+            record.score = Some(crate::scoring::score_session(&record.trace, record.planned_duration_s, record.kind));
             store.data.sessions.push(record);
         }
         store.mark_dirty();
@@ -6914,14 +6899,17 @@ mod tests {
         assert_eq!(res.profile_name, "Test Rip");
         assert!(res.trace.len() >= 5);
         assert!(res.score.is_some());
-        assert!(res.total() > 20.0, "score {}", res.total());
-        assert_eq!(res.xp(), res.total().round() as u32);
+        let measurement = res.score.as_ref().unwrap().measurement.expect("v3 telemetry");
+        assert!(measurement.valid_samples >= 5);
+        assert!(measurement.avg_temp_f.is_some());
+        assert_eq!(res.total(), 0.0);
+        assert_eq!(res.xp(), 0);
         assert_eq!(res.trace.len(), res.heater_power.len());
         assert!(res.heater_power.iter().any(Option::is_some));
         assert_eq!(s.stats.total_xp, res.xp().saturating_add(s.daily.earned_xp_today));
         assert_eq!(s.stats.best_score, res.total());
-        assert!(s.achievements.iter().any(|a| a.id == "first_dab" && a.unlocked));
-        assert!(s.celebrations.iter().any(|c| c.id == "first_dab"));
+        assert!(!s.achievements.iter().any(|a| a.id == "first_dab" && a.unlocked));
+        assert!(!s.celebrations.iter().any(|c| c.id == "first_dab"));
         assert!(!s.session.active);
 
         // Session detail is retrievable from the store.
@@ -7023,7 +7011,8 @@ mod tests {
         let res = s.last_result.clone().unwrap();
         assert_eq!(res.kind, SessionKind::Curve);
         assert_eq!(res.curve_name.as_deref(), Some("Test Ramp"));
-        assert_ne!(res.grade(), "-");
+        assert_eq!(res.grade(), "-");
+        assert!(res.score.as_ref().unwrap().measurement.is_some_and(|m| m.valid_samples > 20));
         assert!(res.trace.len() > 20, "trace {}", res.trace.len());
         assert!(s.last_result.as_ref().unwrap().score.is_some());
 
@@ -7032,7 +7021,7 @@ mod tests {
         assert!((s.profiles[3].temp_f - 520.0).abs() < 1.0);
         assert!((s.profiles[3].duration_s - 90.0).abs() < 1.5);
         assert_eq!(s.active_slot, Some(0));
-        assert!(s.achievements.iter().any(|a| a.id == "curve_curious" && a.unlocked));
+        assert!(!s.achievements.iter().any(|a| a.id == "curve_curious" && a.unlocked));
         let msgs: Vec<String> = s.activity.iter().map(|a| a.message.clone()).collect();
         assert!(s.activity.iter().any(|a| a.message.contains("Curve 'Test Ramp' completed")), "{msgs:?}");
         assert!(engine.store_data().curve_vault.is_none(), "vault backup should be cleared after a completed run");
@@ -7316,7 +7305,11 @@ mod tests {
         assert_eq!(res.kind, SessionKind::Curve);
         assert_eq!(res.curve_id.as_deref(), Some("peak-ramp"));
         assert_eq!(res.planned_duration_s, 15.0);
-        assert!(res.duration_s() >= 17.0 && res.duration_s() <= 20.5, "session length {}", res.duration_s());
+        let m = res.score.as_ref().unwrap().measurement.expect("v3 telemetry");
+        let elapsed = m.observed_elapsed_s.expect("observed active device timer");
+        assert!((14.0..=16.0).contains(&elapsed), "active timer {elapsed}");
+        assert_eq!(res.duration_s(), elapsed);
+        assert!(m.observed_window_s.is_some_and(|span| (17.0..=20.5).contains(&span)), "trace window {:?}", m.observed_window_s);
         assert!(res.trace.len() > 40, "trace {}", res.trace.len());
         assert_eq!(final_s.profiles[3].name, "Peak Precious");
         assert!((final_s.profiles[3].temp_f - 530.0).abs() < 1.0);
@@ -7424,7 +7417,11 @@ mod tests {
         let res = final_s.last_result.clone().expect("curve session recorded");
         assert_eq!(res.kind, SessionKind::Curve);
         assert_eq!(res.curve_id.as_deref(), Some("low-boost"));
-        assert!(res.duration_s() >= 17.0 && res.duration_s() <= 20.5, "session length {}", res.duration_s());
+        let m = res.score.as_ref().unwrap().measurement.expect("v3 telemetry");
+        let elapsed = m.observed_elapsed_s.expect("observed active device timer");
+        assert!((14.0..=16.0).contains(&elapsed), "active timer {elapsed}");
+        assert_eq!(res.duration_s(), elapsed);
+        assert!(m.observed_window_s.is_some_and(|span| (17.0..=20.5).contains(&span)), "trace window {:?}", m.observed_window_s);
         assert!(res.trace.len() > 40, "trace {}", res.trace.len());
         assert_eq!(final_s.profiles[3].name, "Proxy Precious");
         assert!((final_s.profiles[3].temp_f - 510.0).abs() < 1.0);
@@ -7484,7 +7481,11 @@ mod tests {
         let res = final_s.last_result.clone().expect("curve session recorded");
         assert_eq!(res.kind, SessionKind::Curve);
         assert_eq!(res.curve_id.as_deref(), Some("descending-boost"));
-        assert!(res.duration_s() >= 17.0 && res.duration_s() <= 20.5, "session length {}", res.duration_s());
+        let m = res.score.as_ref().unwrap().measurement.expect("v3 telemetry");
+        let elapsed = m.observed_elapsed_s.expect("observed active device timer");
+        assert!((14.0..=16.0).contains(&elapsed), "active timer {elapsed}");
+        assert_eq!(res.duration_s(), elapsed);
+        assert!(m.observed_window_s.is_some_and(|span| (17.0..=20.5).contains(&span)), "trace window {:?}", m.observed_window_s);
         assert!(res.trace.len() > 40, "trace {}", res.trace.len());
         assert_eq!(final_s.profiles[3].name, "Proxy Precious");
         assert!((final_s.profiles[3].temp_f - 510.0).abs() < 1.0);
@@ -7606,12 +7607,13 @@ mod tests {
         assert_eq!(res.curve_id.as_deref(), Some("stop-mid"));
         assert_eq!(res.planned_duration_s, 15.0);
         assert!(res.trace.len() > 8, "trace {}", res.trace.len());
-        // Ended near the abort point (preheat + elapsed + short stop lag), not at the 15 s duration.
-        assert!(
-            res.duration_s() >= 4.5 && res.duration_s() <= 6.5 + elapsed_at_stop,
-            "duration {} with stop at {elapsed_at_stop}",
-            res.duration_s()
-        );
+        // Actual active timer excludes preheat; keep the prior trace-span check separate.
+        let m = res.score.as_ref().unwrap().measurement.expect("v3 telemetry");
+        let elapsed = m.observed_elapsed_s.expect("observed active device timer");
+        assert!((elapsed - elapsed_at_stop).abs() <= 1.5, "active timer {elapsed}, stop at {elapsed_at_stop}");
+        assert_eq!(res.duration_s(), elapsed);
+        assert!(m.observed_window_s.is_some_and(|span| span >= 4.5 && span <= 6.5 + elapsed_at_stop),
+            "trace window {:?}, stop at {elapsed_at_stop}", m.observed_window_s);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8112,7 +8114,7 @@ mod tests {
         let s = wait_for(&engine, 30, |s| !s.live.heating && !s.lantern.active && !s.live.lantern_on).await;
         assert!(s.led.message.is_empty());
         assert_eq!(s.led.active_show, None);
-        assert!(s.activity.iter().any(|a| a.message.contains("'Glow Test' scored")), "{:?}", s.activity.iter().map(|a| &a.message).collect::<Vec<_>>());
+        assert!(s.activity.iter().any(|a| a.message.contains("'Glow Test' saved")), "{:?}", s.activity.iter().map(|a| &a.message).collect::<Vec<_>>());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

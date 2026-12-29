@@ -108,7 +108,7 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
     };
     let mut tag_row = row().gap(4.0).min_w(0.0).flex_wrap();
     for tag in s.tags.iter().take(2) {
-        tag_row = tag_row.child(pill(tag, kind));
+        tag_row = tag_row.child(pill(crate::intelligence::display_score_tag(tag), kind));
     }
     if s.tags.len() > 2 {
         tag_row = tag_row.child(mono(format!("+{}", s.tags.len() - 2), 9.5, MUTED));
@@ -168,9 +168,9 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
         .child(
             col()
                 .gap(5.0)
-                .child(mono(scalar(s.total, 1), 18.0, g))
+                .child(mono(if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { scalar(s.total, 1) }, 18.0, g))
                 .child(mono(
-                    format!("{}°F • +{} XP", scalar(s.target_temp_f, 0), s.xp),
+                    if s.scoring_version >= 3 { "Target tracking".into() } else { format!("{}°F • +{} XP", scalar(s.target_temp_f, 0), s.xp) },
                     10.0,
                     MUTED,
                 )),
@@ -192,7 +192,7 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
     let g = grade_color(p, &s.grade);
     let mut tags = row().gap(4.0).min_w(0.0).flex_wrap();
     for tag in &s.tags {
-        tags = tags.child(pill(tag, p.primary));
+        tags = tags.child(pill(crate::intelligence::display_score_tag(tag), p.primary));
     }
     row()
         .gap(12.0)
@@ -236,8 +236,8 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
         .child(
             col()
                 .gap(4.0)
-                .child(mono(format!("{} / 100", scalar(s.total, 1)), 24.0, TEXT))
-                .child(mono(format!("+{} XP", s.xp), 11.0, MUTED)),
+                .child(mono(if s.scoring_version >= 3 { crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)) } else { format!("{} / 100", scalar(s.total, 1)) }, 24.0, TEXT))
+                .child(mono(if s.scoring_version >= 3 { "Target tracking".into() } else { format!("Legacy +{} XP", s.xp) }, 11.0, MUTED)),
         )
 }
 fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
@@ -275,23 +275,37 @@ fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
         )
         .child(track)
 }
+pub(crate) fn measured_details(_p: Palette, quality: Option<&dewpoint_core::scoring::MeasuredSessionQuality>) -> El {
+    let mut body=col().w_full().min_w(0.).gap(6.)
+        .child(label("Measured temperature and timing, not material or airflow.",12.0,500.0,MUTED).w_full().wrap());
+    let Some(quality)=quality else {
+        return body.child(label("Measured telemetry unavailable.",12.,400.,DIM).w_full().wrap());
+    };
+    for (name,value) in crate::intelligence::measurement_lines(quality) {
+        body=body.child(row().w_full().min_w(0.).gap(8.).flex_wrap().center_y()
+            .child(label(name,12.,500.,MUTED).grow(1.).min_w(0.).wrap())
+            .child(mono(value,12.,TEXT)));
+    }
+    body.child(label("Tracking = valid samples within ±10°F of target. Coverage excludes gaps. Elapsed time is not a completion rating.",11.,400.,DIM).w_full().wrap())
+}
 pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
-    let v2 = sc.scoring_version >= 2;
+    if sc.scoring_version >= 3 { return measured_details(p,sc.measurement.as_ref().filter(|_|sc.scoring_version == 3)); }
+    let v2 = sc.scoring_version == 2;
     let labels: Vec<(&str, f64, f64, u32)> = if v2 {
         vec![
             ("Consistency", sc.consistency, 45., p.primary),
-            ("Cloud pull", sc.pull, 25., p.secondary),
+            ("Temp deficit", sc.pull, 25., p.secondary),
             ("Stability", sc.stability, 5., 0x7ddf9f),
-            ("In range", sc.extraction, 10., 0xff8dc7),
-            ("Completion", sc.completion, 10., p.iris),
+            ("Range points", sc.extraction, 10., 0xff8dc7),
+            ("Elapsed points", sc.completion, 10., p.iris),
             ("Smoothness", sc.smoothness, 5., 0xffd36e),
         ]
     } else {
         vec![
             ("Stability", sc.stability, 30., p.secondary),
-            ("Precision", sc.precision, 30., p.primary),
-            ("In range", sc.extraction, 15., 0xff8dc7),
-            ("Completion", sc.completion, 15., p.iris),
+            ("Target tracking", sc.precision, 30., p.primary),
+            ("Range points", sc.extraction, 15., 0xff8dc7),
+            ("Elapsed points", sc.completion, 15., p.iris),
             ("Smoothness", sc.smoothness, 10., 0xffd36e),
         ]
     };
@@ -303,9 +317,9 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
     if v2 {
         list = list.child(label(
             if sc.draw_estimate.is_some() {
-                "Draw estimate drives consistency"
+                "Legacy consistency uses inferred thermal events"
             } else {
-                "Thermal consistency • no draw estimate"
+                "Thermal consistency • no event estimate"
             },
             11.0,
             400.0,
@@ -313,7 +327,7 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         ));
     } else if let Some(d) = sc.draw_estimate {
         list = list.child(score_bar(
-            "Draw consistency (est.)",
+            "Thermal event consistency (est.)",
             d.consistency_pct,
             100.,
             0.4,
@@ -321,7 +335,7 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         ));
     } else {
         list = list.child(label(
-            "Draw estimate unavailable • Thermal score only",
+            "Thermal event estimate unavailable",
             11.0,
             400.0,
             MUTED,
@@ -330,7 +344,7 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
     let m = sc.metrics;
     let signal_line = if v2 {
         format!(
-            "{}°F pull dip • {}°F spread",
+            "{}°F temp deficit • {}°F spread",
             scalar(m.pull_f, 1),
             scalar(m.stability_f, 1)
         )
@@ -342,9 +356,9 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
         )
     };
     let draw_note = if sc.draw_estimate.is_some() {
-        if v2 { "Draw estimate drives consistency" } else { "Draw estimate available in score" }
+        if v2 { "Legacy consistency uses inferred thermal events" } else { "Legacy event estimate used in score" }
     } else {
-        "Draw estimate unavailable"
+        "Event estimate unavailable"
     };
     col()
         .w_full()
@@ -368,7 +382,7 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
                     .child(label(draw_note, 11.0, 400.0, DIM)),
             ),
         )
-        .child(label(&sc.summary, 12.0, 400.0, MUTED))
+        .child(label(crate::intelligence::display_score_summary(sc), 12.0, 400.0, MUTED))
         .child(
             row()
                 .w_full()
@@ -377,8 +391,8 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
                 .flex_wrap()
                 .child(metric("AVG TEMP", format!("{}°F", scalar(m.avg_temp_f, 0))))
                 .child(metric(
-                    "EXTRACTION",
-                    format!("{}%", scalar(m.extraction_pct, 0)),
+                    "430–590°F RANGE",
+                    if m.samples >= 2 && m.duration_s > 0. && m.extraction_pct.is_finite() { format!("{}% (est.)", scalar(m.extraction_pct, 0)) } else { "Unavailable".into() },
                 ))
                 .child(metric("DURATION", read_views::duration_label(m.duration_s)))
                 .child(metric("SAMPLES", m.samples.to_string())),

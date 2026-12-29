@@ -220,12 +220,7 @@ impl Experience {
         if let Some(r) = &s.last_result {
             if self.result.as_ref().map(|x| &x.0) != Some(&r.id) {
                 self.result = Some((r.id.clone(), now));
-                self.summary = Some(format!(
-                    "{}  ·  {:.1} points  ·  +{} XP",
-                    r.grade(),
-                    r.total(),
-                    r.xp()
-                ));
+                self.summary = Some(crate::intelligence::share_score_text(r));
                 changed = true;
             }
         } else {
@@ -653,7 +648,11 @@ pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> Str
     }
 }
 pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
-    let peers: Vec<_> = rows.iter().filter(|x| x.id != r.id && x.grade != "-" && x.total.is_finite()).collect();
+    if r.score.as_ref().is_some_and(|sc|sc.scoring_version>=3) {
+        return "Measured telemetry only; no legacy points comparison.".into();
+    }
+    let version=r.score.as_ref().map_or(0,|sc|sc.scoring_version);
+    let peers: Vec<_> = rows.iter().filter(|x| x.id != r.id && x.scoring_version==version && x.grade != "-" && x.total.is_finite()).collect();
     let same: Vec<_> = peers.iter().copied().filter(|x| x.family == r.family && x.kind == r.kind).collect();
     let (chosen, label) = if same.len() >= 2 { (same, "same family and session type") } else { (peers, "all scored sessions") };
     let n = chosen.len();
@@ -689,19 +688,17 @@ fn report(r: &SessionRecord) -> String {
     let tags = r
         .tags()
         .iter()
-        .map(|t| format!("<span>{}</span>", escape(t)))
+        .map(|t| format!("<span>{}</span>", escape(crate::intelligence::display_score_tag(t))))
         .collect::<String>();
     format!(
         r##"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Dewpoint session</title>
 <style>body{{background:#09111d;color:#eef6ff;font:16px system-ui;margin:6vw auto;max-width:860px}}main{{padding:5%;border:1px solid #36516a;border-radius:26px;background:linear-gradient(145deg,#19354a,#111526)}}b{{color:#79ebdd;font-size:3em}}span{{display:inline-block;background:#31465d;padding:7px 14px;margin:4px;border-radius:20px}}svg{{background:#0a1525;border-radius:16px;margin:22px 0;width:100%}}</style>
-<main>DEWPOINT &nbsp; / &nbsp; {}<h1>{}</h1><b>{} · {:.1}</b> &nbsp; +{} XP
+<main>DEWPOINT &nbsp; / &nbsp; {}<h1>{}</h1><b>{}</b>
 <svg viewBox="0 0 800 250" role="img" aria-label="Temperature over time" fill="none" stroke-width="3"><polyline points="{}" stroke="#ffcf83" stroke-dasharray="7 6"/><polyline points="{}" stroke="#79ebdd"/></svg>
-0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p></main>"##,
+0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p><p>Score reflects recorded thermal signals, not material extraction or airflow.</p></main>"##,
         escape(&r.started_at),
         escape(&r.display_title()),
-        escape(&r.grade()),
-        r.total(),
-        r.xp(),
+        escape(&crate::intelligence::share_score_text(r)),
         points(true),
         points(false)
     )

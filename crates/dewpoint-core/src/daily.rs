@@ -30,6 +30,32 @@ pub struct DailyInfo {
     /// Bonus XP actually credited today, independent of session-history deletion.
     #[serde(default)]
     pub earned_xp_today: u32,
+    /// Retired rules apply only to already-recorded historical data, never
+    /// a progress objective or encouragement for a new telemetry session.
+    #[serde(default)]
+    pub retired: bool,
+}
+
+impl DailyInfo {
+    /// Runtime presentation preserves historical earned claims but exposes no
+    /// impossible or heat-seeking objective for measured-only sessions.
+    pub fn retired_presentation(mut self) -> Self {
+        self.retired = true;
+        if self.completed {
+            self.description = "Historical scoring reward. New telemetry records do not qualify.".into();
+        } else {
+            self.title = "Legacy challenges retired".into();
+            self.description = "New recordings show measured telemetry only. Previously earned XP is retained.".into();
+            self.progress = 0.;
+            self.goal = 0.;
+            self.unit.clear();
+            self.reward_xp = 0;
+            self.can_reroll = false;
+            self.dismissed = false;
+            self.round = 0;
+        }
+        self
+    }
 }
 
 /// A stable per-date reward identity: amount is always derived from the catalogue,
@@ -113,7 +139,7 @@ pub const CHALLENGES: &[ChallengeDef] = &[
     ChallengeDef {
         id: "full_spectrum",
         title: "Full Spectrum",
-        description: "Complete a session with 85% extraction and 95% completion.",
+        description: "Historical score: 85% in the fixed temperature band and 95% of planned time.",
         icon: "GAUGE",
         goal: 1.0,
         unit: "sessions",
@@ -170,6 +196,11 @@ fn session_counts(index: usize, r: &SessionRecord) -> bool {
     let Some(sc) = &r.score else {
         return false;
     };
+    // V3 is telemetry, not consumption/skill evidence. Preserve historic
+    // completed claims, but don't qualify new recordings for legacy rewards.
+    if sc.scoring_version >= crate::scoring::SCORING_VERSION {
+        return false;
+    }
     let m = &sc.metrics;
     match index {
         0 => m.completion_pct >= 90.0 && (sc.tags.iter().any(|t| t == "Terp Purist") || m.max_temp_f <= 470.0),
@@ -320,6 +351,7 @@ pub fn evaluate_with_state(sessions: &[SessionRecord], today: NaiveDate, complet
         can_reroll: completed && next_eligible(&all_progress, index, &credited).is_some(),
         round: (credited.len() as u32).max(1),
         earned_xp_today: credited.iter().map(|index| CHALLENGES[*index].reward_xp).sum(),
+        retired: false,
     }
 }
 
@@ -421,12 +453,44 @@ mod tests {
             r.trace.push(TracePoint { t, target_f, actual_f: actual(t) });
             t += 1.0;
         }
-        r.finalize();
+        r.score = Some(crate::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
         r
     }
 
     fn flat(day: NaiveDate, hour: u32, kind: SessionKind, planned_s: f64, temp_f: f64) -> SessionRecord {
         traced(day, hour, kind, planned_s, planned_s, temp_f, |_| temp_f)
+    }
+
+    #[test]
+    fn retired_runtime_presentation_contains_no_active_objective_and_keeps_earned_rewards() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let raw = evaluate(&[], day, &[]);
+        let retired = raw.retired_presentation();
+        assert!(retired.retired && !retired.completed);
+        assert_eq!(retired.title, "Legacy challenges retired");
+        assert_eq!((retired.progress, retired.goal, retired.reward_xp), (0., 0., 0));
+        assert!(!retired.can_reroll);
+        assert!(retired.unit.is_empty());
+        let dates = vec![fmt_date(day)];
+        let original = evaluate(&[], day, &dates);
+        let earned = original.clone().retired_presentation();
+        assert!(earned.retired && earned.completed);
+        assert_eq!(earned.earned_xp_today, original.earned_xp_today);
+        assert_eq!(earned.streak, original.streak);
+        assert_eq!(earned.reward_xp, original.reward_xp);
+        assert_eq!(earned.id, original.id);
+    }
+
+    #[test]
+    fn measured_v3_does_not_qualify_for_retired_daily_rewards() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        let mut r = flat(day, 12, SessionKind::Curve, 60.0, 570.0);
+        r.score = None;
+        r.finalize_with_elapsed(Some(60.));
+        assert!(r.score.as_ref().unwrap().measurement.is_some());
+        for index in 0..7 {
+            assert!(!session_counts(index, &r));
+        }
     }
 
     #[test]
@@ -864,7 +928,7 @@ mod tests {
         for i in 0..=40 {
             r.trace.push(TracePoint { t: i as f64, target_f: 480.0, actual_f: 480.0 });
         }
-        r.finalize();
+        r.score = Some(crate::scoring::score_session(&r.trace, r.planned_duration_s, r.kind));
         assert_eq!(session_local_date(&r.started_at), Some(fmt_date(curve_day)));
         assert_eq!(evaluate(&[r.clone()], curve_day, &[]).progress, 1.0);
         assert_eq!(evaluate(&[r], curve_day.succ_opt().unwrap(), &[]).progress, 0.0);

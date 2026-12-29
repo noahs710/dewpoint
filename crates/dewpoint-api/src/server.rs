@@ -1865,36 +1865,56 @@ async fn duplicate_curve_endpoint(State(st): State<Arc<ApiState>>, ValidPathId(i
 
 async fn export_sessions_csv(State(st): State<Arc<ApiState>>) -> Response {
     fn esc(s: &str) -> String {
-        if s.contains(',') || s.contains('"') || s.contains('\n') {
+        if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
             format!("\"{}\"", s.replace('"', "\"\""))
         } else {
             s.to_string()
         }
     }
+    fn number(value: Option<f64>) -> String {
+        value.filter(|v| v.is_finite()).map(|v| format!("{v:.1}")).unwrap_or_default()
+    }
     let data = st.engine.store_data();
-    let mut out = String::from("id,started_at,ended_at,device,kind,title,grade,score,xp,duration_s,planned_s,target_temp_f,avg_temp_f,max_temp_f,mean_abs_error_f,extraction_pct,tags\n");
+    let mut out = String::from("id,started_at,ended_at,device,kind,title,grade,score,xp,duration_s,planned_s,target_temp_f,avg_temp_f,max_temp_f,mean_abs_error_f,extraction_pct,tags,scoring_version,valid_samples,observed_window_s,covered_s,coverage_pct,min_temp_f,error_stddev_f,samples_in_target_band_pct,overshoot_f,reported_power_samples,observed_elapsed_s,planned_elapsed_pct\n");
     for r in &data.sessions {
-        let m = r.score.as_ref().map(|s| s.metrics);
-        out.push_str(&format!(
-            "{},{},{},{},{},{},{},{:.1},{},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{:.1},{}\n",
+        let score = r.score.as_ref();
+        let legacy = score.filter(|s| s.scoring_version < dewpoint_core::scoring::SCORING_VERSION);
+        let measurement = score.and_then(|s| s.measurement);
+        let m = measurement.as_ref();
+        let legacy_metrics = legacy.map(|s| s.metrics);
+        let row = [
             esc(&r.id),
             esc(&r.started_at),
             esc(&r.ended_at),
             esc(&r.device_name),
-            match r.kind { dewpoint_core::scoring::SessionKind::Curve => "curve", _ => "profile" },
+            match r.kind { dewpoint_core::scoring::SessionKind::Curve => "curve", _ => "profile" }.into(),
             esc(&r.display_title()),
-            esc(r.grade()),
-            r.total(),
-            r.xp(),
-            r.duration_s(),
-            r.planned_duration_s,
-            r.target_temp_f,
-            m.map(|x| x.avg_temp_f).unwrap_or(0.0),
-            m.map(|x| x.max_temp_f).unwrap_or(0.0),
-            m.map(|x| x.mean_abs_error_f).unwrap_or(0.0),
-            m.map(|x| x.extraction_pct).unwrap_or(0.0),
-            esc(&r.tags().join("; ")),
-        ));
+            legacy.map(|s| esc(&s.grade)).unwrap_or_default(),
+            number(legacy.map(|s| s.total)),
+            legacy.map(|s| s.xp.to_string()).unwrap_or_default(),
+            number(if legacy.is_some() { Some(r.duration_s()) } else { m.and_then(|v| v.observed_elapsed_s) }),
+            number(if legacy.is_some() { Some(r.planned_duration_s) } else { m.and_then(|v| v.planned_s) }),
+            number(Some(r.target_temp_f)),
+            number(legacy_metrics.map(|v| v.avg_temp_f).or_else(|| m.and_then(|v| v.avg_temp_f))),
+            number(legacy_metrics.map(|v| v.max_temp_f).or_else(|| m.and_then(|v| v.max_temp_f))),
+            number(legacy_metrics.map(|v| v.mean_abs_error_f).or_else(|| m.and_then(|v| v.mean_abs_error_f))),
+            number(legacy_metrics.map(|v| v.extraction_pct)),
+            legacy.map(|s| esc(&s.tags.join("; "))).unwrap_or_default(),
+            score.map(|s| s.scoring_version.to_string()).unwrap_or_default(),
+            m.map(|v| v.valid_samples.to_string()).unwrap_or_default(),
+            number(m.and_then(|v| v.observed_window_s)),
+            number(m.and_then(|v| v.covered_s)),
+            number(m.and_then(|v| v.coverage_pct)),
+            number(m.and_then(|v| v.min_temp_f)),
+            number(m.and_then(|v| v.stability_f)),
+            number(m.and_then(|v| v.target_tracking_pct)),
+            number(m.and_then(|v| v.overshoot_f)),
+            m.map(|v| v.reported_power_samples.to_string()).unwrap_or_default(),
+            number(m.and_then(|v| v.observed_elapsed_s)),
+            number(m.and_then(|v| v.planned_elapsed_pct)),
+        ];
+        out.push_str(&row.join(","));
+        out.push('\n');
     }
     (
         [
