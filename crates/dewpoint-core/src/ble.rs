@@ -902,6 +902,23 @@ impl LinkGeneration {
         self.terminal.send_replace(true);
     }
 
+    async fn send(&self, write: impl std::future::Future<Output = Result<(), btleplug::Error>>) -> Result<(), CoreError> {
+        let mut terminal = self.terminal.subscribe();
+        self.ensure_live()?;
+        let result = tokio::select! {
+            biased;
+            _ = terminal.changed() => return Err(CoreError::NotConnected),
+            result = write => result,
+        };
+        match result {
+            Ok(()) => self.ensure_live(),
+            Err(error) => {
+                self.retire();
+                Err(map_ble_error(error))
+            }
+        }
+    }
+
     /// Only the owning link's explicit shutdown may disconnect the peripheral.
     /// The supervisor never launches a delayed disconnect or reconnect.
     fn claim_disconnect(&self) -> bool {
@@ -936,17 +953,8 @@ impl std::fmt::Debug for BleLink {
 impl Link for BleLink {
     fn mtu(&self) -> Option<u16> { Some(self.peripheral.mtu()) }
     async fn send(&self, data: Vec<u8>) -> Result<(), CoreError> {
-        self.generation.ensure_live()?;
         let wt = if self.write_without_response { WriteType::WithoutResponse } else { WriteType::WithResponse };
-        match self.peripheral.write(&self.cmd_char, &data, wt).await {
-            // If the generation was lost while the OS write was pending, its
-            // effect is unknown; never promote the result as a healthy send.
-            Ok(()) => self.generation.ensure_live(),
-            Err(error) => {
-                self.generation.retire();
-                Err(map_ble_error(error))
-            }
-        }
+        self.generation.send(self.peripheral.write(&self.cmd_char, &data, wt)).await
     }
 
     async fn recv(&self) -> Result<Vec<u8>, CoreError> {
@@ -1247,6 +1255,64 @@ mod tests {
         assert!(!is_reply_notification(&event));
         assert!(!is_reply_notification(&other));
         assert!(!is_reply_notification(&wrong_service));
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_stalled_write_and_rejects_queued_work_without_replay() {
+        #[derive(Default)]
+        struct StalledLink {
+            generation: LinkGeneration,
+            entered: tokio::sync::Notify,
+            sends: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Link for StalledLink {
+            async fn send(&self, _: Vec<u8>) -> Result<(), CoreError> {
+                self.generation.send(async {
+                    self.sends.fetch_add(1, Ordering::SeqCst);
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }).await
+            }
+            async fn recv(&self) -> Result<Vec<u8>, CoreError> { panic!("no write completed") }
+            async fn disconnect(&self) { self.generation.retire(); }
+        }
+
+        let link = Arc::new(StalledLink::default());
+        let client = crate::lorax::LoraxClient::spawn(link.clone());
+        let (inflight, queued, cut) = tokio::join!(biased;
+            client.write("/test/one", &[1], 0),
+            client.write("/test/two", &[2], 0),
+            async {
+                link.entered.notified().await;
+                let cut = Instant::now();
+                link.generation.retire();
+                cut
+            }
+        );
+        println!("DISCONNECT_US {}", cut.elapsed().as_micros());
+        assert!(matches!(inflight, Err(CoreError::NotConnected)), "{inflight:?}");
+        assert!(matches!(queued, Err(CoreError::NotConnected)));
+        assert_eq!(link.sends.load(Ordering::SeqCst), 1);
+        assert!(client.is_dead());
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn write_completion_cannot_revive_a_retired_link() {
+        let generation = LinkGeneration::default();
+        generation.send(async { Ok(()) }).await.unwrap();
+        let result = generation.send(async {
+            generation.retire();
+            Ok(())
+        }).await;
+        assert!(matches!(result, Err(CoreError::NotConnected)));
+        let result = generation.send(async { panic!("retired link submitted a write") }).await;
+        assert!(matches!(result, Err(CoreError::NotConnected)));
+        let fresh = LinkGeneration::default();
+        assert!(matches!(fresh.send(async { Err(btleplug::Error::NotConnected) }).await, Err(CoreError::NotConnected)));
+        assert!(fresh.ensure_live().is_err());
     }
 
     #[test]
