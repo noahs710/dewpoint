@@ -104,26 +104,27 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
     let g = grade_color(p, &grade);
     let kind = read_views::kind_label(s);
     let score = if let Some(t) = thermal {
-        format!("{:.1}/100 · Device thermal", t.total)
+        format!("{:.1} · Thermal · {}°F · +{} XP", t.total, scalar(s.target_temp_f, 0), crate::intelligence::display_xp(s))
     } else if s.scoring_version >= 3 {
-        format!("{} · No grade", crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)))
+        format!("{} · No grade · +{} XP", crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)), crate::intelligence::display_xp(s))
     } else {
         format!("{} · Legacy · {}°F · +{} XP", scalar(s.total, 1), scalar(s.target_temp_f, 0), s.xp)
     };
     // A single readable list row, not three independently styled cards.
     // Put status and score on wrapping lines so they never steal title width.
+    let labels = crate::intelligence::session_labels(s);
     let mut tags = row().w_full().min_w(0.).gap(4.).flex_wrap();
-    for tag in s.tags.iter().take(2) {
-        tags = tags.child(label(crate::intelligence::display_score_tag(tag), 11., 500., MUTED).wrap());
+    for tag in labels.iter().take(2) {
+        tags = tags.child(label(tag.as_str(), 11., 500., MUTED).wrap());
     }
-    if s.tags.len() > 2 {
-        tags = tags.child(mono(format!("+{}", s.tags.len() - 2), 11., MUTED));
+    if labels.len() > 2 {
+        tags = tags.child(mono(format!("+{}", labels.len() - 2), 11., MUTED));
     }
     let mut summary = col().grow(1.).min_w(0.).gap(3.)
         .child(label(&s.title, 14., 600., TEXT).w_full().min_w(0.).wrap_anywhere())
         .child(label(format!("{} · {} · {}", r.date_label, r.duration_label, kind), 12., 400., MUTED).w_full().min_w(0.).wrap_anywhere())
         .child(label(score.as_str(), 12., 500., TEXT).w_full().min_w(0.).wrap_anywhere());
-    if !s.tags.is_empty() { summary = summary.child(tags); }
+    if !labels.is_empty() { summary = summary.child(tags); }
     row()
         .key(format!("history-row-{}", s.id))
         .role("button")
@@ -156,14 +157,15 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
     let grade = crate::intelligence::session_grade(s);
     let thermal = crate::intelligence::thermal_grade(s.scoring_version,s.measurement);
     let g = grade_color(p,&grade);
+    let labels = crate::intelligence::session_labels(s);
     let mut tags = row().w_full().min_w(0.).gap(5.).flex_wrap();
-    for tag in &s.tags {
-        tags = tags.child(label(crate::intelligence::display_score_tag(tag), 11.,500.,MUTED).wrap());
+    for tag in &labels {
+        tags = tags.child(label(tag.as_str(), 11.,500.,MUTED).wrap());
     }
     let (score, note) = if let Some(t)=thermal {
-        (format!("{:.1} / 100",t.total), "Device thermal control".into())
+        (format!("{:.1} / 100",t.total), format!("+{} XP · Device thermal control", crate::intelligence::display_xp(s)))
     } else if s.scoring_version >= 3 {
-        (crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)), "Target tracking · No grade".into())
+        (crate::intelligence::short_tracking(s.measurement.filter(|_|s.scoring_version==3)), format!("+{} XP · Target tracking · No grade", crate::intelligence::display_xp(s)))
     } else {
         (format!("{} / 100", scalar(s.total,1)), format!("Legacy +{} XP",s.xp))
     };
@@ -171,7 +173,7 @@ fn detail_header(p: Palette, s: &SessionSummary) -> El {
         .child(label(&s.title,22.,650.,TEXT).w_full().min_w(0.).wrap_anywhere())
         .child(label(format!("{} · {} · {}",read_views::date_label(&s.started_at),s.device_name,read_views::kind_label(s)),
             12.,400.,MUTED).w_full().min_w(0.).wrap_anywhere());
-    if !s.tags.is_empty() { body=body.child(tags); }
+    if !labels.is_empty() { body=body.child(tags); }
     body.child(row().w_full().min_w(0.).gap(12.).center_y()
         .child(el().size(48.,48.).radius(10.).center().fill(ca(g,0.12)).child(mono(&grade,22.,g)))
         .child(col().grow(1.).min_w(0.).gap(3.)

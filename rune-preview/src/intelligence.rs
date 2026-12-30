@@ -809,6 +809,68 @@ pub(crate) fn display_score_tag(tag: &str) -> &str {
         _ => tag,
     }
 }
+/// Varied XP for every dab result: stored XP for legacy scores, otherwise the
+/// rounded display total (thermal grade, then target tracking, then total).
+pub(crate) fn display_xp(s: &SessionSummary) -> u32 {
+    if s.xp > 0 {
+        return s.xp;
+    }
+    if let Some(t) = thermal_grade(s.scoring_version, s.measurement) {
+        return t.total.round().max(0.) as u32;
+    }
+    if let Some(p) = s
+        .measurement
+        .and_then(|m| m.target_tracking_pct)
+        .filter(|v| v.is_finite())
+    {
+        return p.round().max(0.) as u32;
+    }
+    s.total.round().max(0.) as u32
+}
+
+/// Fun dab labels: stored score tags (display-translated) plus the legacy
+/// labels re-derived from summary metrics for measured sessions, which store
+/// no tags. Thresholds mirror dewpoint-core legacy scoring.
+pub(crate) fn session_labels(s: &SessionSummary) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut push = |t: &str| {
+        if !labels.iter().any(|x| x == t) {
+            labels.push(t.to_string());
+        }
+    };
+    for tag in &s.tags {
+        push(display_score_tag(tag));
+    }
+    let avg_temp = s
+        .measurement
+        .and_then(|m| m.avg_temp_f)
+        .filter(|v| v.is_finite() && *v > 0.)
+        .unwrap_or(s.avg_temp_f);
+    if avg_temp >= 520. {
+        push("High average temp");
+    }
+    if s.duration_s >= 85. {
+        push("Marathon");
+    }
+    let stability = if s.stability_f > 0. {
+        s.stability_f
+    } else {
+        s.measurement
+            .and_then(|m| m.stability_f)
+            .filter(|v| v.is_finite())
+            .unwrap_or(f64::INFINITY)
+    };
+    if stability <= 6. && s.trace_len >= 5 {
+        push("Steady Hand");
+    }
+    if s.kind == dewpoint_core::scoring::SessionKind::Profile && s.target_temp_f >= 540. {
+        push("Hot Start");
+    }
+    if s.duration_s > 0. && s.duration_s <= 25. {
+        push("Brief session");
+    }
+    labels
+}
 
 pub(crate) fn measured_value(value: Option<f64>, precision: usize, unit: &str) -> String {
     value.filter(|v| v.is_finite() && *v >= 0. && (unit != "%" || *v <= 100.))
@@ -935,7 +997,29 @@ mod score_display_tests {
         score.metrics.samples=0;
         assert_eq!(super::display_score_summary(&score), "Insufficient data · Stored score retained");
     }
-}
+
+    #[test]
+    fn measured_sessions_recover_legacy_labels_and_varied_xp() {
+        use dewpoint_core::{scoring::{MeasuredSessionQuality,ScoreBreakdown,SessionKind,SessionMetrics,ThermalGrade,ThermalLetterGrade},session::SessionRecord,snapshot::SessionSummary};
+        let mut record = SessionRecord::new("labels-fixture", "old", "new");
+        record.kind = SessionKind::Profile;
+        record.target_temp_f = 565.;
+        record.score = Some(ScoreBreakdown{scoring_version:3,
+            metrics: SessionMetrics{avg_temp_f:565., stability_f:3., samples:40, ..Default::default()},
+            measurement: Some(MeasuredSessionQuality{thermal_grade:Some(ThermalGrade{total:71.2,grade:ThermalLetterGrade::B}), ..Default::default()}),
+            ..Default::default()});
+        let mut row = SessionSummary::from(&record);
+        row.duration_s = 120.;
+        row.trace_len = 40;
+        assert_eq!(super::session_labels(&row), ["High average temp", "Marathon", "Steady Hand", "Hot Start"]);
+        assert_eq!(super::display_xp(&row), 71);
+        row.scoring_version = 2;
+        row.xp = 78;
+        row.tags = vec!["Cloud Chaser".into()];
+        assert_eq!(super::display_xp(&row), 78);
+        assert_eq!(super::session_labels(&row)[0], "High average temp");
+        assert!(!super::session_labels(&row).iter().any(|l| l == "Cloud Chaser"));
+    }}
 
 pub fn preferences(p: Palette, x: &Experience) -> El {
     col().gap(8.).w_full()

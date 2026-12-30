@@ -677,7 +677,8 @@ pub fn view(
                 })))
             .child(prose("Windows startup settings may override this.", 11.0, 400.0, DIM))
         };
-        let body = if width >= 1160. && p.arrangement != 1 {
+        let two_columns = match p.arrangement { 2 => width >= 760., 1 => false, _ => width >= 1160. };
+        let body = if two_columns {
             let w = (form_width - 12.) / 2.;
             row()
                 .gap(12.)

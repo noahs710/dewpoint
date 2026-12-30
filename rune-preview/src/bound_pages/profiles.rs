@@ -1351,14 +1351,18 @@ pub fn view(
                 .child(label(title,22.,650.,TEXT).wrap())
                 .child(pill("4 slots",MUTED)))
             .child(label(lead,13.,400.,MUTED).wrap()));
-    let stacked = width < 1080. || p.arrangement == 1;
-    let card_width = if stacked { width } else { (width - 12.) / 2. };
+    let tiled = p.arrangement == 2;
+    let stacked = if tiled { width < 700. } else { width < 1080. || p.arrangement == 1 };
+    let four_across = tiled && width >= 1280.;
+    let card_width = if stacked { width } else if four_across { (width - 36.) / 4. } else { (width - 12.) / 2. };
     let card = |i| profile_card(p,i,snap,model,simulator_enabled,editor,live_key,pending,card_width);
     // The detailed slot editor has an approximately 518 point intrinsic minimum.
     // Keep the paired cards at ordinary and large sizes; use full-width stacked cards
     // when two cannot fit, preserving every editor control instead of cropping at the right.
     if stacked {
         page.child(card(0)).child(card(1)).child(card(2)).child(card(3))
+    } else if four_across {
+        page.child(row().w_full().gap(12.0).child(card(0)).child(card(1)).child(card(2)).child(card(3)))
     } else {
         page.child(row().w_full().gap(12.0).child(card(0)).child(card(1)))
             .child(row().w_full().gap(12.0).child(card(2)).child(card(3)))

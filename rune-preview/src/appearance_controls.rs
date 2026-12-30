@@ -174,7 +174,7 @@ pub(crate) enum Tab {
 impl Tab {
     pub(crate) fn for_control(key:&str)->Self {
         match key {
-            "appearance-toast-style" | "appearance-spacing-slider" | "appearance-workspace-scale" | "settings-edit-layout" => Self::Workspace,
+            "appearance-toast-style" | "appearance-workspace-scale" | "settings-edit-layout" => Self::Workspace,
             "personalization" | "experience-adaptive" | "experience-hud_order" | "experience-bars" | "experience-mini" | "widget-temp" | "widget-score" | "hud-position-panel" | "hud-glass-tint-slider" | "hud-glass-reflection-slider" => Self::Hud,
             _ if key.starts_with("glass-") || key.starts_with("opacity-") => Self::Glass,
             _ => Self::Themes,
@@ -468,7 +468,6 @@ pub(crate) fn workspace(s:&State,p:Palette)->El {
                 .on_press(|s:&mut State|s.experience.reset_workspace_scale(s.live_launch))
                 .child(label("Reset scale",11.,600.,p.secondary))))
         .child(PreferenceRange::SCALE.slider(p,x,"appearance-workspace-scale","Interface scale","%"))
-        .child(PreferenceRange::SPACING.slider(p,x,"appearance-spacing-slider","Workspace spacing"," px"))
 }
 
 fn set_hud_glass(s: &mut State, glass: crate::glass_surface_candidate::HudGlass) {
@@ -808,7 +807,7 @@ mod accessible_slider_tests {
     }
 
     #[test]
-    fn workspace_sliders_use_existing_scale_bounds_and_ordered_spacing_values() {
+    fn workspace_scale_slider_uses_existing_scale_bounds() {
         let mut rt=Runtime::new(State::default(),|s:&State,_:&mut Cx<State>|workspace(s,crate::palette::THEMES[0]),
             (320.,340.),Env::new(true,1.));rt.frame(0.);
         rt.focus_by_role("slider","Interface scale");
@@ -820,17 +819,11 @@ mod accessible_slider_tests {
         assert_eq!(rt.state.experience.workspace_scale_percent(),250);
         rt.click("appearance-scale-reset");rt.frame(0.2);
         assert_eq!(rt.state.experience.workspace_scale_percent(),100);
-        rt.focus_by_role("slider","Workspace spacing");
-        key(&mut rt,Key::Home);
-        assert_eq!(rt.state.experience.setting("spacing"),1);
-        key(&mut rt,Key::Right);
-        assert_eq!(rt.state.experience.gutter(),9.);
-        key(&mut rt,Key::End);
-        assert_eq!(rt.state.experience.setting("spacing"),0);
         let saved=rt.state.experience.prefs.clone();
         rt.update(|s,_|s.experience.begin_layout());rt.frame(0.3);
+        rt.focus_by_role("slider","Interface scale");
         key(&mut rt,Key::Home);
-        assert_eq!(rt.state.experience.setting("spacing"),1);
+        assert_eq!(rt.state.experience.workspace_scale_percent(),25);
         rt.update(|s,_|s.experience.finish_layout(false,false));rt.frame(0.4);
         assert_eq!(rt.state.experience.prefs,saved);
         assert_eq!(rt.state.bridge.pending_count(),0);

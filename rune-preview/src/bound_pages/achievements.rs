@@ -202,8 +202,8 @@ fn badges(p:Palette, model:&AchievementsView<'_>, width:f32, s:&State, snap:&Sna
         }
         page=page.child(cats);
     }
-    let cols=if width<540.{1}else if width<900.{2}else{3};
-    let columns=(3-p.arrangement.min(2)).min(cols);
+    let cols=if width<540.{1}else if width<900.{2}else if width<1200.{3}else{5};
+    let columns=[3,2,1,4,5][p.arrangement.min(4)].min(cols);
     let mut displayed=false;
     for group in &model.groups {
         let shown=group.cards.iter().filter(|d|visible_badge(d.achievement)).collect::<Vec<_>>();

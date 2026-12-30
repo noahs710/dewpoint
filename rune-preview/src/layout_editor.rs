@@ -30,7 +30,7 @@ const ARRANGEMENTS: [(&str, &str, &[&str]); 8] = [
         &["Classic", "Equal", "Wide dial", "Wide cards"],
     ),
     ("curve_layout", "Library", &["Normal", "Slim", "Wide"]),
-    ("profile_layout", "Slots", &["Auto", "Stacked"]),
+    ("profile_layout", "Slots", &["Auto", "Stacked", "Tiled"]),
     (
         "light_layout",
         "Lighting",
@@ -44,9 +44,15 @@ const ARRANGEMENTS: [(&str, &str, &[&str]); 8] = [
     (
         "award_layout",
         "Badges",
-        &["Three across", "Two across", "One across"],
+        &[
+            "Three across",
+            "Two across",
+            "One across",
+            "Four across",
+            "Five across",
+        ],
     ),
-    ("settings_layout", "Panels", &["Auto", "Stacked"]),
+    ("settings_layout", "Panels", &["Auto", "Single column", "Two columns"]),
     ("theme_layout", "Swatches", &["Auto", "Large", "Full width"]),
 ];
 
@@ -151,10 +157,9 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
             }
         })
 }
-const FIELDS: [&str; 10] = [
+const FIELDS: [&str; 9] = [
     "column_percent",
     "scale",
-    "spacing",
     "split",
     "plot",
     "order",
@@ -293,8 +298,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                             s.experience.preview_layout("scale", json!((scale + WORKSPACE_SCALE_STEP).min(WORKSPACE_SCALE_MAX)))
                         }),
                 ),
-        )
-        .child(crate::appearance_controls::PreferenceRange::SPACING.slider(p,x,"layout-spacing","Spacing"," px"));
+        );
     let page = s.page.min(ARRANGEMENTS.len() - 1);
     let (key, name, options) = ARRANGEMENTS[page];
     tools = tools
@@ -527,10 +531,9 @@ mod tests {
         assert!(rt.state.experience.layout.is_none());
         assert_eq!(rt.state.experience.zoom(), 1.);
         click(&mut rt, "edit-layout");
-        rt.focus_by_role("slider","Spacing");
-        rt.key(rune::KeyEvent{key:rune::Key::Home,mods:rune::Mods::NONE});
+        click(&mut rt, "layout-larger");
         click(&mut rt, "layout-save");
-        assert_eq!(rt.state.experience.setting("spacing"), 1);
+        assert_eq!(rt.state.experience.zoom(), 1.01);
         assert!(rt.find("dashboard-hide-0").is_none());
         click(&mut rt, "edit-layout");
         for (page, (key, _, _)) in ARRANGEMENTS.iter().enumerate() {
