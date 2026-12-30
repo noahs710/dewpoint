@@ -173,6 +173,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $app = ( & target/release/dewpoint-rune-preview.exe --version | Out-String ).Trim()
           if ($LASTEXITCODE -ne 0 -or $app -ne "Dewpoint $env:VERSION (stable)") { throw "Unexpected application version: $app" }
+      - name: Build delta helper
+        if: needs.version.outputs.previous != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/delta-release.log -- build --locked --release --manifest-path rune-preview/Cargo.toml --features release-delta --example release_delta --target-dir target
+          if ($LASTEXITCODE -ne 0) { throw "Delta tool build failed" }
+
+      - name: Build manifest signer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/signer-release.log -- build --locked --release --manifest-path rune-preview/sdk/Cargo.toml -p rune-update --features manifest-sign --bin rune-update-sign
+          if ($LASTEXITCODE -ne 0) { throw "Manifest signer build failed" }
+
       - name: Archive Cargo compiler diagnostics
         if: always()
         uses: actions/upload-artifact@v7
@@ -187,6 +202,21 @@ jobs:
         with:
           name: dewpoint-app-${{ needs.version.outputs.version }}
           path: target/release/dewpoint-rune-preview.exe
+          retention-days: 3
+
+      - name: Upload manifest signer
+        uses: actions/upload-artifact@v7
+        with:
+          name: dewpoint-signer-${{ needs.version.outputs.version }}
+          path: target/release/rune-update-sign.exe
+          retention-days: 3
+
+      - name: Upload delta helper
+        if: needs.version.outputs.previous != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: dewpoint-delta-${{ needs.version.outputs.version }}
+          path: target/release/examples/release_delta.exe
           retention-days: 3
 
       - name: Measure Cargo cache admission budget
@@ -206,7 +236,7 @@ jobs:
 
 
   tools:
-    name: Build installer and update tools
+    name: Build installer and dependency notices
     needs: version
     if: needs.version.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -237,21 +267,6 @@ jobs:
           python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/installer-release.log -- build --release --locked --manifest-path installer/Cargo.toml --target-dir target
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed for dewpoint-setup" }
 
-      - name: Build delta helper
-        if: needs.version.outputs.previous != ''
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/delta-release.log -- build --locked --release --manifest-path rune-preview/Cargo.toml --features release-delta --example release_delta --target-dir target
-          if ($LASTEXITCODE -ne 0) { throw "Delta tool build failed" }
-
-      - name: Build manifest signer
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/signer-release.log -- build --locked --release --manifest-path rune-preview/sdk/Cargo.toml -p rune-update --features manifest-sign --bin rune-update-sign
-          if ($LASTEXITCODE -ne 0) { throw "Manifest signer build failed" }
-
       - name: Verify built installer version
         shell: pwsh
         run: |
@@ -273,21 +288,6 @@ jobs:
         with:
           name: dewpoint-setup-${{ needs.version.outputs.version }}
           path: target/release/dewpoint-setup.exe
-          retention-days: 3
-
-      - name: Upload manifest signer
-        uses: actions/upload-artifact@v7
-        with:
-          name: dewpoint-signer-${{ needs.version.outputs.version }}
-          path: target/release/rune-update-sign.exe
-          retention-days: 3
-
-      - name: Upload delta helper
-        if: needs.version.outputs.previous != ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: dewpoint-delta-${{ needs.version.outputs.version }}
-          path: target/release/examples/release_delta.exe
           retention-days: 3
 
       - name: Upload dependency notices

@@ -74,3 +74,83 @@ jobs:
         with:
           key: ${{ steps.prepare.outputs.key }}
           path: ${{ steps.prepare.outputs.paths }}
+  release-warm:
+    name: Warm release cache
+    if: github.event_name == 'push' && !inputs.release_version
+    runs-on: windows-latest
+    timeout-minutes: 60
+    concurrency:
+      group: release-warm-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: never
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: prepare
+        uses: ./.github/actions/prepare
+        with:
+          profile: release
+          suite: release
+
+      - name: Resolve candidate version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidate = python rune-parity/release_updater.py --print-version
+          if ($LASTEXITCODE -ne 0 -or !$candidate) { throw "Cannot resolve candidate version" }
+          "DEWPOINT_BUILD_VERSION=$candidate" >> $env:GITHUB_ENV
+          Write-Host "Warming release cache for Dewpoint $candidate"
+
+      - name: Build Dewpoint release executable
+        shell: pwsh
+        env:
+          DEWPOINT_ENABLE_SIMULATOR: "1"
+          DEWPOINT_NO_VOICE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/warm-rune-release.log -- build --release --locked --manifest-path rune-preview/Cargo.toml -p dewpoint-rune-preview --target-dir target --timings
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed for dewpoint-rune-preview" }
+
+      - name: Build Dewpoint Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/warm-installer-release.log -- build --release --locked --manifest-path installer/Cargo.toml --target-dir target
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed for dewpoint-setup" }
+
+      - name: Build delta helper
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/warm-delta-release.log -- build --locked --release --manifest-path rune-preview/Cargo.toml --features release-delta --example release_delta --target-dir target
+          if ($LASTEXITCODE -ne 0) { throw "Delta tool build failed" }
+
+      - name: Build manifest signer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python rune-parity/cargo_ci_log.py --log work/ci-diagnostics/warm-signer-release.log -- build --locked --release --manifest-path rune-preview/sdk/Cargo.toml -p rune-update --features manifest-sign --bin rune-update-sign
+          if ($LASTEXITCODE -ne 0) { throw "Manifest signer build failed" }
+
+      - id: budget
+        if: success() && steps.prepare.outputs.hit != 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: python rune-parity/cache_budget.py
+
+      - name: Save bounded release cache
+        if: success() && steps.budget.outputs.release == 'true' && steps.prepare.outputs.hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.prepare.outputs.key }}
+          path: ${{ steps.prepare.outputs.paths }}

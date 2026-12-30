@@ -23,6 +23,14 @@ runs:
     - uses: actions/setup-python@v7
       with:
         python-version: "3.12"
+    - uses: mozilla-actions/sccache-action@v0.0.11
+      with:
+        token: ${{ github.token }}
+    - name: Route Rust compilation through sccache
+      shell: pwsh
+      run: |
+        "RUSTC_WRAPPER=sccache" >> $env:GITHUB_ENV
+        "SCCACHE_GHA_ENABLED=true" >> $env:GITHUB_ENV
     - shell: pwsh
       run: |
         $ErrorActionPreference = 'Stop'
