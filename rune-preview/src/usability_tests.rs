@@ -95,6 +95,38 @@ fn first_look_respects_device_filter_and_opens_the_chosen_session() {
 }
 
 #[test]
+fn first_look_opens_device_session_beyond_global_history_cap() {
+    use dewpoint_core::{fields::Family, session::SessionRecord, snapshot::{SessionSummary, Snapshot}};
+    let mut snap = Snapshot::default();
+    let make_record = |id: String, family: Family, device_name: &str| {
+        let mut r = SessionRecord::new(
+            id,
+            "2026-12-29T20:00:00-05:00",
+            "2026-12-29T20:00:48-05:00",
+        );
+        r.family = family;
+        r.device_name = device_name.into();
+        SessionSummary::from(&r)
+    };
+    snap.sessions = (0..read_views::HISTORY_LIST_LIMIT + 1)
+        .map(|i| make_record(format!("other-{i}"), Family::Peak, "Other device"))
+        .collect();
+    snap.sessions.push(make_record("wanted".into(), Family::Proxy, "Selected device"));
+    let key = read_views::history_device_label(snap.sessions.last().unwrap());
+    let mut state = State::from_preview_snapshot(snap);
+    state.experience.set("history_device", serde_json::json!(key), false);
+    state.page(0);
+    let mut rt = Runtime::new(state, view, (1280., 800.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.click("landing-open-latest");
+    rt.frame(0.1);
+    assert_eq!(rt.state.selected_session.as_deref(), Some("wanted"));
+    assert!(rt.find("history-row-wanted").is_some());
+    assert!(rt.find("history-row-other-0").is_none());
+    assert_eq!(rt.state.bridge.pending_count(), 0);
+}
+
+#[test]
 fn first_look_returns_to_the_saved_record_without_a_sample() {
     let mut state = State::default();
     intelligence::fixture(&mut state, intelligence::Tab::Compare);

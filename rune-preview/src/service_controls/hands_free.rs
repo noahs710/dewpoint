@@ -97,7 +97,7 @@ pub(crate) fn guide(p: Palette, s: &State) -> El {
     let mut panel = col().key("hands-free-guide").w_full().gap(8.)
         .child(label("Hands-Free guide", 17., 650., TEXT))
         .child(label(wake, 13., 550., p.primary).wrap())
-        .child(label("Say “page” and a number, or name a page. Numbers only navigate.", 12., 450., MUTED).wrap());
+        .child(label("Say “page three” or a page name. Numbers only navigate.", 12., 450., MUTED).wrap());
     let mut choices = row().gap(6.).flex_wrap().w_full();
     for entry in COMMANDS {
         if let UiCommand::Page(page) = entry.command {
@@ -107,21 +107,20 @@ pub(crate) fn guide(p: Palette, s: &State) -> El {
     }
     panel = panel.child(choices);
     for (group, examples) in [
-        ("Move around", "Next page · Previous page · Go back · Scroll up · Scroll down · Scroll to top · Scroll to bottom"),
-        ("Get your bearings", "Where am I · Read this page · Repeat that · What can I say · Show numbers"),
-        ("Find a control", "Open Hands-Free · Open local AI · Open spoken replies · Find setting GPU · Open connection diagnostics"),
-        ("Check in", "Battery level · Current temperature · Session status · Active profile · Open last session"),
-        ("Control local settings", "Make text larger, turn captions on or off, set atmosphere to 150 percent, read coach pace, increase coach frequency, change reply style."),
-        ("Customize glass", "Set window opacity to 80 percent, lower HUD tint, make HUD glass acrylic, zoom to 125 percent, make toast style clear glass."),
-        ("General settings", "Read auto record, turn unlock notifications off, enable live scoring, tell me the minimize to tray setting."),
-        ("Natural session requests", "With your selected wake: start up a dab, heat that chamber up, dab time. Say stop or no wait stop to cancel an active request."),
-        ("Make it easier to see", "Open HUD · Turn on captions · Turn on high contrast · Reduce motion · Next theme"),
-        ("Stay in control", "Cancel · Close dialog · Pause hands free · Resume hands free"),
+        ("Navigation", "Next page · Go back · Scroll down · Show numbers"),
+        ("Help", "Where am I · Repeat that · What can I say"),
+        ("Settings", "Find setting GPU · Open spoken replies · Open connection diagnostics"),
+        ("Device", "Battery level · Current temperature · Active profile · Session status"),
+        ("Display", "Open HUD · Turn on captions · Reduce motion · Make text larger"),
+        ("Voice", "Read coach pace · Change reply style · Pause hands free · Resume hands free"),
+        ("Session", "Start a session · Heat up the chamber · Stop. Starts follow your confirmation setting."),
     ] {
-        panel = panel.child(label(group, 13., 650., TEXT))
-            .child(label(examples, 12., 450., MUTED).wrap());
+        panel = panel.child(crate::settings_nav::separator()).child(
+            row().w_full().gap(12.).center_y()
+                .child(label(group, 13.5, 600., TEXT).w(100.))
+                .child(label(examples, 13., 450., MUTED).grow(1.).min_w(0.).wrap()));
     }
-    panel.child(label("Pause keeps the microphone listening for resume and stop. Mute releases capture; unmute with Ctrl Shift M, the Unmute button, or your operating system’s voice access. An addressed Cancel closes a dialog or pending confirmation; say Stop to end a session.", 12., 500., TEXT).wrap())
+    panel.child(label("Pause still listens for Resume and Stop. Mute stops capture. Use Ctrl+Shift+M to unmute. Cancel closes a dialog or pending confirmation.", 12., 500., TEXT).wrap())
 }
 
 impl State {

@@ -492,9 +492,8 @@ pub(super) fn reports(p: Palette, s: &State) -> El {
     }
     let group = ["Profile & curve", "Family", "Chamber"][x.setting("report_group").min(2) as usize];
     body = body.child(
-        line()
+        col().w_full().min_w(0.).gap(8.)
             .child(label("Score breakdown", 15., 600., TEXT))
-            .child(el().grow(1.))
             .child(crate::experience::choice(
                 p,
                 x,

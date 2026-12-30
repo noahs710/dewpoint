@@ -21,6 +21,42 @@ impl Drop for Data {
 }
 
 #[test]
+fn direct_schedule_and_retention_choices_preserve_the_other_preference() {
+    let mut x = Experience::default();
+    x.prefs["backups"] = json!({"days": 0, "keep": 7});
+    x.backups.next = Some(Instant::now());
+
+    assert!(apply_backup_preference(&mut x, BackupPreference::Schedule(7)));
+    assert_eq!(settings(&x), (7, 7));
+    assert!(x.backups.next.is_none());
+    assert!(!apply_backup_preference(&mut x, BackupPreference::Schedule(7)));
+    assert!(apply_backup_preference(&mut x, BackupPreference::Retention(14)));
+    assert_eq!(settings(&x), (7, 14));
+    assert!(apply_backup_preference(&mut x, BackupPreference::Schedule(0)));
+    assert_eq!(settings(&x), (0, 14));
+    assert!(!apply_backup_preference(&mut x, BackupPreference::Retention(99)));
+    assert_eq!(settings(&x), (0, 14));
+}
+
+#[test]
+fn preview_lists_backup_choices_but_never_changes_preferences() {
+    fn render(s: &State, _: &mut rune::Cx<State>) -> El {
+        panel(rune::col(), crate::palette::THEMES[0], s)
+    }
+    let mut rt = rune::Runtime::new(State::default(), render, (720., 520.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    let before = rt.state.experience.prefs.clone();
+    for key in ["backup-schedule-0", "backup-schedule-1", "backup-schedule-2",
+                "backup-keep-0", "backup-keep-1", "backup-keep-2"] {
+        assert!(rt.find(key).is_some(), "{key}");
+        rt.click(key);
+        rt.frame(0.1);
+    }
+    assert_eq!(rt.state.experience.prefs, before);
+    assert_eq!(rt.state.bridge.pending_count(), 0);
+}
+
+#[test]
 fn selected_restore_preserves_unselected_files_and_saves_originals() {
     let Data(ref dir) = Data::new();
     let mut preview = preview_backup(&super::super::build_backup(dir).unwrap()).unwrap();

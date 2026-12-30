@@ -428,7 +428,7 @@ pub fn battery_lab(x: &crate::experience::Experience, snap: &Snapshot) -> Vec<St
     let temp = active.map_or(0., |p| p.temp_f);
     let dur = active.map_or(0., |p| p.duration_s);
     if runs.is_empty() {
-        out.push("No completed discharge runs yet. An estimate needs about 5 minutes and a 2% drop off charger.".into());
+        out.push("Battery estimate needs 5 minutes unplugged and a 2% drop.".into());
     } else {
         let typical = runs.iter().sum::<f64>() / runs.len() as f64;
         let scale = if temp > 1. && dur > 0. {
@@ -570,7 +570,7 @@ pub fn thermal_insights(snap: &Snapshot, _x: &crate::experience::Experience) -> 
     } else {
         out.push("No recent thermal history yet.".into());
     }
-    out.push("Thermal guidance never relaxes safety cutoffs; limits remain unchanged.".into());
+    out.push("Guidance never relaxes safety cutoffs.".into());
     out
 }
 pub fn connection_doctor(snap: &Snapshot, x: &crate::experience::Experience) -> Vec<String> {
@@ -1209,7 +1209,7 @@ pub fn taste_guide(
             av.total_cmp(&bv)
         });
     let Some((band, (scores, samples))) = best else {
-        return vec!["Rating guide: rate at least two sessions in a recorded temperature band to compare your preferences.".into()];
+        return vec!["Please rate at least two sessions in the same temperature range.".into()];
     };
     let avg = scores.iter().sum::<f64>() / scores.len() as f64;
     let mut out = vec![format!(
@@ -2431,18 +2431,18 @@ pub fn voice_profile_lines(
 ) -> Vec<String> {
     let profile = device_voice_profile(x, snap, voice_prefs);
     vec![
-        format!("Voice profile for {} ({}) · saved separately under {}", profile.device, profile.family, if x.key.starts_with("device:") { &x.key } else { "default profile" }),
+        format!("{} · {}", profile.device, profile.family),
         format!("Wake: {} · Voice: {} · Length: {} · Humor: {} · Speaker: {} · Vocabulary: {}", profile.wake, profile.voice, profile.length, profile.humor, profile.speaker, if profile.vocabulary.is_empty() { "none".into() } else { profile.vocabulary.join(", ") }),
         "Wake phrases and voice preferences are saved per device.".into(),
     ]
 }
 
 fn line(v: impl Into<String>) -> El {
-    label(v.into(), 11.5, 500., MUTED).w_full().wrap()
+    label(v.into(), 13., 450., MUTED).w_full().wrap()
 }
 fn head(_p: Palette, title: &str, key: &str) -> El {
     col().w_full().min_w(0.).gap(7.).child(crate::settings_nav::separator())
-        .child(label(title, 12., 650., TEXT).key(key).w_full().wrap())
+        .child(label(title, 15., 650., TEXT).key(key).w_full().wrap())
 }
 
 fn current_share_options(x: &crate::experience::Experience) -> ShareOptions {
@@ -2484,7 +2484,7 @@ fn coach_status_message(
 ) -> &'static str {
     use dewpoint_core::fields::{ChamberType, OpState};
     use dewpoint_voice::VoiceState;
-    if !enabled { return "Off. Turn Voice coach on to enable automatic prompts."; }
+    if !enabled { return "Off · No automatic prompts"; }
     if !live { return "Preview only · Audio off"; }
     if snap.connection.status != ConnStatus::Connected || snap.device.as_ref().is_none_or(|d| d.is_demo || d.serial.trim().is_empty()) {
         return "On, waiting for a connected device.";
@@ -2537,8 +2537,8 @@ fn coach_pace_slider(p: Palette, x: &crate::experience::Experience) -> El {
     let travel = w - knob;
     let progress = value as f32 / 100.;
     col().w_full().gap(5.)
-        .child(label(format!("Status update frequency: {value}%"), 12., 650., TEXT))
-        .child(label(format!("Routine status spacing: {interval:.1}s · {}", if x.coach.learned_ms.is_some() {"adapted from observed timing"} else {"default cadence"}), 11., 450., MUTED).w_full().wrap())
+        .child(label(format!("Notification frequency · {value}%"), 12., 650., TEXT))
+        .child(label(format!("Every {interval:.1} s · {}", if x.coach.learned_ms.is_some() {"Adaptive"} else {"Default"}), 11., 450., MUTED).w_full().wrap())
         .child(row().w_full().gap(6.).center_y().flex_wrap()
             .child(crate::experience::chip(p,"−").key("coach-pace-minus").label("Fewer status updates")
                 .on_press(move |s:&mut State| {let next=coach_pace(&s.experience).saturating_sub(10);set_coach_pace(s,next,true);}))
@@ -2555,7 +2555,6 @@ fn coach_pace_slider(p: Palette, x: &crate::experience::Experience) -> El {
                 .child(rune::el().absolute(progress*travel,4.).size(knob,knob).radius(knob/2.).fill(c(p.secondary))))
             .child(crate::experience::chip(p,"+").key("coach-pace-plus").label("More frequent status updates")
                 .on_press(move |s:&mut State| {let next=(coach_pace(&s.experience)+10).min(100);set_coach_pace(s,next,true); })))
-        .child(label("Fewer ← status alerts → More frequent",10.5,450.,MUTED).wrap())
 }
 
 pub fn flow_panel(p: Palette, s: &State) -> El {
@@ -2579,12 +2578,10 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             s.live_launch && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000,
             voice_state, another_caption);
         card = card
-            .child(label("Voice coach status", 13., 650., TEXT))
             .child(label(status, 12., 650., if enabled { p.primary } else { MUTED }).w_full().wrap().key("coach-status").role("status"))
             .child(line("Device readings only · No microphone or device controls"));
         card = card.child(coach_pace_slider(p, x))
-            .child(crate::experience::choice(p, x, "coach_style", "Coach style", &COACH_STYLES))
-            .child(line("Pacing affects routine notifications only."));
+            .child(crate::experience::choice(p, x, "coach_style", "Coach style", &COACH_STYLES));
         card = card.child(crate::experience::choice(
             p,
             x,
@@ -2597,119 +2594,34 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Captions only · Install a voice in Hands-Free & AI." }
             else if coach_can_speak(s) { "Voice files installed · Verified before playback" }
             else { "Captions only · Stop the microphone to hear prompts." };
-        card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
-            .child(line("Voices in Hands-Free & AI → Spoken replies"));
+        card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"));
         if enabled && let Some((text, _)) = &x.last_coach {
             card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }
         if let Some(hint) = conversation_hint(x, monotonic) {
             card = card.child(line(hint).key("flow-conversation"));
         }
-        let a = x;
-        card = card
-            .child(head(p, "ACCESSIBILITY", "flow-accessibility"))
-            .child(
-                row()
-                    .gap(6.)
-                    .flex_wrap()
-                    .child(
-                        crate::experience::chip(
-                            p,
-                            format!(
-                                "Large HUD · {}",
-                                if a.setting("a11y_large") == 1 {
-                                    "On"
-                                } else {
-                                    "Off"
-                                }
-                            ),
-                        )
-                        .key("a11y-large")
-                        .on_press(|s: &mut State| {
-                            let v = if s.experience.setting("a11y_large") == 1 {
-                                0
-                            } else {
-                                1
-                            };
-                            s.experience.set("a11y_large", json!(v), s.live_launch)
-                        }),
-                    )
-                    .child(
-                        crate::experience::chip(
-                            p,
-                            format!(
-                                "High contrast · {}",
-                                if a.setting("a11y_contrast") == 1 {
-                                    "On"
-                                } else {
-                                    "Off"
-                                }
-                            ),
-                        )
-                        .key("a11y-contrast")
-                        .on_press(|s: &mut State| {
-                            let v = if s.experience.setting("a11y_contrast") == 1 {
-                                0
-                            } else {
-                                1
-                            };
-                            s.experience.set("a11y_contrast", json!(v), s.live_launch)
-                        }),
-                    )
-                    .child(
-                        crate::experience::chip(
-                            p,
-                            format!(
-                                "Reduced motion · {}",
-                                if a.setting("a11y_motion") == 1 {
-                                    "On"
-                                } else {
-                                    "Off"
-                                }
-                            ),
-                        )
-                        .key("a11y-motion")
-                        .on_press(|s: &mut State| {
-                            let v = if s.experience.setting("a11y_motion") == 1 {
-                                0
-                            } else {
-                                1
-                            };
-                            s.experience.set("a11y_motion", json!(v), s.live_launch)
-                        }),
-                    )
-                    .child(
-                        crate::experience::chip(
-                            p,
-                            format!(
-                                "Captions · {}",
-                                if a.setting("a11y_captions") == 0 {
-                                    "On"
-                                } else {
-                                    "Off"
-                                }
-                            ),
-                        )
-                        .key("a11y-captions")
-                        .on_press(|s: &mut State| {
-                            let v = if s.experience.setting("a11y_captions") == 0 {
-                                1
-                            } else {
-                                0
-                            };
-                            s.experience.set("a11y_captions", json!(v), s.live_launch)
-                        }),
-                    ),
-            );
-        card = card.child(crate::settings_nav::disclosure(p, s, "coach-details", "How the coach works",
-            "Captions, audio availability and automatic status pacing", || {
+        card = card.child(head(p, "Accessibility", "flow-accessibility"));
+        for (field, title, options) in [
+            ("a11y_large", "Large HUD", &["Off", "On"]),
+            ("a11y_contrast", "High contrast", &["Off", "On"]),
+            ("a11y_motion", "Reduced motion", &["Off", "On"]),
+            ("a11y_captions", "Captions", &["On", "Off"]),
+        ] {
+            card = card.child(crate::experience::choice(p, x, field, title, options));
+        }
+        card = card.child(crate::settings_nav::disclosure(p, s, "coach-details", "Coach details",
+            "Audio, timing and saved voice settings", || {
                 let mut details = col().w_full().min_w(0.).gap(6.)
-                    .child(head(p, "COACH DETAILS", "coach-how-to"))
+                    .key("coach-how-to")
                     .child(line("Connect a device to save preferences. Open the HUD for captions."))
                     .child(line("Coach audio requires a stopped microphone. Muting pauses prompts."))
                     .child(line("Notification timing adapts to complete traces. Follow device safety indicators."))
                     .child(line("Use Tab to move between controls and Enter to select."));
                 for l in forecast_lines(&snap, x) { details = details.child(line(l)); }
+                let prefs = s.service_ui.status.as_ref().map(|h| &h.voice_prefs);
+                details = details.child(head(p, "Saved voice profile", "flow-voice-profiles"));
+                for l in voice_profile_lines(x, &snap, prefs) { details = details.child(line(l)); }
                 details
             }));
     }
@@ -2718,18 +2630,23 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             card = card.child(line(l));
         }
 
-        card = card.child(head(p, "CLOUD LAB", "flow-cloud-lab"));
+        card = card.child(head(p, "Session comparison", "flow-cloud-lab"));
         if let Some(record) = s.selected_session_detail.as_ref() {
             for l in cloud_lab_lines(record, &snap.sessions) {
                 card = card.child(line(l));
             }
         } else {
-            card = card.child(line("Select a session in History to compare traces."));
+            return card.child(line("Choose a scored session to compare traces or export a share card."))
+                .child(crate::experience::chip(p, "Open session history").key("settings-choose-session")
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                        s.page(4);
+                        crate::intelligence::route(s, crate::intelligence::Tab::Recent, tx);
+                    }));
         }
 
         card = card.child(head(
             p,
-            "SHARE CARDS · local files only",
+            "Share card",
             "flow-share-cards",
         ));
         if let Some(record) = s.selected_session_detail.as_ref() {
@@ -2909,14 +2826,10 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                     ),
             );
             card = card.child(line("Animated SVG or still PNG · 24-bit BMP backgrounds for PNG · Saved locally"));
-        } else {
-            card = card.child(line(
-                "Select a scored session in History to preview and export a local share card.",
-            ));
         }
     }
     if section == 2 {
-        card = card.child(head(p, "QUICK CORRECTION PREVIEWS", "flow-corrections"));
+        card = card.child(head(p, "Preview a one-time adjustment", "flow-corrections"));
         card = card.child(
             row()
                 .gap(6.)
@@ -2957,7 +2870,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         }
         card = card.child(line("Review the one-time change before sending."));
 
-        card = card.child(head(p, "PROFILE COLLECTIONS", "flow-collections"));
+        card = card.child(head(p, "Saved profiles", "flow-collections"));
         let search_local = TextEdit::new("");
         let search = x.collection_search.as_ref().unwrap_or(&search_local);
         let query = search.text.clone();
@@ -3073,12 +2986,12 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             );
         }
 
-        card = card.child(head(p, "THEME STUDIO 2.0", "flow-theme-studio"));
+        card = card.child(head(p, "Theme settings", "flow-theme-studio"));
         card = card.child(row().gap(6.).flex_wrap()
-        .child(crate::experience::choice(p, x, "gradient", "Live glass gradient", &["Theme", "Dusk", "Glacier", "Citrus"]))
+        .child(crate::experience::choice(p, x, "gradient", "Gradient", &["Theme", "Dusk", "Glacier", "Citrus"]))
         .child(crate::experience::choice(p, x, "density", "Glass depth", &["Theme", "Clear", "Soft", "Deep"]))
         .child(crate::experience::choice(p, x, "ambient", "Particles", &["Off", "On"]))
-        .child(crate::experience::choice(p, x, "type_size", "Typography", &["Standard", "Compact", "Large"]))
+        .child(crate::experience::choice(p, x, "type_size", "Text size", &["Standard", "Compact", "Large"]))
         .child(crate::experience::choice(p, x, "adaptive", "HUD style", &["Standard", "Adaptive"]))
         .child(crate::experience::chip(p, "Save studio preset").key("theme-save-preset").on_press(|s:&mut State|{
             let x=&mut s.experience;let slot=format!("saved{}",x.setting("preset"));
@@ -3109,7 +3022,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
     if section == 2 {
         card = card.child(head(
             p,
-            "PROFILE RECIPES · validated and inert until reviewed",
+            "Profile recipes",
             "flow-recipes",
         ));
 
@@ -3182,7 +3095,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         }
     }
     if section == 4 {
-        card = card.child(head(p, "DEVICE CARE", "flow-device-care"));
+        card = card.child(head(p, "Chamber maintenance", "flow-device-care"));
         for l in chamber_guidance(&snap, x) {
             card = card.child(line(l));
         }
@@ -3201,7 +3114,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             );
         }
         card = card.child(checks).child(
-            crate::experience::chip(p, "Confirm maintenance (owner)")
+            crate::experience::chip(p, "Confirm completed maintenance")
                 .key("chamber-confirm")
                 .on_press(|s: &mut State| {
                     let snap = s.bridge.snapshot();
@@ -3219,130 +3132,69 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             card = card.child(line(l));
         }
 
-        let report = connection_doctor(&snap, x).join("\n");
-        card = card.child(head(p, "CONNECTION DOCTOR", "flow-connection-doctor"));
-        for l in connection_doctor(&snap, x) {
-            card = card.child(line(l));
-        }
-        let report_copy = report.clone();
-        card = card.child(
-            crate::experience::chip(p, "Copy local report")
-                .key("connection-copy")
-                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
-                    tx.copy_then(report_copy.clone(), |state: &mut State, result, _| {
-                        state.experience.note = match result {
-                            Ok(()) => "Report copied.".into(),
-                            Err(e) => format!("Could not copy: {e}"),
-                        }
-                    });
-                }),
-        );
+        card = card.child(crate::settings_nav::disclosure(p, s, "device-history", "Device history",
+            "Connection report, event timeline and activity", || {
+                let mut card = col().w_full().min_w(0.).gap(10.);
+                let report = connection_doctor(&snap, x).join("\n");
+                card = card.child(head(p, "Connection report", "flow-connection-doctor"));
+                for l in connection_doctor(&snap, x) {
+                    card = card.child(line(l));
+                }
+                let report_copy = report.clone();
+                card = card.child(
+                    crate::experience::chip(p, "Copy local report")
+                        .key("connection-copy")
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                            tx.copy_then(report_copy.clone(), |state: &mut State, result, _| {
+                                state.experience.note = match result {
+                                    Ok(()) => "Report copied.".into(),
+                                    Err(e) => format!("Could not copy: {e}"),
+                                }
+                            });
+                        }),
+                );
 
-        let filter_idx = x.setting("timeline_filter") % 6;
-        card = card
-            .child(head(p, "DEVICE TIMELINE 2.0", "flow-timeline"))
-            .child(crate::experience::choice(
-                p,
-                x,
-                "timeline_filter",
-                "Timeline filter",
-                &TIMELINE_FILTERS,
-            ));
-        for l in device_events(x, &snap, TIMELINE_FILTERS[filter_idx as usize]) {
-            card = card.child(line(l));
-        }
+                let filter_idx = x.setting("timeline_filter") % 6;
+                card = card
+                    .child(head(p, "Device events", "flow-timeline"))
+                    .child(crate::experience::choice(
+                        p,
+                        x,
+                        "timeline_filter",
+                        "Show",
+                        &TIMELINE_FILTERS,
+                    ));
+                for l in device_events(x, &snap, TIMELINE_FILTERS[filter_idx as usize]) {
+                    card = card.child(line(l));
+                }
 
-        card = card.child(head(p, "MULTI-DEVICE WORKSPACE", "flow-workspace"));
-        for l in workspace_lines(&snap.sessions) {
-            card = card.child(line(l));
-        }
-        if let Some(d) = snap.device.as_ref().filter(|d| !d.is_demo) {
-            let label_text = format!("{:?} · {}", d.family, d.name);
-            card = card.child(
-                crate::experience::chip(p, "Filter History to this device")
-                    .key("workspace-filter")
-                    .on_press(move |s: &mut State| {
-                        s.experience.set(
-                            "history_device",
-                            json!(label_text.clone()),
-                            s.live_launch,
-                        );
-                        s.selected_session = None;
-                        s.selected_session_detail = None;
-                        s.page(4);
-                    }),
-            );
-        }
-    }
-    if section == 0 {
-        card = card.child(head(p, "VOICE PROFILES PER DEVICE", "flow-voice-profiles"));
-        let voice_prefs = s.service_ui.status.as_ref().map(|h| h.voice_prefs.clone());
-        for l in voice_profile_lines(x, &snap, voice_prefs.as_ref()) {
-            card = card.child(line(l));
-        }
+                card = card.child(head(p, "History by device", "flow-workspace"));
+                for l in workspace_lines(&snap.sessions) {
+                    card = card.child(line(l));
+                }
+                if let Some(d) = snap.device.as_ref().filter(|d| !d.is_demo) {
+                    let label_text = format!("{:?} · {}", d.family, d.name);
+                    card = card.child(
+                        crate::experience::chip(p, "Filter History to this device")
+                            .key("workspace-filter")
+                            .on_press(move |s: &mut State| {
+                                s.experience.set(
+                                    "history_device",
+                                    json!(label_text.clone()),
+                                    s.live_launch,
+                                );
+                                s.selected_session = None;
+                                s.selected_session_detail = None;
+                                s.page(4);
+                            }),
+                    );
+                }
+                card.child(crate::experience::health_panel(p, x, &snap))
+            }));
     }
     if section == 5 {
-        card = card.child(head(p, "ROUTINES", "flow-routines"))
-        .child(row().gap(6.).flex_wrap()
-            .child(crate::experience::chip(p, format!("Open History on launch · {}", if x.setting("routine_history_launch")==1{"On"}else{"Off"})).key("routine-history").on_press(|s:&mut State|{let v=if s.experience.setting("routine_history_launch")==1{0}else{1};s.experience.set("routine_history_launch",json!(v),s.live_launch)}))
-            .child(crate::experience::chip(p, format!("Mini-player while heating · {}", if x.setting("routine_mini_heating")==1{"On"}else{"Off"})).key("routine-mini").on_press(|s:&mut State|{let v=if s.experience.setting("routine_mini_heating")==1{0}else{1};s.experience.set("routine_mini_heating",json!(v),s.live_launch)}))
-            .child(line("App layout only · No heating controls")));
-
-        card = card.child(head(p, "BACKUP & RESTORE", "flow-backup"));
-        card = backups::panel(card, p, s);
-
-        card = card.child(head(
-            p,
-            "DIAGNOSTIC SNAPSHOT · private local file",
-            "flow-diagnostics",
-        ));
-        card = card.child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child(
-                    crate::experience::chip(p, "Preview diagnostic")
-                        .key("diagnostic-preview")
-                        .on_press(|s: &mut State| {
-                            let snap = s.bridge.snapshot();
-                            let text =
-                                diagnostic_snapshot(crate::BUILD_VERSION, &snap, &s.experience);
-                            s.experience.diagnostic_preview = Some(text);
-                        }),
-                )
-                .child(
-                    crate::experience::chip(p, "Save diagnostic")
-                        .key("diagnostic-save")
-                        .disabled(!s.live_launch || x.diagnostic_preview.is_none())
-                        .on_press(|s: &mut State| {
-                            let Some(text) = s.experience.diagnostic_preview.as_ref() else {
-                                return;
-                            };
-                            let dir = dewpoint_core::store::data_dir().join("diagnostics");
-                            let path = dir.join(format!(
-                                "dewpoint-diagnostic-{}.json",
-                                chrono::Local::now().format("%Y%m%d-%H%M%S")
-                            ));
-                            let res = std::fs::create_dir_all(&dir)
-                                .map_err(|e| e.to_string())
-                                .and_then(|_| {
-                                    std::fs::write(&path, &text).map_err(|e| e.to_string())
-                                });
-                            s.experience.note = match res {
-                                Ok(()) => {
-                                    format!("Private diagnostic saved to {}.", path.display())
-                                }
-                                Err(e) => format!("Diagnostic save failed: {e}"),
-                            };
-                        }),
-                ),
-        );
-        if let Some(v) = &x.diagnostic_preview {
-            card = card.child(line(format!("Preview ({} characters; excludes recordings, transcripts, private preferences, API tokens, signing keys and device serial):", v.len())));
-            card = card.child(line(v.as_str()));
-        }
-
-        card = card.child(head(p, "UPDATE DELIVERY 2.0", "flow-updates"));
+        let mut card = crate::panel(p).key("flow-panel").padding(18.).gap(12.).min_w(0.).w_full();
+        card = card.child(label("Software updates", 16., 650., TEXT).key("flow-updates"));
         if let Some(updater) = &s.updater {
             let label = updater.history_label();
             card = card.child(line(format!("Current stage: {label}")));
@@ -3352,13 +3204,13 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             for step in update_steps(&label) {
                 card = card.child(line(step));
             }
-            card = card.child(line("Signed manifest and checksum verification stay required. The updater retries safely without touching local data; previous update stages remain in local history."));
+            card = card.child(line("Updates require a verified signature and checksum."));
         } else {
-            card = card.child(line("Updater is not active in this mode."));
+            card = card.child(line("Update checks require the live app."));
         }
         card = card.child(
-            crate::experience::chip(p, "Check again safely")
-                .key("update-check-again")
+            crate::experience::chip(p, "Check for updates")
+                .key("update-check-again").disabled(s.updater.is_none())
                 .on_press(|s: &mut State| s.request_update_check()),
         );
         let history = x.profile()["update_history"]
@@ -3368,6 +3220,67 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         for ev in history.iter().take(8).filter_map(Value::as_str) {
             card = card.child(line(ev.to_owned()));
         }
+        card = card.child(head(p, "Backup and restore", "flow-backup"));
+        card = backups::panel(card, p, s);
+
+        return card.child(crate::settings_nav::disclosure(p, s, "data-tools", "More tools",
+            "App behavior and diagnostic files", || {
+                let mut card = col().w_full().min_w(0.).gap(10.)
+                    .child(head(p, "App behavior", "flow-routines"))
+                    .child(crate::experience::choice(p, x, "routine_history_launch", "Open History on launch", &["Off", "On"]))
+                    .child(crate::experience::choice(p, x, "routine_mini_heating", "Mini-player while heating", &["Off", "On"]));
+                card = card.child(head(
+                    p,
+                    "Local diagnostic file",
+                    "flow-diagnostics",
+                ));
+                card = card.child(
+                    row()
+                        .gap(6.)
+                        .flex_wrap()
+                        .child(
+                            crate::experience::chip(p, "Preview diagnostic")
+                                .key("diagnostic-preview")
+                                .on_press(|s: &mut State| {
+                                    let snap = s.bridge.snapshot();
+                                    let text =
+                                        diagnostic_snapshot(crate::BUILD_VERSION, &snap, &s.experience);
+                                    s.experience.diagnostic_preview = Some(text);
+                                }),
+                        )
+                        .child(
+                            crate::experience::chip(p, "Save diagnostic")
+                                .key("diagnostic-save")
+                                .disabled(!s.live_launch || x.diagnostic_preview.is_none())
+                                .on_press(|s: &mut State| {
+                                    let Some(text) = s.experience.diagnostic_preview.as_ref() else {
+                                        return;
+                                    };
+                                    let dir = dewpoint_core::store::data_dir().join("diagnostics");
+                                    let path = dir.join(format!(
+                                        "dewpoint-diagnostic-{}.json",
+                                        chrono::Local::now().format("%Y%m%d-%H%M%S")
+                                    ));
+                                    let res = std::fs::create_dir_all(&dir)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|_| {
+                                            std::fs::write(&path, &text).map_err(|e| e.to_string())
+                                        });
+                                    s.experience.note = match res {
+                                        Ok(()) => {
+                                            format!("Private diagnostic saved to {}.", path.display())
+                                        }
+                                        Err(e) => format!("Diagnostic save failed: {e}"),
+                                    };
+                                }),
+                        ),
+                );
+                if let Some(v) = &x.diagnostic_preview {
+                    card = card.child(line(format!("Preview ({} characters; excludes recordings, transcripts, private preferences, API tokens, signing keys and device serial):", v.len())));
+                    card = card.child(line(v.as_str()));
+                }
+                card
+            }));
     }
     card
 }

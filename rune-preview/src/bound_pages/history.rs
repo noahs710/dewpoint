@@ -89,7 +89,7 @@ fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: SessionFilt
         ))
 }
 pub(super) fn device_label(session: &SessionSummary) -> String {
-    format!("{:?} · {}", session.family, session.device_name)
+    read_views::history_device_label(session)
 }
 
 fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
@@ -412,14 +412,14 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
         devices.insert(device_label(r));
     }
     let devices = devices.into_iter().collect::<Vec<_>>();
-    let saved_device = x.profile()["history_device"].as_str().unwrap_or("");
-    let device = devices.iter().find(|d| d.as_str() == saved_device).cloned().unwrap_or_default();
+    let device = model.device_filter.as_deref().unwrap_or("");
     let device_count = devices.len();
-    let visible = model
-        .rows
-        .iter()
-        .filter(|r| device.is_empty() || device_label(r.summary) == device)
-        .collect::<Vec<_>>();
+    let visible = &model.rows;
+    // Only the explicitly selected record can be deleted. A filtered fallback
+    // summary must never turn a stale hidden selection into a delete action.
+    let selected_id = model.selected_id.map(str::to_owned);
+    let delete_selected = can_delete && model.selected_explicitly
+        && matches!(&model.detail, SelectedDetail::Complete { .. });
     let visible_sessions = rows
         .iter()
         .filter(|r| device.is_empty() || device_label(r) == device)
@@ -475,10 +475,14 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                                 .fill(ca(p.tint, 0.16))
                                 .border(1.0, ca(p.tint, 0.12))
                                 .role("button")
-                                .disabled(!can_delete || model.selected_id.is_none())
-                                .focusable(can_delete && model.selected_id.is_some())
-                                .with_feedback(0xff6b7d, can_delete && model.selected_id.is_some())
-                                .on_press(|s: &mut crate::State| s.request_history_confirmation(false))
+                                .disabled(!delete_selected)
+                                .focusable(delete_selected)
+                                .with_feedback(0xff6b7d, delete_selected)
+                                .on_press(move |s: &mut crate::State| {
+                                    if selected_id.as_deref().is_some_and(|id| s.selected_session.as_deref() == Some(id)) {
+                                        s.request_history_confirmation(false);
+                                    }
+                                })
                                 .child(label("Delete selected", 11.5, 600., MUTED)),
                         )
                         .child(
@@ -572,16 +576,13 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
     if model.empty {
         return page.child(panel(p).padding(20.).gap(12.)
             .child(label("No sessions match this filter",15.,600.,TEXT))
-            .child(crate::experience::chip(p,"Show all sessions").key("history-reset-kind")
+            .child(crate::experience::chip(p, if device.is_empty() { "Show all sessions" } else { "All session types" }).key("history-reset-kind")
                 .on_press(|s:&mut crate::State|s.history_filter=SessionFilter::All)));
     }
     let mut list = col().key("history-record-list").grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(4.0).min_w(0.0)
         .child(label("Recorded sessions",14.,600.,TEXT).w_full().min_w(0.).wrap());
-    for r in &visible {
+    for r in visible {
         list = list.child(session_row(p, r));
-    }
-    if visible.is_empty() && !device.is_empty() {
-        list = list.child(label("No matching sessions for this device.", 12.0, 400.0, MUTED).min_w(0.0).wrap_anywhere());
     }
     if model.truncated {
         list = list.child(label("Showing first 80 matching records", 11.0, 400.0, DIM).min_w(0.0).wrap_anywhere());

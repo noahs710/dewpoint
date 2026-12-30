@@ -198,7 +198,7 @@ impl Health {
         // contain device names, addresses or serials. Select safe categories.
         match self {
             Self::Inactive => {
-                "Live Bluetooth timings are intentionally unavailable in preview and simulator modes."
+                "Connect a device in the live app to measure Bluetooth timing."
             }
             Self::Disconnected | Self::ConnectionError => {
                 let detail = s
@@ -234,19 +234,19 @@ impl Health {
                 }
             }
             Self::Connecting => {
-                "Waiting for the connection and initial readback. Controls may be unavailable until verified."
+                "Verifying the connection and device readings."
             }
             Self::Waiting => {
-                "The link is connected but a confirmed telemetry sample has not arrived yet."
+                "Waiting for the first verified reading."
             }
             Self::Stale => {
-                "A current reading cannot be verified. Do not rely on old readings; check the device itself and reconnect if the link does not recover."
+                "Readings may be out of date. Check the device and reconnect if needed."
             }
             Self::Receiving => {
-                "The host is receiving reported telemetry. This is not proof of firmware sample rate, physical operation or measurement accuracy."
+                "Receiving device readings. Check the device for physical status."
             }
             Self::ClockUnavailable => {
-                "The host clock moved backward. Sample age cannot be computed until the clock and a new reading agree."
+                "Clock changed. Waiting for a new reading."
             }
         }
     }
@@ -322,7 +322,7 @@ fn value_row(title: &'static str, value: impl Into<String>, p: Palette) -> El {
 }
 
 fn note(value: impl Into<String>) -> El {
-    label(value, 12., 450., MUTED).wrap_anywhere().min_w(0.)
+    label(value, 13., 450., MUTED).wrap_anywhere().min_w(0.)
 }
 
 fn card(title: &str, p: Palette) -> El {
@@ -331,7 +331,7 @@ fn card(title: &str, p: Palette) -> El {
         .gap(10.)
         .w_full()
         .min_w(0.)
-        .child(label(title, 11.5, 700., p.secondary).wrap_anywhere())
+        .child(label(title, 16., 650., TEXT).wrap_anywhere())
 }
 
 fn graph(history: &VecDeque<TemperatureCadence>, p: Palette) -> El {
@@ -391,9 +391,9 @@ fn command_panel(
     history: &DiagnosticsHistory,
     live_owned: bool,
 ) -> El {
-    let mut display = card("UI COMMAND ACKNOWLEDGMENT", p)
-        .child(note("Host time from the admitted UI request entering the bridge queue to successful Engine acknowledgment. Includes queuing and engine work, not physical actuation or a guaranteed state change."))
-        .child(note("Only scoped, accepted device requests on this connection are included; failed, unknown, preview and over-five-minute outcomes are excluded. Mixed action types are not directly comparable."));
+    let mut display = card("Command response time", p)
+        .child(note("Time from request to app acknowledgment, including queue time. Physical response is unverified."))
+        .child(note("Accepted commands under five minutes on this connection. Compare similar actions only."));
     if let Some(samples) = history
         .current_commands(snap, live_owned)
         .filter(|v| !v.is_empty())
@@ -460,7 +460,7 @@ fn command_panel(
         }
     } else {
         display = display.child(note(
-            "No accepted scoped UI acknowledgments have been measured in this connection yet.",
+            "No commands acknowledged on this connection.",
         ));
     }
     display
@@ -478,16 +478,21 @@ pub fn view(p: Palette, snap: &Snapshot, history: &DiagnosticsHistory, live_owne
         Health::Stale | Health::ConnectionError | Health::ClockUnavailable => 0xfbbf24,
         _ => DIM,
     };
+    if health == Health::Inactive {
+        return card("Connection status", p).key("connect-diagnostics")
+            .child(pill(health.title(), level).key("diagnostic-health"))
+            .child(note(health.guidance(snap)));
+    }
     let transport = transport_label(snap, health);
     let (family, provenance) = identity(snap, health);
-    let mut current = card("CONNECTION HEALTH", p)
+    let mut current = card("Connection status", p)
         .child(pill(health.title(), level).key("diagnostic-health"))
         .child(value_row("Transport", transport, p))
         .child(value_row("Device family", family, p))
         .child(note(provenance))
         .child(note(health.guidance(snap)))
         .child(note(
-            "No device names, addresses or serial numbers are included in this panel.",
+            "Device names, addresses and serial numbers are hidden.",
         ));
     if health == Health::Receiving {
         if let Some(carta) = &snap.carta {
@@ -511,18 +516,18 @@ pub fn view(p: Palette, snap: &Snapshot, history: &DiagnosticsHistory, live_owne
         ));
     }
 
-    let mut timing = card("HOST LATENCY HISTORY", p)
-        .child(note("Temperature request wait, last 12 accepted samples (newest first). Bars scale to the largest displayed observation; exact times are shown."))
-        .child(note("Device-command and physical actuation latency are not measured by this chart."));
+    let mut timing = card("Temperature request time", p)
+        .child(note("Last 12 readings, newest first. The longest wait sets the scale."))
+        .child(note("Measures request wait on this PC only."));
     if let Some(measurements) = history.current(snap, live_owned).filter(|m| !m.is_empty()) {
         timing = timing.child(note(format!("{} accepted host samples retained, at most {}. History is cleared on disconnect or connection change.", measurements.len(), HISTORY_LIMIT)))
             .child(value_row("Median temperature request", ms(percentile(measurements.iter().map(|v| v.temp_request_ms), 50)), p))
             .child(value_row("95th percentile temperature request", ms(percentile(measurements.iter().map(|v| v.temp_request_ms), 95)), p))
             .child(graph(measurements, p))
-            .child(note("UI observes admitted snapshots, not every Bluetooth transaction. This history may skip intermediate samples."));
+            .child(note("Some intermediate samples may be missing."));
     } else {
         timing = timing.child(note(
-            "No accepted physical timing observations in this connection yet.",
+            "No readings timed on this connection.",
         ));
     }
     col()

@@ -977,7 +977,7 @@ pub fn preferences(p: Palette, x: &Experience) -> El {
     col().gap(8.).w_full()
         .child(crate::experience::choice(p,x,"awareness","Usage summary",&["Off","On"]))
         .child(crate::experience::choice(p,x,"breaks","Break reminder",&["Off","15 min","30 min","60 min"]))
-        .child(text("Optional reminders appear once inside Dewpoint after a newly recorded session. Your scores stay unchanged."))
+        .child(text("One reminder after each recorded session. Scores stay unchanged."))
 }
 pub fn tick(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;

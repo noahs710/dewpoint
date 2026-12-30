@@ -31,19 +31,9 @@ pub fn hud(mut p: Palette, s: &Snapshot, x: Option<&Experience>) -> Palette {
 }
 pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
     let level = rank(s.achievements.iter().filter(|a| a.unlocked).count());
-    let mut out = col().w_full().gap(6.).child(
-        label(
-            format!(
-                "PRESTIGE {} · HUD collection · unlock at 1, 3, 6 and 10 achievements",
-                level
-            ),
-            11.,
-            600.,
-            MUTED,
-        )
-        .wrap(),
-    );
-    let mut looks = row().gap(4.);
+    let mut out = col().w_full().min_w(0.).gap(10.)
+        .child(label(format!("HUD looks · {} of 5 unlocked", level + 1), 13., 600., MUTED));
+    let mut looks = row().gap(5.).flex_wrap();
     for (i, (name, _, _, _)) in LOOKS.iter().enumerate() {
         looks = looks.child(
             chip(
@@ -73,8 +63,11 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
             }),
         );
     }
-    out=out.child(looks).child(row().gap(6.).child(choice(p,x,"gradient","Gradient",&["Theme","Dusk","Glacier","Citrus"])).child(choice(p,x,"density","Tint",&["Theme","Clear","Soft","Deep"])))
-        .child(row().gap(6.).child(choice(p,x,"preset","Preset",&["A","B","C"]))
+    out=out.child(looks)
+        .child(choice(p,x,"gradient","Gradient",&["Theme","Dusk","Glacier","Citrus"]))
+        .child(choice(p,x,"density","Glass tint",&["Theme","Clear","Soft","Deep"]))
+        .child(choice(p,x,"preset","Preset",&["A","B","C"]))
+        .child(row().gap(6.).flex_wrap()
         .child(chip(p,"Save look").on_press(|s:&mut State|{
             let x=&mut s.experience;let slot=format!("saved{}",x.setting("preset"));
             let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"atmosphere":x.setting("atmosphere"),"accent":x.profile()["accent"],"look":x.setting("look")});
@@ -92,34 +85,16 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
                 x.accent=None;x.save(s.live_launch);
             }else{s.experience.note="Save a look in this slot first.".into()}
         })));
-    out.child(
-        row()
-            .gap(6.)
-            .child(
-                chip(
-                    p,
-                    format!(
-                        "Floating HUD · {}",
-                        if x.setting("mini") == 1 {
-                            "Mini-player"
-                        } else {
-                            "Default"
-                        }
-                    ),
-                )
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    let next = (s.experience.setting("mini") + 1) % 2;
-                    s.experience.set("mini", json!(next), s.live_launch);
-                    if next == 1 && !s.hud_lifecycle.wants_open() {
-                        s.toggle_hud(tx);
-                    }
-                }),
-            )
-            .child(
-                chip(p, "Toggle floating window")
-                    .on_press(|s: &mut State, tx: &mut Tx| s.toggle_hud(tx)),
-            ),
-    )
+    out
+}
+
+pub fn floating_controls(p: Palette, s: &State) -> El {
+    let x = &s.experience;
+    row().w_full().min_w(0.).flex_wrap().center_y().gap(8.)
+        .child(choice(p, x, "mini", "Floating HUD", &["Default", "Mini-player"]))
+        .child(chip(p, if s.hud_lifecycle.wants_open() { "Hide HUD" } else { "Show HUD" })
+            .key("personalization-hud-visibility")
+            .on_press(|s: &mut State, tx: &mut Tx| s.toggle_hud(tx)))
 }
 pub fn colors(mut p: Palette, x: &Experience) -> Palette {
     match x.setting("gradient") {

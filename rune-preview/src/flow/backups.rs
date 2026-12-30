@@ -292,6 +292,36 @@ fn settings(x: &Experience) -> (i64, usize) {
     (days, keep)
 }
 
+#[derive(Clone, Copy)]
+enum BackupPreference {
+    Schedule(i64),
+    Retention(usize),
+}
+
+/// Change only the selected preference, preserving the other saved value.
+fn apply_backup_preference(x: &mut Experience, choice: BackupPreference) -> bool {
+    let current = settings(x);
+    let next = match choice {
+        BackupPreference::Schedule(days @ (0 | 1 | 7)) => (days, current.1),
+        BackupPreference::Retention(keep @ (3 | 7 | 14)) => (current.0, keep),
+        _ => return false,
+    };
+    if next == current {
+        return false;
+    }
+    x.prefs["backups"] = json!({"days": next.0, "keep": next.1});
+    x.backups.next = None;
+    true
+}
+
+fn select_backup_preference(s: &mut State, choice: BackupPreference) {
+    if s.live_launch && !s.bridge.is_closed() && !s.experience.backups.busy()
+        && apply_backup_preference(&mut s.experience, choice)
+    {
+        s.experience.save(true);
+    }
+}
+
 pub(super) fn poll(x: &mut Experience, tx: &mut rune::Tx, now: Instant) -> bool {
     let (days, keep) = settings(x);
     let state = &mut x.backups;
@@ -356,7 +386,7 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
     }
     let mut controls = row().gap(6.).flex_wrap();
     for (key, title) in [
-        ("backup-now", "Backup now"),
+        ("backup-now", "Back up now"),
         ("backup-preview", "Preview latest manual"),
         ("auto-preview", "Preview latest automatic"),
         ("storage-check", "Check storage"),
@@ -375,48 +405,40 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
         ));
     }
     card = card.child(controls);
-    let schedule = match days {
-        1 => "Daily",
-        7 => "Weekly",
-        _ => "Off",
-    };
-    let mut choices = row().gap(6.).flex_wrap();
-    for (key, title, d, k) in [
-        (
-            "backup-schedule",
-            format!("Automatic: {schedule}"),
-            match days {
-                0 => 1,
-                1 => 7,
-                _ => 0,
-            },
-            keep,
-        ),
-        (
-            "backup-keep",
-            format!("Keep {keep} copies"),
-            days,
-            match keep {
-                3 => 7,
-                7 => 14,
-                _ => 3,
-            },
-        ),
+    for (key, title, options) in [
+        ("backup-schedule", "Automatic backup", [
+            ("Off", days == 0, BackupPreference::Schedule(0)),
+            ("Daily", days == 1, BackupPreference::Schedule(1)),
+            ("Weekly", days == 7, BackupPreference::Schedule(7)),
+        ]),
+        ("backup-keep", "Keep automatic copies", [
+            ("3", keep == 3, BackupPreference::Retention(3)),
+            ("7", keep == 7, BackupPreference::Retention(7)),
+            ("14", keep == 14, BackupPreference::Retention(14)),
+        ]),
     ] {
-        choices = choices.child(chip(p, title).key(key).disabled(disabled).on_press(
-            move |s: &mut State| {
-                if !s.live_launch {
-                    return;
-                }
-                let x = &mut s.experience;
-                x.prefs["backups"] = json!({"days":d,"keep":k});
-                x.backups.next = None;
-                x.save(true);
-            },
-        ));
+        let mut choices = row().gap(4.).flex_wrap().min_w(0.);
+        for (i, (name, selected, choice)) in options.into_iter().enumerate() {
+            let button = crate::el()
+                .key(format!("{key}-{i}"))
+                .role("button")
+                .label(format!("{title}, {name}"))
+                .checked(selected)
+                .disabled(disabled)
+                .focusable(!disabled)
+                .h(32.).px(11.).center()
+                .child(crate::label(name, 13., if selected { 650. } else { 500. },
+                    if selected { p.primary } else { crate::TEXT }));
+            choices = choices.child(crate::settings_nav::control_surface(button, p, selected, !disabled)
+                .on_press(move |s: &mut State| select_backup_preference(s, choice)));
+        }
+        card = card.child(row().w_full().min_w(0.).flex_wrap().center_y().gap(8.)
+            .key(key)
+            .child(crate::label(title, 13.5, 550., crate::TEXT).wrap())
+            .child(choices));
     }
-    card = card.child(choices).child(line(
-        "Automatic backups run while Dewpoint is open. Retention only affects automatic copies.",
+    card = card.child(line(
+        "Runs while Dewpoint is open. Manual backups are always kept.",
     ));
     if state.result.is_some() {
         card = card.child(line("Checking local files…"))

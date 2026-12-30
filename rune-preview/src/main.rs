@@ -2062,11 +2062,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             let body = if s.experience.lab.tab != intelligence::Tab::Recent {
                                 intelligence::view_lab(p, s, width)
                             } else {
-                            let history = read_views::history(
+                            let history = read_views::history_for_device(
                                 &snapshot,
                                 s.history_filter,
                                 s.selected_session.as_deref(),
                                 s.selected_session_detail.as_ref(),
+                                s.experience.profile()["history_device"].as_str().unwrap_or(""),
                             );
                             bound_pages::history::view(
                                 p,
@@ -2672,6 +2673,79 @@ fn main() {
             ("fixture-returning", |s| {
                 intelligence::fixture(s, intelligence::Tab::Recent);
                 s.page(0);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-general", |s| {
+                s.page(6);
+                s.experience.section = None;
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-voice", |s| {
+                s.page(6);
+                s.experience.section = Some(6);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-guide", |s| {
+                s.page(6);
+                s.experience.section = Some(6);
+                s.experience.voice_panel = 3;
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-replies", |s| {
+                s.page(6);
+                s.experience.section = Some(6);
+                s.experience.voice_panel = 1;
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-ai", |s| {
+                s.page(6);
+                s.experience.section = Some(6);
+                s.experience.voice_panel = 2;
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-coach", |s| {
+                s.page(6);
+                s.experience.section = Some(0);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-hud", |s| {
+                s.page(6);
+                s.experience.section = Some(8);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-themes", |s| {
+                s.page(6);
+                s.experience.section = Some(2);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-cards", |s| {
+                s.page(6);
+                s.experience.section = Some(1);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-progress", |s| {
+                s.page(6);
+                s.experience.section = Some(3);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-care", |s| {
+                s.page(6);
+                s.experience.section = Some(4);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-data", |s| {
+                s.page(6);
+                s.experience.section = Some(5);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-api", |s| {
+                s.page(6);
+                s.experience.section = Some(7);
+            }),
+            #[cfg(feature = "devtools")]
+            ("prefs-diagnostics", |s| {
+                s.page(6);
+                s.experience.section = Some(9);
             }),
             ("fixture-recent", |s| intelligence::fixture(s,intelligence::Tab::Recent)),
             ("fixture-voice", |s| {s.page(6);s.experience.section=Some(settings_nav::VOICE);}),
@@ -3390,7 +3464,7 @@ mod tests {
             rt.update(|_, tx| tx.scroll_to_bottom_instant("settings-page"));
             rt.frame(0.0);
             let elements = rt.elements();
-            let about = elements.iter().find(|e| e.text.as_deref() == Some("BLUETOOTH & DEVICES")).expect("Bluetooth card mounted");
+            let about = elements.iter().find(|e| e.text.as_deref() == Some("Bluetooth and devices")).expect("Bluetooth card mounted");
             assert!((size.0 >= 1400. || about.scrolled[1] > 0.) && about.visible[3] + 1. >= about.rect[3] && about.rect[1]+about.rect[3] <= size.1+1., "About card unreachable after real scroll at {size:?}: {:?} {:?} {:?}", about.rect, about.visible, about.scrolled);
         }
     }

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add a device-free sample replay to the Control Deck and empty Session History, with playback, drag and keyboard seeking. Show recent saved sessions instead when available; the sample never writes history or sends device commands.
+- Polish the dashboard and editors with shorter labels and clearer empty states, a five-shape Curve Studio starter gallery, and more usable compact layouts.
+- Simplify Settings with grouped controls, directly selectable options, and search that reveals the matching control. Keep essential voice, HUD, device, data recovery and update controls accessible without changing saved preferences.
+- Keep Session History's selected device, counts, record list and detail consistent; apply device filtering before the display limit and prevent deletion of a hidden selection.
+
 ## [1.6.0] - 2026-12-29
 
 - Finish the 1.6 device-free compatibility milestone: retain terminal monitor cleanup ownership, reject stale-generation revival, preserve explicit manual/preset/standby/unknown selection and nullable charging/setting status, sanitize malformed advertisement identity hints, and keep monitor status visible on compact HUD and device panels. API contracts and device-free regressions are included; no new device commands or physical qualification.

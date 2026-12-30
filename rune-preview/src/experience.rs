@@ -144,11 +144,6 @@ impl Experience {
             self.note = message;
         }
     }
-    fn cycle(&mut self, field: &str, count: u64, live: bool) {
-        let next = (self.setting(field) % count + 1) % count;
-        self.prefs[&self.key][field] = json!(next);
-        self.save(live);
-    }
     pub fn palette(&self, mut p: Palette, snap: &Snapshot) -> Palette {
         if self.setting("reward") == 1 && snap.achievements.iter().any(|a| a.unlocked_at.is_some())
         {
@@ -406,14 +401,42 @@ pub fn choice(
     title: &str,
     options: &'static [&str],
 ) -> El {
-    let i = x.setting(field) as usize % options.len();
-    chip(p, format!("{title}: {}", options[i]))
-        .key(format!("experience-{field}"))
-        .on_press(move |s: &mut State| {
-            s.experience
-                .cycle(field, options.len() as u64, s.live_launch);
-        })
+    row().key(format!("experience-{field}")).w_full().min_w(0.).gap(8.)
+        .flex_wrap().center_y().justify_between()
+        .child(label(title, 13.5, 550., TEXT).wrap().min_w(0.))
+        .child(options_row(p, x, field, title, options))
 }
+
+fn options_row(p: Palette, x: &Experience, field: &'static str, title: &str, options: &'static [&str]) -> El {
+    let current = x.setting(field) as usize % options.len();
+    let mut choices = row().min_w(0.).center_y().flex_wrap().gap(3.)
+        .padding(3.).radius(11.).fill(ca(0x000000, 0.19));
+    for (index, &value) in options.iter().enumerate() {
+        let selected = current == index;
+        let option = row()
+            .key(format!("experience-{field}-{index}"))
+            .role("button")
+            .label(format!("{title}, {value}"))
+            .checked(selected)
+            .focusable(true)
+            .h(32.).center().px(11.).gap(5.).radius(8.)
+            .focus_ring(2., 1., c(p.secondary))
+            .child(label(value, 13., if selected { 650. } else { 500. }, if selected { p.primary } else { TEXT }));
+        let option = if selected {
+            option.fill(ca(p.primary, 0.13)).border(1., ca(p.primary, 0.48))
+        } else {
+            option
+        };
+        choices = choices.child(crate::interactive_feedback(option, p.primary, true)
+            .on_press(move |s: &mut State| {
+                if s.experience.setting(field) != index as u64 {
+                    s.experience.set(field, json!(index), s.live_launch);
+                }
+            }));
+    }
+    choices
+}
+
 fn line(value: impl Into<String>) -> El {
     label(value, 12., 450., MUTED).w_full().wrap()
 }
@@ -438,26 +461,13 @@ fn accent_input(edit: &TextEdit, p: Palette) -> El {
 }
 pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     let x = &s.experience;
-    let card = panel(p)
-        .w_full()
-        .padding(16.)
-        .gap(10.)
-        .key("personalization")
-        .child(label("Dashboard & HUD", 17., 600., TEXT))
-        .child(line(if x.key.starts_with("device:") {
-            "Saved for this device"
-        } else {
-            "Default preferences · Connect a device for its own settings"
-        }))
-        .child(crate::layout_editor::enter(p, "settings-edit-layout"))
-        .child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child(choice(p, x, "adaptive", "HUD", &["Standard", "Adaptive"]))
-                .child(choice(p, x, "ambient", "Ambient", &["Off", "On"])),
-        )
-        .child(crate::studio::presets(p, x, snap));
+    let card = panel(p).w_full().min_w(0.).padding(18.).gap(12.).key("personalization")
+        .child(row().w_full().center_y().justify_between().flex_wrap().gap(8.)
+            .child(label("Layout", 16., 650., TEXT))
+            .child(crate::layout_editor::enter(p, "settings-edit-layout")))
+        .child(choice(p, x, "adaptive", "HUD layout", &["Standard", "Adaptive"]))
+        .child(choice(p, x, "ambient", "Ambient effects", &["Off", "On"]))
+        .child(crate::studio::floating_controls(p, s));
     let initial = TextEdit::new(format!("{:06X}", p.primary));
     let edit = x.accent.as_ref().unwrap_or(&initial);
     let mut colors = row()
@@ -490,26 +500,30 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     } else {
         colors = colors.child(line("Solar unlocks with your first badge").w(220.));
     }
-    let widget = widget_editor(p, x);
-    card.child(crate::settings_nav::separator()).child(label("Accent and style",14.,650.,TEXT)).child(colors).child(widget)
+    col().w_full().min_w(0.).gap(12.)
+        .child(card)
+        .child(panel(p).w_full().padding(18.).child(widget_editor(p, x)))
+        .child(panel(p).w_full().padding(18.).gap(12.)
+            .child(label("Colors and presets", 16., 650., TEXT))
+            .child(colors)
+            .child(crate::studio::presets(p, x, snap)))
 }
 pub fn speech_preferences(p: Palette, s: &State) -> El {
     use dewpoint_rune_preview::local_tts::{self, Provider};
     let x=&s.experience;
     let provider=x.tts_provider(s.live_launch);
     let mut body=col().w_full().gap(8.)
-        .child(label("Local speech output",16.,650.,TEXT))
-        .child(line("Pocket and Kokoro run locally on CPU. No cloud fallback."))
+        .child(label("Voice engine",16.,650.,TEXT))
         .child(row().gap(3.).flex_wrap().padding(3.).radius(9.).fill(ca(0x000000,0.18))
-            .child(crate::settings_nav::selection_face(chip(p,if provider==Provider::Pocket{"Pocket (selected)"}else{"Use Pocket"}).key("tts-provider-pocket").checked(provider==Provider::Pocket),p,provider==Provider::Pocket).on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
-            .child(crate::settings_nav::selection_face(chip(p,if provider==Provider::Kokoro{"Kokoro (selected)"}else{"Use Kokoro"}).key("tts-provider-kokoro").checked(provider==Provider::Kokoro),p,provider==Provider::Kokoro).on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
+            .child(crate::settings_nav::selection_face(chip(p,"Pocket").key("tts-provider-pocket").checked(provider==Provider::Pocket),p,provider==Provider::Pocket).on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
+            .child(crate::settings_nav::selection_face(chip(p,"Kokoro").key("tts-provider-kokoro").checked(provider==Provider::Kokoro),p,provider==Provider::Kokoro).on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
         .child(crate::settings_nav::separator())
-        .child(label("Reply style",13.,650.,TEXT))
+        .child(label("Replies",16.,650.,TEXT))
         .child(row().gap(6.).flex_wrap()
-            .child(choice(p,x,"voice","Spoken replies",&["Off","Minimal","Friendly","Professional","Playful"]))
-            .child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"]))
+            .child(choice(p,x,"voice","Style",&["Off","Minimal","Friendly","Professional","Playful"]))
+            .child(choice(p,x,"length","Length",&["Normal","Short","Detailed"]))
             .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();})))
-        .child(line("Captions remain available without a voice."));
+        .child(line("Captions work with audio off."));
     body=if provider==Provider::Kokoro {body.child(choice(p,x,"speaker","Kokoro voice",provider.voice_names()))} else {body.child(line(format!("Pocket voice: {}",provider.voice_names()[0])))};
     if s.live_launch {
         let status=local_tts::status_for(provider);
@@ -522,8 +536,8 @@ pub fn speech_preferences(p: Palette, s: &State) -> El {
                 if s.live_launch && s.experience.tts_provider(true)==provider && let Err(error)=local_tts::request_install_for(provider){s.experience.note=error;}
             }));
         }
-    } else {body=body.child(line("Preview · Voice install unavailable"));}
-    body.child(crate::settings_nav::separator()).child(label("Speech practice",13.,650.,TEXT)).child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
+    } else {body=body.child(line("Voice installation requires the live app."));}
+    body.child(crate::settings_nav::separator()).child(label("Practice",16.,650.,TEXT)).child(choice(p,x,"key","Hold to record",&["Off","Ctrl+Shift+F8","Ctrl+Shift+F9","Ctrl+Shift+F10"]))
         .child(line("Stop Hands-Free first. Hold up to 8s to practice without running commands."))
 }
 pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
@@ -539,7 +553,7 @@ pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
 }
 
 fn widget_editor(p: Palette, x: &Experience) -> El {
-    let mut area=col().w_full().min_w(0.).gap(7.).child(crate::settings_nav::separator()).child(label("HUD widgets",14.,650.,TEXT)).child(line("Drag to resize. Order swaps temperature and score."));
+    let mut area=col().w_full().min_w(0.).gap(10.).child(label("HUD widgets",16.,650.,TEXT));
     for (field, title) in [("temp", "Temperature"), ("score", "Score")] {
         let size = x.setting(field).min(2);
         let width = [0.67, 0.34, 1.0][size as usize];
@@ -547,7 +561,7 @@ fn widget_editor(p: Palette, x: &Experience) -> El {
             row().w_full().min_w(0.).flex_wrap()
                 .gap(8.)
                 .center_y()
-                .child(label(title, 12., 550., TEXT).w(100.))
+                .child(label(title, 13.5, 550., TEXT).w(100.))
                 .child(
                     el().w(180.)
                         .h(22.)
@@ -567,7 +581,8 @@ fn widget_editor(p: Palette, x: &Experience) -> El {
                             tx.instant();
                         }),
                 )
-                .child(choice(p, x, field, "Size", &["Medium", "Small", "Large"])),
+                .child(el().grow(1.))
+                .child(options_row(p, x, field, &format!("{title} size"), &["Medium", "Small", "Large"])),
         );
     }
     area.child(
@@ -826,7 +841,7 @@ mod tests {
         assert!(spoken(3, "Best in the last seven days: bad\u{7}").is_none());
         let mut x = Experience::default();
         x.key = "device:A".into();
-        x.cycle("voice", 5, false);
+        x.set("voice", json!(1), false);
         x.prefs["device:A"]["accent"] = json!(0x123456);
         assert_eq!(
             x.palette(crate::THEMES[0], &Snapshot::default()).primary,
@@ -894,7 +909,7 @@ mod tests {
                 && message.contains("test-fw")
                 && message.contains("Charge soon")
         );
-        x.cycle("reward", 2, false);
+        x.set("reward", json!(1), false);
         assert_eq!(
             x.palette(crate::THEMES[0], &s).primary,
             crate::THEMES[0].primary
@@ -982,7 +997,7 @@ mod tests {
         let mut rt =
             rune::Runtime::new(state, crate::view, (1440., 900.), rune::Env::new(true, 1.));
         rt.frame(0.);
-        for name in ["experience-expand", "experience-adaptive"] {
+        for name in ["experience-expand", "experience-adaptive-1"] {
             let (x, y) = rt.find(name).unwrap();
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
@@ -990,6 +1005,14 @@ mod tests {
         }
         assert_eq!(rt.state.experience.setting("adaptive"), 1);
         assert!(rt.find("widget-temp").is_some());
+        assert!(!rt.state.hud_lifecycle.wants_open());
+        rt.click("experience-mini-1");
+        rt.frame(0.2);
+        assert_eq!(rt.state.experience.setting("mini"), 1);
+        assert!(!rt.state.hud_lifecycle.wants_open(), "Layout selection must not open the HUD");
+        rt.click("experience-mini-0");
+        rt.frame(0.4);
+        assert_eq!(rt.state.experience.setting("mini"), 0);
         assert_eq!(rt.state.bridge.pending_count(), 0);
     }
 }

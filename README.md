@@ -36,13 +36,13 @@ Screenshots show the development build with synthetic data. The published versio
 
 | Page | Actions |
 |---|---|
-| **Control Deck** | Use **Find devices** to select a device. Offline, play the sample at 4× or open a recent session. Drag the chart or use the arrow keys, Home and End. |
+| **Control Deck** | Find devices, play a synthetic sample at 4× or open a recent saved session. Drag the sample chart or use the arrow keys, Home and End. |
 | **Heat Curve Studio** | Choose a starter, drag keyframes and save a draft. Supports up to 24 points, linear, smooth or hold segments, and `DEW1-` share codes. |
 | **Flash Profiles** | Edit four slots. Available fields depend on the device. New XL settings require a compatible 3DXL chamber. |
 | **Mood Lights** | Preview effects, palettes and shows. Schedule lighting or send a program to supported firmware. |
 | **Session History** | Filter by device, date or profile. Replay a session, compare up to four traces or review an SVG before export. Select a bar in Reports to open that day's sessions. |
 | **Achievements** | Review progress and device care. Thermal grades describe device temperature tracking only. Incomplete traces stay ungraded. Legacy records retain their original scores. |
-| **Settings** | Search for recording, Bluetooth, voice, data recovery or updates. |
+| **Settings** | Search for a control, choose options directly, and reveal advanced settings as needed. |
 | **Appearance** | Choose a theme and adjust blur, tint, reflections and window or HUD opacity. |
 
 | Heat Curve Studio | Mood Lights |
@@ -71,7 +71,7 @@ Spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or [Kokoro](docs/local
 
 ## Signed automatic updates
 
-Dewpoint includes a built-in updater. On Windows it checks GitHub Releases shortly after launch and then every 12 hours. **Settings** shows the update state, a **Check now** button and, once a package has been downloaded and verified, **Install and restart**.
+Dewpoint includes a built-in updater. On Windows it checks GitHub Releases shortly after launch and then every 12 hours. **Settings → Data & updates** shows the update status and **Check for updates**. Once a package has been verified, installation requires an explicit restart.
 
 Updates are signed. The app pins an Ed25519 public key and downloads `latest.json` plus the release package from:
 

@@ -57,50 +57,57 @@ pub struct HistoryView<'a> {
     pub stats: &'a StatsView,
     pub counts: SessionCounts,
     pub filter: SessionFilter,
+    pub device_filter: Option<String>,
     pub rows: Vec<HistoryRow<'a>>,
     pub selected_id: Option<&'a str>,
+    pub selected_explicitly: bool,
     pub detail: SelectedDetail<'a>,
     /// True means no records match the selected filter, not necessarily no history globally.
     pub empty: bool,
     pub truncated: bool,
 }
 pub const HISTORY_LIST_LIMIT: usize = 80;
+pub(crate) fn history_device_label(session: &SessionSummary) -> String {
+    format!("{:?} · {}", session.family, session.device_name)
+}
+
+#[cfg(test)]
 pub fn history<'a>(
     snap: &'a Snapshot,
     filter: SessionFilter,
     requested_id: Option<&str>,
     fetched: Option<&'a SessionRecord>,
 ) -> HistoryView<'a> {
+    history_for_device(snap, filter, requested_id, fetched, "")
+}
+
+pub(crate) fn history_for_device<'a>(
+    snap: &'a Snapshot,
+    filter: SessionFilter,
+    requested_id: Option<&str>,
+    fetched: Option<&'a SessionRecord>,
+    saved_device: &str,
+) -> HistoryView<'a> {
+    // Resolve stale preferences to All, like the device picker. Apply the
+    // active device before the display cap, counts and detail selection.
+    let device_filter = (!saved_device.is_empty()
+        && snap.sessions.iter().any(|s| history_device_label(s) == saved_device))
+        .then(|| saved_device.to_owned());
+    let device_sessions = snap.sessions.iter().filter(|s| {
+        device_filter.as_deref().is_none_or(|device| history_device_label(s) == device)
+    }).collect::<Vec<_>>();
     let counts = SessionCounts {
-        all: snap.sessions.len(),
-        profiles: snap
-            .sessions
-            .iter()
-            .filter(|s| s.kind == SessionKind::Profile)
-            .count(),
-        curves: snap
-            .sessions
-            .iter()
-            .filter(|s| s.kind == SessionKind::Curve)
-            .count(),
+        all: device_sessions.len(),
+        profiles: device_sessions.iter().filter(|s| s.kind == SessionKind::Profile).count(),
+        curves: device_sessions.iter().filter(|s| s.kind == SessionKind::Curve).count(),
     };
+    let matching = || device_sessions.iter().copied().filter(|s| filter.accepts(s.kind));
     let selected = requested_id
-        .and_then(|id| {
-            snap.sessions
-                .iter()
-                .find(|s| s.id == id && filter.accepts(s.kind))
-        })
-        .or_else(|| snap.sessions.iter().find(|s| filter.accepts(s.kind)));
+        .and_then(|id| matching().find(|s| s.id == id))
+        .or_else(|| matching().next());
     let selected_id = selected.map(|s| s.id.as_str());
-    let n = snap
-        .sessions
-        .iter()
-        .filter(|s| filter.accepts(s.kind))
-        .count();
-    let rows = snap
-        .sessions
-        .iter()
-        .filter(|s| filter.accepts(s.kind))
+    let n = matching().count();
+    let rows = matching()
         .take(HISTORY_LIST_LIMIT)
         .map(|s| HistoryRow {
             summary: s,
@@ -130,8 +137,10 @@ pub fn history<'a>(
         stats: &snap.stats,
         counts,
         filter,
+        device_filter,
         rows,
         selected_id,
+        selected_explicitly: selected_id.is_some() && selected_id == requested_id,
         detail,
         empty: n == 0,
         truncated: n > HISTORY_LIST_LIMIT,
@@ -488,6 +497,44 @@ mod tests {
         assert!(h.truncated);
         assert_eq!(h.counts.all, 81);
         assert_eq!(h.rows.len(), 80);
+    }
+    #[test]
+    fn history_device_filter_precedes_cap_and_scopes_detail_and_counts() {
+        let newer = record("other", SessionKind::Profile);
+        let mut selected = record("wanted", SessionKind::Curve);
+        selected.device_name = "Selected device".into();
+        let selected_summary = SessionSummary::from(&selected);
+        let key = history_device_label(&selected_summary);
+        let mut s = Snapshot::default();
+        s.sessions = (0..HISTORY_LIST_LIMIT + 1)
+            .map(|i| {
+                let mut r = SessionSummary::from(&newer);
+                r.id = format!("other-{i}");
+                r
+            })
+            .collect();
+        s.sessions.push(selected_summary);
+        let h = history_for_device(&s, SessionFilter::All, Some("wanted"), Some(&selected), &key);
+        assert_eq!(h.device_filter.as_deref(), Some(key.as_str()));
+        assert_eq!(h.counts, SessionCounts { all: 1, profiles: 0, curves: 1 });
+        assert!(!h.empty && !h.truncated);
+        assert_eq!(h.rows.len(), 1);
+        assert_eq!(h.rows[0].summary.id, "wanted");
+        assert!(h.rows[0].selected && h.selected_explicitly);
+        assert!(matches!(h.detail, SelectedDetail::Complete { record, .. } if record.id == "wanted"));
+
+        let mismatch = history_for_device(&s, SessionFilter::All, Some("other-0"), Some(&newer), &key);
+        assert_eq!(mismatch.selected_id, Some("wanted"));
+        assert!(!mismatch.selected_explicitly);
+        assert!(matches!(mismatch.detail, SelectedDetail::SummaryOnly(summary) if summary.id == "wanted"));
+        let empty_kind = history_for_device(&s, SessionFilter::Profile, None, None, &key);
+        assert!(empty_kind.empty);
+        assert!(matches!(empty_kind.detail, SelectedDetail::NoSelection));
+
+        let stale = history_for_device(&s, SessionFilter::All, None, None, "missing device");
+        assert!(stale.device_filter.is_none() && stale.truncated);
+        assert_eq!(stale.counts.all, HISTORY_LIST_LIMIT + 2);
+        assert_eq!(stale.rows.len(), HISTORY_LIST_LIMIT);
     }
     #[test]
     fn real_achievement_state_and_filter() {

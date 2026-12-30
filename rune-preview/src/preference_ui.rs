@@ -373,7 +373,7 @@ pub fn api_port_editor(p: Palette, s: &State, snapshot: &Snapshot) -> El {
         11.5,
         500.,
         TEXT,
-    ));
+    ).key("api-port-value"));
     let eligible = s.port_editable(snapshot);
     if s.can_live_services() && s.service_ui.status.is_none() {
         body = body.child(action(
@@ -443,7 +443,7 @@ pub fn api_port_editor(p: Palette, s: &State, snapshot: &Snapshot) -> El {
             move |s| s.open_port_editor(base),
         ));
     }
-    body=body.child(label(if eligible{"Saving changes the next explicit start only. No bind occurs."}else{"A confirmed stopped API and explicit owned settings are required. Preview never saves this preference."},10.5,400.,DIM));
+    body=body.child(label(if eligible{"Applies next time you start the API."}else{"Stop the API in the live app to edit the port."},10.5,400.,DIM));
     if let Some(feedback) = s
         .service_ui
         .preferences

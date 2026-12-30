@@ -86,7 +86,7 @@ const TOPICS: &[Topic] = &[
         key: "nav-voice",
         section: Some(VOICE),
         group: "",
-        terms: "voice handsfree hands free microphone mic whisper gpu cpu vulkan hardware acceleration recognition quality backend wake word phrase window timeout vocabulary alias recognition words optional required direct start confirm speech local models vision command input practice shortcut custom shortcuts reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor length text to speech tts record audio uninstall installed files runtime repair downloads management",
+        terms: "voice handsfree hands free microphone mic whisper gpu cpu vulkan hardware acceleration recognition quality backend wake word phrase window timeout vocabulary alias recognition words optional required direct start confirm speech local models vision command input practice shortcut custom shortcuts reply replies spoken speaker kokoro pocket neural voice output windows transcription transcribe humor style length engine hold text to speech tts record audio uninstall installed files runtime repair downloads downloaded management guide",
     },
     Topic {
         title: "Voice coach & display",
@@ -100,7 +100,7 @@ const TOPICS: &[Topic] = &[
         key: "experience-expand",
         section: Some(HUD),
         group: "",
-        terms: "personalization layout widget accent hex color ambient overlay adaptive size order theme temperature score position",
+        terms: "personalization layout edit widget widgets accent hex color colors ambient overlay adaptive size order theme temperature score position tint gradient presets floating",
     },
     Topic {
         title: "Profiles & themes",
@@ -121,21 +121,21 @@ const TOPICS: &[Topic] = &[
         key: "tools-3",
         section: Some(3),
         group: "",
-        terms: "device quality thermal grade telemetry progress achievements maintenance profiles curves collections cosmetics personal records awareness usage summary breaks reminders reports history",
+        terms: "device quality thermal grade telemetry progress achievements maintenance profiles curves collections cosmetics personal records awareness usage summary break breaks reminder reminders reports history",
     },
     Topic {
         title: "Device care",
         key: "tools-4",
         section: Some(4),
         group: "DEVICE & DATA",
-        terms: "health maintenance chamber battery thermal link connection doctor timeline firmware workspace",
+        terms: "health maintenance chamber battery thermal link connection doctor timeline firmware workspace history events inspection",
     },
     Topic {
         title: "Data & updates",
         key: "tools-5",
         section: Some(5),
         group: "",
-        terms: "storage backup restore recover recovery export clear session sessions history data automatic local routines automation retention clean",
+        terms: "storage backup backups restore recover recovery export clear delete session sessions history data automatic local routines automation retention clean diagnostics updates update mini player",
     },
     Topic {
         title: "Local API",
@@ -177,13 +177,15 @@ fn voice_panel_for_query(query: &str) -> usize {
         || (has("recognition") && has("words")) || has("timeout") || (has("wake") && has("window"))
     {
         0
+    } else if has("guide") {
+        3
     } else if has("shortcut") || has("speaker") || has("spoken") || has("humor") || has("kokoro") || has("pocket")
-        || has("tts") || (has("windows") && has("voice"))
-        || (has("text") && has("speech")) || words(query).any(|w| w.starts_with("repl"))
+        || has("tts") || has("style") || has("engine") || has("hold") || (has("windows") && has("voice"))
+        || (has("text") && has("speech")) || words(query).any(|w| w.starts_with("repl") || (w.len() >= 3 && "length".starts_with(w)))
     {
         1
     } else if words(query).any(|w| matches!(w, "gpu" | "cpu" | "vulkan" | "hardware" | "acceleration" | "recognition" | "quality" | "backend"))
-        || has("ai") || has("model") || has("models") || has("vision") || has("uninstall") || has("runtime") || has("downloads") || has("management")
+        || has("ai") || has("model") || has("models") || has("vision") || has("uninstall") || has("runtime") || has("downloads") || has("downloaded") || has("management")
         || has("practice") || has("transcription") || has("transcribe") || has("audio") || has("record")
     {
         2
@@ -225,7 +227,7 @@ pub(crate) fn find_spoken(s: &mut State, query: &str, tx: &mut Tx) -> String {
     format!("Opened {}.", current_title(s))
 }
 
-pub fn voice_tab(s: &mut State, panel: usize, tx: &mut Tx) {
+fn set_voice_tab(s: &mut State, panel: usize) {
     if s.experience.voice_panel == 2 && panel != 2 {
         if let Some(ai) = &mut s.ai {
             ai.cancel_recording();
@@ -234,6 +236,10 @@ pub fn voice_tab(s: &mut State, panel: usize, tx: &mut Tx) {
         s.clear_ai_reply();
     }
     s.experience.voice_panel = panel;
+}
+
+pub fn voice_tab(s: &mut State, panel: usize, tx: &mut Tx) {
+    set_voice_tab(s, panel);
     tx.scroll_to_instant("settings-page", 0., 0.);
 }
 
@@ -250,7 +256,7 @@ pub fn open(s: &mut State, section: Option<usize>, tx: &mut Tx) {
     let has = |word: &str| words(&query).any(|w| w == word);
     if section == Some(VOICE) {
         let panel = voice_panel_for_query(&query);
-        voice_tab(s, panel, tx);
+        set_voice_tab(s, panel);
         if panel == 0 && (["vocabulary", "alias", "shortcut", "shortcuts", "window", "timeout"].iter().any(|w| has(w)) || (has("recognition") && has("words"))) {
             s.experience.settings_expanded.insert("voice-advanced");
         }
@@ -261,17 +267,78 @@ pub fn open(s: &mut State, section: Option<usize>, tx: &mut Tx) {
             if ["practice", "transcription", "transcribe", "audio", "record"].iter().any(|w| has(w)) {
                 s.experience.settings_expanded.insert("ai-practice");
             }
-            if ["uninstall", "downloads", "management", "files"].iter().any(|w| has(w)) {
+            if ["uninstall", "downloads", "downloaded", "management", "files"].iter().any(|w| has(w)) {
                 s.experience.settings_expanded.insert("ai-files");
             }
         }
     } else if section.is_none() && ["serial", "hardware", "protocol", "uptime", "lifetime", "odometer"].iter().any(|w| has(w)) {
         s.experience.settings_expanded.insert("device-details");
     }
+    // Search terms can be prefixes, just as in the section search. Prefer
+    // complete words and the active voice sub-tab to avoid scrolling to a
+    // control that is not mounted (for example the two types of shortcuts).
+    let routes = [
+        (Some(5), None, "recover recovery", "settings-recover-history", Some("history-management")),
+        (Some(5), None, "clear delete", "history-clear", Some("history-management")),
+        (Some(5), None, "export", "export-owned-data", None),
+        (Some(5), None, "backup backups restore retention automatic storage", "flow-backup", None),
+        (Some(5), None, "routines automation mini player", "flow-routines", Some("data-tools")),
+        (Some(5), None, "diagnostics", "diagnostic-preview", Some("data-tools")),
+        (Some(5), None, "updates update", "flow-updates", None),
+        (Some(4), None, "timeline link events", "flow-timeline", Some("device-history")),
+        (Some(4), None, "workspace history", "flow-workspace", Some("device-history")),
+        (Some(4), None, "connection doctor", "flow-connection-doctor", Some("device-history")),
+        (Some(HUD), None, "accent hex color colors", "custom-accent", None),
+        (Some(HUD), None, "tint", "experience-density", None),
+        (Some(HUD), None, "gradient theme presets", "experience-gradient", None),
+        (Some(HUD), None, "score", "widget-score", None),
+        (Some(HUD), None, "order", "experience-order", None),
+        (Some(HUD), None, "widget widgets temperature size", "widget-temp", None),
+        (Some(2), None, "theme themes colors presets", "flow-theme-studio", None),
+        (Some(2), None, "recipe recipes", "flow-recipes", None),
+        (Some(0), None, "accessibility contrast motion captions", "flow-accessibility", None),
+        (Some(VOICE), Some(1), "shortcut hold", "experience-key", None),
+        (Some(VOICE), Some(1), "replies reply length", "experience-length", None),
+        (Some(VOICE), Some(1), "humor style", "experience-voice", None),
+        (Some(VOICE), Some(1), "engine speaker kokoro pocket tts", "tts-provider-pocket", None),
+        (Some(VOICE), Some(0), "timeout window", "service-voice-window", Some("voice-advanced")),
+        (Some(VOICE), Some(0), "vocabulary words", "vocab-input", Some("voice-advanced")),
+        (Some(VOICE), Some(0), "shortcut shortcuts alias", "alias-input", Some("voice-advanced")),
+        (Some(VOICE), Some(0), "wake phrase required optional", "service-voice-wake-required", None),
+        (Some(VOICE), Some(0), "microphone mic input", "service-mic-enumerate", None),
+        (Some(API), None, "port", "api-port-value", None),
+        (None, None, "windows startup", "windows-startup-toggle", None),
+        (None, None, "bluetooth scan reconnect device pairing", "settings-device-picker", None),
+    ];
+    let mut target = None;
+    for allow_prefix in [false, true] {
+        for (page, voice_panel, terms, key, reveal) in routes {
+            if section != page || voice_panel.is_some_and(|panel| panel != s.experience.voice_panel) {
+                continue;
+            }
+            if terms.split_whitespace().any(|term| {
+                has(term) || (allow_prefix && words(&query).any(|word| word.len() >= 3 && term.starts_with(word)))
+            }) {
+                if let Some(key) = reveal {
+                    s.experience.settings_expanded.insert(key);
+                }
+                target = Some(key);
+                break;
+            }
+        }
+        if target.is_some() {
+            break;
+        }
+    }
     s.experience.section = section;
     s.experience.search = None;
     s.experience.settings_menu = false;
-    tx.scroll_to_instant("settings-page", 0., 0.);
+    if let Some(key) = target {
+        tx.instant();
+        tx.scroll_center_in_instant("settings-page", key);
+    } else {
+        tx.scroll_to_instant("settings-page", 0., 0.);
+    }
 }
 
 /// Keep reading and control travel comfortable on ultrawide desktops while
@@ -294,7 +361,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
         .iter()
         .find(|v| v.section == x.section)
         .unwrap_or(&TOPICS[0]);
-    let mut head = if compact { col().gap(6.) } else { row().gap(6.).center_y() }.w_full().min_w(0.);
+    let mut head = row().gap(8.).center_y().w_full().min_w(0.).key("settings-search-bar");
     if compact {
         head = head.child(
             chip(
@@ -302,7 +369,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
                 if x.settings_menu {
                     "Close sections".to_owned()
                 } else {
-                    format!("{}  · Sections", current.title)
+                    "Sections  ▾".to_owned()
                 },
             )
             .key("settings-menu")
@@ -341,7 +408,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
         );
     }
     let mut list = if compact {
-        row().flex_wrap().gap(6.)
+        row().key("settings-sections").flex_wrap().gap(6.)
     } else {
         col()
             .gap(4.)
@@ -489,6 +556,59 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
+    fn preference_rows_select_a_specific_value_and_keep_it_selected() {
+        for size in [(720., 520.), (1280., 800.)] {
+            let mut state = State::default();
+            state.page(6);
+            state.experience.section = Some(3);
+            let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.));
+            rt.frame(0.);
+            for (index, expected) in [(3, 3), (3, 3), (0, 0)] {
+                let key = format!("experience-breaks-{index}");
+                let option = rt.elements().into_iter().find(|e| e.key.as_ref() == Some(&key)).expect("direct reminder choice");
+                assert!(option.visible[2] + 1. >= option.rect[2] && option.visible[3] + 1. >= option.rect[3]);
+                rt.click(&key);
+                rt.frame(0.2);
+                assert_eq!(rt.state.experience.setting("breaks"), expected);
+            }
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+        }
+    }
+
+    #[test]
+    fn preference_rows_search_reveals_the_right_controls_without_writes() {
+        for (query, key, result) in [
+            ("recover", "search-tools-5", "settings-recover-history"),
+            ("reco", "search-tools-5", "settings-recover-history"),
+            ("timeline", "search-tools-4", "flow-timeline"),
+            ("accent", "search-personalization", "custom-accent"),
+            ("tint", "search-personalization", "experience-density-0"),
+            ("score", "search-personalization", "widget-score"),
+            ("replies", "search-section-voice", "experience-length-2"),
+            ("length", "search-section-voice", "experience-length-2"),
+            ("practice shortcut", "search-section-voice", "experience-key-0"),
+            ("custom shortcut", "search-section-voice", "alias-input"),
+            ("wake window", "search-section-voice", "service-voice-window"),
+            ("port", "search-nav-api", "api-port-value"),
+        ] {
+            let mut state = State::default();
+            state.page(6);
+            let before = state.experience.prefs.clone();
+            let mut rt = Runtime::new(state, crate::view, (720., 520.), Env::new(true, 1.));
+            rt.frame(0.);
+            rt.click("settings-search");
+            rt.ime(rune::Ime::Commit(query.into()));
+            rt.frame(0.1);
+            rt.click(key);
+            rt.frame(0.4);
+            let el = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(result)).expect(result);
+            assert!(el.visible[3] >= el.rect[3] - 1., "{query}: {:?} / {:?}", el.visible, el.rect);
+            assert_eq!(rt.state.experience.prefs, before);
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+        }
+    }
+
+    #[test]
     fn glass_navigation_has_separate_content_heading_and_preserves_state() {
         for size in [(720., 650.), (1440., 900.), (3440., 1440.)] {
             let mut state=State::default();
@@ -543,7 +663,9 @@ mod tests {
         assert_eq!(voice_panel_for_query("local ai model"), 2);
         assert_eq!(voice_panel_for_query("wake microphone"), 0);
         assert_eq!(voice_panel_for_query("recognition words"), 0);
-        assert_eq!(voice_panel_for_query("practice shortcut"), 1);
+        assert_eq!(voice_panel_for_query("length"), 1);
+        assert_eq!(voice_panel_for_query("len"), 1);
+        assert_eq!(voice_panel_for_query("guide"), 3);
         assert_eq!(voice_panel_for_query("uninstall models"), 2);
     }
 
@@ -608,7 +730,8 @@ mod tests {
         assert!(rt.find("diagnostic-health").is_some());
         let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" | ");
         assert!(text.contains("Device-free mode"), "{text}");
-        assert!(text.contains("No accepted physical timing observations"), "{text}");
+        assert!(text.contains("Connect a device in the live app"), "{text}");
+        assert!(!text.contains("Command response time") && !text.contains("Temperature request time"));
         assert_eq!(rt.state.bridge.pending_count(), 0);
         assert!(!rt.state.bridge.snapshot().scan.scanning);
     }

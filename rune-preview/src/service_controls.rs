@@ -855,14 +855,14 @@ pub fn api_controls(p: Palette, s: &State) -> El {
     };
     let mut body = col().gap(6.)
         .child(pill(status_label,if running{p.primary}else{DIM}))
-        .child(label("Localhost only. Read-only exposes app data. Writes also allow data changes and device controls. Stop the API to switch modes.",11.5,400.,MUTED));
+        .child(label("Only apps on this PC can connect. Read-only shares app data. Write access also allows edits and device controls. Stop the server to change modes.",13.,400.,MUTED));
     if running {
         body = body.child(button(p,"service-api-toggle","Stop local API",enabled)
             .on_press(|s:&mut State|s.stop_api_service()));
     } else {
-        body = body.child(button(p,"service-api-toggle","Start local API (read-only)",enabled && can_start)
+        body = body.child(button(p,"service-api-toggle","Start read-only API",enabled && can_start)
             .on_press(|s:&mut State|s.start_api_service(false)))
-            .child(button(p,"service-api-writes-start","Start API with writes and device controls",enabled && can_start)
+            .child(button(p,"service-api-writes-start","Start write-enabled API",enabled && can_start)
                 .on_press(|s:&mut State|s.start_api_service(true)));
     }
     if let Some(feedback) = &s.service_ui.api_feedback {
@@ -1217,6 +1217,9 @@ impl State {
                 self.experience.lab.tab=crate::intelligence::Tab::Recent;
                 self.voice_open_primary();
                 self.history_filter = SessionFilter::All;
+                if self.experience.profile()["history_device"].as_str().is_some_and(|value| !value.is_empty()) {
+                    self.experience.set("history_device", serde_json::json!(""), self.live_launch);
+                }
                 let snap = self.bridge.snapshot();
                 if let Some(id) = snap.sessions.first().map(|s| s.id.clone()) {
                     self.select_history_record(&id);
@@ -1750,7 +1753,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let mut body = col().w_full().min_w(0.)
         .gap(9.)
         .child(row().w_full().min_w(0.).center_y().gap(8.).flex_wrap()
-            .child(label("Voice control", 15., 650., TEXT))
+            .child(label("Voice control", 16., 650., TEXT))
             .child(el().grow(1.))
             .child(pill(format!("Microphone: {input_label}"), input_color)))
         .child(if running && input_state == Some(VoiceState::Listening) { label(if s.service_ui.navigator.paused {
@@ -1758,7 +1761,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         } else {
             "Try “What can I say?” or “Repeat that”."
         }, 12., 500., TEXT).wrap().key("hands-free-hint") } else { el() })
-        .child(label(next_step, 11.5, 550., next_color).role("status").key("service-voice-next-step"))
+        .child(label(next_step, 13., 550., next_color).role("status").key("service-voice-next-step"))
         .child(if local_owned {
             label("Speech stays on this PC. Stop Hands-Free before changing models.",11.5,400.,MUTED).wrap()
         } else if running {
@@ -1931,8 +1934,8 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     // retained. This UI reflects the acknowledged preference, never a guessed mode.
     // The saved choice is acknowledged through the ordinary VoicePrefs host
     // write; changing it invalidates any old recognition or start lease.
-    body=body.child(label("Voice start",12.,600.,TEXT))
-        .child(label("Start right away skips confirmation. Profile and safety checks still apply. Stop stays available.",11.5,450.,MUTED))
+    body=body.child(label("Start confirmation",15.,650.,TEXT))
+        .child(label("Start right away skips confirmation. Profile and safety checks still apply. Stop stays available.",12.5,450.,MUTED))
         .child(row().flex_wrap().gap(6.)
             .child(choice_chip(p,"service-voice-start-confirm","Ask me first",prefs_eligible,prefs.start_mode==VoiceStartMode::Confirm,|s:&mut State|{
                 let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Confirm;
@@ -1942,7 +1945,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                 let mut next=current_voice_prefs(s);next.start_mode=VoiceStartMode::Direct;
                 s.request_live_service(HostRequest::VoicePrefs(next));
             })));
-    body = body.child(row().w_full().min_w(0.).gap(6.).center_y().flex_wrap()
+    body = body.child(crate::settings_nav::separator()).child(row().w_full().min_w(0.).gap(8.).center_y().flex_wrap()
         .child(pill(if prefs.wake_enabled { "Wake phrase required" } else { "Wake phrase optional" }, p.primary))
         .child(label(if prefs.wake_enabled {
             "Say the wake phrase and command together."
@@ -2623,11 +2626,13 @@ mod tests {
         let latest_id = summary.id.clone();
         snap.sessions.push(summary);
         let mut state = State::from_preview_snapshot(snap);
+        state.experience.set("history_device", serde_json::json!("previous device"), false);
         let message = state.apply_voice_app_route(&VoiceRoute::OpenLastSession).unwrap();
         assert!(message.contains("latest session"), "{message}");
         assert_eq!(state.page, 4);
         assert_eq!(state.history_filter, SessionFilter::All);
         assert_eq!(state.selected_session.as_deref(), Some(latest_id.as_str()));
+        assert_eq!(state.experience.profile()["history_device"], "");
     }
 
     #[test]

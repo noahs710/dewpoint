@@ -962,7 +962,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         InstallState::Installed => "Components installed",
     };
     let mut card = col().key("local-ai").gap(10.).w_full().min_w(0.)
-        .child(copy("Speech recognition & local models", 16., 650., TEXT))
+        .child(copy("Speech models", 16., 650., TEXT))
         .child(copy(format!("{} · {} · {}", state_text, status.speech_model.label(), status.speech_acceleration.label()), 12., 550., p.secondary))
         .child(copy("Whisper runs locally. Enable Hands-Free to start listening.", 11.5, 400., MUTED));
     if s.local_whisper_voice_owned() {
@@ -1056,7 +1056,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             let model = match feature { Feature::Speech => status.speech_model.label(), Feature::Vision => status.vision_model.label() };
             feature_card = feature_card
                 .child(copy(feature.label(), 14., 650., TEXT))
-                .child(copy(if available { "Enabled for explicit requests" } else if requested { "Enabled preference; components unavailable" } else if ready { "Installed, off" } else { "Not installed" },12.,550.,TEXT))
+                .child(copy(if available { "Ready" } else if requested && ready && feature == Feature::Vision { "Speech unavailable" } else if requested { "Missing files" } else if ready { "Installed, off" } else { "Not installed" },12.,550.,TEXT))
                 .child(copy(format!("{model} | {} download / {} installed", mib(status.feature_download_bytes(feature)), mib(status.feature_disk_bytes(feature))), 11., 450., MUTED));
             if !ready {
                 feature_card = feature_card.child(button(p, install_key, if requested { "Repair selected components" } else { "Install selected components" }, true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_feature(feature); }));
@@ -1065,7 +1065,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             feature_card = feature_card.child(button(p, toggle_key, if requested { "Turn off" } else { "Enable for local requests" }, eligible).checked(requested)
                 .on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_feature_enabled(feature); }));
             if feature == Feature::Speech {
-                feature_card = feature_card.child(crate::settings_nav::separator()).child(copy("Voice hardware", 13., 650., TEXT));
+                feature_card = feature_card.child(crate::settings_nav::separator()).child(copy("Speech processing", 15., 650., TEXT));
                 let mut hardware = row().w_full().min_w(0.).gap(4.).flex_wrap().padding(3.).radius(9.).fill(ca(0x000000,0.18));
                 for preference in SpeechAcceleration::ALL {
                     let key = match preference {
@@ -1079,8 +1079,8 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         .on_press(move |s: &mut State| if let Some(ai)=s.ai_service() { ai.request_speech_acceleration(preference); }));
                 }
                 feature_card = feature_card.child(hardware)
-                    .child(copy("Auto prefers a verified GPU, then CPU. GPU mode requires verification. Files and replies use CPU.", 11., 400., MUTED));
-                feature_card = feature_card.child(crate::settings_nav::separator()).child(copy("Speech quality", 13., 650., TEXT));
+                    .child(copy("Auto uses a verified GPU when available. Files and replies use CPU.", 12.5, 400., MUTED));
+                feature_card = feature_card.child(crate::settings_nav::separator()).child(copy("Recognition quality", 15., 650., TEXT));
                 for tier in SpeechModel::ALL {
                     let (install_key, select_key) = match tier {
                         SpeechModel::TinyFast => ("ai-tier-install-tiny", "ai-tier-select-tiny"),
@@ -1106,7 +1106,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                             .child(copy(if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }, 11., 400., MUTED)))
                         .child(choice));
                 }
-                feature_card = feature_card.child(copy("Base is the default. Installing a model won’t select it.", 11., 400., MUTED));
+                feature_card = feature_card.child(copy("Select a model after installing it.", 12.5, 400., MUTED));
             } else {
                 feature_card = feature_card.child(crate::settings_nav::separator()).child(copy("Vision quality (experimental)", 13., 650., TEXT));
                 for tier in VisionModel::ALL {
@@ -1168,7 +1168,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             let count = service.prompt.text.trim().chars().count();
             let limit = dewpoint_ai::vision::MAX_PROMPT_CHARS;
             let over_limit = count > limit;
-            vision = vision.child(copy("LOCAL VISION ASSISTANT", 11., 600., MUTED))
+            vision = vision.child(copy("Image questions", 15., 600., TEXT))
                 .child(copy("Optional PNG or 24-bit BMP · Used only for this request. Check answers before applying HUD changes.", 11., 400., MUTED))
                 .child(crate::text_fields::multiline(&service.prompt, TextStyle::new(12., 400.))
                     .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).radius(8.)

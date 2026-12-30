@@ -15,7 +15,7 @@ fn card(p: Palette, heading: &'static str) -> El {
         .gap(9.0)
         .w_full()
         .min_w(0.)
-        .child(label(heading, 11.5, 650.0, MUTED).wrap())
+        .child(label(heading, 16., 650., TEXT).wrap())
         .child(rule())
 }
 fn rule() -> El {
@@ -460,27 +460,14 @@ pub fn view(
     match x.section {
         Some(HUD) => return shell(crate::experience::personalize(p, state, snap)),
         Some(3) => return shell(col().w_full().min_w(0.).gap(12.)
-            .child(card(p, "PERSONAL PREFERENCES").key("settings-tool-3")
+            .child(card(p, "Tracking and reminders").key("settings-tool-3")
                 .child(crate::intelligence::preferences(p, x)))
             .child(col().w_full().min_w(0.).key("flow-progress-v2")
                 .child(crate::bound_pages::progress::view(p, state, snap, form_width, true)))),
         Some(0..=2) | Some(4) => {
-            let mut tools = card(
-                p,
-                [
-                    "SESSION COACH & DISPLAY",
-                    "SESSION CARDS & RATINGS",
-                    "PROFILES & THEMES",
-                    "PROGRESS",
-                    "DEVICE CARE",
-                ][x.section.unwrap_or(0)],
-            );
-            match x.section {
-                Some(0) => {
-                    tools = tools.child(choice(p, x, "coach", "Voice coach (automatic prompts)", &["Off", "On"]))
-                }
-                Some(4) => tools = tools.child(crate::experience::health_panel(p, x, snap)),
-                _ => {}
+            let mut tools = panel(p).w_full().min_w(0.).padding(18.).gap(12.);
+            if x.section == Some(0) {
+                tools = tools.child(choice(p, x, "coach", "Automatic prompts", &["Off", "On"]));
             }
             return shell(
                 tools
@@ -566,7 +553,7 @@ pub fn view(
                 },
             )
         };
-        let mut device = card(p, "BLUETOOTH & DEVICES")
+        let mut device = card(p, "Bluetooth and devices")
             .child(
                 row()
                     .gap(10.0)
@@ -604,7 +591,7 @@ pub fn view(
             card(p, "MONITOR & APP")
             .child(prose("Dewpoint does not control heating or provide a safety cutoff for CARTA. Setup may sync the clock. No recording or scoring.", 11.0, 400.0, DIM))
         } else {
-            card(p, "SESSION & APP PREFERENCES")
+            card(p, "Session preferences")
                 .child(prose(
                     "Supervise every session. Use Stop if a reading looks wrong.",
                     11.0,
@@ -676,7 +663,7 @@ pub fn view(
                 ),
             };
             let retry = matches!(state.windows_startup, Some(Err(_)));
-            card(p, "APPLICATION")
+            card(p, "Windows startup")
             .child(row().w_full().min_w(0.).center_y().gap(12.)
                 .child(col().grow(1.).min_w(0.).gap(3.)
                     .child(prose("Open with Windows", 13., 600., TEXT))
@@ -709,9 +696,9 @@ pub fn view(
         return shell(body);
     }
     if x.section == Some(5) {
-        let storage = card(p, "DATA & STORAGE")
+        let storage = card(p, "Session history")
         .child(prose(
-            if carta_family { "Local history · CARTA monitoring only" } else { "Local session history, settings and stored profiles" },
+            if carta_family { "Local history · CARTA monitoring only" } else { "Export history, settings and profiles." },
             12.5,
             400.0,
             MUTED,
@@ -730,15 +717,10 @@ pub fn view(
                             s.request_history_export(tx)
                         }),
                 )
-                .child(
-                    action("Clear session history", p, can_delete)
-                        .key("history-clear")
-                        .role("button")
-                        .disabled(!can_delete)
-                        .focusable(can_delete)
-                        .on_press(|s: &mut crate::State| s.request_history_confirmation(true)),
-                ),
         );
+        let clear = action("Clear session history", p, can_delete)
+            .key("history-clear").role("button").disabled(!can_delete).focusable(can_delete)
+            .on_press(|s: &mut crate::State| s.request_history_confirmation(true));
         let recover = action("Recover sessions on restart", p, live)
             .key("settings-recover-history")
             .role("button")
@@ -753,54 +735,38 @@ pub fn view(
                     );
                 }
             });
-        return shell(
-            storage
-                .child(recover)
-                .child(prose(
-                    "Recovery merges missing sessions from the previous history file.",
-                    12.,
-                    400.,
-                    MUTED,
-                ))
-                .child(crate::flow::flow_panel(p, state)),
-        );
+        let storage = storage.child(settings_nav::disclosure(p, state, "history-management",
+            "Recover or clear history", "Recovery merges missing sessions on restart.", || {
+                col().w_full().gap(12.)
+                    .child(recover)
+                    .child(rule())
+                    .child(clear)
+            }));
+        return shell(col().w_full().min_w(0.).gap(12.)
+            .child(crate::flow::flow_panel(p, state))
+            .child(storage));
     }
     if x.section == Some(API) {
-        let api = card(p, "REST API SERVER")
-            .child(pill(
-                if model.api_running && live {
-                    "Running"
-                } else if model.api_running {
-                    "Snapshot reports running"
-                } else {
-                    "Offline"
-                },
-                if model.api_running { p.primary } else { DIM },
-            ))
+        let api = card(p, "Local server")
+            .child(crate::service_controls::api_controls(p, state))
+            .child(rule())
+            .child(prose("Server address", 14., 600., TEXT))
             .child(mono(
                 api_url(model, false).unwrap_or_else(|| "No valid local API URL".into()),
                 13.0,
                 MUTED,
             ))
-            .child(rule())
-            .child(setting(
-                p,
-                "◉",
-                "Saved API preference",
-                "Saved choice does not start the service automatically.",
-                model.toggle_value(Toggle::ApiEnabled),
-                None,
-                state,
-            ))
-            .child(crate::service_controls::api_controls(p, state))
             .child(crate::service_controls::api_port_editor(p, state, snap))
             .child(
-                row()
+                row().flex_wrap()
                     .gap(6.0)
                     .child(copy_api_button(p, model, false))
                     .child(copy_api_button(p, model, true)),
             );
-        let api = api.child(prose(if model.api_running {"Local OpenAPI address"}else{"Start the API to access the reference."},11.0,400.0,DIM));
+        let api = api.child(rule()).child(setting(
+            p, "◉", "Saved API preference", "Starting the server is always manual.",
+            model.toggle_value(Toggle::ApiEnabled), None, state,
+        ));
         return shell(api.key("section-api"));
     }
     debug_assert_eq!(x.section, Some(VOICE));
