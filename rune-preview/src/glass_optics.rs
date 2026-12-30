@@ -39,6 +39,10 @@ fn lens_parameters(data: [f32; 4]) -> LensParams {
         shadow: 0.0,
         rim: 0.34 + light * 0.76,
         light_angle: -2.09,
+        // Lens refraction changes position, not the backdrop's body color.
+        // Tint is authored separately by the material; never stack a second veil.
+        tint_amount: 0.0,
+        veil: 0.0,
         preserve_backdrop_alpha: true,
         ..LensParams::default()
     }
@@ -150,6 +154,8 @@ mod tests {
         assert_eq!(clear_lens.magnification, 1.0);
         assert_eq!(medium_lens.shadow, 0.0);
         assert!(medium_lens.preserve_backdrop_alpha);
+        assert_eq!((clear_lens.tint_amount,clear_lens.veil),(0.,0.));
+        assert_eq!((medium_lens.tint_amount,medium_lens.veil),(0.,0.));
         assert!(sample_bleed(clear) >= clear_lens.depth + clear_lens.bevel);
         assert!(sample_bleed(medium) >= 3.0 * medium_lens.frost_blur_pt() + medium_lens.depth);
         assert!(panel_data(Glass([2, 1, 2])).is_none());

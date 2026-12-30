@@ -38,6 +38,8 @@ impl Glass {
         [0.04, 0.20, 0.51][self.0[1] as usize]
     }
 
+    pub(crate) fn is_clear_tint(self) -> bool { self.0[1] == 0 }
+
     pub fn light(self) -> f32 {
         [0.12, 0.58, 1.][self.0[2] as usize]
     }
@@ -65,23 +67,26 @@ fn atmospheric_alpha(p: Palette, alpha: f32) -> f32 {
 pub fn panel(p: Palette) -> El {
     let light = if p.high_contrast {0.}else{p.glass.light()};
     let pearl = p.pearl();
+    let clear = p.glass.is_clear_tint();
+    let edge_tint = if clear { 0xffffff } else { p.tint };
+    let shade = if clear { 0x000000 } else { p.base };
     col().radius(14.)
         .fill(ca(p.content_surface(), p.material_alpha(false)))
         .linear_gradient(2.35, [
-            (0., ca(pearl, 0.004 + 0.007 * light)),
-            (0.28, ca(p.tint, 0.003)),
-            (0.66, ca(p.content_surface(), 0.015)),
-            (1., ca(p.base, 0.08)),
+            (0., ca(pearl, if clear { 0.002 + 0.002*light } else { 0.004 + 0.007*light })),
+            (0.28, ca(edge_tint, if clear {0.}else{0.003})),
+            (0.66, ca(p.content_surface(), if clear {0.}else{0.015})),
+            (1., ca(shade, if clear {0.012}else{0.08})),
         ])
         .border_linear_gradient(1., 2.32, [
             (0., ca(pearl, 0.22 + 0.28*light)),
             (0.12, ca(pearl, 0.17 + 0.14*light)),
-            (0.42, ca(p.tint, 0.10)),
-            (0.76, ca(p.tint, 0.055)),
+            (0.42, ca(edge_tint, 0.10)),
+            (0.76, ca(edge_tint, 0.055)),
             (1., ca(pearl, 0.14 + 0.18*light)),
         ])
         .box_shadow(inset_shadow(0., 1.0, 1.4,ca(pearl,0.055+0.17*light)))
-        .box_shadow(inset_shadow(0., -1.1, 3.,ca(p.base,0.28)))
+        .box_shadow(inset_shadow(0., -1.1, 3.,ca(shade,if clear {0.14}else{0.28})))
 }
 
 /// True functional glass uses Rune's sampled in-app backdrop where supported.
@@ -91,24 +96,27 @@ pub fn chrome(p: Palette) -> El {
     let g = p.glass;
     let light = if p.high_contrast {0.}else{g.light()};
     let pearl = p.pearl();
+    let clear = g.is_clear_tint();
+    let edge_tint = if clear {0xffffff}else{p.tint};
+    let shade = if clear {0x000000}else{p.base};
     let surface = col().radius(20.)
         .fill(ca(p.chrome_surface(), p.material_alpha(true)))
         .linear_gradient(2.43, [
-            (0., ca(pearl, 0.006 + 0.006 * light)),
-            (0.19, ca(p.tint, 0.005)),
-            (0.55, ca(p.chrome_surface(), 0.015)),
-            (0.87, ca(p.base, 0.035)),
-            (1., ca(p.base, 0.10)),
+            (0., ca(pearl, if clear {0.002+0.002*light}else{0.006+0.006*light})),
+            (0.19, ca(edge_tint, if clear {0.}else{0.005})),
+            (0.55, ca(p.chrome_surface(), if clear {0.}else{0.015})),
+            (0.87, ca(shade, if clear {0.}else{0.035})),
+            (1., ca(shade, if clear {0.012}else{0.10})),
         ])
         .border_linear_gradient(1.2, 2.20, [
             (0., ca(pearl, 0.25 + 0.36*light)),
             (0.15, ca(pearl, 0.18 + 0.18*light)),
-            (0.40, ca(p.tint, 0.10)),
-            (0.74, ca(p.tint, 0.07)),
+            (0.40, ca(edge_tint, 0.10)),
+            (0.74, ca(edge_tint, 0.07)),
             (1., ca(pearl, 0.17 + 0.22*light)),
         ])
         .box_shadow(inset_shadow(0.,1.1,1.7,ca(pearl,0.085+0.20*light)))
-        .box_shadow(inset_shadow(0.,-1.5,3.5,ca(p.base,0.28)));
+        .box_shadow(inset_shadow(0.,-1.5,3.5,ca(shade,if clear {0.14}else{0.28})));
     if p.high_contrast { return surface; }
     if let Some(data) = crate::glass_optics::panel_data(g) {
         surface.effect(crate::glass_optics::PANEL_MARK)

@@ -37,7 +37,19 @@ static WAKE:Mutex<Option<Arc<dyn Fn()+Send+Sync>>>=Mutex::new(None);
 static ERROR:Mutex<[Option<String>;2]>=Mutex::new([None,None]);
 static VERIFIED:Mutex<[Option<Verified>;2]>=Mutex::new([None,None]);
 static VERIFY_GATE:[Mutex<()>;2]=[Mutex::new(()),Mutex::new(())];
-static PREPARING:[AtomicU64;2]=[AtomicU64::new(0),AtomicU64::new(0)];
+// Preparation can outlive a fast mute/unmute. Track the actual running and
+// completed epochs independently so a new Kokoro epoch can retry once an old
+// cancelled verification releases the worker, without retrying terminal errors.
+#[derive(Clone,Copy,Default)]
+struct Preparation { running: u64, finished: u64 }
+impl Preparation {
+    const fn new()->Self{Self{running:0,finished:0}}
+    fn begin(&mut self,epoch:u64)->bool{if self.running!=0{return false;}self.running=epoch;true}
+    fn finish(&mut self,epoch:u64,terminal:bool){if self.running==epoch{self.running=0;if terminal{self.finished=epoch;}}}
+    fn needs_kokoro_prepare(&self,epoch:u64)->bool{self.finished!=epoch}
+    fn preparing(&self,epoch:u64)->bool{self.running==epoch}
+}
+static PREPARATION:Mutex<[Preparation;2]>=Mutex::new([Preparation::new(),Preparation::new()]);
 // One private model worker across all live Pocket replies. Its lifetime is
 // scoped to the selected unmuted voice epoch, never an isolated coach request.
 struct ResidentSlot{epoch:u64,worker:Option<pocket_tts::Resident>,loaded:bool,fallback:Option<String>}
@@ -94,7 +106,10 @@ static LIFECYCLE:Mutex<Lifecycle>=Mutex::new(Lifecycle{provider:None,epoch:0});
 fn current_epoch(provider:Provider)->Option<u64>{let state=LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner());(state.provider==Some(provider)).then_some(state.epoch)}
 fn owns(provider:Provider,epoch:u64)->bool{LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner()).owns(provider,epoch)}
 #[derive(Clone,Copy)]enum ReplyScope{Active(u64),Isolated(u64)}
-impl ReplyScope{fn valid(self,provider:Provider)->bool{let state=LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner());match self{Self::Active(epoch)=>state.owns(provider,epoch),Self::Isolated(epoch)=>state.provider.is_none()&&state.epoch==epoch}}}
+impl ReplyScope{
+    fn valid_in(self,provider:Provider,state:&Lifecycle)->bool{match self{Self::Active(epoch)=>state.owns(provider,epoch),Self::Isolated(epoch)=>state.provider.is_none()&&state.epoch==epoch}}
+    fn valid(self,provider:Provider)->bool{self.valid_in(provider,&LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner()))}
+}
 
 fn ensure_verified(provider:Provider,dir:&Path,cancel:&dyn Fn()->bool)->Result<Verified,String>{
     // Share the expensive first hash pass; never wait indefinitely on a muted request.
@@ -114,18 +129,41 @@ pub fn maintain_for(provider:Provider,active:bool){
     let (epoch,transition)={let mut state=LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner());match state.change(provider,active){Some(epoch)=>(epoch,true),None=>(state.epoch,false)}};
     if transition{interrupt();resident_reset();{let mut all=VERIFIED.lock().unwrap_or_else(|e|e.into_inner());*all=[None,None];}changed();}
     if !active||!provider.supported()||!provider.present()||INSTALLING.load(SEQ){return;}
-    if !transition{if provider!=Provider::Pocket{return;}let (loaded,fallback)=resident_state(epoch);if loaded||fallback.is_some(){return;}}
+    if !transition{
+        if provider==Provider::Pocket{let (loaded,fallback)=resident_state(epoch);if loaded||fallback.is_some(){return;}}
+        else if !PREPARATION.lock().unwrap_or_else(|e|e.into_inner())[provider.slot()].needs_kokoro_prepare(epoch){return;}
+    }
     schedule_prepare(provider,epoch);
 }
+fn finish_preparation(provider:Provider,epoch:u64,result:Result<(),String>){
+    // Lock in a single direction (preparation -> resident -> lifecycle ->
+    // error) and publish only while this exact owner is still valid. The
+    // previous check-then-set allowed a stale error/success from an old
+    // provider epoch to overwrite the current voice status.
+    let mut preparation=PREPARATION.lock().unwrap_or_else(|e|e.into_inner());
+    let mut resident=(provider==Provider::Pocket).then(||RESIDENT.lock().unwrap_or_else(|e|e.into_inner()));
+    let state=LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner());
+    let terminal=state.owns(provider,epoch)&&!INSTALLING.load(SEQ);
+    let mut retired=None;
+    if terminal{
+        let error=result.err();
+        if let (Some(slot),Some(error))=(resident.as_mut(),error.as_ref()){
+            if slot.epoch!=epoch{retired=Some(std::mem::replace(&mut **slot,ResidentSlot{epoch,..ResidentSlot::empty()}));}
+            slot.fallback=Some(error.clone());
+        }
+        ERROR.lock().unwrap_or_else(|e|e.into_inner())[provider.slot()]=error;
+    }
+    preparation[provider.slot()].finish(epoch,terminal);
+    drop(state);drop(resident);drop(preparation);drop(retired);changed();
+}
 fn schedule_prepare(provider:Provider,epoch:u64){
-    if PREPARING[provider.slot()].compare_exchange(0,epoch,SEQ,SEQ).is_err(){return;}changed();
+    if !PREPARATION.lock().unwrap_or_else(|e|e.into_inner())[provider.slot()].begin(epoch){return;}changed();
     let spawn=std::thread::Builder::new().name("dewpoint-local-voice-prepare".into()).spawn(move||{
         let cancelled=||!owns(provider,epoch)||INSTALLING.load(SEQ);let dir=dewpoint_ai::store::ai_dir();
         let result=ensure_verified(provider,&dir,&cancelled).and_then(|bundle|warm_resident(&bundle,epoch,&cancelled));
-        let _=PREPARING[provider.slot()].compare_exchange(epoch,0,SEQ,SEQ);
-        if !cancelled(){match result{Ok(_)=>set_error(provider,None),Err(error)=>{if provider==Provider::Pocket{let mut slot=RESIDENT.lock().unwrap_or_else(|e|e.into_inner());if owns(provider,epoch)&&slot.epoch!=epoch{*slot=ResidentSlot{epoch,..ResidentSlot::empty()};}if slot.epoch==epoch&&owns(provider,epoch){slot.fallback=Some(error.clone());}}set_error(provider,Some(error));}}}else{changed();}
+        finish_preparation(provider,epoch,result);
     });
-    if spawn.is_err(){let _=PREPARING[provider.slot()].compare_exchange(epoch,0,SEQ,SEQ);if owns(provider,epoch){if provider==Provider::Pocket{let mut slot=RESIDENT.lock().unwrap_or_else(|e|e.into_inner());if owns(provider,epoch){*slot=ResidentSlot{epoch,fallback:Some("Could not start the local voice preparation worker.".into()),..ResidentSlot::empty()};}}set_error(provider,Some("Could not prepare offline voice files.".into()));}}
+    if spawn.is_err(){finish_preparation(provider,epoch,Err("Could not start the local voice preparation worker.".into()));}
 }
 
 
@@ -141,7 +179,7 @@ pub fn status_for(provider:Provider)->Status{
     let (loaded,fallback)=if provider==Provider::Pocket{current_epoch(provider).map(resident_state).unwrap_or((false,None))}else{(false,None)};
     let text=if !provider.supported(){format!("{} is unavailable on this CPU/platform. Captions only.",provider.name())}
     else if installing{let active=if INSTALL_PROVIDER.load(SEQ)==0{Provider::Kokoro}else{Provider::Pocket};format!("Installing {}: {}% (verification and placement may continue).",active.name(),PROGRESS.load(SEQ).saturating_mul(100)/active.download_bytes())}
-    else if current_epoch(provider).is_some_and(|epoch|PREPARING[provider.slot()].load(SEQ)==epoch){if provider==Provider::Pocket{"Preparing the local Pocket model for fast replies.".into()}else{format!("Verifying installed {} files for the first reply. Model loads on demand.",provider.name())}}
+    else if current_epoch(provider).is_some_and(|epoch|PREPARATION.lock().unwrap_or_else(|e|e.into_inner())[provider.slot()].preparing(epoch)){if provider==Provider::Pocket{"Preparing the local Pocket model for fast replies.".into()}else{format!("Verifying installed {} files for the first reply. Model loads on demand.",provider.name())}}
     else if let Some(error)=error{format!("{error} Captions stay available; no alternate voice is used.")}
     else if loaded&&verified{"Pocket TTS model is loaded in the private CPU worker. It unloads automatically when voice is muted or disabled.".into()}
     else if let Some(reason)=fallback{format!("{reason} Pocket TTS uses the same model on demand; no resident model is loaded.")}
@@ -184,7 +222,7 @@ mod output{
     struct Queue{running:bool,pending:Option<Request>}
     static QUEUE:Mutex<Queue>=Mutex::new(Queue{running:false,pending:None});
     pub fn speaking()->bool{QUEUE.lock().unwrap_or_else(|e|e.into_inner()).running}
-    pub fn interrupt(){GENERATION.fetch_add(1,SEQ);QUEUE.lock().unwrap_or_else(|e|e.into_inner()).pending=None;}
+    pub fn interrupt(){let mut queue=QUEUE.lock().unwrap_or_else(|e|e.into_inner());GENERATION.fetch_add(1,SEQ);queue.pending=None;}
     struct Scratch(PathBuf);
     impl Scratch{fn new(root:&Path)->Result<Self,String>{let p=root.join(format!("reply-{}-{}",std::process::id(),NONCE.fetch_add(1,SEQ)));std::fs::create_dir(&p).map_err(|_|"Cannot stage local spoken reply.")?;Ok(Self(p))}}
     impl Drop for Scratch{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
@@ -206,9 +244,22 @@ mod output{
         let duration=match request.scope{ReplyScope::Active(epoch)=>synthesize_active(&bundle,epoch,&request.text,request.voice,&path,request.enqueued,cancel)?,ReplyScope::Isolated(_)=>Some(bundle.synthesize(&request.text,request.voice,&path,&cancel)?)};
         if cancel(){return Ok(());}if let Some(duration)=duration{play(&path,duration,&cancel)}else{Ok(())}
     }
+    fn publish_result(generation:u64,scope:ReplyScope,provider:Provider,error:Option<String>){
+        // A newer request may be queued concurrently with a returning worker.
+        // Check generation under its queue lock, then validate ownership and
+        // update the error under the lifecycle lock. Never call changed under
+        // either lock (the callback can request another UI frame).
+        let queue=QUEUE.lock().unwrap_or_else(|e|e.into_inner());
+        if GENERATION.load(SEQ)!=generation{return;}
+        let state=LIFECYCLE.lock().unwrap_or_else(|e|e.into_inner());
+        if !scope.valid_in(provider,&state)||INSTALLING.load(SEQ){return;}
+        ERROR.lock().unwrap_or_else(|e|e.into_inner())[provider.slot()]=error;
+        drop(state);drop(queue);changed();
+    }
     fn worker(){loop{
         let request={let mut queue=QUEUE.lock().unwrap_or_else(|e|e.into_inner());match queue.pending.take(){Some(r)=>r,None=>{queue.running=false;drop(queue);changed();return;}}};
-        let generation=request.generation;let scope=request.scope;let provider=request.provider;if let Err(error)=run(request){if GENERATION.load(SEQ)==generation&&scope.valid(provider){set_error(provider,Some(error));}}else if GENERATION.load(SEQ)==generation&&scope.valid(provider){set_error(provider,None);}
+        let generation=request.generation;let scope=request.scope;let provider=request.provider;
+        publish_result(generation,scope,provider,run(request).err());
     }}
     pub fn speak_for(provider:Provider,text:String,voice:u64){let Some(epoch)=current_epoch(provider)else{return};submit(provider,text,voice,ReplyScope::Active(epoch));}
     /// Explicit caller-side gate for a coach reply when microphone is confirmed Off.
@@ -220,7 +271,13 @@ mod output{
         let generation=GENERATION.fetch_add(1,SEQ).wrapping_add(1);queue.pending=Some(Request{generation,scope,provider,text,voice,enqueued:Instant::now()});if queue.running{return;}queue.running=true;drop(queue);
         // One worker and one latest-wins pending request across providers. An
         // explicit provider switch should call interrupt before submitting again.
-        if std::thread::Builder::new().name("dewpoint-local-voice-reply".into()).spawn(worker).is_err(){let mut q=QUEUE.lock().unwrap_or_else(|e|e.into_inner());q.running=false;q.pending=None;drop(q);set_error(provider,Some("Could not start local voice output.".into()));}
+        if std::thread::Builder::new().name("dewpoint-local-voice-reply".into()).spawn(worker).is_err(){
+            // Other submissions may have replaced this request while spawn
+            // was in progress. Report failure for the actual pending owner,
+            // not the provider that happened to initiate the worker.
+            let failed={let mut q=QUEUE.lock().unwrap_or_else(|e|e.into_inner());q.running=false;q.pending.take()};
+            if let Some(failed)=failed{publish_result(failed.generation,failed.scope,failed.provider,Some("Could not start local voice output.".into()));}
+        }
         changed();
     }
 }
@@ -243,6 +300,22 @@ mod output{
         maintain_for(Provider::Pocket,true);assert_eq!(current_epoch(Provider::Pocket),Some(a));assert!(resident_state(a).0);
         let at=std::time::Instant::now();maintain_for(Provider::Pocket,false);assert_eq!(current_epoch(Provider::Pocket),None);assert!(!resident_state(a).0);assert!(RESIDENT.lock().unwrap().worker.is_none());assert!(VERIFIED.lock().unwrap()[Provider::Pocket.slot()].is_none());println!("resident mute unload {:?}",at.elapsed());
         maintain_for(Provider::Pocket,true);let b=current_epoch(Provider::Pocket).unwrap();assert_ne!(a,b);wait_loaded(b);assert!(!resident_state(a).0);maintain_for(Provider::Pocket,false);assert!(RESIDENT.lock().unwrap().worker.is_none());
+    }
+    #[test]fn cancelled_kokoro_preparation_cannot_strand_new_epoch_or_clear_it(){
+        let mut state=Lifecycle::default();let old=state.change(Provider::Kokoro,true).unwrap();
+        let mut prep=Preparation::new();assert!(prep.begin(old));assert!(prep.preparing(old));
+        state.change(Provider::Kokoro,false).unwrap();let current=state.change(Provider::Kokoro,true).unwrap();
+        assert!(!prep.begin(current),"old worker still owns the slot");assert!(prep.needs_kokoro_prepare(current));
+        prep.finish(old,false);assert!(prep.needs_kokoro_prepare(current));assert!(prep.begin(current));
+        prep.finish(old,true);assert!(prep.preparing(current),"stale completion cannot clear current worker");
+        prep.finish(current,true);assert!(!prep.preparing(current));assert!(!prep.needs_kokoro_prepare(current),"terminal result stops repeated background verification");
+        let next=state.change(Provider::Pocket,true).unwrap();assert!(prep.needs_kokoro_prepare(next));
+    }
+    #[test]fn reply_scopes_reject_old_provider_epoch_even_after_reselection(){
+        let mut state=Lifecycle::default();let a=state.change(Provider::Pocket,true).unwrap();let scope=ReplyScope::Active(a);
+        assert!(scope.valid_in(Provider::Pocket,&state));state.change(Provider::Pocket,false).unwrap();
+        let isolated=ReplyScope::Isolated(state.epoch);assert!(isolated.valid_in(Provider::Pocket,&state));assert!(!scope.valid_in(Provider::Pocket,&state));
+        state.change(Provider::Pocket,true).unwrap();assert!(!scope.valid_in(Provider::Pocket,&state));assert!(!isolated.valid_in(Provider::Pocket,&state));
     }
     #[test]fn empty_resident_slot_has_no_loaded_claim(){let slot=ResidentSlot::empty();assert_eq!(slot.epoch,0);assert!(!slot.loaded&&slot.worker.is_none()&&slot.fallback.is_none());}
     #[test]fn explicit_choices_keep_provider_and_speaker_separate(){assert_eq!(provider_from_preference(Some("kokoro")),Provider::Kokoro);assert_eq!(provider_from_preference(Some("pocket")),Provider::Pocket);assert_eq!(provider_from_preference(Some("invalid")),Provider::Pocket);assert!(Provider::Pocket.valid_voice(0));assert!(!Provider::Pocket.valid_voice(1));assert!(Provider::Kokoro.valid_voice(1));assert_ne!(Provider::Pocket.root(Path::new("fixture")),Provider::Kokoro.root(Path::new("fixture")));}

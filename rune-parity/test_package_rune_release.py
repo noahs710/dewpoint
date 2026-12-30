@@ -2,6 +2,7 @@
 import hashlib
 import json
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -173,6 +174,18 @@ class PackageContractTest(unittest.TestCase):
                           "Device-Free-Preview.cmd", "Simulator.cmd", "CARTA Test.cmd"})
         index = json.loads((root / "Licenses/index.json").read_text())
         self.assertEqual(index["packages"][0]["notice_files"], ["LICENSE"])
+        # Check the fixture's actual tree against the production updater's static
+        # notice admission, rather than merely asserting the fixture's own list.
+        policy = (PACKAGER.parent.parent / "rune-preview/src/update_root_policy.rs").read_text(encoding="utf-8")
+        match = re.search(r"const STATIC_LICENSE_FILES: &\[&str\] = &\[(.*?)\];", policy, re.S)
+        self.assertIsNotNone(match, "production static notice policy moved; update this contract test")
+        required = set(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertIn("index.json", required)
+        required.update(f"{g['name']}-{g['version']}/{notice}"
+                        for g in index["packages"] for notice in g["notice_files"])
+        actual = {p.relative_to(root / "Licenses").as_posix()
+                  for p in (root / "Licenses").rglob("*") if p.is_file()}
+        self.assertEqual(actual, required)
         data = self.root / "data"
         env = harness.build_run_env(data, {"DEWPOINT_DATA_DIR": "unsafe",
                                      "DEWPOINT_AI_DIR": "unsafe", "DEWPOINT_NO_VOICE": "0",

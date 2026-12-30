@@ -1445,6 +1445,17 @@ struct ProxyCurveDrive {
     last_send_ms: Option<u64>,
 }
 
+/// A directly observed terminal state is distinct from a failed read, lost
+/// ownership, or a non-idle state. Only the former can close a polling race.
+enum ProxyCurveStepError {
+    IdleObserved,
+    Control(CoreError),
+}
+
+impl From<CoreError> for ProxyCurveStepError {
+    fn from(error: CoreError) -> Self { Self::Control(error) }
+}
+
 struct CurveRun {
     curve: Curve,
     info: CurveRunInfo,
@@ -1892,7 +1903,7 @@ impl Host {
             },
             Some(ScopedAdmission::History(scope)) => self.handle_history_scoped(scope, cmd.op),
             Some(ScopedAdmission::Curve(scope)) => match stop.read_only(self.admit_curve_scope(&scope, &cmd.op)).await {
-                Ok(backup) => self.op_run_curve_with_backup(&scope.curve.id,Some(backup)).await,
+                Ok(backup) => self.op_run_curve_with_backup(&scope.curve.id,Some(backup), &stop).await,
                 Err(e) => Err(e),
             },
             Some(ScopedAdmission::Simulator { family, epoch }) => {
@@ -2670,6 +2681,9 @@ impl Host {
             Op::Wake => {
                 let dev = self.require_dev()?;
                 dev.wake().await?;
+                // A successful explicit Wake ends the user's prior intent to
+                // stay asleep. Failed Wake must not silently change that intent.
+                self.intentional_sleep = false;
                 self.wake_poll();
                 Ok(())
             }
@@ -2703,7 +2717,7 @@ impl Host {
                 self.refresh_unlocks();
                 Ok(())
             }
-            Op::RunCurve { id } => self.op_run_curve(&id).await,
+            Op::RunCurve { id } => self.op_run_curve_with_backup(&id, None, stop).await,
             Op::StopCurve => self.op_stop_curve().await,
             Op::SetCurveDriver { live } => {
                 self.save_field(|data| &mut data.settings.curve_driver_live, live)?;
@@ -3704,10 +3718,10 @@ impl Host {
 
     // ---------------------------------------------------------------- curves (governor)
 
-    async fn op_run_curve(&mut self, id: &str) -> Result<(), CoreError> {
-        self.op_run_curve_with_backup(id,None).await
-    }
-    async fn op_run_curve_with_backup(&mut self,id:&str,scoped_backup:Option<(u8,Vec<(String,Vec<u8>)>)>)->Result<(),CoreError>{
+    async fn op_run_curve_with_backup(
+        &mut self, id: &str, scoped_backup: Option<(u8, Vec<(String, Vec<u8>)>)>, stop: &StopGuard<'_>,
+    ) -> Result<(), CoreError> {
+        stop.check()?;
         let dev = self.require_dev()?;
         if self.curve_run.is_some() {
             return Err(CoreError::Invalid("A curve run is already in progress.".into()));
@@ -3739,19 +3753,21 @@ impl Host {
             }
             // A previous run whose restore failed still owns slot 4: recover it before backing up
             // again, otherwise the new backup would capture the scratch profile instead of the user's.
+            stop.check()?;
             self.recover_pending_vault(&dev).await?;
-            let original_slot = dev
-                .read_f("active_slot")
+            stop.check()?;
+            let original_slot = stop.read_only(dev.read_f("active_slot"))
                 .await
                 .ok()
                 .map(|v| v.round() as i64)
                 .filter(|s| (0..SLOT_COUNT as i64).contains(s))
                 .unwrap_or(0) as u8;
+            stop.check()?;
 
             // Backup the dedicated curve slot raw leaves so the user's profiles stay untouched.
             let mut leaves = Vec::new();
             for leaf in CURVE_VAULT_LEAVES {
-                let raw = dev.read_scoped_backup_leaf(CURVE_SLOT, leaf).await?;
+                let raw = stop.read_only(dev.read_scoped_backup_leaf(CURVE_SLOT, leaf)).await?;
                 leaves.push((leaf.to_string(), raw));
             }
             (original_slot,leaves)
@@ -3763,6 +3779,7 @@ impl Host {
         validate_vault_shape(&backup)?;
         // Persist the vault before touching the device so an interrupted run can always be undone.
         let backup_saved = backup.clone();
+        stop.check()?;
         self.with_store(|s| -> Result<(), CoreError> {
             if s.data.curve_vault.is_some() {
                 return Err(CoreError::Invalid("A previous curve backup is still pending.".into()));
@@ -3788,13 +3805,16 @@ impl Host {
                 let original = backup.leaves.iter().find(|(name, _)| name == leaf)
                     .ok_or_else(|| CoreError::Invalid("Missing original scratch leaf".into()))?;
                 if original.1 == *raw { continue; }
-                vault_require_idle(&dev).await?;
-                if dev.read_f("active_slot").await? != f64::from(original_slot) {
+                stop.read_only(vault_require_idle(&dev)).await?;
+                if stop.read_only(dev.read_f("active_slot")).await? != f64::from(original_slot) {
                     return Err(CoreError::Invalid("Active slot changed during curve setup; backup retained".into()));
                 }
-                if dev.read_scoped_backup_leaf(CURVE_SLOT, leaf).await? != original.1 {
+                if stop.read_only(dev.read_scoped_backup_leaf(CURVE_SLOT, leaf)).await? != original.1 {
                     return Err(CoreError::Invalid("Scratch profile changed before setup; backup retained".into()));
                 }
+                // A started flash write must settle before another write/Stop.
+                // Do not begin another mutation once the same-owner Stop queues.
+                stop.check()?;
                 let result = dev.write_leaf_raw(CURVE_SLOT, leaf, raw).await;
                 // Preserve existing optional Peak boost/intensity handling; a
                 // rejected leaf remains original, which recovery accepts.
@@ -3802,30 +3822,43 @@ impl Host {
             }
             // Proxy scratch keeps its exact original LED projector, boost and
             // intensity bytes. No compact LED encoding or unrelated writes.
-            let readback = dev.read_profile(CURVE_SLOT).await?;
+            let readback = stop.read_only(dev.read_profile(CURVE_SLOT)).await?;
             if (readback.temp_f - initial_temp_f).abs() > 2.5 {
                 return Err(CoreError::Invalid("Device did not accept the curve starting temperature.".into()));
             }
             if (readback.duration_s - duration).abs() > duration.max(10.0) * 0.12 {
                 return Err(CoreError::Invalid("Device did not accept the curve duration.".into()));
             }
-            vault_require_idle(&dev).await?;
-            if dev.read_f("active_slot").await? != f64::from(original_slot) {
+            stop.read_only(vault_require_idle(&dev)).await?;
+            if stop.read_only(dev.read_f("active_slot")).await? != f64::from(original_slot) {
                 return Err(CoreError::Invalid("Active slot changed before selecting the curve scratch".into()));
             }
+            stop.check()?;
             dev.select_slot(CURVE_SLOT).await?;
             tokio::time::sleep(Duration::from_millis(40)).await;
-            self.verify_peak_activation_intensity(&dev, CURVE_SLOT).await?;
-            vault_require_idle(&dev).await?;
-            if dev.read_f("active_slot").await? != f64::from(CURVE_SLOT) {
+            stop.read_only(self.verify_peak_activation_intensity(&dev, CURVE_SLOT)).await?;
+            stop.read_only(vault_require_idle(&dev)).await?;
+            if stop.read_only(dev.read_f("active_slot")).await? != f64::from(CURVE_SLOT) {
                 return Err(CoreError::Invalid("Curve scratch slot was not confirmed before Start".into()));
             }
-            start_attempted = true;
-            dev.start_session(CURVE_SLOT).await?;
+            stop.check()?;
+            dev.start_session_checked(CURVE_SLOT, || {
+                stop.check()?;
+                start_attempted = true;
+                Ok(())
+            }).await?;
             Ok(())
         }
         .await;
         if let Err(e) = setup {
+            if stop.check().is_err() {
+                // The urgent command must be next, not a long flash restore.
+                // The journal is already durable; the normal idle recovery
+                // path verifies ownership and exact bytes before restoring it.
+                self.activity("curve", "Curve setup superseded by Stop; profile backup retained for verified idle recovery.");
+                self.wake_poll();
+                return Err(e);
+            }
             // A failed pre-Start profile/slot comparison is not authority to
             // stop an unrelated session. Only clean up a possibly applied Start
             // on the exact scratch owner which is observed heating right now.
@@ -4026,7 +4059,24 @@ impl Host {
                             let demo = self.device_info.as_ref().map(|info| info.is_demo);
                             match Self::apply_proxy_curve_setpoint(&dev, run, &self.settings, demo, setpoint, now).await {
                                 Ok(changed) => switched |= changed,
-                                Err(err) => {
+                                Err(ProxyCurveStepError::IdleObserved) => {
+                                    // The same owner/slot became idle between the live poll
+                                    // and the governor's fresh reads. Do not send a Stop or a
+                                    // target write to an already ended session. Let the next
+                                    // successful poll prove idle again before restoring flash.
+                                    let observed_elapsed = run.curve_start_ms.map_or(elapsed, |start| {
+                                        now_ms().saturating_sub(start) as f64 / 1000.0
+                                    });
+                                    run.natural_end = observed_elapsed >= duration - 3.5;
+                                    run.aborted = !run.natural_end;
+                                    run.info.phase = CurvePhase::Restoring;
+                                    run.info.message = if run.natural_end {
+                                        "Curve finished - restoring profiles".into()
+                                    } else {
+                                        "Session ended early by the device".into()
+                                    };
+                                }
+                                Err(ProxyCurveStepError::Control(err)) => {
                                     run.aborted = true;
                                     run.stop_requested = true;
                                     run.info.phase = CurvePhase::Stopping;
@@ -4163,15 +4213,16 @@ async fn proxy_curve_owns_slot(dev: &PuffcoDevice, run: &CurveRun, demo: Option<
         && matches!(dev.read_f("active_slot").await, Ok(v) if v == CURVE_SLOT as f64)
 }
 
-async fn proxy_curve_session_guard(dev: &PuffcoDevice, run: &mut CurveRun, demo: Option<bool>) -> Result<(), CoreError> {
+async fn proxy_curve_session_guard(dev: &PuffcoDevice, run: &mut CurveRun, demo: Option<bool>) -> Result<(), ProxyCurveStepError> {
     if !Self::proxy_curve_owns_slot(dev, run, demo).await {
         run.proxy_owner_lost = true;
-        return Err(CoreError::Invalid("Proxy curve ownership or selected slot changed".into()));
+        return Err(CoreError::Invalid("Proxy curve ownership or selected slot changed".into()).into());
     }
-    if !dev.read_state().await?.is_ready() {
-        return Err(CoreError::Invalid("Proxy curve no longer has an active session".into()));
+    match dev.read_state().await? {
+        state if state.is_ready() => Ok(()),
+        OpState::Idle | OpState::TempSelect => Err(ProxyCurveStepError::IdleObserved),
+        _ => Err(CoreError::Invalid("Proxy curve no longer has an active session".into()).into()),
     }
-    Ok(())
 }
 
 async fn proxy_curve_base_f(dev: &PuffcoDevice) -> Result<f64, CoreError> {
@@ -4192,7 +4243,7 @@ async fn proxy_curve_base_f(dev: &PuffcoDevice) -> Result<f64, CoreError> {
 async fn apply_proxy_curve_setpoint(
     dev: &PuffcoDevice, run: &mut CurveRun, settings: &crate::store::Settings,
     demo: Option<bool>, desired: f64, now: u64,
-) -> Result<bool, CoreError> {
+) -> Result<bool, ProxyCurveStepError> {
     control_target(settings, desired, SAFE_TEMP_MIN_F)?;
     Self::proxy_curve_session_guard(dev, run, demo).await?;
     let temperature = dev.read_f("user_temp").await?;
@@ -4203,7 +4254,7 @@ async fn apply_proxy_curve_setpoint(
     let command = dev.heater_cmd_f().await?;
     control_target(settings, command, SAFE_TEMP_MIN_F)?;
     if !override_c.is_finite() || override_c.abs() > 60.0 * 5.0 / 9.0 {
-        return Err(CoreError::Protocol("Proxy temperature override unavailable or outside bounds".into()));
+        return Err(CoreError::Protocol("Proxy temperature override unavailable or outside bounds".into()).into());
     }
 
     if run.proxy_drive.is_none() {
@@ -4211,7 +4262,7 @@ async fn apply_proxy_curve_setpoint(
         // owns the live base. Also don't silently clear an existing user override.
         if (measured_base - run.initial_temp_f).abs() > 3.0
             || override_c.abs() > 0.2 || (command - measured_base).abs() > 6.0 {
-            return Err(CoreError::Protocol("Proxy starting live base/override not confirmed".into()));
+            return Err(CoreError::Protocol("Proxy starting live base/override not confirmed".into()).into());
         }
         run.proxy_drive = Some(ProxyCurveDrive {
             base_f: measured_base, last_base_f: measured_base, last_override_c: override_c, pending: None, last_send_ms: None,
@@ -4219,11 +4270,11 @@ async fn apply_proxy_curve_setpoint(
     }
     let mut drive = run.proxy_drive.take().ok_or_else(|| CoreError::Protocol("Missing Proxy drive state".into()))?;
     // Keep ownership state in the run even if a transport operation fails.
-    let result: Result<bool, CoreError> = async {
+    let result: Result<bool, ProxyCurveStepError> = async {
         let mut switched = false;
         if (measured_base - drive.last_base_f).abs() > 1.0
             || (override_c - drive.last_override_c).abs() > 0.11 {
-            return Err(CoreError::Protocol("Proxy curve base or cumulative override changed externally".into()));
+            return Err(CoreError::Protocol("Proxy curve base or cumulative override changed externally".into()).into());
         }
         if let Some((expected, issued)) = drive.pending {
             if (command - expected).abs() <= 5.0 {
@@ -4238,7 +4289,7 @@ async fn apply_proxy_curve_setpoint(
                 dev.write_live_target_f(drive.base_f).await?;
                 if (Self::proxy_curve_base_f(dev).await? - drive.base_f).abs() > 0.5
                     || (dev.heater_cmd_f().await? - drive.base_f).abs() > 5.0 {
-                    return Err(CoreError::Protocol("Proxy live base restore not confirmed".into()));
+                    return Err(CoreError::Protocol("Proxy live base restore not confirmed".into()).into());
                 }
                 drive.last_base_f = drive.base_f;
                 drive.pending = None;
@@ -4248,7 +4299,7 @@ async fn apply_proxy_curve_setpoint(
                 switched = true;
                 return Ok(switched);
             } else {
-                return Err(CoreError::Protocol("Proxy heater target did not confirm the curve request".into()));
+                return Err(CoreError::Protocol("Proxy heater target did not confirm the curve request".into()).into());
             }
         }
         if drive.last_send_ms.is_some_and(|at| now.saturating_sub(at) < 600) {
@@ -4260,7 +4311,7 @@ async fn apply_proxy_curve_setpoint(
         Self::proxy_curve_session_guard(dev, run, demo).await?;
         if run.info.driver == "live" {
             if override_c.abs() > 0.2 || (measured_base - drive.last_base_f).abs() > 1.0 {
-                return Err(CoreError::Protocol("Proxy live target changed outside this curve".into()));
+                return Err(CoreError::Protocol("Proxy live target changed outside this curve".into()).into());
             }
             match dev.write_live_target_f(desired).await {
                 Ok(()) => {},
@@ -4275,16 +4326,16 @@ async fn apply_proxy_curve_setpoint(
                     run.info.message = "Proxy live write rejected; using bounded temperature override".into();
                     return Ok(true);
                 },
-                Err(err) => return Err(err),
+                Err(err) => return Err(err.into()),
             }
             let confirmed = Self::proxy_curve_base_f(dev).await?;
             if (confirmed - desired).abs() > 0.5 {
-                return Err(CoreError::Protocol("Proxy live target readback mismatch".into()));
+                return Err(CoreError::Protocol("Proxy live target readback mismatch".into()).into());
             }
             drive.last_base_f = confirmed;
         } else {
             if (measured_base - drive.base_f).abs() > 1.0 {
-                return Err(CoreError::Protocol("Proxy cumulative override base changed".into()));
+                return Err(CoreError::Protocol("Proxy cumulative override base changed".into()).into());
             }
             let absolute_c = Self::proxy_curve_offset_c(drive.base_f, desired)?;
             dev.set_absolute_overrides(Some(absolute_c), None).await?;
@@ -4989,14 +5040,12 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
             dev.read_state()
         );
         let (temp_f, state) = (temperature?, state?);
-        // An unknown operating state cannot establish that an ongoing or
-        // requested session has stopped. Keep the last accepted sample and
-        // let poll_tick take its stale-telemetry path (with thermal Stop when
-        // enabled), rather than publishing a false idle transition.
-        if !temp_f.is_finite() || (state == OpState::Unknown
-            && (prev.heating || prev.state.is_heating() || self.pending_start.is_some()
-                || self.rec.is_some() || self.curve_run.is_some()))
-        {
+        // Unknown state is not a successful mandatory observation, even
+        // while idle. Preserve the last accepted sample and the bounded loss
+        // policy rather than keeping a connected-looking but unusable link
+        // alive indefinitely. Known Sleep and Off remain valid observations.
+        // Active/pending sessions still take the existing thermal Stop path.
+        if !temp_f.is_finite() || state == OpState::Unknown {
             return Err(CoreError::Protocol("mandatory thermal/state observation unverified".into()));
         }
         let display_state = if self.connection.status == ConnStatus::Connected {
@@ -7351,6 +7400,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_idle_poll_preserves_state_uses_failure_grace_and_recovers() {
+        for family in [Family::Peak, Family::Proxy] {
+            let store = Store::load_in_memory();
+            let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+            let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+            let link = Arc::new(PollStateOverrideLink {
+                inner: virtual_link(family, "Idle Unknown state fixture"),
+                state_override: AtomicU32::new(u32::MAX),
+                state_seq: AtomicU32::new(u32::MAX), stop_requests: AtomicU32::new(0),
+            });
+            let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+            host.dev = Some(dev.clone());
+            host.settings.emergency_cutoff = true;
+            host.connection.status = ConnStatus::Connected;
+            let initial = (*host.temp_display_tx.borrow()).cut();
+            host.temp_display_tx.send_replace(initial);
+            host.live.temp_display_epoch = initial.epoch();
+            host.poll_tick(&|| false).await;
+            assert_eq!(host.live.state, OpState::Idle);
+            let updated_ms = host.live.updated_ms;
+            let sequence = host.live.temp_display_sequence;
+            link.state_override.store(0, Ordering::Relaxed);
+            host.poll_tick(&|| false).await;
+            assert!(host.live.stale);
+            assert_eq!(host.live.state, OpState::Idle);
+            assert_eq!(host.live.updated_ms, updated_ms);
+            assert_eq!(host.live.temp_display_sequence, sequence);
+            assert_eq!(host.poll_fails, 1);
+            assert!(host.poll_fail_since.is_some());
+            assert_eq!(host.poll_failure_grace_ms(), POLL_FAIL_IDLE_GRACE_MS);
+            assert_eq!(host.connection.status, ConnStatus::Connected, "initial ambiguity retains current owner");
+            assert_eq!(link.stop_requests.load(Ordering::Relaxed), 0);
+
+            // Known sleep/off answers are not link failures and must not be
+            // classified like the unverified initialization/unknown state.
+            for (raw, expected) in [(4, OpState::Sleep), (3, OpState::Off), (5, OpState::Idle)] {
+                link.state_override.store(raw, Ordering::Relaxed);
+                host.poll_tick(&|| false).await;
+                assert_eq!(host.live.state, expected);
+                assert!(!host.live.stale);
+                assert_eq!(host.poll_fails, 0);
+                assert!(host.poll_fail_since.is_none());
+                assert_eq!(link.stop_requests.load(Ordering::Relaxed), 0);
+            }
+            // A subsequent persistent Unknown must exhaust the existing idle
+            // grace and retire without reconnecting an unremembered device.
+            host.connection.device_id = Some("unremembered-unknown-fixture".into());
+            link.state_override.store(0, Ordering::Relaxed);
+            host.poll_tick(&|| false).await;
+            host.poll_fails = 2;
+            host.poll_fail_since = Some(Instant::now() - Duration::from_millis(POLL_FAIL_IDLE_GRACE_MS));
+            host.poll_tick(&|| false).await;
+            assert!(host.dev.is_none());
+            assert_eq!(host.connection.status, ConnStatus::Error);
+            assert!(host.recovery.is_none() && !host.scan.scanning);
+            assert_eq!(link.stop_requests.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    struct RejectWakeLink { inner: Arc<dyn crate::link::Link> }
+
+    #[async_trait::async_trait]
+    impl crate::link::Link for RejectWakeLink {
+        async fn send(&self, packet: Vec<u8>) -> Result<(), CoreError> {
+            use crate::protocol::{OP_WRITE_SHORT, WRITE_FLAG_TRUNCATE, write_short_payload};
+            if packet.get(2) == Some(&OP_WRITE_SHORT)
+                && packet.get(3..) == Some(write_short_payload("/p/app/mc", WRITE_FLAG_TRUNCATE, &[2]).as_slice())
+            {
+                return Err(CoreError::Ble("synthetic Wake transport failure".into()));
+            }
+            self.inner.send(packet).await
+        }
+        async fn recv(&self) -> Result<Vec<u8>, CoreError> { self.inner.recv().await }
+        async fn disconnect(&self) { self.inner.disconnect().await; }
+    }
+
+    #[tokio::test]
+    async fn successful_wake_clears_intentional_sleep_but_failed_wake_retains_it() {
+        for family in [Family::Peak, Family::Proxy] {
+            for rejects_wake in [false, true] {
+                let store = Store::load_in_memory();
+                let (tx, _) = watch::channel(Arc::new(base_snapshot(&store)));
+                let mut host = Host::new(Arc::new(StdMutex::new(store)), tx, mpsc::unbounded_channel().0);
+                let inner = virtual_link(family, "Intentional Wake fixture");
+                let link: Arc<dyn crate::link::Link> = if rejects_wake { Arc::new(RejectWakeLink { inner }) } else { inner };
+                let dev = PuffcoDevice::open(link).await.unwrap();
+                host.dev = Some(dev);
+                host.intentional_sleep = true;
+                assert_eq!(host.handle_op(Op::Wake).await.is_err(), rejects_wake);
+                assert_eq!(host.intentional_sleep, rejects_wake);
+                host.drop_device(ConnStatus::Disconnected, "fixture done".into()).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn timed_start_retains_matching_plan_through_delayed_idle_and_unrecorded_heating() {
         for family in [Family::Peak, Family::Proxy] {
             let store = Store::load_in_memory();
@@ -8318,6 +8463,89 @@ mod tests {
         host.drop_device(ConnStatus::Disconnected, "fixture".into()).await;
         assert!(store.lock().unwrap().data.curve_vault.is_some());
         assert!(host.activity.iter().any(|item| item.message.contains("no unrelated session was stopped")));
+    }
+
+    #[tokio::test]
+    async fn proxy_curve_idle_between_poll_and_governor_uses_terminal_observation() {
+        // No wall-clock simulation delay: represent the previous successful
+        // poll as Active, while the same synthetic Proxy now answers Idle.
+        // A real expiry or manual stop can occur in exactly this window.
+        for (elapsed_ms, observed_state, same_slot, reheated, completed) in [
+            (13_000, 5, true, false, true),
+            (5_000, 5, true, false, false),
+            (13_000, 5, true, true, true),
+            (13_000, 0, true, false, false), // unknown state, not idle proof
+            (13_000, 5, false, false, false), // lost slot, not session end
+        ] {
+            let store = Arc::new(StdMutex::new(Store::load_in_memory()));
+            let (snap_tx, _) = watch::channel(Arc::new(Snapshot::default()));
+            let mut host = Host::new(store.clone(), snap_tx, mpsc::unbounded_channel().0);
+            let link = Arc::new(PollStateOverrideLink {
+                inner: virtual_link(Family::Proxy, "Terminal polling race"),
+                state_override: AtomicU32::new(u32::MAX),
+                state_seq: AtomicU32::new(u32::MAX), stop_requests: AtomicU32::new(0),
+            });
+            let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+            dev.select_slot(if same_slot { CURVE_SLOT } else { 0 }).await.unwrap();
+            link.state_override.store(observed_state, Ordering::Relaxed);
+            host.dev = Some(dev.clone());
+            host.device_info = Some(DeviceInfo { is_demo: true, ..Default::default() });
+            let curve = Curve::new("fixture", "Terminal race",
+                vec![Keyframe::new(0.0, 430.0, Interp::Linear), Keyframe::new(15.0, 440.0, Interp::Linear)], 15.0);
+            let mut leaves = Vec::new();
+            for leaf in CURVE_VAULT_LEAVES {
+                leaves.push((leaf.to_string(), dev.read_scoped_backup_leaf(CURVE_SLOT, leaf).await.unwrap()));
+            }
+            let backup = VaultBackup {
+                owner: Some(curve_vault_owner(&dev, Some(true)).unwrap()), curve_id: curve.id.clone(),
+                slot: CURVE_SLOT, original_slot: 0, expected_scratch: Some(leaves.clone()), leaves,
+                created_at: "fixture-vault".into(),
+            };
+            store.lock().unwrap().data.curve_vault = Some(backup.clone());
+            let now = now_ms();
+            let start = now.saturating_sub(elapsed_ms);
+            host.curve_run = Some(CurveRun {
+                info: CurveRunInfo {
+                    curve_id: curve.id.clone(), curve_name: curve.name.clone(), phase: CurvePhase::Running,
+                    elapsed_s: 0., duration_s: 15., remaining_s: 15., setpoint_f: 430., actual_f: 0., peak_f: 0.,
+                    driver: "boost".into(), message: "fixture".into(), slot: CURVE_SLOT,
+                },
+                backup, curve, started_ms: start, curve_start_ms: Some(start), original_slot: 0,
+                stop_requested: false, stop_issued: false, stop_started_ms: 0, idle_reads: 0,
+                live_fail_streak: 0, verify_misses: 0, extended_s: 0., initial_temp_f: 430.,
+                peak_f: 0., natural_end: false, aborted: false, proxy_drive: None, proxy_owner_lost: false,
+            });
+            host.live.state = OpState::Active;
+            host.live.heating = true;
+            host.tick_curve(now).await;
+            let run = host.curve_run.as_ref().expect("await next poll");
+            assert_eq!(link.stop_requests.load(Ordering::Relaxed), 0);
+            assert!(store.lock().unwrap().data.curve_vault.is_some());
+            assert_eq!(run.natural_end, completed);
+            assert_eq!(run.aborted, !completed);
+            if !same_slot || observed_state != 5 {
+                assert_eq!(run.info.phase, CurvePhase::Stopping);
+                assert!(run.stop_requested);
+                assert_eq!(run.proxy_owner_lost, !same_slot);
+                continue;
+            }
+            // No further control writes on the terminal witness: restore only
+            // after another completed poll, and never if a new hot session is
+            // seen. The vault stays intact until verified restore succeeds.
+            assert_eq!(run.info.phase, CurvePhase::Restoring);
+            assert!(!run.stop_requested);
+            host.live.state = if reheated { OpState::Active } else { OpState::Idle };
+            host.live.heating = reheated;
+            host.tick_curve(now + 500).await;
+            assert!(host.curve_run.is_none());
+            assert_eq!(link.stop_requests.load(Ordering::Relaxed), 0);
+            assert_eq!(store.lock().unwrap().data.curve_vault.is_some(), reheated);
+            assert_eq!(dev.read_f("active_slot").await.unwrap(), if reheated { CURVE_SLOT as f64 } else { 0.0 });
+            if !reheated {
+                let outcome = if completed { "completed" } else { "ended early" };
+                assert!(host.activity.iter().any(|item| item.message.contains(outcome)));
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

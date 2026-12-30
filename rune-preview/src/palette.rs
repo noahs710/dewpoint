@@ -45,10 +45,25 @@ impl Palette {
     /// A small theme-colored backing, not a gray plate. Limit luminance in
     /// linear light so a translucent card remains legible over the wallpaper.
     pub fn content_surface(&self) -> u32 {
+        if self.glass.is_clear_tint() { return 0x020202; }
         limit_luminance(mix(self.base, self.blooms[0], 0.24), 0.012)
     }
     pub fn chrome_surface(&self) -> u32 {
+        if self.glass.is_clear_tint() { return 0x020202; }
         limit_luminance(mix(self.base, self.blooms[0], 0.30), 0.017)
+    }
+    /// Maximum authored wallpaper luminance under ordinary glass. Below
+    /// 100% atmosphere the wallpaper blends its dark base with colorful light;
+    /// clear material must not impose a dark veil when that light is absent.
+    fn glass_backdrop_bound(&self) -> f32 {
+        if self.ambient_wash { return 1.; }
+        let full = crate::background::MAX_WALLPAPER_LUMINANCE;
+        let base = luminance(self.base).max(luminance(self.bottom)).min(full);
+        let t = (self.atmosphere as f32 / 100.).clamp(0.,1.);
+        base*(1.-t)+full*t
+    }
+    fn interior_highlight_alpha(&self) -> f32 {
+        if self.glass.is_clear_tint() { 0.004 } else { 0.012 }
     }
     /// Regular text material, with a real transparency preference distinct
     /// from the native window-opacity setting. Ambient animation may contain
@@ -56,21 +71,23 @@ impl Palette {
     pub fn material_alpha(&self, chrome: bool) -> f32 {
         if self.high_contrast { return 1.0; }
         let backing = luminance(if chrome { self.chrome_surface() } else { self.content_surface() });
-        let backdrop = if self.ambient_wash { 1.0 } else { crate::background::MAX_WALLPAPER_LUMINANCE };
+        let backdrop = self.glass_backdrop_bound();
         let text_limit = (luminance(crate::DIM) + 0.05) / 4.5 - 0.05;
-        // Interior sheen never exceeds this maximum white overlay. Bright rim
-        // highlights are on the perimeter, beyond text and controls.
-        let interior = (text_limit - 0.012) / (1.0 - 0.012);
+        // The clear body receives almost no white sheen; its edge still
+        // reflects. Apply only the luminance guard needed for legibility.
+        let highlight = self.interior_highlight_alpha();
+        let interior = (text_limit - highlight) / (1.0 - highlight);
         let guard = ((backdrop - interior) / (backdrop - backing).max(0.001)).clamp(0., 1.);
-        let desired = if chrome { 0.55 + 0.80 * self.glass.tint() } else { 0.58 + 0.56 * self.glass.tint() };
+        let desired = if self.glass.is_clear_tint() { 0.08 } else if chrome { 0.55 + 0.80 * self.glass.tint() } else { 0.58 + 0.56 * self.glass.tint() };
         desired.max(guard).min(1.)
     }
     fn surface_luminance(&self, chrome: bool) -> f32 {
         let backing = luminance(if chrome {self.chrome_surface()} else {self.content_surface()});
         let alpha = self.material_alpha(chrome);
-        let backdrop = if self.ambient_wash {1.}else{crate::background::MAX_WALLPAPER_LUMINANCE};
+        let backdrop = self.glass_backdrop_bound();
         let base = backing * alpha + backdrop * (1. - alpha);
-        base * (1. - 0.012) + 0.012
+        let highlight = self.interior_highlight_alpha();
+        base * (1. - highlight) + highlight
     }
     /// Display-only adaptation for low-contrast custom accents. The source
     /// preference/hex and raw device-light colors are never rewritten.
@@ -89,7 +106,7 @@ impl Palette {
     }
     /// Shared pearl specular highlight for glass rims and top sheen.
     pub fn pearl(&self) -> u32 {
-        mix(self.tint, 0xffffff, 0.82)
+        if self.glass.is_clear_tint() { 0xffffff } else { mix(self.tint, 0xffffff, 0.82) }
     }
 }
 /// WCAG relative luminance calculated from sRGB, not from byte averages.
@@ -380,6 +397,23 @@ mod hig_contrast_tests {
         assert_eq!(safe.base, source.base);
         assert_eq!(safe.glass, source.glass);
         assert_eq!(safe.atmosphere, source.atmosphere);
+    }
+    #[test]
+    fn clear_tint_has_neutral_backing_and_less_optical_veil() {
+        for p in THEMES {
+            let clear = Palette { glass: crate::glass_surface_candidate::Glass([1,0,2]), ..p };
+            let smoked = Palette { glass: crate::glass_surface_candidate::Glass([1,1,2]), ..p };
+            let dark = Palette { glass: crate::glass_surface_candidate::Glass([1,2,2]), ..p };
+            for chrome in [false,true] {
+                let backing = if chrome { clear.chrome_surface() } else { clear.content_surface() };
+                assert_eq!(backing,0x020202,"{} Clear must not color its backdrop",p.name);
+                assert!(clear.material_alpha(chrome) + 0.10 < smoked.material_alpha(chrome));
+                assert!(smoked.material_alpha(chrome) < dark.material_alpha(chrome));
+                assert!((luminance(crate::DIM)+0.05)/(clear.surface_luminance(chrome)+0.05) >= 4.5-0.0001);
+                let unlit = Palette { atmosphere: 0, ..clear };
+                assert!(unlit.material_alpha(chrome) < clear.material_alpha(chrome));
+            }
+        }
     }
     #[test]
     fn custom_action_accent_foreground_preserves_contrast() {

@@ -151,18 +151,28 @@ impl LoraxClient {
                     }
                 }
                 let reply_deadline = req.deadline.min(tokio::time::Instant::now() + reply_timeout);
-                let res = wait_reply(link_bg.as_ref(), seq, reply_deadline).await;
-                match &res {
-                    Ok(_) => failures = 0,
-                    Err(CoreError::Timeout) => {
-                        failures += 1;
-                        if failures >= REPLY_FAILURES_BEFORE_DEAD {
-                            dead_bg.store(true, Ordering::Release);
-                        }
+                let res = match wait_reply(link_bg.as_ref(), seq, reply_deadline).await {
+                    Ok(reply) => {
+                        // A valid reply with this request's sequence proves transport
+                        // liveness even when the device rejected the operation. Keep
+                        // the rejection itself visible, but end the failure streak.
+                        failures = 0;
+                        if reply.status == 0 { Ok(reply.data) } else { Err(CoreError::Lorax(reply.status)) }
                     }
-                    Err(CoreError::NotConnected) => dead_bg.store(true, Ordering::Release),
-                    Err(_) => {}
-                }
+                    Err(error) => {
+                        match &error {
+                            CoreError::Timeout => {
+                                failures += 1;
+                                if failures >= REPLY_FAILURES_BEFORE_DEAD {
+                                    dead_bg.store(true, Ordering::Release);
+                                }
+                            }
+                            CoreError::NotConnected => dead_bg.store(true, Ordering::Release),
+                            _ => {}
+                        }
+                        Err(error)
+                    }
+                };
                 if req.opcode == OP_GET_LIMITS {
                     if let Ok(data) = &res {
                         if let Ok(mut l) = limits_bg.write() {
@@ -428,13 +438,11 @@ async fn complete_reads(
     Ok(())
 }
 
-async fn wait_reply(link: &dyn Link, seq: u16, deadline: tokio::time::Instant) -> Result<Vec<u8>, CoreError> {
+async fn wait_reply(link: &dyn Link, seq: u16, deadline: tokio::time::Instant) -> Result<Reply, CoreError> {
     loop {
         let frame = recv_before_deadline(link, deadline).await?;
         if let Some(r) = parse_reply(&frame) {
-            if r.seq == seq {
-                return if r.status == 0 { Ok(r.data) } else { Err(CoreError::Lorax(r.status)) };
-            }
+            if r.seq == seq { return Ok(r); }
         }
     }
 }
@@ -948,6 +956,52 @@ mod tests {
         assert!(client.is_dead());
         assert!(matches!(client.request(OP_READ_SHORT, vec![]).await, Err(CoreError::NotConnected)));
         assert_eq!(link.sent().await.len(), 5);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn matching_rejections_reset_isolated_timeout_streak_without_hiding_status() {
+        let link = MockLink::new();
+        link.set_recv_hang(true).await;
+        let mut requests = 0u32;
+        link.set_auto(move |frame| {
+            requests += 1;
+            if requests > REPLY_FAILURES_BEFORE_DEAD * 2 {
+                vec![reply(frame, 0, &[7])]
+            } else if requests % 2 == 0 {
+                vec![reply(frame, 0x06, &[])]
+            } else {
+                Vec::new()
+            }
+        }).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_millis(100), Duration::from_millis(25));
+        for _ in 0..REPLY_FAILURES_BEFORE_DEAD {
+            assert!(matches!(client.read("/sample", 4).await, Err(CoreError::Timeout)));
+            assert!(!client.is_dead());
+            assert!(matches!(client.read("/optional", 4).await, Err(CoreError::Lorax(0x06))));
+            assert!(!client.is_dead());
+        }
+        assert_eq!(client.read("/sample", 4).await.unwrap(), [7]);
+        assert_eq!(link.sent().await.len(), (REPLY_FAILURES_BEFORE_DEAD * 2 + 1) as usize);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wrong_sequence_rejections_do_not_prevent_transport_retirement() {
+        let link = MockLink::new();
+        link.set_recv_hang(true).await;
+        link.set_auto(|frame| {
+            let mut stale = reply(frame, 0x06, &[]);
+            stale[0] ^= 0x80;
+            vec![stale, vec![0x01, 0x00]] // mismatched valid reply and malformed frame
+        }).await;
+        let client = LoraxClient::spawn_timed(link.clone(), Duration::from_millis(100), Duration::from_millis(25));
+        for _ in 0..REPLY_FAILURES_BEFORE_DEAD {
+            assert!(matches!(client.read("/sample", 4).await, Err(CoreError::Timeout)));
+        }
+        assert!(client.is_dead());
+        assert!(matches!(client.read("/sample", 4).await, Err(CoreError::NotConnected)));
+        assert_eq!(link.sent().await.len(), REPLY_FAILURES_BEFORE_DEAD as usize);
         client.shutdown().await;
     }
 

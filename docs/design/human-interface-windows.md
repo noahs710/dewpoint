@@ -26,6 +26,8 @@ Owner review on December 29, 6:54 PM ET rejected the flatter first HIG candidate
 5. **Interaction:** passive cards do not rise, expand, blur or flash on hover. Interactive controls have modest visual feedback and visible keyboard focus without moving surrounding content. Use motion to explain state changes, respect reduced motion, never add latency to physical feedback.
 6. **Meaning:** active, stale, pending, confirmed, disabled, failed and disconnected states use words or icons as well as color; never claim command success before the existing readback or receipt supports it. Actual samples and planned targets remain separate. Preserve stop availability, existing device scopes, thermal checks, wake behavior and all owner control pathways.
 
+Owner feedback on December 29, 7:45 PM ET: Clear should be materially distinct from Smoked and Dark. Clear uses neutral backing without a colored interior wash, minimal opacity constrained by text legibility, and retained edge refraction. Use labeled sliders for numeric appearance options: true percentage ranges where supported and discrete detents for the existing saved navigation glass choices. Named presets remain available; categorical choices remain buttons.
+
 ## Surface checklist (implementation / test gates)
 
 | Surface | Acceptance |

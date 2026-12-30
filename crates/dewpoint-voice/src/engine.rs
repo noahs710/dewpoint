@@ -435,13 +435,19 @@ impl Inner {
     }
 
     fn status(&self) -> VoiceStatus {
+        // Recognition publishes the wake window and its corresponding phrase
+        // under the local publication gate (Whisper) or preference lock
+        // (native recognizers). Observe them under the same ownership order.
+        // Cloning status before acquiring prefs could otherwise return a newly
+        // armed wake window combined with the previous/empty heard phrase.
+        let _gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
+        let prefs = self.lock_prefs();
         let mut st = self.lock_status().clone();
-        let prefs = self.prefs();
         let remaining = self
             .armed_remaining(Instant::now())
             .filter(|_| st.state == VoiceState::Listening);
         st.wake_enabled = prefs.wake_enabled;
-        st.wake_word = prefs.wake_word;
+        st.wake_word = prefs.wake_word.clone();
         st.phrase_window_ms = if self.local_transcription { 3_000 } else { prefs.phrase_window_ms };
         st.wake_armed = remaining.is_some();
         st.wake_armed_remaining_ms = remaining.map_or(0, |d| d.as_millis() as u64);
@@ -1875,6 +1881,42 @@ mod tests {
         let event = next_event(&mut rx, Duration::from_secs(2)).expect("addressed command");
         assert_eq!(event, VoiceEvent { command: VoiceCommand::Boost, phrase: "Puffco, boost".into() });
         assert_eq!(mock.engine.status().last_command.as_deref(), Some("Boost"));
+    }
+
+    #[test]
+    fn wake_status_snapshot_cannot_split_recognition_publication() {
+        for local in [false, true] {
+            let inner = Arc::new(if local { Inner::new_local(VoicePrefs::default()) } else { Inner::new() });
+            inner.set_listening(MOCK_ENGINE, "fixture");
+            // Stage the same locks used by each recognition backend. The
+            // snapshot may begin before publication but may not expose a
+            // half-written phrase/window after the write completes.
+            let gate = local.then(|| inner.local_publication.lock().unwrap());
+            let prefs = (!local).then(|| inner.lock_prefs());
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (status_tx, status_rx) = mpsc::channel();
+            let reader = Arc::clone(&inner);
+            let reader_thread = thread::spawn(move || {
+                entered_tx.send(()).unwrap();
+                status_tx.send(reader.status()).unwrap();
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(status_rx.recv_timeout(Duration::from_millis(30)), Err(RecvTimeoutError::Timeout)),
+                "snapshot escaped an in-progress recognition publication (local={local})");
+            *inner.lock_wake() = Some(Instant::now() + Duration::from_secs(3));
+            {
+                let mut st = inner.lock_status();
+                st.last_phrase = Some("Puffco".into());
+                st.last_phrase_seq += 1;
+            }
+            drop(prefs);
+            drop(gate);
+            let st = status_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            reader_thread.join().unwrap();
+            assert!(st.wake_armed);
+            assert_eq!(st.last_phrase.as_deref(), Some("Puffco"));
+            assert_eq!(st.last_phrase_seq, 1);
+        }
     }
 
     #[test]

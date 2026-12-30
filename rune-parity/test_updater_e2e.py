@@ -645,6 +645,7 @@ def seed_isolated_old_bundle(app_dir: Path, old_exe: Path) -> None:
         "Dewpoint-fonts/Phosphor-LICENSE-APACHE", "Dewpoint-fonts/Phosphor-LICENSE-MIT",
         "Dewpoint-fonts/SpaceGrotesk-OFL.txt", "Rune-embedded-assets/THIRD_PARTY_NOTICES.md",
         "Rune-embedded-assets/rune/IBMPlexMono-LICENSE.txt", "Rune-embedded-assets/rune/Inter-LICENSE.txt",
+        "whisper.cpp-LICENSE.txt",
         "fixture-0/LICENSE",
     ]
     for relative in expected:

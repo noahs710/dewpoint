@@ -22,6 +22,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 const CONNECT_ATTEMPTS: u32 = 3;
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(700);
+const CONNECT_FAILURE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const BOND_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const BOND_MAX_POLLS: u32 = 24;
 const BOND_FAIL_AFTER: u32 = 8;
@@ -371,6 +372,13 @@ impl<H> Default for ScanState<H> {
 }
 
 impl<H> ScanState<H> {
+    /// A remembered target may be displayed before its advertisement has
+    /// enough evidence for a connection (or as legacy/update advice). Only
+    /// an actually selectable observation may end targeted discovery.
+    fn target_selectable(&self, id: &str) -> bool {
+        self.handles.contains_key(id)
+    }
+
     fn snapshot(&self) -> Vec<ScannedDevice> {
         let mut out: Vec<ScannedDevice> = self.found.values().cloned().collect();
         sort_devices(&mut out);
@@ -573,7 +581,7 @@ pub(crate) async fn scan_until_with_adapter(
     let scan_work = async {
         loop {
             let now = Instant::now();
-            if now >= deadline || target.is_some_and(|id| state.found.contains_key(id))
+            if now >= deadline || target.is_some_and(|id| state.target_selectable(id))
                 || (target.is_none() && settle_deadline.is_some_and(|s| now >= s)) {
                 break;
             }
@@ -1007,12 +1015,35 @@ pub async fn connect(id: &str) -> Result<(std::sync::Arc<dyn Link>, Vec<String>)
     connect_peripheral(&peripheral).await
 }
 
+/// On ordinary setup errors the platform may already have opened a GATT
+/// connection, even if the failing operation returned an error. Await one
+/// bounded cleanup before returning the original diagnostic. No detached
+/// cleanup may later disconnect a replacement generation.
+async fn finish_connection_setup<T>(
+    setup: impl std::future::Future<Output = Result<T, CoreError>>,
+    cleanup: impl std::future::Future<Output = Result<(), CoreError>>,
+    cleanup_timeout: Duration,
+) -> Result<T, CoreError> {
+    let result = setup.await;
+    if result.is_err() {
+        if let Err(error) = bounded_until(Instant::now() + cleanup_timeout, cleanup).await {
+            tracing::debug!("Bluetooth setup cleanup could not be confirmed: {error}");
+        }
+    }
+    result
+}
+
 pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::Arc<dyn Link>, Vec<String>), CoreError> {
-    let p = peripheral.clone();
-    if matches!(p.properties().await, Ok(Some(props)) if scanned_from_props(&p, &props).hint == "carta") {
+    if matches!(peripheral.properties().await, Ok(Some(props)) if scanned_from_props(peripheral, &props).hint == "carta") {
         return Err(CoreError::Unsupported("CARTA requires the read-only monitor".into()));
     }
-    connect_and_discover(&p).await?;
+    finish_connection_setup(setup_lorax(peripheral),
+        async { peripheral.disconnect().await.map_err(map_ble_error) },
+        CONNECT_FAILURE_CLEANUP_TIMEOUT).await
+}
+
+async fn setup_lorax(p: &Peripheral) -> Result<(std::sync::Arc<dyn Link>, Vec<String>), CoreError> {
+    connect_and_discover(p).await?;
     let address = u64::from(p.address());
     let generation = Arc::new(LinkGeneration::default());
     let keep_alive: KeepAliveSlot = Arc::new(StdMutex::new(None));
@@ -1025,15 +1056,11 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         { let _ = initial_keepalive; *slot = None; }
     }
     let mut chars: Vec<Characteristic> = p.characteristics().into_iter().collect();
-    if has_service(&p, carta_protocol::SERVICE_UUID) {
-        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
-        let _ = p.disconnect().await;
+    if has_service(p, carta_protocol::SERVICE_UUID) {
         return Err(CoreError::Unsupported("CARTA requires the read-only monitor".into()));
     }
-    if !has_service(&p, SVC_LORAX) {
-        let legacy = has_service(&p, SVC_LEGACY);
-        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
-        let _ = p.disconnect().await;
+    if !has_service(p, SVC_LORAX) {
+        let legacy = has_service(p, SVC_LEGACY);
         if legacy {
             return Err(CoreError::Unsupported(
                 "Legacy Peak Pro firmware (pre-Lorax) is not supported. Update the device with the official app first.".into(),
@@ -1043,8 +1070,8 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
     }
     let _ = SVC_PUP;
 
-    tune_control_link(&p).await;
-    ensure_bonded(&p, &chars).await?;
+    tune_control_link(p).await;
+    ensure_bonded(p, &chars).await?;
 
     let mut cmd = find_lorax_char(&chars, CHAR_CMD);
     let mut reply = find_lorax_char(&chars, CHAR_REPLY);
@@ -1057,15 +1084,11 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
         event = find_lorax_char(&chars, CHAR_EVENT);
     }
     let (Some(cmd_char), Some(reply_char), Some(event_char)) = (cmd, reply, event) else {
-        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
-        let _ = p.disconnect().await;
         return Err(CoreError::Ble("Lorax characteristics are missing on this device".into()));
     };
 
     let mut stream = p.notifications().await.map_err(map_ble_error)?;
     if let Err(e) = p.subscribe(&reply_char).await {
-        if let Ok(mut slot) = keep_alive.lock() { slot.take(); }
-        let _ = p.disconnect().await;
         return Err(map_ble_error(e));
     }
     if let Err(e) = p.subscribe(&event_char).await {
@@ -1155,7 +1178,7 @@ pub async fn connect_peripheral(peripheral: &Peripheral) -> Result<(std::sync::A
 
     let write_without_response = cmd_char.properties.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE);
     let link = BleLink {
-        peripheral: p,
+        peripheral: p.clone(),
         cmd_char,
         write_without_response,
         rx: AsyncMutex::new(rx),
@@ -1218,6 +1241,53 @@ mod tests {
         state.fold(fixture("unit", "legacy", -20), 4, ScanMode::All);
         assert_eq!(state.snapshot().len(), 1);
         assert!(!state.handles.contains_key("unit"));
+    }
+
+    #[test]
+    fn targeted_scan_waits_for_a_selectable_observation_not_an_advice_row() {
+        let fixture = |hint: &str, is_puffco| ScannedDevice {
+            id: "remembered".into(), name: "Fixture".into(), address: String::new(),
+            rssi: None, is_puffco, hint: hint.into(), model_label: None, services: vec![],
+        };
+        let mut state = ScanState::<u32>::default();
+        state.fold(fixture("ble", false), 1, ScanMode::All);
+        assert_eq!(state.snapshot().len(), 1);
+        assert!(!state.target_selectable("remembered"));
+        state.fold(fixture("legacy", true), 2, ScanMode::PuffcoOnly);
+        assert!(state.snapshot()[0].is_compatible_candidate());
+        assert!(!state.target_selectable("remembered"));
+        state.fold(fixture("lorax", true), 3, ScanMode::PuffcoOnly);
+        assert!(state.target_selectable("remembered"));
+        assert!(!state.target_selectable("other"));
+        state.fold(fixture("ble", false), 4, ScanMode::PuffcoOnly);
+        assert!(!state.target_selectable("remembered"));
+    }
+
+    #[tokio::test]
+    async fn failed_connection_setup_cleans_up_once_preserving_original_error() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = AtomicUsize::new(0);
+        for error in [CoreError::Ble("discovery failed".into()),
+            CoreError::NotPaired("bonding failed".into()), CoreError::NotConnected] {
+            let expected = error.to_string();
+            let result = finish_connection_setup::<()>(async { Err(error) }, async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(CoreError::Ble("cleanup failed".into()))
+            }, Duration::from_secs(1)).await;
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let result = finish_connection_setup(async { Ok(7) }, async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }, Duration::from_secs(1)).await;
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // A stalled platform cleanup is bounded and does not replace the
+        // original error with an unrelated cleanup timeout.
+        let result = finish_connection_setup::<()>(async { Err(CoreError::NotConnected) },
+            std::future::pending::<Result<(), CoreError>>(), Duration::from_millis(1)).await;
+        assert!(matches!(result, Err(CoreError::NotConnected)));
     }
 
     #[tokio::test]

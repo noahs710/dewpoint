@@ -9,6 +9,8 @@ enum Gate {
     Profile,
     Activation,
     Selection,
+    CurveSelection,
+    CurveFinalSelection,
     Start,
 }
 
@@ -48,6 +50,10 @@ impl crate::link::Link for ReplyLink {
                 Gate::Activation => event == "/u/app/hc/0/intn"
                     && trace.frames.iter().any(|(name, _)| name == &event),
                 Gate::Selection => event == "/p/app/hcs=0",
+                Gate::CurveSelection => event == "/p/app/hcs=3"
+                    && !trace.frames.iter().any(|(name, _)| name == &event),
+                Gate::CurveFinalSelection => event == "/p/app/hcs=3"
+                    && trace.frames.iter().any(|(name, _)| name == &event),
                 Gate::Start => event == "/p/app/mc=7",
             };
             trace.frames.push((event, Instant::now()));
@@ -185,6 +191,71 @@ async fn stop_during_slot_selection_prevents_heat_without_replaying_selection() 
         let sample = exercise(family, Gate::Selection, Duration::ZERO).await;
         assert_eq!(sample["cancelled"], true, "{sample}");
         assert_eq!(sample["writes"], serde_json::json!(["/p/app/hcs=0", "/p/app/mc=8", "/p/app/mc=2"]));
+    }
+}
+
+#[tokio::test]
+async fn stop_during_curve_setup_preserves_vault_and_blocks_heat_dispatch() {
+    for family in [Family::Peak, Family::Proxy] {
+        for gate in [Gate::CurveSelection, Gate::CurveFinalSelection] {
+            let link = Arc::new(ReplyLink {
+                inner: virtual_link(family, "Curve setup Stop fixture"),
+                gate, delay: Duration::ZERO, enabled: AtomicBool::new(false),
+                entered: Default::default(), release: Default::default(), trace: Default::default(),
+            });
+            let dev = PuffcoDevice::open(link.clone()).await.unwrap();
+            let mut observed = fixture();
+            let info = observed.device.as_mut().unwrap();
+            info.family = family;
+            info.serial = dev.identity.serial.clone();
+            info.chamber = dev.read_chamber_type().await.unwrap();
+            let store = Arc::new(StdMutex::new(Store::load_in_memory()));
+            let curve = store.lock().unwrap().data.all_curves()[0].clone();
+            let mut leaves = Vec::new();
+            for leaf in CURVE_VAULT_LEAVES {
+                leaves.push((leaf.to_string(), dev.read_scoped_backup_leaf(CURVE_SLOT, leaf).await.unwrap()));
+            }
+            let (snap_tx, _) = watch::channel(Arc::new(observed.clone()));
+            let mut host = Host::new(store.clone(), snap_tx, mpsc::unbounded_channel().0);
+            host.dev = Some(dev.clone());
+            host.device_info = observed.device.clone();
+            host.live = observed.live.clone();
+            let owner = PhysicalDeviceScope::from_snapshot(&observed).unwrap();
+            let queue = CommandQueue::default();
+            let guard = StopGuard(Some((&queue, CommandOwner::Physical(owner.clone()))));
+            link.enabled.store(true, SeqCst);
+            {
+                let run = host.op_run_curve_with_backup(&curve.id, Some((0, leaves.clone())), &guard);
+                tokio::pin!(run);
+                tokio::select! {
+                    result = &mut run => panic!("curve setup did not reach {gate:?}: {result:?}"),
+                    reached = tokio::time::timeout(Duration::from_secs(5), link.entered.notified()) => reached.unwrap(),
+                }
+                queue.submit(Cmd::new(Some(ScopedAdmission::Control(PhysicalControlScope::new(
+                    owner, PhysicalControlGuard::EmergencyStop, observed.live.updated_ms))), Op::Stop, None),
+                    || Arc::new(observed.clone())).unwrap();
+                let queued_at = link.trace.lock().unwrap().frames.len();
+                link.release.notify_one();
+                let result = tokio::time::timeout(Duration::from_secs(5), &mut run).await.unwrap();
+                assert!(result.unwrap_err().to_string().contains("superseded by Stop"));
+                let trace = link.trace.lock().unwrap();
+                assert!(trace.frames.iter().all(|(event, _)| event != "/p/app/mc=7"));
+                assert!(trace.frames[queued_at..].iter().all(|(event, _)| event == "reply"),
+                    "no extra read/restore/heat after Stop: {:?}", trace.frames);
+            }
+            link.enabled.store(false, SeqCst);
+            assert!(host.curve_run.is_none());
+            assert!(matches!(queue.take_urgent().unwrap().op, Op::Stop));
+            let vault = store.lock().unwrap().data.curve_vault.clone().expect("durable recovery journal");
+            assert_eq!(vault.leaves, leaves);
+            assert!(vault.expected_scratch.is_some());
+            // The automatic idle recovery remains available without touching an
+            // unrelated session; restore only exact attempted scratch bytes.
+            host.recover_pending_vault(&dev).await.unwrap();
+            assert!(store.lock().unwrap().data.curve_vault.is_none());
+            assert_eq!(dev.read_f("active_slot").await.unwrap(), 0.0);
+            dev.client.shutdown().await;
+        }
     }
 }
 

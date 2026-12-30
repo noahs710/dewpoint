@@ -138,6 +138,7 @@ struct State {
     theme: usize,
     glass: glass_surface_candidate::Glass,
     glass_file: Option<std::path::PathBuf>,
+    glass_drag_start: Option<(usize, glass_surface_candidate::Glass)>,
     hud_glass: glass_surface_candidate::HudGlass,
     hud_glass_file: Option<std::path::PathBuf>,
     hud_glass_save_failed: bool,
@@ -282,6 +283,7 @@ impl State {
         Self {
             page: 7,
             glass: glass_surface_candidate::Glass::DEFAULT,
+            glass_drag_start: None,
             glass_file: None,
             hud_glass: glass_surface_candidate::HudGlass::DEFAULT,
             hud_glass_file: None,
@@ -1939,6 +1941,7 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
         .child(intro)
         .child(appearance_controls::atmosphere(p, &s.experience, width))
         .child(window_glass)
+        .child(appearance_controls::workspace(s, p))
         .child(appearance_controls::toast_style(s, p))
         .child(row().key("theme-catalogue-heading").w_full().center_y().gap(8.).flex_wrap()
             .child(label("THEME CATALOGUE",12.,600.,MUTED))
@@ -2726,6 +2729,8 @@ fn main() {
             ("fixture-recent", |s| intelligence::fixture(s,intelligence::Tab::Recent)),
             ("fixture-voice", |s| {s.page(6);s.experience.section=Some(settings_nav::VOICE);}),
             ("fixture-appearance", |s| { *s = State::default(); s.page(7); }),
+            ("fixture-appearance-clear", |s| { *s = State::default(); s.glass.0[1]=0; s.page(7); }),
+            ("fixture-appearance-dark", |s| { *s = State::default(); s.glass.0[1]=2; s.page(7); }),
             #[cfg(feature = "devtools")]
             ("fixture-local-ai", |s| {
                 *s = State::default(); s.page(6); s.experience.section=Some(settings_nav::VOICE); s.experience.voice_panel=2;
@@ -4321,11 +4326,13 @@ mod glass_checks {
     fn liquid_material_choices_drive_actual_runtime_and_survive_navigation() {
         let mut rt = Runtime::new(State::default(), view, (1180., 780.), rune::Env::new(true, 1.));
         rt.frame(0.);
-        for key in ["glass-blur-0", "glass-tint-2", "glass-light-0", "nav-dashboard", "nav-appearance"] {
-            let (x, y) = rt.find(key).expect(key);
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
+        for (name,key) in [("Backdrop blur", rune::Key::Home), ("Glass tint", rune::Key::End), ("Reflections", rune::Key::Home)] {
+            rt.focus_by_role("slider",name);
+            rt.key(rune::KeyEvent{key, mods:rune::Mods::NONE});
             rt.frame(0.);
+        }
+        for key in ["nav-dashboard", "nav-appearance"] {
+            rt.click(key); rt.frame(0.);
         }
         assert_eq!(rt.state.glass.0, [0, 2, 0]);
         assert_eq!(rt.state.glass.sigma(), 0.);

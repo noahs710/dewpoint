@@ -285,7 +285,7 @@ fn appearance_desired(id: SettingId, request: SettingRequest, before: Option<Set
 fn appearance_drag_active(s: &State) -> bool {
     let x = &s.experience;
     x.layout.is_some() || x.atmosphere_drag_start.is_some() || x.inline_preference_drag.is_some() || x.moving_card.is_some() || x.dashboard_drag.is_some()
-        || s.hud_glass_drag_start.is_some() || s.opacity_model.is_dragging(true) || s.opacity_model.is_dragging(false)
+        || s.glass_drag_start.is_some() || s.hud_glass_drag_start.is_some() || s.opacity_model.is_dragging(true) || s.opacity_model.is_dragging(false)
 }
 
 fn appearance_dispatch(s: &mut State, request: SettingRequest, snap: &dewpoint_core::snapshot::Snapshot, expected_key: &str) -> String {
@@ -302,7 +302,7 @@ fn appearance_dispatch(s: &mut State, request: SettingRequest, snap: &dewpoint_c
             else { return format!("{} confirmed value unavailable.", id.label()); };
         let suffix = if opacity_window(id).is_some() {
             if s.bridge.pending_count() > 0 { " (confirmed setting; action pending)" } else { " (confirmed setting)" }
-        } else if s.hud_glass_drag_start.is_some() { " (appearance preview)" } else { "" };
+        } else if s.glass_drag_start.is_some() || s.hud_glass_drag_start.is_some() { " (appearance preview)" } else { "" };
         return format!("{}: {status}{suffix}.", id.label());
     }
     if appearance_drag_active(s) {
@@ -487,6 +487,13 @@ mod tests {
         assert!(dispatch(&mut s,set(HudGlassStyle,SettingValue::Choice(2))).contains("current appearance or layout edit"));
         assert_eq!((s.glass,s.hud_glass),old);
         s.hud_glass_drag_start=None;
+        s.glass_drag_start=Some((1,s.glass));
+        s.glass.0[1]=0;
+        assert!(dispatch(&mut s,SettingRequest::Read(GlassTint)).contains("appearance preview"));
+        assert!(dispatch(&mut s,set(BackdropBlur,SettingValue::Choice(2))).contains("current appearance or layout edit"));
+        assert_eq!(s.glass.0[1],0);
+        s.glass=s.glass_drag_start.take().unwrap().1;
+        assert_eq!((s.glass,s.hud_glass),old);
         s.experience.key="device:wrong".into();
         assert!(dispatch(&mut s,set(BackdropBlur,SettingValue::Choice(2))).contains("scope changed"));
     }

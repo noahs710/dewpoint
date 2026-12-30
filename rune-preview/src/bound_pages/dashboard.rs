@@ -222,7 +222,7 @@ fn target_slider_surface<S: 'static>(
     p: Palette,
     setting: Option<f64>,
     enabled: bool,
-    on_edit: impl Fn(&mut S, f64) + 'static,
+    on_edit: impl Fn(&mut S, TargetEdit) + Clone + 'static,
 ) -> El {
     let f = setting.filter(|v| v.is_finite())
         .map(|v| ((v - TARGET_MIN_F) / (TARGET_MAX_F - TARGET_MIN_F)).clamp(0.0, 1.0) as f32)
@@ -241,6 +241,7 @@ fn target_slider_surface<S: 'static>(
     let slider = el().key("physical-target-slider")
         .role("slider")
         .label("Draft target temperature")
+        .help("Drag or use arrow keys to adjust the local draft by 5°F; Home and End select its bounds. Apply commits the draft.")
         .w_full()
         .h(30.0)
         .min_h(30.0)
@@ -250,13 +251,27 @@ fn target_slider_surface<S: 'static>(
     if !enabled {
         return slider.disabled(true);
     }
-    slider.with_slider_feedback(color, true)
+    let keyboard_edit = on_edit.clone();
+    slider.focusable(true).with_slider_feedback(color, true)
+        .on_key(move |state: &mut S, event: &rune::KeyEvent, tx: &mut Tx| {
+            if event.mods != rune::Mods::NONE { return false; }
+            let edit = match &event.key {
+                rune::Key::Left | rune::Key::Down => TargetEdit::Minus,
+                rune::Key::Right | rune::Key::Up => TargetEdit::Plus,
+                rune::Key::Home => TargetEdit::Preset(TARGET_MIN_F),
+                rune::Key::End => TargetEdit::Preset(TARGET_MAX_F),
+                _ => return false,
+            };
+            keyboard_edit(state, edit);
+            tx.instant();
+            true
+        })
         .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
             if matches!(drag.phase, Phase::Down | Phase::Move | Phase::Up)
                 && !drag.cancelled()
             {
                 if let Some(v) = target_slider_value(drag.x, drag.w) {
-                    on_edit(state, v);
+                    on_edit(state, TargetEdit::Preset(v));
                     tx.instant();
                 }
             }
@@ -267,9 +282,9 @@ fn target_slider(p: Palette, s: &Snapshot, controls: Option<&DashboardControls>,
     let expected = controls.filter(|g|
         g.draft.as_ref().is_some_and(|d| g.allows_edit(s, TargetEdit::Preset(d.value_f()))))
         .map(|g| g.expected.clone());
-    target_slider_surface::<State>(p, setting, expected.is_some(), move |state, value| {
+    target_slider_surface::<State>(p, setting, expected.is_some(), move |state, edit| {
         if let Some(expected) = &expected {
-            state.edit_physical_target(expected.clone(), TargetEdit::Preset(value));
+            state.edit_physical_target(expected.clone(), edit);
         }
     })
 }
@@ -2064,11 +2079,28 @@ mod interaction_tests {
         fn slider_view(s: &LocalDraft, _: &mut rune::Cx<LocalDraft>) -> El {
             col().size(240.0, 80.0).padding(20.0)
                 .child(target_slider_surface(crate::palette::THEMES[0], Some(s.value), s.enabled,
-                    |state: &mut LocalDraft, value| state.value = value))
+                    |state: &mut LocalDraft, edit| {
+                        state.value = match edit {
+                            TargetEdit::Preset(value) => value,
+                            TargetEdit::Minus => (state.value - 5.).max(TARGET_MIN_F),
+                            TargetEdit::Plus => (state.value + 5.).min(TARGET_MAX_F),
+                            _ => state.value,
+                        };
+                    }))
         }
         let mut rt = Runtime::new(LocalDraft { value: 480.0, enabled: true },
             slider_view, (240., 80.), rune::Env::new(true, 1.0));
         rt.frame(0.0);
+        // This is a genuine keyboard target, not only an AT slider role.
+        // Stepping repeatedly uses the current draft, and bounds never dispatch Apply.
+        rt.focus_by_role("slider", "Draft target temperature");
+        for (key, expected) in [(rune::Key::Right, 485.), (rune::Key::Up, 490.),
+            (rune::Key::Left, 485.), (rune::Key::End, TARGET_MAX_F),
+            (rune::Key::Home, TARGET_MIN_F)] {
+            rt.key(rune::KeyEvent { key, mods: rune::Mods::NONE });
+            rt.frame(0.0);
+            assert_eq!(rt.state.value, expected);
+        }
         let (x, y) = rt.find("physical-target-slider").unwrap();
         rt.pointer_down(x, y);
         rt.frame(0.0);
@@ -2084,6 +2116,10 @@ mod interaction_tests {
         rt.frame(0.0);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.value, TARGET_MIN_F);
+        assert!(rt.elements().iter().any(|e| e.key.as_deref()==Some("physical-target-slider") && e.disabled && !e.focusable));
+        rt.key(rune::KeyEvent { key: rune::Key::End, mods: rune::Mods::NONE });
         rt.frame(0.0);
         assert_eq!(rt.state.value, TARGET_MIN_F);
         assert_eq!(target_slider_value(f32::NAN, 100.0), None);

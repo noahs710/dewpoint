@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Make Clear glass neutral and more transmissive without losing contrast or refractive edges; add keyboard-operable appearance sliders, including 25-250% workspace scale, discrete glass detents, and correct pointer-release opacity. Preserve existing appearance preferences and voice control bindings.
+- Improve idle connection reliability: reset Lorax transport failure streak only for exact matching device replies (including rejected optional commands), clear intentional sleep after verified explicit Wake, and mark unknown operating state stale instead of connected-ready. Preserve opt-in reacquisition and mandatory physical guards.
+- Fix remembered-device discovery and failed setup cleanup, Proxy curve terminal races and urgent Stop during setup, spoken-reply lifecycle and coherent wake status snapshots; restore complete synthetic updater package verification.
+
 - Refine optical glass after owner feedback: restore luminous theme color, translucent material and dimensional edge highlights, strengthen the bounded functional-glass lens, keep high contrast opaque, add a material preview, and refine Apple-inspired typography and grouped controls across the dashboard and editors.
 
 - Overhaul the whole Rune UI using Apple Human Interface Guidelines design principles adapted to Windows: distinct glass navigation and modal controls, calm content surfaces, semantic contrast and stable focus/hover, clearer dashboard and HUD, responsive studios, history and settings, and integrated readable overlays. Preserve existing themes, voice/device behavior and saved data.
