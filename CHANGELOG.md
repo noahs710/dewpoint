@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-29
+
 - Finish the 1.6 device-free compatibility milestone: retain terminal monitor cleanup ownership, reject stale-generation revival, preserve explicit manual/preset/standby/unknown selection and nullable charging/setting status, sanitize malformed advertisement identity hints, and keep monitor status visible on compact HUD and device panels. API contracts and device-free regressions are included; no new device commands or physical qualification.
 
 - Begin 1.6 compatibility groundwork with honest CARTA battery readings (unavailable instead of fabricated 100%; valid zero/full preserved across API and UI), passive monitor freshness while health probes are pending, more precise name-only discovery, and explicit separation of advertised model hints from verified protocol family. CARTA remains monitor-only; no new hardware qualification or control commands.
