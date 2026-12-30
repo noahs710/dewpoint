@@ -2826,6 +2826,67 @@ fn main() {
             ("fixture-spoken-replies", |s| { *s = State::default(); s.page(6); s.experience.section=Some(settings_nav::VOICE); s.experience.voice_panel=1; }),
             ("fixture-progress", |s| { *s = State::from_preview_snapshot(synthetic_fixture()); s.page(5); s.achievement_progress=true; }),
             ("fixture-progress-settings", |s| { *s = State::from_preview_snapshot(synthetic_fixture()); s.page(6); s.experience.section=Some(3); }),
+            ("fixture-profile", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(0);
+                s.profile_name_edit = rune::TextEdit::new(String::from("Alex"));
+                unlockables::set_default(s, "profile_name", serde_json::json!("Alex"));
+                unlockables::set_default(s, "unlocks", serde_json::json!(["frame-1", "theme-16"]));
+                unlockables::set_default(s, "avatar_frame", serde_json::json!(1));
+                s.navigation.open(navigation_model::Overlay::Profile);
+            }),
+            ("fixture-unlock", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.unlock_queue.push(unlockables::CATALOGUE[10].clone());
+                s.navigation.open(navigation_model::Overlay::Unlock);
+            }),
+            ("fixture-cleaning", |s| {
+                use dewpoint_core::{fields::Family, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
+                let mut snap = Snapshot::default();
+                snap.connection.status = ConnStatus::Connected;
+                snap.device = Some(DeviceInfo {
+                    name: "Synthetic Peak".into(),
+                    serial: "SYNTHETIC-CARE".into(),
+                    family: Family::Peak,
+                    is_demo: false,
+                    dabs_total: 90,
+                    ..Default::default()
+                });
+                *s = State::from_preview_snapshot(snap);
+                s.experience.key = "device:SYNTHETIC-CARE".into();
+                s.experience.prefs["device:SYNTHETIC-CARE"]["service"] = serde_json::json!(10);
+                s.page(0);
+                s.navigation.open(navigation_model::Overlay::Cleaning);
+            }),
+            ("fixture-progress-compact", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(5);
+                s.achievement_progress = true;
+                for scope in [s.experience.key.clone(), String::new(), "default".to_string()] {
+                    s.experience.prefs[&scope]["progress_compact"] = serde_json::json!(1);
+                }
+                let all: Vec<&str> = unlockables::CATALOGUE.iter().map(|u| u.id).collect();
+                unlockables::set_default(s, "unlocks", serde_json::json!(all));
+            }),
+            ("fixture-dashboard-care", |s| {
+                use dewpoint_core::{fields::Family, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
+                let mut snap = Snapshot::default();
+                snap.connection.status = ConnStatus::Connected;
+                snap.device = Some(DeviceInfo {
+                    name: "Synthetic Peak".into(),
+                    serial: "SYNTHETIC-CARE".into(),
+                    family: Family::Peak,
+                    is_demo: false,
+                    dabs_total: 42,
+                    ..Default::default()
+                });
+                snap.live.updated_ms = 1;
+                snap.live.battery_pct = 64.0;
+                *s = State::from_preview_snapshot(snap);
+                s.experience.key = "device:SYNTHETIC-CARE".into();
+                s.experience.prefs["device:SYNTHETIC-CARE"]["service"] = serde_json::json!(10);
+                s.page(0);
+            }),
             ("fixture-device-picker", |s| { *s = State::default(); s.page(0); s.navigation.open(navigation_model::Overlay::DevicePicker); }),
             ("fixture-settings", |s| {
                 *s = State::from_preview_snapshot(synthetic_fixture());
