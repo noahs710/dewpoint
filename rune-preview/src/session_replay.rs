@@ -749,13 +749,13 @@ pub fn view(p: Palette, x: &Experience, record: &SessionRecord, accent: u32) -> 
 
     let draw_note = if analysis.markers.is_empty() {
         if analysis.has_power {
-            "No estimated draw event met the correlation threshold. Draw events are estimates, not measured airflow.".into()
+            "No estimated draws · Airflow unmeasured".into()
         } else {
-            "Estimated draw markers need recorded heater power; this session has none. No airflow is inferred.".into()
+            "No heater power recorded · Draw estimates unavailable".into()
         }
     } else {
         let mean = analysis.markers.iter().map(|m| m.confidence_pct).sum::<f64>() / analysis.markers.len() as f64;
-        format!("~{} estimated draw{} · mean confidence {:.0}% · inferred from heater power and chamber temperature dip, not measured airflow.",
+        format!("~{} estimated draw{} · {:.0}% mean confidence · Based on power and temperature, not airflow",
             analysis.markers.len(), if analysis.markers.len() == 1 { "" } else { "s" }, mean)
     };
 

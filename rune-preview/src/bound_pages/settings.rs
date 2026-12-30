@@ -228,8 +228,10 @@ fn setting(
         .gap(2.0)
         .grow(1.0)
         .min_w(0.0)
-        .child(label(name, 13.5, 600.0, TEXT).wrap().min_w(0.0))
-        .child(label(description, 11.5, 400.0, MUTED).wrap().min_w(0.0));
+        .child(label(name, 13.5, 600.0, TEXT).wrap().min_w(0.0));
+    if !description.is_empty() {
+        copy = copy.child(label(description, 11.5, 400., MUTED).wrap().min_w(0.));
+    }
     if let Some((note, color)) = feedback {
         copy = copy.child(
             prose(note, 10.5, 550.0, color)
@@ -536,31 +538,31 @@ pub fn view(
             (
                 "CARTA not connected".into(),
                 if live {
-                    "Last connected: CARTA · open the device picker and choose Monitor.".into()
+                    "Choose Monitor in Devices.".into()
                 } else {
-                    "Last connected: CARTA · telemetry monitor.".into()
+                    "Monitor only".into()
                 },
             )
         } else if family == dewpoint_core::fields::DeviceFamily::Proxy {
             (
                 "No Proxy connected".into(),
                 if live {
-                    "Select Open device picker, then Scan to find your Proxy.".into()
+                    "Scan for Proxy.".into()
                 } else if simulated {
                     "Open the device picker to choose an in-memory simulator.".into()
                 } else {
-                    "Preview: Proxy settings and wording · no hardware.".into()
+                    "Preview only".into()
                 },
             )
         } else {
             (
                 "No Peak Pro connected".into(),
                 if live {
-                    "Select Open device picker, then Scan to find your Peak Pro.".into()
+                    "Scan for Peak Pro.".into()
                 } else if simulated {
                     "Open the device picker to choose an in-memory simulator.".into()
                 } else {
-                    "Preview: open the device picker to inspect available controls.".into()
+                    "Preview only".into()
                 },
             )
         };
@@ -582,7 +584,7 @@ pub fn view(
                         if live || simulated {
                             status.to_owned()
                         } else {
-                            format!("Snapshot: {status}")
+                            format!("Preview · {status}")
                         },
                         status_color,
                     )),
@@ -600,7 +602,7 @@ pub fn view(
         }
         let mut safety = if carta_family {
             card(p, "MONITOR & APP")
-            .child(prose("CARTA exposes telemetry-only controls. BLE subscription and the UTC clock-sync handshake may send transport setup writes; Dewpoint does not control heating, change profiles or device settings, provide a thermal cutoff or governor, record CARTA sessions, or calculate live scores.", 11.0, 400.0, DIM))
+            .child(prose("Dewpoint does not control heating or provide a safety cutoff for CARTA. Setup may sync the clock. No recording or scoring.", 11.0, 400.0, DIM))
         } else {
             card(p, "SESSION & APP PREFERENCES")
                 .child(prose(
@@ -613,7 +615,7 @@ pub fn view(
                     p,
                     "\u{E1A0}",
                     "Auto-record sessions",
-                    "Save temperature traces and scores to History.",
+                    "Save traces and scores.",
                     model.toggle_value(Toggle::AutoRecord),
                     Some(Toggle::AutoRecord),
                     state,
@@ -623,7 +625,7 @@ pub fn view(
                     p,
                     "\u{E156}",
                     "Live scoring overlay",
-                    "Show how the score changes during a session.",
+                    "",
                     model.toggle_value(Toggle::LiveScoring),
                     Some(Toggle::LiveScoring),
                     state,
@@ -635,12 +637,12 @@ pub fn view(
         safety = safety
         .child(setting(
             p, "\u{E67E}", "Celebrate unlocks",
-            if carta_family { "Global app preference; CARTA monitoring does not generate session achievements." } else { "Show results and new achievements." },
+            if carta_family { "CARTA monitoring earns no badges." } else { "Results and badges." },
             model.toggle_value(Toggle::NotifyUnlocks), Some(Toggle::NotifyUnlocks), state,
         ))
         .child(rule())
         .child(setting(
-            p, "\u{E64C}", "Minimize to tray when closed", "Keep Dewpoint connected in the background.",
+            p, "\u{E64C}", "Minimize to tray when closed", "Stay connected in the background.",
             model.toggle_value(Toggle::MinimizeToTray), Some(Toggle::MinimizeToTray), state,
         ));
         let startup = {
@@ -664,10 +666,10 @@ pub fn view(
                     true,
                     true,
                 ),
-                Some(Ok(Status::Isolated)) => ("Windows startup is unavailable in isolated or custom-data launches. Use your normal installation.".to_owned(), "Unavailable", false, false),
+                Some(Ok(Status::Isolated)) => ("Use your installed copy to enable startup.".to_owned(), "Unavailable", false, false),
                 Some(Err(error)) => (error.clone(), "Retry status", true, false),
                 None => (
-                    "Available in the live Windows application.".to_owned(),
+                    "Requires the installed app.".to_owned(),
                     "Unavailable",
                     false,
                     false,
@@ -687,7 +689,7 @@ pub fn view(
                     if retry { s.refresh_windows_startup(); }
                     else if enabled { s.set_windows_startup(target); }
                 })))
-            .child(prose("Registers this copy of Dewpoint. Windows Startup Apps may separately disable it.", 11.0, 400.0, DIM))
+            .child(prose("Windows startup settings may override this.", 11.0, 400.0, DIM))
         };
         let body = if width >= 1160. && p.arrangement != 1 {
             let w = (form_width - 12.) / 2.;
@@ -709,7 +711,7 @@ pub fn view(
     if x.section == Some(5) {
         let storage = card(p, "DATA & STORAGE")
         .child(prose(
-            if carta_family { "Local app data and history saved from supported recording devices; CARTA is telemetry only." } else { "Local session history, settings and stored profiles" },
+            if carta_family { "Local history · CARTA monitoring only" } else { "Local session history, settings and stored profiles" },
             12.5,
             400.0,
             MUTED,
@@ -798,7 +800,7 @@ pub fn view(
                     .child(copy_api_button(p, model, false))
                     .child(copy_api_button(p, model, true)),
             );
-        let api = api.child(prose(if model.api_running {"Copying an address never opens a browser or calls the service. The reference is the local OpenAPI JSON endpoint."}else{"Configured address only; the API must be explicitly started before it serves the reference."},11.0,400.0,DIM));
+        let api = api.child(prose(if model.api_running {"Local OpenAPI address"}else{"Start the API to access the reference."},11.0,400.0,DIM));
         return shell(api.key("section-api"));
     }
     debug_assert_eq!(x.section, Some(VOICE));

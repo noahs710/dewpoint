@@ -274,23 +274,6 @@ pub fn open(s: &mut State, section: Option<usize>, tx: &mut Tx) {
     tx.scroll_to_instant("settings-page", 0., 0.);
 }
 
-fn section_summary(section: Option<usize>) -> &'static str {
-    match section {
-        None => "Connected devices, startup and everyday app preferences.",
-        Some(VOICE) => "Microphone commands, spoken replies and local recognition models.",
-        Some(0) => "Automatic session announcements and accessibility.",
-        Some(HUD) => "Choose which information your dashboard and HUD show.",
-        Some(1) => "Review measured session data and customize share cards.",
-        Some(2) => "Manage your saved profiles, collections and themes.",
-        Some(3) => "Personal preferences and earned milestones.",
-        Some(4) => "Device health and maintenance information.",
-        Some(5) => "Export, recover and manage local files and updates.",
-        Some(API) => "Optional local access for developer integrations.",
-        Some(DIAGNOSTICS) => "Connection timing, transport and troubleshooting details.",
-        _ => "",
-    }
-}
-
 /// Keep reading and control travel comfortable on ultrawide desktops while
 /// reusing all available room at smaller sizes. General alone benefits from
 /// two adjacent form groups; other topics are deliberately one reading column.
@@ -447,8 +430,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
                 ))
                 .gap(12.)
                 .child(col().key("settings-section-heading").w_full().min_w(0.).gap(4.).px(8.).pt(4.).pb(6.)
-                    .child(label(current.title, 22., 650., TEXT).wrap().min_w(0.))
-                    .child(label(section_summary(x.section), 12., 400., MUTED).wrap().min_w(0.)))
+                    .child(label(current.title, 22., 650., TEXT).wrap().min_w(0.)))
                 .child(body)
                 .mount_whole()
                 .transition(rune::Transition::asymmetric(

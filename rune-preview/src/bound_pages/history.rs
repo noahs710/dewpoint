@@ -88,6 +88,10 @@ fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: SessionFilt
             if selected { TEXT } else { MUTED },
         ))
 }
+pub(super) fn device_label(session: &SessionSummary) -> String {
+    format!("{:?} · {}", session.family, session.device_name)
+}
+
 fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
     let s = r.summary;
     let grade = crate::intelligence::session_grade(s);
@@ -216,7 +220,7 @@ pub(crate) fn measured_details(_p: Palette, quality: Option<&dewpoint_core::scor
                 .child(mono(value,13.,TEXT)))
             .child(el().w_full().h(1.).fill(ca(0xffffff,0.07))));
     }
-    body.child(label("Tracking = valid samples within ±10°F of target. Coverage excludes gaps. Device thermal grade uses observed post-warm-up tracking; elapsed time is not a completion rating.",11.,400.,DIM).w_full().wrap())
+    body.child(label("Tracking within ±10°F after warm-up · Gaps excluded from coverage",11.,400.,DIM).w_full().wrap())
 }
 pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
     if sc.scoring_version >= 3 { return measured_details(p,sc.measurement.as_ref().filter(|_|sc.scoring_version == 3)); }
@@ -335,7 +339,7 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
         SelectedDetail::NoSelection => {
             d.child(label("Session detail", 18.0, 600.0, TEXT))
                 .child(label(
-                    "Select a session to inspect its trace and scoring breakdown.",
+                    "Select a session.",
                     13.0,
                     400.0,
                     MUTED,
@@ -344,13 +348,13 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
         SelectedDetail::SummaryOnly(s) => d
             .child(detail_header(p, s))
             .child(label(
-                "Full record not available in this snapshot",
+                "Summary only",
                 13.0,
                 500.0,
                 DIM,
             ))
             .child(label(
-                "Trace and component scores require the selected historical record.",
+                "Trace and score details unavailable.",
                 12.0,
                 400.0,
                 MUTED,
@@ -389,50 +393,23 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
 }
 pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot::SessionSummary], x:&crate::experience::Experience, can_delete: bool, owned_storage: bool, width: f32) -> El {
     if model.counts.all == 0 {
-        return col().key("history-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.).child(
-            panel(p).w_full().radius(24.0).padding(22.0).child(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .center()
-                    .child(el().h(16.0))
-                    .child(tile("\u{E1A0}", p.primary, 64.0))
-                    .child(el().h(4.0))
-                    .child(label(
-                        "No sessions yet",
-                        21.0,
-                        600.0,
-                        TEXT,
-                    ))
-                    .child(label(
-                        "Recorded sessions will appear here with scores and temperature charts.",
-                        13.0,
-                        400.0,
-                        MUTED,
-                    ).w_full().wrap())
-                    .child(
-                        el().key("history-open-deck")
-                            .role("button")
-                            .label("Go to Control Deck")
-                            .focusable(true)
-                            .h(40.0)
-                            .w(200.0)
-                            .radius(20.0)
-                            .center()
-                            .fill(c(p.primary))
-                            .with_feedback(0xffffff, true)
-                            .on_press(|state: &mut crate::State| state.page(0))
-                            .child(label("Go to Control Deck", 13.5, 600.0, 0x0c1105)),
-                    )
-                    .child(el().h(16.0)),
-            ),
-        );
+        let w = width.min(940.);
+        let deck = el().key("history-open-deck").role("button").label("Go to Control Deck")
+            .focusable(true).h(36.).px(16.).radius(18.).center().fill(ca(p.primary,0.12))
+            .with_feedback(p.primary, true).on_press(|state: &mut crate::State| state.page(0))
+            .child(label("Control Deck",13.,600.,p.primary));
+        return col().key("history-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.)
+            .child(row().w_full().justify_center().child(col().w(w).gap(12.)
+                .child(row().w_full().gap(8.).flex_wrap().center_y().justify_between()
+                    .child(label("No saved sessions",16.,600.,TEXT))
+                    .child(deck))
+                .child(super::first_look::sample(p, &x.sample, w, w < 750.))));
     }
     let s = model.stats;
     let f = model.filter;
     let mut devices = std::collections::BTreeSet::new();
     for r in rows {
-        devices.insert(format!("{:?} · {}", r.family, r.device_name));
+        devices.insert(device_label(r));
     }
     let devices = devices.into_iter().collect::<Vec<_>>();
     let saved_device = x.profile()["history_device"].as_str().unwrap_or("");
@@ -441,17 +418,16 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
     let visible = model
         .rows
         .iter()
-        .filter(|r| device.is_empty() || format!("{:?} · {}", r.summary.family, r.summary.device_name) == device)
+        .filter(|r| device.is_empty() || device_label(r.summary) == device)
         .collect::<Vec<_>>();
     let visible_sessions = rows
         .iter()
-        .filter(|r| device.is_empty() || format!("{:?} · {}", r.family, r.device_name) == device)
+        .filter(|r| device.is_empty() || device_label(r) == device)
         .cloned()
         .collect::<Vec<_>>();
     let mut page = col()
         .key("history-page")
         .child(col().w_full().min_w(0.).gap(4.)
-            .child(label("Session history",20.,650.,TEXT))
             .child(label(crate::experience::recap(&visible_sessions,chrono::Utc::now()),12.,400.,MUTED).w_full().wrap()))
         .grow(1.0)
         .w_full()
@@ -585,7 +561,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     let current=s.experience.profile()["history_device"].as_str().unwrap_or("").to_string();
                     let snap=s.bridge.snapshot();
                     let mut names=std::collections::BTreeSet::new();
-                    for r in &snap.sessions { names.insert(format!("{:?} · {}",r.family,r.device_name)); }
+                    for r in &snap.sessions { names.insert(device_label(r)); }
                     let names=names.into_iter().collect::<Vec<_>>();
                     let pos=names.iter().position(|d|d==&current).map_or(0,|i|i+1);
                     let next=if pos>=names.len(){String::new()}else{names[pos].clone()};

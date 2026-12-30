@@ -698,9 +698,7 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
         el().key("dashboard-trace-plot").size(w,h).center().shape(grid.view_box(w,h))
     } else {
         el().key("dashboard-trace-plot").size(w,h).center()
-            .child(col().gap(6.).center()
-                .child(label("No verified trace available",13.,600.,TEXT))
-                .child(label("A measured trace appears when available.",11.5,450.,MUTED).wrap()))
+            .child(label("No verified trace available",13.,600.,TEXT))
     };
     inset(p).key("dashboard-trace-chart").w_full().h(h).min_h(h).center().child(plot)
 }
@@ -978,7 +976,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         .child(mono(format!("{:.0}s",a.duration_s),15.,TEXT));
                     if !profile_xl_suffix(s,a).is_empty(){info=info.child(pill("XL",p.secondary));}
                     info
-                } else {label("Waiting for your device to report its current profile.",12.,500.,MUTED).wrap()}))),
+                } else {label("Waiting for profile",12.,500.,MUTED).wrap()}))),
         );
     if !m.daily.dismissed {
         left = left.child(daily_card(p, m, viewport.0));
@@ -993,7 +991,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                     if s.session.active && fresh_puffco(s, m) {
                         "Live trace"
                     } else {
-                        "Session trace"
+                        ""
                     },
                 ))
                 .child(row().w_full().gap(14.).flex_wrap().center_y()
@@ -1299,10 +1297,10 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     let setting = controls
         .and_then(|g| g.draft.as_ref().map(SetpointDraft::value_f))
         .or_else(|| active.map(|v| v.temp_f));
-    let title = "Target setpoint";
+    let title = "Target temperature";
     let active_name = active
         .map(|v| v.name.as_str())
-        .unwrap_or("No active flash profile");
+        .unwrap_or("No active profile");
     let light = if ready {
         if s.lantern.active {
             format!(
@@ -1310,10 +1308,10 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                 s.lantern.kind.map(|k| k.name()).unwrap_or("Lighting")
             )
         } else {
-            "No active device lighting".into()
+            "Off".into()
         }
     } else {
-        "Device lighting unavailable".into()
+        "Unavailable".into()
     };
     let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
     let order = crate::studio::order(x);
@@ -1361,9 +1359,9 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                     if controls.is_some() {
                         if s.reset_target_f.is_some() { "Reset restores the original setpoint. Select Apply to save." } else { "Edits stay local until Apply." }
                     } else if editing {
-                        "Finish layout editing to use device controls."
+                        "Finish editing to use controls."
                     } else {
-                        "Physical controls require an explicit owned live session."
+                        "Preview only"
                     },
                     11.0,
                     400.0,
@@ -1403,7 +1401,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
             _ => panel(p)
                 .padding(15.0)
                 .gap(10.0)
-                .child(heading(p, "Mood lights", "Device actions disabled"))
+                .child(heading(p, "Mood lights", "Read only"))
                 .child(label(&light, 14.0, 600.0, MUTED)),
         };
         let sized = match mode {
@@ -1442,15 +1440,6 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     }
     stack
 }
-fn landing_feature(page: usize, title: &'static str, accent: u32) -> El {
-    row().key(format!("landing-feature-{page}")).role("button").label(title)
-        .focusable(true).grow(1.).min_w(0.).h(66.).radius(17.).px(14.).gap(12.).center_y()
-        .fill(ca(0xffffff,0.055)).border(1.,ca(0xffffff,0.12))
-        .with_feedback(accent,true).on_press(move |s: &mut State| s.page(page))
-        .child(tile(crate::NAV[page].3,accent,34.))
-        .child(label(title,13.,600.,TEXT).grow(1.).min_w(0.).wrap())
-        .child(label("›",20.,500.,accent))
-}
 // Reserve room for the static reflective glass rim. Retain the existing
 // width budget so responsive card geometry does not change with this style fix.
 fn deck_hover_clearance(width:f32)->f32 {
@@ -1459,19 +1448,23 @@ fn deck_hover_clearance(width:f32)->f32 {
     (width*0.00075).ceil().max(2.)+2.
 }
 fn deck_inner_width(width:f32)->f32 { (width-2.*deck_hover_clearance(width)).max(2.) }
-fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport_width:f32,x:&crate::experience::Experience,reduced:bool)->El {
-    let gutter=deck_hover_clearance(viewport_width);
-    let width=deck_inner_width(viewport_width);
+fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport:(f32,f32),x:&crate::experience::Experience,reduced:bool)->El {
+    let gutter=deck_hover_clearance(viewport.0);
+    let width=deck_inner_width(viewport.0).min(1320.);
+    let short=viewport.1<530.;
     let busy=matches!(model.device,DeviceView::Connecting)||snap.scan.scanning;
-    let small=width<800.;
+    let small=width<810. || short;
     let expanded=x.pairing_help;
-    let mut details=col().grow(1.).min_w(0.).gap(12.)
-        .child(label(if busy {"BLUETOOTH  /  IN PROGRESS"} else if snap.carta.as_ref().is_some_and(|c|!c.connected) {"CARTA DISCONNECTED"} else {"BLUETOOTH"},11.,650.,p.secondary))
+    let mut details=col().grow(1.).min_w(0.).gap(if small {8.} else {14.})
         .child(crate::optics::pairing_title(p,small,reduced || expanded || busy))
-        .child(label("See live temperature and battery. CARTA devices support monitoring only.",13.5,450.,MUTED).wrap());
+        .child(label(if snap.carta.as_ref().is_some_and(|c|!c.connected) {
+            "CARTA DISCONNECTED · Monitor only"
+        } else {
+            "Puffco controls   ·   CARTA monitoring only"
+        },13.,500.,MUTED).wrap());
     if busy {
-        let status = if snap.scan.scanning { "Looking for nearby Bluetooth LE devices..." }
-            else if snap.connection.detail.trim().is_empty() { "Connecting over Bluetooth LE..." }
+        let status = if snap.scan.scanning { "Scanning…" }
+            else if snap.connection.detail.trim().is_empty() { "Connecting…" }
             else { snap.connection.detail.as_str() };
         details = details.child(label(status, 12.5, 500.0, p.primary).wrap());
     }
@@ -1483,15 +1476,16 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport_width:
         details = details.child(label("Scan issue", 12.5, 600.0, 0xff727a))
             .child(label(error, 12.0, 400.0, MUTED).wrap());
     }
-    let button_text = if busy { "View device picker" } else { "Find my device" };
+    let button_text = if busy { "View devices" } else { "Find devices" };
+    let ink=crate::palette::accent_foreground(p.primary);
     details=details.child(row().gap(10.).center_y().flex_wrap().mt(6.)
         .child(row().key("dashboard-open-device-picker").role("button").label(button_text)
             .focusable(true).px(22.).h(44.).radius(22.).center().gap(8.)
             .fill(c(p.primary)).border(1.,ca(0xffffff,0.3)).cursor(rune::Cursor::Pointer)
             .focus_ring(2.,2.,c(p.primary)).hover_brightness(1.09).press_scale(0.966)
             .on_press(|s:&mut State|s.overlay(crate::navigation_model::Overlay::DevicePicker))
-            .child(crate::icon("\u{E30C}",17.,0x0c1105,false))
-            .child(label(button_text,13.,650.,0x0c1105)))
+            .child(crate::icon("\u{E0DA}",18.,ink,false))
+            .child(label(button_text,13.,650.,ink)))
         .child(el().key("pairing-help").role("button").label("Pairing help").checked(expanded)
             .h(38.).px(12.).center().radius(14.).focusable(true).with_feedback(p.secondary,true)
             .on_press(|s:&mut State|s.experience.pairing_help=!s.experience.pairing_help)
@@ -1500,31 +1494,27 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport_width:
         col().w_full().gap(14.).child(details)
     } else {
         row().w_full().center_y().gap(if small{12.}else{28.}).child(details)
-            .child(crate::optics::signal(p,if small{148.}else{210.},busy,x.setting("ambient")==1))
+            .child(crate::optics::signal(p,if small{126.}else{196.},busy && !reduced,!reduced && x.setting("ambient")==1))
     };
-    let mut hero=panel(p).key("dashboard-pairing-card").w_full().padding(if small{18.}else{26.}).gap(16.)
+    let mut hero=panel(p).key("dashboard-pairing-card").w_full().padding(if small{14.}else{24.}).gap(12.)
         .child(hero_content);
     if expanded {
         let mut steps=col().key("pairing-steps").w_full().gap(10.).padding(16.).radius(16.).fill(ca(p.base,0.35));
-        for (i,step) in ["Wake your CARTA or put your Puffco in pairing mode.","Close other device apps. Choose Find my device, then Scan.","Select Connect for Puffco or Monitor for CARTA."].into_iter().enumerate(){
+        for (i,step) in ["Wake CARTA or put Puffco in pairing mode.","Close other device apps. Select Find devices, then Scan.","Choose Connect for Puffco or Monitor for CARTA."].into_iter().enumerate(){
             steps=steps.child(row().center_y().gap(12.).child(mono(format!("0{}",i+1),11.,p.secondary))
                 .child(label(step,13.,500.,TEXT).grow(1.).wrap()));
         }
         hero=hero.child(steps);
     }
-    let content_links=(if width < 510. { col() } else { row() }).w_full().gap(12.)
-        .child(landing_feature(1,"Design a heat curve",p.iris))
-        .child(landing_feature(4,"Review sessions",p.secondary));
-    let mut content=col().key("dashboard-disconnected").w_full().grow(1.)
-        .scroll(ScrollSpec::default()).py(4.).px(gutter).gap(14.).child(hero)
-        .child(label("Available offline",14.,600.,TEXT).mt(5.))
-        .child(content_links);
+    let mut content = col().w(width).gap(if small {10.} else {16.}).child(hero)
+        .child(super::first_look::workspace(p, &snap.sessions, x, width, short));
     if model.daily.completed && !model.daily.dismissed {
         content = content.child(daily_card(p, model, width));
     }
-    content
+    col().key("dashboard-disconnected").w_full().grow(1.)
+        .scroll(ScrollSpec::default()).py(4.).px(gutter)
+        .child(row().w_full().justify_center().child(content))
 }
-
 
 fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: f32) -> El {
     let gutter=deck_hover_clearance(viewport_width);
@@ -1534,11 +1524,11 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
     let (title, hint) = if !connected {
         ("Disconnected", "Wake your CARTA, open Device and scan again.")
     } else if snap.carta.as_ref().is_some_and(|c| c.stale) {
-        ("Status paused", "Keep your CARTA awake and close other device apps. If readings do not resume, disconnect and scan again.")
+        ("Status paused", "Wake CARTA and close other device apps. Reconnect if readings stay paused.")
     } else if sample.is_none() {
-        ("Waiting for status", "Bluetooth is connected. Readings appear after the first valid status packet.")
+        ("Waiting for status", "Connected · Waiting for readings")
     } else {
-        ("Live status", "Read only · Use your CARTA to change settings.")
+        ("Live status", "Adjust settings on CARTA.")
     };
     let mut info = panel(p).w_full().padding(18.).gap(12.)
         .child(row().w_full().center_y().gap(8.).flex_wrap()
@@ -1566,7 +1556,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
             .child(row().gap(8.)
                 .child(stat(p, "◷", "Remaining", &time))
                 .child(stat(p, "◎", "Atomizer", if v.atomizer_present { "Attached" } else { "Absent" })))
-            .child(label("Clock sync is attempted on connection. Presets stay on your CARTA.", 11.5, 400., DIM).wrap());
+            .child(label("Presets stored on CARTA", 11.5, 400., DIM).wrap());
     }
     let subtitle = match sample {
         Some(v) if !v.atomizer_present => "No atomizer",
@@ -1597,7 +1587,7 @@ pub fn view(
         return carta_monitor(p, snap, model, viewport.0);
     }
     if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_) | DeviceView::CartaReadOnly {connected:false,..}) {
-        return disconnected_landing(p, snap, model, viewport.0,x,reduced);
+        return disconnected_landing(p, snap, model, viewport,x,reduced);
     }
     // Fast paired telemetry may arrive while the full device snapshot is
     // still being assembled. Render it immediately but never mix it with

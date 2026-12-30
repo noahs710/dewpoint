@@ -122,22 +122,21 @@ pub fn shortcuts(_p: Palette) -> El {
         cmd = cmd.child(shortcut(n, k));
     }
     col().w(485.).padding(20.).gap(12.)
-        .child(sheet_title("Keyboard shortcuts", "Move around Dewpoint without leaving the keyboard."))
+        .child(sheet_title("Keyboard shortcuts", "Shortcuts pause while typing."))
         .child(nav).child(sheet_separator()).child(cmd)
-        .child(label("Shortcuts pause while you type in a text field. On macOS, use Cmd instead of Ctrl.",12.,400.,MUTED).wrap())
 }
 pub fn device_picker(p: Palette, s: &Snapshot) -> El {
     let scanning = s.scan.scanning;
     let mut list = col().gap(8.0).w_full().scroll(ScrollSpec::default());
     if s.scan.devices.is_empty() {
         let msg = if scanning {
-            "Scanning for nearby Bluetooth LE devices..."
+            "Scanning…"
         } else if s.scan.last_scan.is_some() && !s.scan.bluetooth_on {
             "Bluetooth is off or no adapter was found."
         } else if s.scan.last_scan.is_some() {
             "No devices found. Check Bluetooth and try again."
         } else {
-            "Open Dewpoint in live mode to scan nearby devices."
+            "Scanning requires the live app."
         };
         list = list.child(label(msg, 13., 400., MUTED).wrap().role("status"));
     }
@@ -168,7 +167,7 @@ pub fn device_picker(p: Palette, s: &Snapshot) -> El {
         .w(530.0)
         .padding(20.0)
         .gap(12.0)
-        .child(sheet_title("Connect a device", "Puffco or CARTA compatibility preview."))
+        .child(sheet_title("Connect a device", "Puffco controls · CARTA monitoring"))
         .child(
             row()
                 .center_y()
@@ -191,7 +190,7 @@ pub fn command_palette(p: Palette, navigation: &crate::navigation_model::Navigat
     let commands = crate::navigation_model::filtered_commands(&navigation.query);
     let mut entries = col().gap(5.0).w_full().scroll(ScrollSpec::default());
     if commands.is_empty() {
-        entries = entries.child(label("No matching commands. Try a different phrase.", 13., 400., MUTED).wrap());
+        entries = entries.child(label("No matching commands.", 13., 400., MUTED).wrap());
     }
     for (i, entry) in commands.iter().enumerate() {
         let selected = i == navigation.selected;

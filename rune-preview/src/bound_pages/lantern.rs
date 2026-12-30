@@ -418,16 +418,18 @@ fn hero(
             rgb24(m.preview(0).rgb),
         )
     };
-    let device_state = if connected(s) {
-        if s.led.stealth || s.device.as_ref().is_some_and(|d| d.stealth) {
-            "Connected / stealth"
+    let device_state = if verified_demo {
+        if stealth { "Simulator · Stealth" } else { "Simulator only" }
+    } else if connected(s) {
+        if stealth {
+            "Puffco · Stealth"
         } else {
             "Puffco connected"
         }
     } else if s.carta.as_ref().is_some_and(|c| c.connected) {
         "CARTA · local preview only"
     } else {
-        "No device connected"
+        "Connect Puffco to apply."
     };
     let lighting_pending = pending.filter(|action| matches!(action,
         crate::core_bridge::PendingDevice::MoodStart | crate::core_bridge::PendingDevice::MoodStop |
@@ -447,8 +449,10 @@ fn hero(
                     if active.is_some() { p.primary } else { p.iris },
                 )),
         )
-        .child(label(title, 24., 650., TEXT).min_w(0.0).wrap())
-        .child(label(description, 13.0, 400.0, MUTED).min_w(0.0).wrap())
+        .child(label(title, 24., 650., TEXT).help(description).min_w(0.0).wrap())
+        .child(if kind == Some(LanternKind::Strobe) || (active.is_none() && m.selected_kind() == LanternKind::Strobe) {
+            label("Flashing lights", 13., 600., 0xffbd71)
+        } else { el().h(0.) })
         .child(strip(&if active.is_some() {
             vec![color]
         } else {
@@ -465,13 +469,7 @@ fn hero(
         .child(label(device_state, 12.0, 500.0, DIM).min_w(0.0).wrap())
         .child(if let Some(action) = lighting_pending {
             label(format!("{}… waiting for device response", action.caption()), 12.0, 650.0, p.secondary).min_w(0.0).wrap()
-        } else { el().h(0.0) })
-        .child(label(
-            if verified_live {"Live color follows the device."}else if verified_demo {"Changes apply to the simulator only."}else if s.carta.as_ref().is_some_and(|c|c.connected){"CARTA lighting is preview-only here."}else{"Connect a Puffco device to apply a lighting effect."},
-            11.0,
-            400.0,
-            DIM,
-        ).min_w(0.0).wrap());
+        } else { el().h(0.0) });
     if let Some(a) = active {
         if let Some(id) = a.show_id {
             info = info.child(label(
@@ -575,7 +573,6 @@ fn effects(p: Palette, m: &LanternViewModel, width: f32) -> El {
     panel(p).key("lantern-effect-library")
         .padding(16.).gap(10.).w_full().min_w(0.)
         .child(section(p, "Effect Library", format!("{} Effects", vm::effects().len())))
-        .child(label("Choose an effect to preview. Apply it to a verified device with the controls above.",12.,400.,MUTED).wrap())
         .child(grid)
 }
 fn color_card(
@@ -621,7 +618,6 @@ fn color_card(
         .gap(10.0)
         .w_full()
         .child(section(p, "Color", "Local preview"))
-        .child(label("Choose a color, then apply it to a verified device.",12.,400.,MUTED).wrap())
         .child(grid)
         .child(
             row()
@@ -1154,9 +1150,9 @@ fn editor_controls(
     )
     .child(label(
         if key.is_some() {
-            "Save waits for the device to confirm the new light show."
+            "Save requires device confirmation."
         } else {
-            "Connect an idle device to save. Preview never changes it."
+            "Connect an idle device to save."
         },
         10.0,
         400.0,
@@ -1350,7 +1346,7 @@ fn schedule_edit(
                 )
                 .child(
                     label(
-                        "Copies the effect, color and tuning currently previewed above.",
+                        "Copy effect, color and settings",
                         10.5,
                         400.0,
                         DIM,
@@ -1641,9 +1637,9 @@ fn schedule(
         .child(
             label(
                 if m.schedule_dirty() {
-                    "Unsaved changes stay local until you save the schedule."
+                    "Unsaved schedule"
                 } else {
-                    "Saving changes the schedule setting; it does not start a light show."
+                    "Saving won’t start playback."
                 },
                 10.5,
                 400.0,

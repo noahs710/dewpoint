@@ -220,7 +220,7 @@ fn patterns(x: &Experience, rows: &[&Entry]) -> Vec<String> {
         care = true;
     }
     if !care {
-        lines.push("Care trends need dated maintenance and sessions on both sides of that day for the same device.".into());
+        lines.push("Care trends need sessions before and after maintenance on the same device.".into());
     }
     lines
 }
@@ -550,7 +550,7 @@ pub(super) fn ask(p: Palette, s: &State) -> El {
             s.experience.lab.question = Some(TextEdit::new(prompt))
         }));
     }
-    let mut body=card(p).key("ask-history").child(title(p,"Ask your history")).child(text("Search recorded session facts locally. Ask about scores, counts, recent sessions, stability and overshoot."))
+    let mut body=card(p).key("ask-history").child(title(p,"Ask your history")).child(text("Search local scores, sessions and temperature data."))
         .child(row().w_full().gap(8.).center_y().child(input(p,q,true)).child(chip(p,"Clear").on_press(|s:&mut State|s.experience.lab.question=None))).child(prompts);
     let words = q.text.to_lowercase();
     if words.trim().is_empty() {
@@ -564,7 +564,7 @@ pub(super) fn ask(p: Palette, s: &State) -> El {
         || words.contains("weeks")
         || words.contains("months")
     {
-        return body.child(text("Choose this week, last week, this month or last month. Library can filter a specific day."));
+        return body.child(text("Select a period or filter by date in Library."));
     }
     let period = if words.contains("month") {
         Some(range(today, true, u32::from(words.contains("last month"))))

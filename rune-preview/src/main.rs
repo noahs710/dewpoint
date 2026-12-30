@@ -81,55 +81,15 @@ const BUILD_VERSION: &str = match option_env!("DEWPOINT_BUILD_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-const NAV: [(&str, &str, &str, &str); 8] = [
-    (
-        "dashboard",
-        "Control Deck",
-        "Connect a device or check its temperature",
-        "\u{E628}",
-    ),
-    (
-        "curves",
-        "Heat Curve Studio",
-        "Design, share and run temperature curves",
-        "\u{E156}",
-    ),
-    (
-        "profiles",
-        "Flash Profiles",
-        "Edit temperature and time for each saved profile",
-        "\u{E432}",
-    ),
-    (
-        "lights",
-        "Mood Lights",
-        "Ambient light effects and device appearance",
-        "\u{E2DC}",
-    ),
-    (
-        "history",
-        "Session History",
-        "Scores and temperature traces",
-        "\u{E1A0}",
-    ),
-    (
-        "achievements",
-        "Achievements",
-        "XP, levels and unlocked milestones",
-        "\u{E67E}",
-    ),
-    (
-        "settings",
-        "Settings",
-        "Bluetooth, voice, recording and backups",
-        "\u{E272}",
-    ),
-    (
-        "appearance",
-        "Appearance",
-        "Themes, window glass and HUD opacity",
-        "\u{E6C8}",
-    ),
+const NAV: [(&str, &str, &str); 8] = [
+    ("dashboard", "Control Deck", "\u{E628}"),
+    ("curves", "Heat Curve Studio", "\u{E156}"),
+    ("profiles", "Flash Profiles", "\u{E432}"),
+    ("lights", "Mood Lights", "\u{E2DC}"),
+    ("history", "Session History", "\u{E1A0}"),
+    ("achievements", "Achievements", "\u{E67E}"),
+    ("settings", "Settings", "\u{E272}"),
+    ("appearance", "Appearance", "\u{E6C8}"),
 ];
 #[derive(Debug)]
 struct State {
@@ -225,8 +185,8 @@ impl ErrorPopupKind {
     }
     fn guidance(self) -> &'static str {
         match self {
-            Self::Device => "The device did not complete this request. Read the message above before trying again.",
-            Self::Blocked => "Dewpoint stopped this request before it was sent to the device.",
+            Self::Device => "Request incomplete.",
+            Self::Blocked => "Request blocked before sending.",
         }
     }
 }
@@ -245,7 +205,7 @@ fn error_guidance(kind: ErrorPopupKind, message: &str) -> String {
         (&["chamber", "atomizer", "contacts"], "Let the device cool completely. Check the chamber is seated and contacts are clean and dry. If the fault returns, stop use and follow the manufacturer's guide."),
         (&["battery", "charge", "low power"], "Connect a compatible charger while the device is cool. Wait for a fresh battery reading before retrying, and skip heating while charging if the device is warm."),
         (&["overheat", "too hot", "temperature", "thermal", "580", "hot"], "Stop heating and let the device cool in open air. Do not bypass the temperature limit. Retry only after a fresh reading is in range."),
-        (&["stale", "disconnect", "connection", "bluetooth", "timeout", "link"], "Keep the device nearby, close other Bluetooth apps, and wait for fresh readings. If it stays disconnected, toggle Bluetooth or reconnect from Devices."),
+        (&["stale", "disconnect", "connection", "bluetooth", "timeout", "link"], "Keep the device nearby and close other Bluetooth apps. If readings don’t resume, reconnect."),
         (&["firmware", "update"], "Keep the device connected and powered while retrying. If it fails again, restart Dewpoint and the device before changing firmware."),
         (&["profile", "curve", "boost", "duration", "bounds", "guard"], "Review the active profile and requested settings. Correct the highlighted value, wait for a fresh reading, then try again."),
     ];
@@ -1030,6 +990,7 @@ impl State {
         changed
     }
     fn page(&mut self, i: usize) {
+        self.experience.sample.pause();
         self.cancel_pending_voice_start("The current page changed.");
         if i!=6 {
             if let Some(ai)=&mut self.ai { ai.cancel_recording(); ai.discard_hud_caption(); }
@@ -1375,7 +1336,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         (snap.level.xp_into_level as f32 / snap.level.xp_needed as f32).clamp(0.0, 1.0)
     };
     let mut nav = col().gap(if short { 2. } else { 3. }).w_full();
-    for (i, (id, name, _, glyph)) in NAV.iter().enumerate() {
+    for (i, (id, name, glyph)) in NAV.iter().enumerate() {
         if i == 6 && !compact {
             nav = nav.child(el().w_full().h(1.).fill(ca(p.tint, 0.10)));
         }
@@ -1634,24 +1595,9 @@ pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'sta
 }
 fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     let snap = s.bridge.snapshot();
-    let (_, title, subtitle, glyph) = NAV[s.page];
-    let family = snap.device_family();
-    let subtitle = if s.page==0 && snap.carta.as_ref().map_or(snap.device.is_none(), |c|!c.connected) {
-        "Pair a device or work offline".to_owned()
-    } else if family == dewpoint_core::fields::DeviceFamily::Carta {
-        match s.page {
-            0 => "CARTA status and read-only telemetry".to_string(),
-            1 => "Local curve library · CARTA is read only".to_string(),
-            2 => "Profiles are managed on your CARTA".to_string(),
-            3 => "Lighting is managed on your CARTA".to_string(),
-            6 => "CARTA connection and app preferences".to_string(),
-            _ => subtitle.to_string(),
-        }
-    } else if s.page == 0 {
-        format!("{} readings and quick controls", family.label())
-    } else {
-        subtitle.to_string()
-    };
+    let (_, title, glyph) = NAV[s.page];
+    let monitor_only = snap.device_family() == dewpoint_core::fields::DeviceFamily::Carta
+        && matches!(s.page, 0..=3 | 6);
     // A navigation reply remains accessible on the main app even if the HUD
     // is closed. Reuse the freshness/owner-scoped HUD subtitle state rather
     // than adding a second caption timer or permanent layout element.
@@ -1683,8 +1629,9 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         if hud_open { p.secondary } else { MUTED }, hud_open, true,
     ).checked(hud_open).on_press(|s: &mut State, tx: &mut rune::Tx| s.toggle_hud(tx));
     let voice = voice_header(s, compact);
+    let voice_title = if tight && matches!(voice.action, VoiceHeaderAction::Setup | VoiceHeaderAction::Busy) { "Voice" } else { voice.title };
     let voice_button = topbar_action(
-        "header-voice-control", voice.glyph, voice.title, voice.help,
+        "header-voice-control", voice.glyph, voice_title, voice.help,
         voice.color, voice.active, voice.action != VoiceHeaderAction::Busy,
     ).checked(voice.active).on_press(move |s: &mut State, tx: &mut rune::Tx| {
         // Revalidate after the click against the current owned service and confirmed
@@ -1733,7 +1680,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(3.0)
-                            .child(label(title, if tight {18.} else {23.}, 650., TEXT).key("workspace-title").truncate())
+                            .child(label(title, if tight {17.} else {23.}, 650., TEXT).key("workspace-title").truncate())
                             .child(if storage_warning {
                                 label("Storage warning - see Settings", 12.0, 550.0, 0xffbd71)
                                     .key("storage-warning-header")
@@ -1743,7 +1690,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                                 label(line.text.clone(), 12.0, 550.0, p.secondary)
                                     .key("workspace-voice-result").label(line.text).role("status").truncate()
                             } else {
-                                if tight {el().h(0.)} else {label(subtitle, 12.0, 400.0, MUTED).truncate()}
+                                if !tight && monitor_only { label("CARTA · Monitor only", 12., 500., MUTED) } else { el().h(0.) }
                             }),
                     ),
             )
@@ -1821,11 +1768,12 @@ fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
         .key(format!("theme-{}", t.id))
         .role("button")
         .label(t.name)
+        .help(t.detail)
         .checked(selected)
         .focusable(true)
         .w(width)
         .min_w(0.0)
-        .h(158.0)
+        .h(140.0)
         .padding(10.0)
         .gap(4.0)
         .fill(if selected {
@@ -1844,7 +1792,6 @@ fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
         .on_press(move |state: &mut State| state.select_theme(i))
         .child(preview(t, selected, width))
         .child(label(t.name, 13.5, 600.0, TEXT).pl(2.0))
-        .child(label(t.detail, 10.8, 400.0, MUTED).pl(2.0))
 }
 fn appearance(s: &State, p: Palette, width: f32) -> El {
     let columns = catalogue_columns(width).min([4, 2, 1][p.arrangement.min(2)]);
@@ -1867,13 +1814,7 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
                         .gap(4.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(label("Themes and glass", 20.0, 600.0, TEXT).wrap())
-                        .child(label(
-                            "Choose a theme, adjust the window, or customize the floating HUD.",
-                            12.0,
-                            400.0,
-                            MUTED,
-                        ).wrap()),
+                        .child(label("Themes and glass", 20.0, 600.0, TEXT).wrap()),
                 ),
         )
         .child(
@@ -2576,7 +2517,7 @@ fn main() {
                 s.display_observer.is_animating(std::time::Instant::now()) {
                 tx.wake_after(display_observer::EASE_WAKE);
             }
-            crate::intelligence::tick(s,tx) | crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | dewpoint_rune_preview::local_tts::take_update() | changed
+            bound_pages::first_look::tick(s, tx) | crate::intelligence::tick(s,tx) | crate::session_replay::tick(s,tx) | s.poll_experience(tx) | crate::flow::poll(s,tx) | s.poll_service_runtime(tx) | s.poll_curve_review(tx) | s.poll_action_feedback(now, tx) | dewpoint_rune_preview::local_tts::take_update() | changed
         }),
         scenes: &[
             ("rose", |s| s.theme = 9),
@@ -2727,6 +2668,11 @@ fn main() {
                 *s=State::from_preview_snapshot(snap);
                 s.page(0);
             }),
+            #[cfg(feature = "devtools")]
+            ("fixture-returning", |s| {
+                intelligence::fixture(s, intelligence::Tab::Recent);
+                s.page(0);
+            }),
             ("fixture-recent", |s| intelligence::fixture(s,intelligence::Tab::Recent)),
             ("fixture-voice", |s| {s.page(6);s.experience.section=Some(settings_nav::VOICE);}),
             ("fixture-appearance", |s| { *s = State::default(); s.page(7); }),
@@ -2809,8 +2755,15 @@ fn main() {
                     }
                 }
             }
+            let preview = if args.as_slice() == ["--preview"] {
+                let mut state = State::default();
+                state.page(0);
+                spec.with_state(state)
+            } else {
+                rune::App::new(spec)
+            };
             let mut app = configure_main(
-                rune::App::new(spec),
+                preview,
                 main_window_spec::WindowAlpha::OpaquePreview,
                 false,
             );

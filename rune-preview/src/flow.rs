@@ -2433,7 +2433,7 @@ pub fn voice_profile_lines(
     vec![
         format!("Voice profile for {} ({}) · saved separately under {}", profile.device, profile.family, if x.key.starts_with("device:") { &x.key } else { "default profile" }),
         format!("Wake: {} · Voice: {} · Length: {} · Humor: {} · Speaker: {} · Vocabulary: {}", profile.wake, profile.voice, profile.length, profile.humor, profile.speaker, if profile.vocabulary.is_empty() { "none".into() } else { profile.vocabulary.join(", ") }),
-        "Peak Pro, Proxy and CARTA keep their own wake word and device profile; live speech uses the saved selections after owner enablement.".into(),
+        "Wake phrases and voice preferences are saved per device.".into(),
     ]
 }
 
@@ -2485,7 +2485,7 @@ fn coach_status_message(
     use dewpoint_core::fields::{ChamberType, OpState};
     use dewpoint_voice::VoiceState;
     if !enabled { return "Off. Turn Voice coach on to enable automatic prompts."; }
-    if !live { return "Preview only. Open the live app and connect your device for real prompts and audio."; }
+    if !live { return "Preview only · Audio off"; }
     if snap.connection.status != ConnStatus::Connected || snap.device.as_ref().is_none_or(|d| d.is_demo || d.serial.trim().is_empty()) {
         return "On, waiting for a connected device.";
     }
@@ -2504,9 +2504,9 @@ fn coach_status_message(
     }
     if another_caption { return "On, waiting for another reply or caption to finish."; }
     if snap.live.heating && snap.live.state.is_heating() {
-        "On, watching the heating session. Prompts appear at selected device-state changes."
+        "On · watching session"
     } else {
-        "On, waiting for heating or a session transition. No command or microphone is needed."
+        "On · waiting for heating"
     }
 }
 
@@ -2581,10 +2581,10 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         card = card
             .child(label("Voice coach status", 13., 650., TEXT))
             .child(label(status, 12., 650., if enabled { p.primary } else { MUTED }).w_full().wrap().key("coach-status").role("status"))
-            .child(line("Automatic announcements use device readings. The coach does not listen, start sessions, or change device settings."));
+            .child(line("Device readings only · No microphone or device controls"));
         card = card.child(coach_pace_slider(p, x))
             .child(crate::experience::choice(p, x, "coach_style", "Coach style", &COACH_STYLES))
-            .child(line("Pacing changes how often routine updates appear, not device/session timing. Warm-up, target reached and session end remain timely."));
+            .child(line("Pacing affects routine notifications only."));
         card = card.child(crate::experience::choice(
             p,
             x,
@@ -2594,11 +2594,11 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         ));
         let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
             else if !s.live_launch { "Coach audio: Preview only." }
-            else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Coach audio: Install the selected local voice in Hands-Free & AI. Captions only until ready." }
-            else if coach_can_speak(s) { "Coach audio: Local voice files present; verified before speaking." }
-            else { "Coach audio: Paused until the microphone is confirmed stopped. Captions can still appear while listening." };
+            else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Captions only · Install a voice in Hands-Free & AI." }
+            else if coach_can_speak(s) { "Voice files installed · Verified before playback" }
+            else { "Captions only · Stop the microphone to hear prompts." };
         card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"))
-            .child(line("Off means captions only. Voice selection and installation are in Hands-Free & AI > Spoken replies."));
+            .child(line("Voices in Hands-Free & AI → Spoken replies"));
         if enabled && let Some((text, _)) = &x.last_coach {
             card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
         }
@@ -2705,9 +2705,9 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             "Captions, audio availability and automatic status pacing", || {
                 let mut details = col().w_full().min_w(0.).gap(6.)
                     .child(head(p, "COACH DETAILS", "coach-how-to"))
-                    .child(line("Connect your device first; these preferences are saved per device. Switch on Voice coach and open the HUD to see announcements."))
-                    .child(line("Hands-Free can keep listening while coach captions appear between phrases. Coach audio needs the microphone fully stopped, not merely muted. Prompts pause during mute, push-to-talk, other captions/replies and errors."))
-                    .child(line("Pacing adapts after fully observed sessions, ignoring incomplete observations. It does not measure breathing, provide breathing instructions, or replace device safety indicators. Retired timed breathing preferences are preserved but unused."))
+                    .child(line("Connect a device to save preferences. Open the HUD for captions."))
+                    .child(line("Coach audio requires a stopped microphone. Muting pauses prompts."))
+                    .child(line("Notification timing adapts to complete traces. Follow device safety indicators."))
                     .child(line("Use Tab to move between controls and Enter to select."));
                 for l in forecast_lines(&snap, x) { details = details.child(line(l)); }
                 details
@@ -2724,7 +2724,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                 card = card.child(line(l));
             }
         } else {
-            card = card.child(line("Select a session in History to compare recorded temperature traces and comparable sessions."));
+            card = card.child(line("Select a session in History to compare traces."));
         }
 
         card = card.child(head(
@@ -2908,7 +2908,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                             }),
                     ),
             );
-            card = card.child(line("SVG animates the score. PNG is still and accepts 24-bit BMP backgrounds. Files stay on this computer."));
+            card = card.child(line("Animated SVG or still PNG · 24-bit BMP backgrounds for PNG · Saved locally"));
         } else {
             card = card.child(line(
                 "Select a scored session in History to preview and export a local share card.",
@@ -2955,7 +2955,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                 c.kind, c.before, c.after, c.message
             )));
         }
-        card = card.child(line("Shows exact bounded profile versus one-time override before sending; no unseen heater action."));
+        card = card.child(line("Review the one-time change before sending."));
 
         card = card.child(head(p, "PROFILE COLLECTIONS", "flow-collections"));
         let search_local = TextEdit::new("");
@@ -3163,7 +3163,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                 v.profiles,
                 v.curves,
                 if v.compatible {
-                    "compatible; review before keeping"
+                    "compatible"
                 } else {
                     "not compatible with this device"
                 }
@@ -3172,12 +3172,12 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
                 card = card.child(line(format!("Note: {note}")));
             }
             let compatible = v.compatible;
-            card = card.child(crate::experience::chip(p, "Keep reviewed recipe (inert)").key("recipe-apply").disabled(!compatible).on_press(|s:&mut State|{
+            card = card.child(crate::experience::chip(p, "Keep in library").key("recipe-apply").disabled(!compatible).on_press(|s:&mut State|{
             let Some(v)=s.experience.pending_recipe.take() else{return};
-            if !v.compatible || !validate_recipe(&v.raw,&s.bridge.snapshot()).is_ok_and(|r|r.compatible) {s.experience.note="Recipe is not compatible; nothing applied.".into();return;}
+            if !v.compatible || !validate_recipe(&v.raw,&s.bridge.snapshot()).is_ok_and(|r|r.compatible) {s.experience.note="Incompatible recipe. Nothing applied.".into();return;}
             s.experience.prefs["recipe_library"]=json!({"schema":"dewpoint-recipes-v1","source":v.source,"raw":v.raw});
+            s.experience.note="Added to library. Device unchanged.".into();
             s.experience.save(s.live_launch);
-            s.experience.note="Recipe reviewed and kept inert in the local recipe library; no device profile was written automatically.".into();
         }));
         }
     }
@@ -3286,7 +3286,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         .child(row().gap(6.).flex_wrap()
             .child(crate::experience::chip(p, format!("Open History on launch · {}", if x.setting("routine_history_launch")==1{"On"}else{"Off"})).key("routine-history").on_press(|s:&mut State|{let v=if s.experience.setting("routine_history_launch")==1{0}else{1};s.experience.set("routine_history_launch",json!(v),s.live_launch)}))
             .child(crate::experience::chip(p, format!("Mini-player while heating · {}", if x.setting("routine_mini_heating")==1{"On"}else{"Off"})).key("routine-mini").on_press(|s:&mut State|{let v=if s.experience.setting("routine_mini_heating")==1{0}else{1};s.experience.set("routine_mini_heating",json!(v),s.live_launch)}))
-            .child(line("Routines only change local pages or display size; they can never start, schedule or change heating.")));
+            .child(line("App layout only · No heating controls")));
 
         card = card.child(head(p, "BACKUP & RESTORE", "flow-backup"));
         card = backups::panel(card, p, s);

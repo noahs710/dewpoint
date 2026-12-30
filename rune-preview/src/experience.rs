@@ -49,6 +49,7 @@ pub struct Experience {
     pub(crate) settings_expanded: std::collections::BTreeSet<&'static str>,
     pub(crate) voice_panel: usize,
     pub(crate) pairing_help: bool,
+    pub(crate) sample: crate::bound_pages::first_look::Sample,
     pub(crate) history_totals: bool,
     writable: bool,
     connected: Option<Instant>,
@@ -498,8 +499,7 @@ pub fn speech_preferences(p: Palette, s: &State) -> El {
     let provider=x.tts_provider(s.live_launch);
     let mut body=col().w_full().gap(8.)
         .child(label("Local speech output",16.,650.,TEXT))
-        .child(line("Local neural speech is separate from Whisper microphone recognition. Pocket is the recommended fast voice. No Microsoft synthesizer or cloud voice fallback."))
-        .child(line("Pocket and Kokoro speech output use CPU. Choose Auto, CPU or verified GPU for Whisper recognition in Local AI. GPU placement is confirmed before listening."))
+        .child(line("Pocket and Kokoro run locally on CPU. No cloud fallback."))
         .child(row().gap(3.).flex_wrap().padding(3.).radius(9.).fill(ca(0x000000,0.18))
             .child(crate::settings_nav::selection_face(chip(p,if provider==Provider::Pocket{"Pocket (selected)"}else{"Use Pocket"}).key("tts-provider-pocket").checked(provider==Provider::Pocket),p,provider==Provider::Pocket).on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
             .child(crate::settings_nav::selection_face(chip(p,if provider==Provider::Kokoro{"Kokoro (selected)"}else{"Use Kokoro"}).key("tts-provider-kokoro").checked(provider==Provider::Kokoro),p,provider==Provider::Kokoro).on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
@@ -509,12 +509,12 @@ pub fn speech_preferences(p: Palette, s: &State) -> El {
             .child(choice(p,x,"voice","Spoken replies",&["Off","Minimal","Friendly","Professional","Playful"]))
             .child(choice(p,x,"length","Reply",&["Normal","Short","Detailed"]))
             .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();})))
-        .child(line("Short replies are compact; other modes use the available actual response, without repeated canned lines. If the local voice is unavailable, captions remain."));
+        .child(line("Captions remain available without a voice."));
     body=if provider==Provider::Kokoro {body.child(choice(p,x,"speaker","Kokoro voice",provider.voice_names()))} else {body.child(line(format!("Pocket voice: {}",provider.voice_names()[0])))};
     if s.live_launch {
         let status=local_tts::status_for(provider);
         body=body.child(label(status.text,12.,600.,if status.verified{p.primary}else{MUTED}).w_full().wrap().key("local-tts-status").role("status"))
-            .child(line(format!("Optional install: approximately {} MiB download. Local-only synthesis. No microphone recording is needed.",provider.download_bytes().div_ceil(1024*1024))));
+            .child(line(format!("{} MiB download · Local playback",provider.download_bytes().div_ceil(1024*1024))));
         if status.installing {
             body=body.child(chip(p,"Cancel voice install").key("local-tts-cancel").on_press(|_:&mut State|local_tts::cancel_install()));
         } else {
@@ -522,9 +522,9 @@ pub fn speech_preferences(p: Palette, s: &State) -> El {
                 if s.live_launch && s.experience.tts_provider(true)==provider && let Err(error)=local_tts::request_install_for(provider){s.experience.note=error;}
             }));
         }
-    } else {body=body.child(line("Preview only. Open the live app to install or use the local voice."));}
+    } else {body=body.child(line("Preview · Voice install unavailable"));}
     body.child(crate::settings_nav::separator()).child(label("Speech practice",13.,650.,TEXT)).child(choice(p,x,"key","Practice shortcut",&["Off","Ctrl Shift F8","Ctrl Shift F9","Ctrl Shift F10"]))
-        .child(line("Stop live voice first. Hold the shortcut for up to 8 seconds to practice without running a command."))
+        .child(line("Stop Hands-Free first. Hold up to 8s to practice without running commands."))
 }
 pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
     let mut card = col()
@@ -539,7 +539,7 @@ pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
 }
 
 fn widget_editor(p: Palette, x: &Experience) -> El {
-    let mut area=col().w_full().min_w(0.).gap(7.).child(crate::settings_nav::separator()).child(label("HUD widgets",14.,650.,TEXT)).child(line("Full HUD · drag across each track to resize. Swap the temperature and score positions using Order."));
+    let mut area=col().w_full().min_w(0.).gap(7.).child(crate::settings_nav::separator()).child(label("HUD widgets",14.,650.,TEXT)).child(line("Drag to resize. Order swaps temperature and score."));
     for (field, title) in [("temp", "Temperature"), ("score", "Score")] {
         let size = x.setting(field).min(2);
         let width = [0.67, 0.34, 1.0][size as usize];
@@ -685,13 +685,13 @@ pub fn recap(rows: &[SessionSummary], now: chrono::DateTime<chrono::Utc>) -> Str
         .is_ok_and(|d| d <= now && d > now - chrono::Duration::days(7))).collect::<Vec<_>>();
     let grades = recent.iter().filter_map(|r| crate::intelligence::thermal_grade(r.scoring_version, r.measurement)).collect::<Vec<_>>();
     let legacy = recent.iter().filter(|r| r.scoring_version < 3 && r.grade != "-").count();
-    let mut out = format!("Last 7 days · {} saved records", recent.len());
+    let mut out = format!("7 days · {} saved", recent.len());
     if grades.is_empty() {
         out.push_str(" · Device thermal grade unavailable");
     } else {
-        out.push_str(&format!(" · {} qualified device thermal records · Average {:.1}/100", grades.len(), grades.iter().map(|g| g.total).sum::<f64>() / grades.len() as f64));
+        out.push_str(&format!(" · Thermal avg ({}) {:.1}/100", grades.len(), grades.iter().map(|g| g.total).sum::<f64>() / grades.len() as f64));
     }
-    if legacy > 0 { out.push_str(&format!(" · {legacy} historical scored records (separate algorithms)")); }
+    if legacy > 0 { out.push_str(&format!(" · {legacy} legacy excluded")); }
     out
 }
 pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
@@ -704,7 +704,7 @@ pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
     let (chosen, label) = if same.len() >= 2 { (same, "same family and session type") } else { (peers, "all scored sessions") };
     let n = chosen.len();
     if n == 0 {
-        return "Personal baseline · First scored session. Your next result becomes the baseline.".into();
+        return "First score · No comparison yet".into();
     }
     let sum: f64 = chosen.iter().map(|x| x.total).sum();
     let best = chosen.iter().map(|x| x.total).fold(f64::NEG_INFINITY, f64::max);
@@ -785,14 +785,14 @@ mod tests {
         other.total = 78.4;
         other.started_at = (now - chrono::Duration::days(8)).to_rfc3339();
         let rows = [SessionSummary::from(&*r), other];
-        assert!(recap(&rows, now).contains("1 historical scored records (separate algorithms)"));
+        assert!(recap(&rows, now).contains("1 legacy excluded"));
         let mut current = rows[0].clone();
         current.scoring_version = 3;
         current.grade = "-".into();
         current.measurement = Some(dewpoint_core::scoring::MeasuredSessionQuality { thermal_grade: Some(dewpoint_core::scoring::ThermalGrade { total: 96., grade: dewpoint_core::scoring::ThermalLetterGrade::S }), ..Default::default() });
         let mixed = recap(&[rows[0].clone(),current.clone()], now);
-        assert!(mixed.contains("1 qualified device thermal records · Average 96.0/100"));
-        assert!(mixed.contains("1 historical scored records (separate algorithms)"));
+        assert!(mixed.contains("Thermal avg (1) 96.0/100"));
+        assert!(mixed.contains("1 legacy excluded"));
         current.measurement = None;
         assert!(recap(&[current], now).contains("Device thermal grade unavailable"));
         assert!(comparison(&rows, r).contains("+20.0"));

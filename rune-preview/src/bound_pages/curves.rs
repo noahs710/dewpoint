@@ -216,19 +216,72 @@ fn open_shape_draft(state:&mut State,shape:CurveShape) {
     }else{state.action_note=None;}
     state.curve_text.sync(&state.curve_model);
 }
-fn starter_card(p:Palette,shape:CurveShape,enabled:bool)->El {
-    let pts=shape.normalized_points().iter().map(|k|[5.+k.time_fraction as f32*64.,4.+(1.-k.height_fraction as f32)*24.]).collect::<Vec<_>>();
-    let graphic=Shape::new().stroke(pts,2.3,c(p.primary)).view_box(74.,32.);
-    let card=row().key(format!("curve-starter-{}",shape.label().to_ascii_lowercase()))
-        .role("button").label(format!("Start a {} curve draft",shape.label())).disabled(!enabled)
-        .w_full().min_h(48.).gap(8.).px(9.).py(6.).radius(12.).center_y()
-        .fill(ca(p.primary,0.055)).border(1.,ca(p.primary,0.19))
-        .child(el().size(74.,32.).shape(graphic).a11y_hidden())
-        .child(col().grow(1.).min_w(0.).gap(1.)
-            .child(label(shape.label(),13.,700.,TEXT))
-            .child(label(shape.description(),11.,450.,MUTED).w_full().wrap()));
-    if enabled {card.focusable(true).with_feedback(p.primary,true).on_press(move |s:&mut State|open_shape_draft(s,shape))}else{card}
+fn starter_card(p: Palette, shape: CurveShape, enabled: bool, gallery: Option<f32>) -> El {
+    let (w, h) = match gallery {
+        Some(width) => (width - 24., (width * 0.52).clamp(52., 115.)),
+        None => (74., 32.),
+    };
+    let accent = match shape {
+        CurveShape::Level => p.secondary,
+        CurveShape::Rise | CurveShape::Fall => p.primary,
+        _ => p.iris,
+    };
+    let point = |t: f32, v: f32| {
+        let v = if shape == CurveShape::Level { 0.5 } else { v };
+        [6. + t * (w - 12.), 6. + (1. - v) * (h - 12.)]
+    };
+    let anchors = shape.normalized_points();
+    let mut path = Vec::new();
+    for pair in anchors.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let steps = if a.interp == Interp::Smooth { 24 } else { 1 };
+        for i in usize::from(!path.is_empty())..=steps {
+            let u = i as f64 / steps as f64;
+            let t = a.time_fraction + u * (b.time_fraction - a.time_fraction);
+            let eased = if a.interp == Interp::Smooth { u * u * (3. - 2. * u) } else { u };
+            path.push(point(t as f32, (a.height_fraction + eased * (b.height_fraction - a.height_fraction)) as f32));
+        }
+    }
+    let mut art = Shape::new();
+    if gallery.is_some() {
+        for i in 0..=4 {
+            let x = 6. + (w - 12.) * i as f32 / 4.;
+            art = art.stroke(vec![[x, 0.], [x, h]], 1., ca(p.tint, 0.12));
+        }
+        let mut area = path.clone();
+        area.extend([[w - 6., h], [6., h]]);
+        art = art.fill_path(&Path::new().polygon(area), ca(accent, 0.09));
+    }
+    art = art.stroke(path, 2.25, c(accent));
+    for a in anchors {
+        let center = point(a.time_fraction as f32, a.height_fraction as f32);
+        art = art.fill_path(&Path::new().polygon(crate::session_replay::disc(center, 3.5)), c(accent));
+    }
+    let card = if let Some(width) = gallery {
+        col().w(width).padding(12.).gap(16.).center()
+    } else {
+        row().w_full().min_h(46.).gap(10.).px(9.).center_y()
+    };
+    let card = card.key(format!("curve-starter-{}",shape.key()))
+        .role("button").label(format!("Start a {} curve draft",shape.label())).help(shape.description()).disabled(!enabled)
+        .radius(12.).fill(ca(accent,0.055)).border(1.,ca(accent,0.18))
+        .child(el().size(w,h).shape(art.view_box(w,h)).a11y_hidden())
+        .child(label(shape.label(),14.,600.,TEXT));
+    if enabled {card.focusable(true).with_feedback(accent,true).on_press(move |s:&mut State|open_shape_draft(s,shape))}else{card}
 }
+
+fn starter_gallery(p: Palette, width: f32, enabled: bool) -> El {
+    let width = width.min(1200.);
+    let cols = if width < 540. { 2 } else { 5 };
+    let item_width = ((width - 32. + 10.) / cols as f32 - 10.).max(80.);
+    let mut items = row().w_full().gap(10.).flex_wrap();
+    for shape in CurveShape::ALL {
+        items = items.child(starter_card(p, shape, enabled, Some(item_width)));
+    }
+    row().w_full().justify_center().child(glass_panel(p).key("curve-catalogue").w(width)
+        .padding(16.).gap(14.).child(label("New draft", 18., 650., TEXT)).child(items))
+}
+
 fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel, width: f32) -> El {
     let enabled=m.draft().is_none()&&!m.is_pending();
     let mut cards=col().w_full().gap(6.)
@@ -236,12 +289,8 @@ fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel, width: f32) -> El {
     for c in s.curves.iter().filter(|c|saved_curve(s,c)) {
         cards=cards.child(curve_card(p,c,m.selected_id()==Some(c.id.as_str()),enabled));
     }
-    if !s.curves.iter().any(|c|saved_curve(s,c)) {
-        cards=cards.child(label("Nothing saved yet. Create your own curve or choose a starter below.",11.,450.,MUTED).w_full().wrap());
-    }
-    cards=cards.child(label("Starter Shapes",17.,650.,TEXT).pt(8.))
-        .child(label("Each starter opens a local draft, not a device session.",11.5,450.,MUTED).w_full().wrap());
-    for shape in CurveShape::ALL {cards=cards.child(starter_card(p,shape,enabled));}
+    cards=cards.child(label("Starter shapes",16.,650.,TEXT).pt(8.));
+    for shape in CurveShape::ALL {cards=cards.child(starter_card(p,shape,enabled,None));}
     glass_panel(p).w(width).min_w(0.).padding(13.).gap(9.).key("curve-catalogue").child(cards)
 }
 fn fresh(s: &Snapshot) -> bool {
@@ -525,8 +574,7 @@ fn stage(
     let curve = m.preview_curve(s);
     if curve.is_none(){
         let mut empty=glass_panel(p).key("curve-stage").w(size.0).min_w(0.).min_h(200.).padding(20.).gap(10.)
-            .child(label("Make it yours",23.,700.,TEXT))
-            .child(label("Create a new custom curve or explore one of the five starting shapes. Nothing runs until an explicitly saved curve is selected and its run is confirmed.",13.,400.,MUTED).w_full().wrap());
+            .child(label("Select a curve",18.,600.,TEXT));
         if s.curve_run.is_some() || s.session.curve_run {empty=empty.child(curve_stop(p,stop_control));}
         return empty;
     }
@@ -537,7 +585,7 @@ fn stage(
     let desc = curve
         .map(|c| c.description.as_str())
         .filter(|d| !d.trim().is_empty())
-        .unwrap_or("Choose a saved curve to inspect its keyframes and preview.");
+        .unwrap_or_default();
     let kind = if m.draft().is_some() {
         if m.is_dirty() {
             "Unsaved Draft"
@@ -575,11 +623,9 @@ fn stage(
                 .center_y()
                 .child(col().grow(1.).gap(3.).min_w(0.)
                     .child(label(title, 23.0, 700.0, TEXT).wrap())
-                    .child(if m.draft().is_some() {
-                        label("Editing draft", 11.0, 500.0, mix(MUTED, p.primary, 0.25))
-                    } else {
-                        label(desc, 12.0, 400.0, MUTED).wrap()
-                    }))
+                    .child(if m.draft().is_none() && !desc.is_empty() {
+                        label(desc, 12., 400., MUTED).wrap()
+                    } else { el() }))
                 .child(
                     row().gap(5.0).flex_wrap().child(pill(kind, if edited { p.secondary } else { p.iris })).child(pill(
                         curve
@@ -763,14 +809,14 @@ fn stage(
     body = body
         .child(label(
             if m.is_pending() {
-                "A request is awaiting confirmation."
+                "Awaiting confirmation…"
             } else if m.draft().is_some(){
-                "Draft edits are local. Select or drag a point; Save requires owned storage."
+                "Drag a point to edit."
             } else {
-                if can_run {"Run opens a confirmation of the exact saved curve. Save/Delete require confirmed readback."}
-                else if stop_control.is_some() && (s.curve_run.is_some()||s.session.curve_run) {"Stop requests the existing scoped same-device stop. No new curve may start while active."}
-                else if can_persist {crate::curve_run_confirmation::snapshot_run_denial(s).unwrap_or("Owned storage: Save/Delete require confirmed readback. Run requires an owned live session with no pending requests.")}
-                else {"Local name, description and keyframe draft editing. Save, Run, Delete and import persistence are disabled in preview."}
+                if can_run {"Confirm the saved curve before running."}
+                else if stop_control.is_some() && (s.curve_run.is_some()||s.session.curve_run) {"Stop the active curve before starting another."}
+                else if can_persist {crate::curve_run_confirmation::snapshot_run_denial(s).unwrap_or("Run requires an idle, connected device.")}
+                else {"Preview only · Local drafts"}
             },
             11.0,
             400.0,
@@ -858,7 +904,7 @@ pub fn view(
     };
     let edited = presets_modified(snap);
     let mut header_left = col().gap(4.).min_w(0.)
-        .child(label(if editing{"Curve draft — changes stay local".into()}else{format!("{custom} saved · five starters · {status}")},12.5,500.,MUTED));
+        .child(label(if editing{"Local draft".into()}else{format!("{custom} saved · {status}")},12.5,500.,MUTED));
     let header_actions = row().gap(8.).flex_wrap();
     if edited && !editing {
         header_left=header_left.child(label("Legacy edited presets are preserved in My Curves.",11.,450.,DIM).wrap());
@@ -895,7 +941,9 @@ pub fn view(
             .child(header_left)
             .child(header_actions)
     };
-    let content = if editing {
+    let content = if custom == 0 && !editing && snap.curve_run.is_none() && !snap.session.curve_run && model.preview_curve(snap).is_none() {
+        starter_gallery(p, viewport.0, !model.is_pending())
+    } else if editing {
         stage(p,snap,model,editor,can_persist,can_run,stop_control,stage_size)
     } else if stacked {
         col().w_full().gap(12.0)

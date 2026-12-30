@@ -83,21 +83,21 @@ impl LanternKind {
 
     pub fn description(self) -> &'static str {
         match self {
-            LanternKind::Static => "One solid color, steady and calm.",
-            LanternKind::Breathing => "Slow swell in and out on the device's native breathing curve.",
-            LanternKind::Flicker => "Candle-like jitter with warm amber shifts.",
-            LanternKind::Campfire => "Slow swelling orange and red, like embers breathing.",
-            LanternKind::NightLight => "Dim breathing warmth that stays easy on the eyes.",
-            LanternKind::Rainbow => "Hue wheel stepping smoothly around the spectrum.",
-            LanternKind::Waterfall => "A cyan wave that rises and falls like flowing water.",
-            LanternKind::Disco => "Party Mode spectrum or a spiraling palette.",
-            LanternKind::Aurora => "Emerald, cyan and violet drifting on a slow loop.",
-            LanternKind::Pulse => "Smooth sine pulse between the base and accent color.",
-            LanternKind::Strobe => "Sharp on and off flashes for high-energy moments.",
-            LanternKind::Fireworks => "Bursts of bright color with fading sparks and dark pauses.",
-            LanternKind::Meteor => "A traveling glow with a fading tail that loops around.",
-            LanternKind::Tide => "A slow sinusoidal teal wave rolling in and out.",
-            LanternKind::Glitter => "Random sparkles twinkling around the base color.",
+            LanternKind::Static => "Solid color",
+            LanternKind::Breathing => "Gradual fade in and out",
+            LanternKind::Flicker => "Amber flicker",
+            LanternKind::Campfire => "Slow orange and red pulses",
+            LanternKind::NightLight => "Dim, warm pulses",
+            LanternKind::Rainbow => "Continuous color cycle",
+            LanternKind::Waterfall => "Cyan waves",
+            LanternKind::Disco => "Spectrum or spiral",
+            LanternKind::Aurora => "Slow green, cyan and violet loop",
+            LanternKind::Pulse => "Pulse between base and accent colors",
+            LanternKind::Strobe => "Rapid flashes",
+            LanternKind::Fireworks => "Color bursts with dark pauses",
+            LanternKind::Meteor => "Moving light with a fading trail",
+            LanternKind::Tide => "Slow teal waves",
+            LanternKind::Glitter => "Random sparkles over a base color",
         }
     }
 

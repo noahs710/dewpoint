@@ -42,11 +42,6 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
     } else {
         "HUD opacity"
     };
-    let desc = if window {
-        "How see-through the main window is."
-    } else {
-        "How see-through the floating HUD is."
-    };
     col()
         .w_full()
         .gap(4.0)
@@ -68,7 +63,6 @@ fn slider(p: Palette, model: &OpacityModel, window: bool, width: f32) -> El {
                     },
                 )),
         )
-        .child(label(desc, 11.0, 400.0, MUTED).wrap())
         .child(
             el().key(if window {
                 "opacity-window-slider"
@@ -253,7 +247,6 @@ pub fn atmosphere_slider(p: Palette, x: &Experience, layout: bool, width: f32) -
 pub fn atmosphere(p: Palette, x: &Experience, width: f32) -> El {
     panel(p).key("appearance-atmosphere").w_full().padding(16.).gap(8.)
         .child(label("Background colors", 16., 600., TEXT))
-        .child(label("Adjust the color glow behind the glass. 100% is the standard look.", 11., 400., MUTED).wrap())
         .child(atmosphere_slider(p, x, false, (width - 32.).max(100.)))
 }
 
@@ -297,7 +290,6 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
                     .child(label("Reset", 11.5, 550., if selected == 0 { DIM } else { p.secondary })),
                 p.secondary, selected != 0,
             ).on_press(|s: &mut State| s.experience.set_toast_style(0, s.live_launch))))
-        .child(label("Choose the look of action notifications. Their content and timing stay the same.", 11., 400., MUTED).wrap())
         .child(styles)
 }
 
@@ -383,8 +375,7 @@ pub fn material(s: &State, p: Palette) -> El {
                     })
                     .child(label("Reset glass", 11., 600., p.secondary)),
                 ),
-        )
-        .child(label("Tune the glass over navigation and controls. Clear reveals more color; Dark softens distraction; Gloss strengthens edge reflections. Content remains on quiet surfaces.",11.5,400.,MUTED).wrap());
+        );
     for (axis, (key, title, names)) in [
         ("blur", "Backdrop blur", ["Off", "12 px", "26 px"]),
         ("tint", "Glass tint", ["Clear", "Smoked", "Dark"]),
@@ -523,7 +514,6 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
     }
     let mut card = panel(p).key("hud-glass-material").w_full().padding(16.).gap(8.)
         .child(label("Floating HUD glass", 16., 600., TEXT))
-        .child(label("Pick a glass style, or fine-tune its color and shine.", 11., 400., MUTED).wrap())
         .child(tabs);
     for (axis, title) in [(true, "HUD tint"), (false, "HUD reflection")] {
         let value = if axis { s.hud_glass.tint } else { s.hud_glass.reflection };
@@ -580,7 +570,7 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
         .child(col().grow(1.).min_w(0.).gap(3.)
             .child(label("Desktop blur (experimental)",13.,600.,TEXT))
             .child(label(if !native_available {
-                "This build uses the composited fallback only."
+                "Windows blur unavailable."
             } else if requested && !s.hud_glass.native_leaf_requested() {
                 "Requested; exact 0% and 100% tint use the composited style."
             } else if requested {
@@ -603,7 +593,7 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
             })
             .child(label(if !native_available {"Unavailable"} else if requested {"Requested"} else {"Off"},
                 11.,600.,if requested && native_available {p.secondary} else {MUTED}))))
-        .child(label("Mica-like and Acrylic-like are visual styles, not system Mica. The native option falls back to the same authored tint when unavailable.", 10.5, 400., DIM).wrap());
+        .child(label("Simulated glass when Windows blur is unavailable.", 10.5, 400., DIM).wrap());
     if s.hud_glass_save_failed {
         card = card.child(label("HUD glass preference could not be saved.", 11., 600., p.iris));
     }
@@ -675,7 +665,7 @@ pub(crate) fn hud_position(s:&State,p:Palette)->El {
             .child(label("HUD position",16.,600.,TEXT)).child(el().grow(1.))
             .child(position_button(p,"hud-position-open",if s.hud_lifecycle.wants_open(){"Close HUD"}else{"Open HUD"},false,true)
                 .on_press(|s:&mut State,tx:&mut Tx|s.toggle_hud(tx))))
-        .child(label("Choose a corner or edge. Drag the HUD to another monitor to position it there.",11.,400.,MUTED).wrap())
+        .child(label("Drag the HUD to switch monitors.",11.,400.,MUTED).wrap())
         .child(label(format!("Placement: {}",requested.anchor.label()),12.,600.,TEXT).wrap())
         .child(mono(readback,12.,p.secondary).wrap());
     let mut grid=col().w_full().gap(5.);

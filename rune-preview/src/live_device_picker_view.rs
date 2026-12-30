@@ -84,7 +84,7 @@ mod tests {
         }
         let scan=elements.iter().find(|e|e.key.as_deref()==Some("live-device-scan")).unwrap();
         assert!(scan.disabled && !scan.focusable);
-        assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("no need to wait"))));
+        assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t == "Connect while scanning.")));
         rt.click("live-device-first");
         assert_eq!(rt.state.bridge.pending_count(),0,"preview fixture must never dispatch Bluetooth");
         assert_eq!(*rt.state.bridge.snapshot(),s);
@@ -296,9 +296,9 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
     if s.scan.devices.is_empty() {
         list = list.child(label(
             if s.scan.scanning {
-                "Scanning for nearby Bluetooth LE devices..."
+                "Scanning…"
             } else {
-                "Wake your device and close other Bluetooth apps, then scan."
+                "Wake your device and close other Bluetooth apps."
             },
             12.5,
             400.0,
@@ -398,7 +398,7 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
                 }),
         )
         .child(if s.scan.scanning && s.scan.devices.iter().any(|device| intent(mode,s,pending,DeviceChoice::Connect{ scanned_id:device.id.clone() }).is_ok()) {
-            label("Select a discovered device now; no need to wait for the scan to finish.",11.5,400.,MUTED).wrap().w_full()
+            label("Connect while scanning.",11.5,400.,MUTED).wrap().w_full()
         } else { el() })
         .child(list);
     if let Some(id) = &s.connection.device_id {
@@ -442,7 +442,7 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
         }
         card = card.child(sheet_separator()).child(actions).child(label(
             if s.carta.is_some() {
-                "Monitor only. No heater, profile or light controls are available for CARTA."
+                "CARTA · Monitor only"
             } else {
                 "Remember this device to reconnect when Dewpoint starts."
             },

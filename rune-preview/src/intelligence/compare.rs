@@ -178,7 +178,7 @@ fn difference(a: &SessionRecord, b: &SessionRecord) -> String {
             return format!("Device thermal control {:+.1} points (target tracking, not material or user quality).",b.total-a.total);
         }
         if a.scoring_version >= 3 && b.scoring_version >= 3 {
-            return "Device thermal grade unavailable for one or both records; compare recorded telemetry instead.".into();
+            return "Thermal grade unavailable · Compare recorded data.".into();
         }
         return "Measured telemetry and historical point scores are not comparable ratings.".into();
     }
@@ -452,7 +452,7 @@ pub(super) fn compare(p: Palette, s: &State, width: f32) -> El {
             ),
     );
     if lab.pins.is_empty() {
-        return body.child(text("Choose two to four sessions in Library to compare their recorded traces and saved scores.")).child(groups(p,s));
+        return body.child(text("Select 2–4 sessions in Library.")).child(groups(p,s));
     }
     if end > 0. {
         let actions = line()
@@ -509,7 +509,7 @@ pub(super) fn compare(p: Palette, s: &State, width: f32) -> El {
         }
         body = body.child(band);
     }
-    body.child(text("Measured chamber temperature · Gaps over 1.6 s are left blank. Bars show saved metrics up to 50°F. Pull and draw events are estimates, not measured airflow."))
+    body.child(text("Chamber temperature · Gaps >1.6s · Bars up to 50°F · Estimated draws · Airflow unmeasured"))
         .child(groups(p,s))
 }
 
@@ -553,7 +553,7 @@ pub(super) fn export_button(p: Palette, x: &Experience, r: &SessionRecord, enabl
     let ready = x.lab.review.as_ref() == Some(&id);
     let mut box_ = col().w_full().gap(6.);
     if ready {
-        box_=box_.child(text("The animated SVG contains elapsed time and measured temperature only. It omits names, dates, identifiers and scores. Saved locally in reports."));
+        box_=box_.child(text("Local SVG · Elapsed time and temperature only"));
     }
     box_.child(
         chip(

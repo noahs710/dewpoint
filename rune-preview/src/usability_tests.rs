@@ -2,6 +2,117 @@ use super::*;
 use rune::{Env, Runtime};
 
 #[test]
+fn first_look_curve_starters_fit_before_the_first_save() {
+    for size in [(720., 520.), (1280., 800.)] {
+        let mut state = State::default();
+        state.page(0);
+        let mut rt = Runtime::new(state, view, size, Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("landing-feature-1");
+        rt.frame(0.3);
+        let elements = rt.elements();
+        let shapes: Vec<_> = elements.iter().filter(|e| e.key.as_deref()
+            .is_some_and(|key| key.starts_with("curve-starter-"))).collect();
+        assert_eq!(shapes.len(), 5);
+        for shape in shapes {
+            assert!(shape.visible[3] >= shape.rect[3] - 1., "clipped {:?} at {size:?}", shape.key);
+        }
+        rt.click("curve-starter-valley");
+        rt.frame(0.5);
+        assert_eq!(rt.state.curve_model.draft().unwrap().name, "Valley");
+        assert!(rt.find("curve-run").is_none());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+}
+
+#[test]
+fn first_look_sample_is_interactive_without_devices_or_records() {
+    for (page, size) in [(0, (720., 520.)), (0, (1280., 800.)), (4, (720., 520.))] {
+        let mut s = State::default();
+        s.page(page);
+        let mut rt = Runtime::new(s, view, size, Env::new(true, 1.));
+        rt.frame(0.);
+        let visible = |rt: &Runtime<State>, key: &str| {
+            let el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key} on page {page} at {size:?}"));
+            assert!(el.visible[2] >= el.rect[2] - 1. && el.visible[3] >= el.rect[3] - 1.,
+                "{key} is clipped at {size:?} {:?} / {:?}", el.rect, el.visible);
+            el
+        };
+        let play = |rt: &Runtime<State>| visible(rt, "sample-play").label;
+        assert_eq!(play(&rt).as_deref(), Some("Play sample replay"));
+        rt.click("sample-play");
+        rt.frame(0.1);
+        assert_eq!(play(&rt).as_deref(), Some("Pause sample replay"));
+        let chart = visible(&rt, "sample-timeline");
+        let [x, y, w, h] = chart.rect;
+        rt.pointer_down(x + 0.8 * w, y + h / 2.);
+        let seek = x + 10. + 0.9 * (w - 20.);
+        rt.pointer_move(seek, y + h / 2.);
+        rt.pointer_up(seek, y + h / 2.);
+        rt.frame(0.2);
+        assert_eq!(play(&rt).as_deref(), Some("Play sample replay"));
+        let value = |rt: &Runtime<State>| visible(rt, "sample-readout").text.unwrap();
+        assert!(value(&rt).contains("0:54"), "{}", value(&rt));
+        let timeline = visible(&rt, "sample-timeline");
+        rt.focus_by_role("slider", timeline.label.as_deref().unwrap());
+        for (key, time) in [(rune::Key::Home, "0:00"), (rune::Key::Right, "0:01"),
+            (rune::Key::End, "1:00"), (rune::Key::Left, "0:59")] {
+            rt.key(rune::KeyEvent { key, mods: rune::Mods::NONE });
+            rt.frame(0.3);
+            assert!(value(&rt).contains(time));
+        }
+        rt.click("sample-play");
+        rt.frame(0.4);
+        rt.click("nav-curves");
+        rt.frame(0.5);
+        rt.click("nav-dashboard");
+        rt.frame(0.6);
+        assert_eq!(play(&rt).as_deref(), Some("Play sample replay"));
+        assert!(rt.state.bridge.snapshot().sessions.is_empty());
+        assert!(rt.state.selected_session.is_none() && rt.state.experience.replay.is_none());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        assert!(!rt.state.bridge.snapshot().scan.scanning);
+        assert!(rt.find("physical-start").is_none());
+    }
+}
+
+#[test]
+fn first_look_respects_device_filter_and_opens_the_chosen_session() {
+    let mut state = State::default();
+    intelligence::fixture(&mut state, intelligence::Tab::Compare);
+    state.page(0);
+    state.experience.set("history_device", serde_json::json!("Proxy · Synthetic preview"), false);
+    let mut rt = Runtime::new(state, view, (1280., 800.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.click("landing-recent-1");
+    rt.frame(0.1);
+    assert_eq!(rt.state.selected_session.as_deref(), Some("preview-3"));
+    assert_eq!(rt.state.experience.profile()["history_device"], "Proxy · Synthetic preview");
+    assert!(rt.find("history-row-preview-3").is_some());
+    assert!(rt.find("history-row-preview-0").is_none());
+    assert_eq!(rt.state.bridge.pending_count(), 0);
+}
+
+#[test]
+fn first_look_returns_to_the_saved_record_without_a_sample() {
+    let mut state = State::default();
+    intelligence::fixture(&mut state, intelligence::Tab::Compare);
+    state.page(0);
+    state.history_filter = read_views::SessionFilter::Curve;
+    let mut rt = Runtime::new(state, view, (1180., 760.), Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("sample-play").is_none());
+    rt.click("landing-open-latest");
+    rt.frame(0.1);
+    assert_eq!(rt.state.page, 4);
+    assert_eq!(rt.state.experience.lab.tab, intelligence::Tab::Recent);
+    assert_eq!(rt.state.selected_session.as_deref(), Some("preview-0"));
+    assert!(rt.find("history-row-preview-0").is_some());
+    assert_eq!(rt.state.bridge.pending_count(), 0);
+}
+
+#[test]
 fn glass_notices_stay_in_the_top_left_and_dismiss_without_click_through() {
     use action_feedback::{Kind, Notice};
     for size in [(720., 520.), (1180., 760.), (1920., 1080.)] {

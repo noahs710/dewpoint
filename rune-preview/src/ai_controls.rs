@@ -949,7 +949,7 @@ fn available_endpoint(s:&State)->Option<String>{
 pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
     let Some(service) = &s.ai else {
         return copy(
-            "Manage optional local AI components in the normal Windows release. Preview/simulator do not access the AI store.",
+            "AI setup unavailable in preview and simulator.",
             11.,
             400.,
             MUTED,
@@ -964,9 +964,9 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
     let mut card = col().key("local-ai").gap(10.).w_full().min_w(0.)
         .child(copy("Speech recognition & local models", 16., 650., TEXT))
         .child(copy(format!("{} · {} · {}", state_text, status.speech_model.label(), status.speech_acceleration.label()), 12., 550., p.secondary))
-        .child(copy("Whisper runs on your PC. Turn on Hands-Free to listen; changing models or enabling speech here does not start the microphone.", 11.5, 400., MUTED));
+        .child(copy("Whisper runs locally. Enable Hands-Free to start listening.", 11.5, 400., MUTED));
     if s.local_whisper_voice_owned() {
-        return card.child(copy("Local Whisper voice owns the selected speech model. Stop the microphone and verify release before changing, removing or running separate AI components.", 11.5, 550., MUTED).role("status").key("local-ai-live-voice-lock"));
+        return card.child(copy("Stop Hands-Free and verify microphone release before changing models.", 11.5, 550., MUTED).role("status").key("local-ai-live-voice-lock"));
     }
     if let Some(notice) = &service.notice {
         card = card.child(
@@ -1033,7 +1033,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
             );
         }
     } else if service.confirm_uninstall {
-        card = card.child(copy("Remove these downloaded runtimes, models and their AI configuration from the local AI store? Other Dewpoint settings and session data are not removed.", 11., 500., TEXT))
+        card = card.child(copy("Remove local AI models, runtimes and configuration? Other settings and history stay intact.", 11., 500., TEXT))
             .child(row().gap(6.).flex_wrap()
                 .child(button(p, "ai-confirm-uninstall", "Remove local AI", true).fill(ca(0xf87171,0.14)).border(1.,ca(0xf87171,0.34)).on_press(|s: &mut State| s.request_ai_uninstall()))
                 .child(button(p, "ai-keep", "Keep files", true).on_press(|s: &mut State| if let Some(ai) = s.ai_service() { ai.cancel_uninstall(); })));
@@ -1041,7 +1041,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         let mode = if status.vision_enabled && status.speech_enabled { "Speech + Vision" } else if status.speech_enabled { "Speech only" } else { "Off" };
         card = card.child(copy(format!("AI mode: {mode}"), 12., 600., TEXT));
         if !service.speech_ready() {
-            card = card.child(copy("Install the selected speech components and enable Speech, or use Hands-Free for guided setup. Vision is optional.",11.,500.,MUTED));
+            card = card.child(copy("Install and enable Speech, or set up Hands-Free.",11.,500.,MUTED));
         }
 
         let mut vision = col().w_full().min_w(0.).gap(7.);
@@ -1079,7 +1079,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         .on_press(move |s: &mut State| if let Some(ai)=s.ai_service() { ai.request_speech_acceleration(preference); }));
                 }
                 feature_card = feature_card.child(hardware)
-                    .child(copy("Auto uses a qualified GPU when it fits memory, otherwise CPU. Explicit GPU requires qualification. File transcription and spoken replies still use CPU.", 11., 400., MUTED));
+                    .child(copy("Auto prefers a verified GPU, then CPU. GPU mode requires verification. Files and replies use CPU.", 11., 400., MUTED));
                 feature_card = feature_card.child(crate::settings_nav::separator()).child(copy("Speech quality", 13., 650., TEXT));
                 for tier in SpeechModel::ALL {
                     let (install_key, select_key) = match tier {
@@ -1106,7 +1106,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                             .child(copy(if installed { "Installed".to_owned() } else { format!("{} remaining", mib(status.speech_model_missing_bytes(tier))) }, 11., 400., MUTED)))
                         .child(choice));
                 }
-                feature_card = feature_card.child(copy("Base is the default. Try Small if words blend together; a qualified GPU can keep it responsive. Installing a tier does not select it.", 11., 400., MUTED));
+                feature_card = feature_card.child(copy("Base is the default. Installing a model won’t select it.", 11., 400., MUTED));
             } else {
                 feature_card = feature_card.child(crate::settings_nav::separator()).child(copy("Vision quality (experimental)", 13., 650., TEXT));
                 for tier in VisionModel::ALL {
@@ -1141,8 +1141,8 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                         feature_card = feature_card.child(button(p, install_key, "Install runtime only", true).on_press(move |s: &mut State| if let Some(ai) = s.ai_service() { ai.request_install_vision_backend(backend); }));
                     }
                 }
-                feature_card = feature_card.child(copy("Vulkan checks a single compatible adapter, available-memory headroom (including shared memory where applicable) and actual model/projector GPU placement at every request. No automatic CPU fallback; CPU remains available by explicit selection.", 11., 400., MUTED));
-                feature_card = feature_card.child(copy("Compact vision failed a synthetic accuracy test. Detailed vision is an optional larger, unbenchmarked model (~1.59 GiB model/projector); neither is proven accurate. Installing does not select or enable it.", 11., 400., MUTED));
+                feature_card = feature_card.child(copy("Vulkan checks memory and GPU placement per request. Select CPU manually if needed.", 11., 400., MUTED));
+                feature_card = feature_card.child(copy("Compact failed an accuracy test. Detailed (~1.59 GiB) is untested. Install and enable separately.", 11., 400., MUTED));
             }
             if feature == Feature::Speech {
                 card = card.child(feature_card);
@@ -1150,11 +1150,11 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 vision = vision.child(feature_card);
             }
         }
-        vision = vision.child(copy("Speech-only does not load or download vision. Vision needs enabled speech. Turning speech off also turns vision off. Enabling either preference does not start capture or inference.", 11., 400., MUTED));
+        vision = vision.child(copy("Disabling Speech also disables Vision. Neither starts capture.", 11., 400., MUTED));
         if status.enabled {
             card = card
                 .child(copy(
-                    "An old automatic AI preference is on. The local assistant only runs on explicit request.",
+                    "Legacy AI preference enabled. Assistant runs on request.",
                     11.,
                     400.,
                     0xffbd71,
@@ -1165,8 +1165,11 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 );
         }
         if status.feature_available(Feature::Vision) {
+            let count = service.prompt.text.trim().chars().count();
+            let limit = dewpoint_ai::vision::MAX_PROMPT_CHARS;
+            let over_limit = count > limit;
             vision = vision.child(copy("LOCAL VISION ASSISTANT", 11., 600., MUTED))
-                .child(copy("Type a prompt and optionally select a PNG or 24-bit BMP. No microphone, live screen, device telemetry, or history is accessed. Image is used only for this request. Replies may be wrong; HUD suggestions require Apply.", 11., 400., MUTED))
+                .child(copy("Optional PNG or 24-bit BMP · Used only for this request. Check answers before applying HUD changes.", 11., 400., MUTED))
                 .child(crate::text_fields::multiline(&service.prompt, TextStyle::new(12., 400.))
                     .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).radius(8.)
                     .fill(ca(p.base, 0.52)).border(1., ca(p.primary, 0.2)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
@@ -1184,8 +1187,8 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     });
                 }))
                 .child(copy(
-                    format!("{} / {} prompt characters. Longer prompts must be shortened; no partial prompt is sent.", service.prompt.text.trim().chars().count(), dewpoint_ai::vision::MAX_PROMPT_CHARS),
-                    11., 400., if service.prompt.text.trim().chars().count() > dewpoint_ai::vision::MAX_PROMPT_CHARS { 0xffbd71 } else { MUTED },
+                    if over_limit { format!("{count} / {limit} · Shorten to send") } else { format!("{count} / {limit}") },
+                    11., 400., if over_limit { 0xffbd71 } else { MUTED },
                 ).key("ai-prompt-budget"))
                 .child(button(p, "ai-ask", "Ask locally", dewpoint_ai::vision::validate_prompt(&service.prompt.text).is_ok())
                     .on_press(|s: &mut State| if let Some(ai) = s.ai_service() { ai.request_ask(); }));
@@ -1197,11 +1200,11 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 if let Some(text) = service.speech_review.as_ref() {
                     vision = vision.child(copy(format!("Recorded question (unverified): {text}"), 11., 450., TEXT).role("status"))
                         .child(copy(if text.trim().chars().count() > dewpoint_ai::vision::MAX_PROMPT_CHARS {
-                            "The recording exceeds the 240-character image question limit. Record a shorter question; no partial transcript will be sent."
+                            "Over 240 characters. Record a shorter question."
                         } else if service.selected_image.is_none() {
                             "Choose a local image to ask this recorded question."
                         } else {
-                            "Use this recording and the selected image together. Observation only; no commands will be applied."
+                            "Use recording with image · No commands"
                         }, 11., 400., MUTED))
                         .child(button(p, "ai-ask-transcript-image", "Ask selected image with transcript", service.transcript_image_eligible()).on_press(|state: &mut State| {
                             if !speech_review_admitted(state) { return; }
@@ -1254,7 +1257,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
         if service.speech_ready() {
             let endpoint = recording_endpoint(s);
             practice = practice.child(copy("Practice voice & transcribe", 11., 600., MUTED))
-                .child(copy("Record your voice or import a PCM16 WAV (up to 60 seconds). Practice never dispatches physical commands.", 11., 400., MUTED))
+                .child(copy("Record or import PCM16 WAV (up to 60s). Practice runs no device commands.", 11., 400., MUTED))
                 .child(button(p, "ai-transcribe-wav", "Transcribe WAV locally", true)
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         if !s.ai_service().is_some_and(|ai| !ai.busy() && !ai.confirm_uninstall && ai.speech_ready()) { return; }
@@ -1304,7 +1307,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     }));
             } else if let Some(text) = &service.speech_review {
                 practice = practice.child(copy(format!("Unverified recording: {text}"),12.,400.,TEXT).role("status"))
-                    .child(copy("No supported UI-only command was recognized. Try 'open HUD', 'open Settings', or 'move HUD top left'. Device control is never dispatched from AI transcripts.",11.,400.,MUTED))
+                    .child(copy("No app command recognized. Try “Open HUD”. Device commands are disabled here.",11.,400.,MUTED))
                     .child(button(p,"ai-speech-dismiss-ui","Dismiss",true).on_press(|state:&mut State| {
                         if let Some(ai)=state.ai_service() { ai.speech_review=None; }
                     }));

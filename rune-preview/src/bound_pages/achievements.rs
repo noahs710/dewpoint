@@ -128,7 +128,7 @@ fn card(d: &AchievementCard<'_>, p: Palette, carta: bool, pinned: bool) -> El {
             .child(label(if archived {"Historical badge".into()}else{format!("{} · {}",a.tier.label(),if unlocked {"Earned"} else {"In progress"})},11.,500.,MUTED).w_full().wrap())
             .child(label(&a.name,14.5,650.,TEXT).w_full().min_w(0.).wrap_anywhere()));
     if unlocked { head=head.child(label("\u{2713}",18.,650.,t)); }
-    let detail = if archived { "Retained from an earlier progression system. Not an active goal." }
+    let detail = if archived { "Archived" }
         else if carta && a.id == "dual_wielder" { "CARTA monitoring does not count toward this badge." }
         else { a.description.as_str() };
     let mut content = col().key(format!("achievement-{}",a.id)).grow(1.).min_w(0.).min_h(154.)
@@ -186,7 +186,6 @@ fn badges(p:Palette, model:&AchievementsView<'_>, width:f32, s:&State, snap:&Sna
         .child(panel(p).w_full().radius(12.).padding(18.).child(col().w_full().min_w(0.).gap(10.)
             .child(label("Badge collection",21.,650.,TEXT))
             .child(label(format!("{earned} collected badges"),16.,550.,MUTED).w_full().min_w(0.).wrap_anywhere())
-            .child(label("Creative tools and cosmetics are the active paths. Historical badges and XP stay intact; no goal asks you to heat, consume more, or use the device longer.",12.5,400.,MUTED).w_full().wrap_anywhere())
             .child(row().w_full().min_w(0.).gap(8.).flex_wrap()
                 .child(stat("Historical XP",model.level.xp_total.to_string(),p.secondary))
                 .child(stat("Saved level",model.level.level.to_string(),p.iris))
@@ -225,7 +224,7 @@ fn badges(p:Palette, model:&AchievementsView<'_>, width:f32, s:&State, snap:&Sna
     }
     if !displayed {
         page=page.child(panel(p).w_full().padding(18.).child(label(
-            if model.total==0{"Badges will appear when the catalogue is available."}else{"No creative or previously earned badges in this category."},
+            if model.total==0{"Badges unavailable"}else{"No badges in this category."},
             14.,500.,MUTED).w_full().min_w(0.).wrap_anywhere()));
     }
     page

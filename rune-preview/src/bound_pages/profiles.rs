@@ -666,11 +666,11 @@ fn connected(snap: &Snapshot) -> bool {
 }
 fn denied_text(denied: Denied) -> &'static str {
     match denied {
-        Denied::SlotUnavailable => "Authoritative slot unavailable or changed",
+        Denied::SlotUnavailable => "Slot changed or unavailable",
         Denied::ConnectionUnverified => "Connection identity not verified",
         Denied::SessionLocked => "Locked during active session or curve",
         Denied::SavePending => "A flash save is pending",
-        Denied::DraftConflict => "Device slot changed; review the latest slot by reverting this draft before saving",
+        Denied::DraftConflict => "Slot changed. Revert the draft to reload.",
         Denied::InvalidLighting => "Lighting format or effect not supported",
         Denied::InvalidColorInput => "Enter six hexadecimal color digits",
         Denied::InvalidProfile => "Draft contains invalid profile fields",
@@ -731,8 +731,8 @@ fn profile_card(
         ProfileLightingFormat::Unknown => (
             "Format Unknown",
             if ui_family.puffco() == Some(Family::Proxy) {
-                "Proxy lighting format unverified; connect to see supported flash animations."
-            } else { "Lighting will be preserved until format is verified." },
+                "Proxy lighting format unverified · Connect to check animations."
+            } else { "Saved lighting preserved" },
         ),
         ProfileLightingFormat::Opaque => (
             "Opaque Format",
@@ -827,11 +827,12 @@ fn profile_card(
     {
         "Enter exactly six hexadecimal color digits"
     } else if model.preview_active() && !is_connected {
-        "Local preview only; never saved to a device"
+        "Local draft only"
     } else {
         match model.save_availability(snap, slot) {
-            Ok(()) if verified_demo => "Ready for explicit simulator save; no physical write",
-            Ok(()) if verified_live => "Ready for explicit flash save to this identified device",
+            Err(Denied::ConnectionUnverified) if preview_allowed => "",
+            Ok(()) if verified_demo => "Simulator only",
+            Ok(()) if verified_live => "Ready to save to device",
             Ok(()) => "Changes ready; physical writes are disabled",
             Err(d) => denied_text(d),
         }
@@ -1020,7 +1021,7 @@ fn profile_card(
                 })
                 .child(if simulator_enabled || live_key.is_some() {simulator_action(p, slot, true, can_save, live_key)}else{el().w(0.)}),
         )
-        .child(label(save_note, 12., 450., MUTED).wrap())
+        .child(if save_note.is_empty() { el() } else { label(save_note, 12., 450., MUTED).wrap() })
         .child(if let Some(note) = select_note {
             label(note, 12., 400., MUTED).wrap()
         } else {
@@ -1076,11 +1077,10 @@ fn profile_card(
                             .child(intensity_preset(slot, 0.75, draft.intensity, p, live_key))
                             .child(intensity_preset(slot, 1.0, draft.intensity, p, live_key))
                             .child(if can_author_xl { intensity_preset(slot, PEAK_XL_INTENSITY, draft.intensity, p, live_key) } else { el() }))
-                        .child(label(if observed_or_draft_xl {
+                        .child(if observed_or_draft_xl || can_author_xl { label(if observed_or_draft_xl {
                             if can_author_xl { "XL is a separate preset; choose 0-100% to leave XL." }
-                            else { "Saved XL stays unchanged on other edits. New XL edits require a verified 3DXL chamber." }
-                        } else if can_author_xl { "+ / - adjust 0-100%; XL is a separate 3DXL preset." }
-                        else { "Preset shortcuts; use + or - for finer control." }, 10.0, 400.0, DIM).wrap())
+                            else { "XL preserved · New XL edits require 3DXL." }
+                        } else { "XL requires 3DXL." }, 10.0, 400.0, DIM).wrap() } else { el() })
                 } else {
                     label("Read-only profile value.", 11.5, 400., MUTED)
                 })
@@ -1338,11 +1338,11 @@ pub fn view(
     let title=if live_key.is_some(){format!("{name} profiles")}
         else if simulator_enabled{format!("{name} simulator profiles")}
         else if is_connected {format!("{name} profile preview")}
-        else {format!("{name} local profile examples")};
-    let lead=if live_key.is_some(){"Select a saved slot to use it. Save to flash writes your edits to this device."}
-        else if simulator_enabled{"Changes apply only to this temporary simulator."}
-        else if is_connected{"Read only. A verified connection is required to select or save a profile."}
-        else {"Edit a local draft. Connect your device to select or save a profile."};
+        else {format!("{name} drafts")};
+    let lead=if live_key.is_some(){"Save to flash writes to this device."}
+        else if simulator_enabled{"Temporary simulator only"}
+        else if is_connected{"Read only · Verify connection to edit."}
+        else {"Connect to select or save."};
     let page = col().key("profiles-page").grow(1.0).w_full().min_h(0.0).min_w(0.0).gap(12.0)
         .scroll(ScrollSpec::default())
         .py(4.0)
@@ -1780,7 +1780,7 @@ mod family_tests {
         // Peak remembered: Peak vapor and LED options, Peak wording in sidebar/settings.
         let rt = render(disconnected(DeviceFamily::Peak), 2, (1440., 1200.));
         let t = texts(&rt);
-        assert!(t.contains("Peak Pro local profile examples"), "{t}");
+        assert!(t.contains("Peak Pro drafts"), "{t}");
         assert!(t.contains("Vapor intensity") && t.contains("Boost") && t.contains("Native mood"), "{t}");
         assert!(rt.find("profile-0-BoostTemperature-plus").is_some());
         assert!(rt.find("profile-0-mode-mood").is_some());
@@ -1793,7 +1793,7 @@ mod family_tests {
         // generation from the remembered family. Local color remains editable.
         let rt = render(disconnected(DeviceFamily::Proxy), 2, (1440., 1200.));
         let t = texts(&rt);
-        assert!(t.contains("Proxy local profile examples") && t.contains("Vapor control"), "{t}");
+        assert!(t.contains("Proxy drafts") && t.contains("Vapor control"), "{t}");
         assert!(!t.contains("Vapor intensity") && !t.contains("Boost") && !t.contains("Native mood"), "{t}");
         assert!(rt.find("profile-0-BoostTemperature-plus").is_none());
         assert!(rt.find("profile-0-mode-mood").is_none());
@@ -1801,7 +1801,7 @@ mod family_tests {
             assert!(rt.find(&format!("profile-0-anim-{anim}")).is_none(), "unverified Proxy anim {anim}");
         }
         assert!(rt.find("profile-0-anim-3").is_none());
-        assert!(t.contains("Proxy lighting format unverified") && t.contains("connect to see supported flash animations"), "{t}");
+        assert!(t.contains("Proxy lighting format unverified") && t.contains("Connect to check animations"), "{t}");
         assert!(rt.find("profile-0-mode-color").is_some());
         let settings = render(disconnected(DeviceFamily::Proxy), 6, (1440., 1400.));
         let st = texts(&settings);

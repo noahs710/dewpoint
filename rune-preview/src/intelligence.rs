@@ -351,7 +351,7 @@ fn refresh(s: &mut State) {
     lab.source = Some(stamp);
     lab.review = None;
 }
-fn route(s: &mut State, tab: Tab, tx: &mut Tx) {
+pub(crate) fn route(s: &mut State, tab: Tab, tx: &mut Tx) {
     if tab == Tab::Recent
         && s.selected_session
             .as_ref()
@@ -767,7 +767,7 @@ fn library(p: Palette, s: &State) -> El {
         page = page.child(text(if lab.library.is_empty() {
             "No saved sessions in this library."
         } else {
-            "No matching sessions. Clear filters to show all records."
+            "No matches. Clear filters."
         }));
     }
     for &index in found.iter().skip(n * 12).take(12) {
@@ -826,9 +826,9 @@ fn detail(p: Palette, s: &State) -> El {
 
 pub fn version(v: u32) -> String {
     match v {
-        3=>"Measured thermal telemetry • Device thermal-control grade when supported by recorded samples; no consumption, airflow or material rating.".into(),
-        2=>"Legacy score v2 · Original thermal/event-based weights retained. Temperature deficits and inferred events do not measure inhalation or material extraction.".into(),
-        0|1=>"Legacy score · Original thermal weights retained; no verified material or airflow measurements.".into(),
+        3=>"Device temperature tracking only · No airflow or material rating".into(),
+        2=>"Legacy score v2 · Thermal events are estimates, not airflow measurements.".into(),
+        0|1=>"Legacy score · Temperature only".into(),
         _=>format!("Score v{v} · Stored result. Component weights are unavailable.")
     }
 }
@@ -916,7 +916,7 @@ pub(crate) fn measurement_lines(quality: &dewpoint_core::scoring::MeasuredSessio
 
 pub(crate) fn display_score_summary(score: &dewpoint_core::scoring::ScoreBreakdown) -> String {
     if score.metrics.samples < 2 || !score.metrics.duration_s.is_finite() || score.metrics.duration_s <= 0. {
-        return "Historical measured telemetry is unavailable or insufficient. Stored score retained.".into();
+        return "Insufficient data · Stored score retained".into();
     }
     format!("Legacy thermal score (v{}): based on recorded temperatures and estimated timing; does not measure material, consumption or airflow.", score.scoring_version)
 }
@@ -969,7 +969,7 @@ mod score_display_tests {
         assert_eq!(rows[4], ("Observed time / plan", "Unavailable".into()));
         assert_eq!(super::measured_value(Some(f64::NAN), 0, "%"), "Unavailable");
         score.metrics.samples=0;
-        assert!(super::display_score_summary(&score).contains("unavailable or insufficient"));
+        assert_eq!(super::display_score_summary(&score), "Insufficient data · Stored score retained");
     }
 }
 

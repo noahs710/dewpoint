@@ -466,7 +466,7 @@ pub fn mic_picker(p: Palette, s: &State, snapshot: &Snapshot) -> El {
         |s| s.enumerate_microphones(),
     ));
     if base.is_none() {
-        body=body.child(label("Auto selects an available microphone or a uniquely active input when voice is enabled. Speak during startup if multiple microphones are available; manual selection remains available.",11.,400.,MUTED));
+        body=body.child(label("Multiple microphones? Speak during setup or select one.",11.,400.,MUTED));
     }
     match &model.catalog {
         Catalog::Idle => {}
