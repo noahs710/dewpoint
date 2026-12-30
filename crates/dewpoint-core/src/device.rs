@@ -570,11 +570,18 @@ impl PuffcoDevice {
     }
 
     pub async fn start_session(&self, slot: u8) -> Result<(), CoreError> {
+        self.start_session_checked(slot, || Ok(())).await
+    }
+
+    pub(crate) async fn start_session_checked(
+        &self, slot: u8, before_heat: impl FnOnce() -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
         if slot as usize >= SLOT_COUNT {
             return Err(CoreError::Invalid(format!("slot {slot} out of range")));
         }
         self.select_slot(slot).await.map_err(|e| e.at_start_stage(StartStage::SelectProfile))?;
         tokio::time::sleep(Duration::from_millis(30)).await;
+        before_heat()?;
         self.mode_cmd(7).await.map_err(|e| e.at_start_stage(StartStage::StartCommand))
     }
 

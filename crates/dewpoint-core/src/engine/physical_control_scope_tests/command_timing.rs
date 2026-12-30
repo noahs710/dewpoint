@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+mod delayed_replies;
+
 /// Deterministically witness negotiated overlap without wall-clock timing.
 /// Only synthetic, read-only commands issued after device opening are traced.
 struct ReadWindowWitness {

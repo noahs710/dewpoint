@@ -946,11 +946,39 @@ impl Drop for CommandReceiver {
 impl CommandReceiver {
     fn take_urgent(&self) -> Option<Cmd> { self.0.take_urgent() }
     async fn next(&self) -> Option<Cmd> { self.0.next().await }
-    fn stop_pending_for(&self, owner: &CommandOwner) -> bool { self.0.stop_pending_for(owner) }
     fn finish_stop(&self) { self.0.finish_stop(); }
     fn is_empty(&self) -> bool { self.0.is_empty() }
     fn is_closed(&self) -> bool { self.0.is_closed() }
 }
+#[derive(Default)]
+struct StopGuard<'a>(Option<(&'a CommandQueue, CommandOwner)>);
+
+impl StopGuard<'_> {
+    fn check(&self) -> Result<(), CoreError> {
+        if self.0.as_ref().is_some_and(|(queue, owner)| queue.stop_pending_for(owner)) {
+            return Err(CoreError::Invalid("Command superseded by Stop.".into()));
+        }
+        Ok(())
+    }
+
+    async fn read_only<T>(&self, read: impl std::future::Future<Output = Result<T, CoreError>>) -> Result<T, CoreError> {
+        let Some((queue, _)) = &self.0 else { return read.await };
+        tokio::pin!(read);
+        loop {
+            let notified = queue.wake.notified();
+            self.check()?;
+            tokio::select! {
+                biased;
+                _ = notified => continue,
+                result = &mut read => {
+                    self.check()?;
+                    return result;
+                }
+            }
+        }
+    }
+}
+
 fn command_channel() -> (CommandSender, CommandReceiver) {
     let queue = Arc::new(CommandQueue::default());
     (CommandSender(Arc::new(CommandSenderInner(queue.clone()))), CommandReceiver(queue))
@@ -1841,11 +1869,9 @@ impl Host {
         let queued_at = cmd.queued_at;
         let kind = command_latency_kind(&cmd.op);
         let urgent = priority_stop(&cmd.op);
-        let owner = CommandOwner::from_scope(cmd.scope.as_ref());
-        let stop_can_supersede = stop_supersedes(&cmd.op);
-        let stopped = || stop_can_supersede && owner.as_ref().is_some_and(|owner| rx.stop_pending_for(owner));
-        let denied = || control_denied("operation superseded by Stop before mutation");
-        let res = if stopped() { Err(denied()) } else { match cmd.scope {
+        let stop = StopGuard(CommandOwner::from_scope(cmd.scope.as_ref())
+            .filter(|_| stop_supersedes(&cmd.op)).map(|owner| (rx.0.as_ref(), owner)));
+        let res = if let Err(e) = stop.check() { Err(e) } else { match cmd.scope {
             Some(ScopedAdmission::Device(scope)) => match self.admit_physical_scope(&scope, &cmd.op) {
                 Ok(()) => match cmd.op {
                     Op::SaveProfileIfCurrent { profile, expected } =>
@@ -1854,11 +1880,8 @@ impl Host {
                 },
                 Err(e) => Err(e),
             },
-            Some(ScopedAdmission::Control(scope)) => match self.admit_control_scope(&scope, &cmd.op).await {
-                // A Stop arriving during the read-only physical preflight
-                // prevents its now-obsolete operation from entering mutation.
-                Ok(()) if stopped() => Err(denied()),
-                Ok(()) => self.handle_op(cmd.op).await,
+            Some(ScopedAdmission::Control(scope)) => match stop.read_only(self.admit_control_scope(&scope, &cmd.op)).await {
+                Ok(()) => self.handle_op_guarded(cmd.op, &stop).await,
                 Err(e) => Err(e),
             },
             Some(ScopedAdmission::LocalWithoutDevice) => {
@@ -1868,8 +1891,7 @@ impl Host {
                 } else { Err(control_denied("device owner changed before local operation")) }
             },
             Some(ScopedAdmission::History(scope)) => self.handle_history_scoped(scope, cmd.op),
-            Some(ScopedAdmission::Curve(scope)) => match self.admit_curve_scope(&scope,&cmd.op).await {
-                Ok(_) if stopped() => Err(denied()),
+            Some(ScopedAdmission::Curve(scope)) => match stop.read_only(self.admit_curve_scope(&scope, &cmd.op)).await {
                 Ok(backup) => self.op_run_curve_with_backup(&scope.curve.id,Some(backup)).await,
                 Err(e) => Err(e),
             },
@@ -1878,7 +1900,7 @@ impl Host {
                     && self.dev.is_some() && self.live.temp_display_epoch == Some(epoch)
                     && self.temp_display_tx.borrow().epoch() == Some(epoch)
                     && self.connection.status == ConnStatus::Connected {
-                    self.handle_op(cmd.op).await
+                    self.handle_op_guarded(cmd.op, &stop).await
                 } else { Err(control_denied("simulator ownership changed")) }
             }
             None if requires_observed_scope(&cmd.op) => Err(control_denied("missing captured ownership")),
@@ -2454,6 +2476,10 @@ impl Host {
 
 
     async fn handle_op(&mut self, op: Op) -> Result<(), CoreError> {
+        self.handle_op_guarded(op, &StopGuard::default()).await
+    }
+
+    async fn handle_op_guarded(&mut self, op: Op, stop: &StopGuard<'_>) -> Result<(), CoreError> {
         if matches!(&op, Op::Scan | Op::ConnectSimulator { .. } | Op::Disconnect | Op::RememberDevice(_)) {
             self.cancel_automatic_acquisition();
         }
@@ -2545,8 +2571,8 @@ impl Host {
                 Ok(())
             }
             Op::RefreshAll => self.op_refresh_all().await,
-            Op::Start { slot } => self.op_start(slot).await,
-            Op::StartTimed { slot, duration_s } => self.op_start_timed(slot, duration_s).await,
+            Op::Start { slot } => self.op_start_session(slot, None, stop).await,
+            Op::StartTimed { slot, duration_s } => self.op_start_session(slot, Some(duration_s), stop).await,
             Op::Stop => {
                 let dev = self.require_dev()?;
                 self.pending_start = None;
@@ -3378,15 +3404,7 @@ impl Host {
         Ok(())
     }
 
-    async fn op_start(&mut self, slot: Option<u8>) -> Result<(), CoreError> {
-        self.op_start_session(slot, None).await
-    }
-
-    async fn op_start_timed(&mut self, slot: Option<u8>, duration_s: f64) -> Result<(), CoreError> {
-        self.op_start_session(slot, Some(duration_s)).await
-    }
-
-    async fn op_start_session(&mut self, slot: Option<u8>, duration_override_s: Option<f64>) -> Result<(), CoreError> {
+    async fn op_start_session(&mut self, slot: Option<u8>, duration_override_s: Option<f64>, stop: &StopGuard<'_>) -> Result<(), CoreError> {
         let dev = self.require_dev()?;
         if let Some(target) = duration_override_s {
             if !target.is_finite() || !(UI_DURATION_MIN_S..=UI_DURATION_MAX_S).contains(&target) {
@@ -3422,8 +3440,10 @@ impl Host {
             dev.wake().await.map_err(|e| e.at_start_stage(StartStage::Wake))?;
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
-        self.verify_peak_activation_intensity(&dev, slot).await?;
-        dev.start_session(slot).await?;
+        stop.read_only(self.verify_peak_activation_intensity(&dev, slot)).await?;
+        dev.start_session_checked(slot, || stop.check().map_err(|_| CoreError::Invalid(
+            "Start superseded by Stop after profile selection. The selected profile may have changed.".into()
+        ))).await?;
         if let Some((target, delta)) = override_delta {
             if let Err(e) = dev.set_absolute_overrides(None, Some(delta)).await {
                 let stopped = dev.stop_session().await;
@@ -4986,9 +5006,14 @@ async fn apply_curve_setpoint(dev: &PuffcoDevice, run: &mut CurveRun, live: &Liv
                 next
             } else { current }
         } else { *self.temp_display_tx.borrow() };
-        let heater_cmd_read = dev.read_f("heater_cmd").await.ok().filter(|v| v.is_finite());
+        let (command, raw) = if dev.client.can_group_reads() {
+            tokio::join!(biased; dev.read_f("heater_cmd"), dev.read_heater_raw_temperature())
+        } else {
+            (dev.read_f("heater_cmd").await, dev.read_heater_raw_temperature().await)
+        };
+        let heater_cmd_read = command.ok().filter(|v| v.is_finite());
         let heater_cmd = heater_cmd_read.unwrap_or(prev.heater_cmd_f);
-        let (heater_raw, heater_raw_status) = match dev.read_heater_raw_temperature().await {
+        let (heater_raw, heater_raw_status) = match raw {
             Ok(Some(value)) => (Some(value), HeaterRawStatus::Measured),
             Ok(None) => (None, HeaterRawStatus::Unavailable),
             Err(error) => {
