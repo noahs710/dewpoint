@@ -300,17 +300,18 @@ pub fn chamber_guidance(snap: &Snapshot, x: &crate::experience::Experience) -> V
         return vec!["Connect a device to track chamber care.".into()];
     };
     let count = d.dabs_total;
+    let family = dewpoint_core::fields::DeviceFamily::from_family(d.family);
+    let interval = cleaning_interval(family);
     let base = x.profile()["service"]
         .as_u64()
         .and_then(|a| count.checked_sub(a as u32));
     match base {
-        Some(n) if n >= 20 => out.push(format!("Cleaning due: {n} sessions since the last owner-confirmed inspection. Inspect the chamber when fully cool.")),
-        Some(n) => out.push(format!("Next chamber inspection in about {} sessions.", 20u32.saturating_sub(n))),
-        None => out.push("Mark an inspection to start the cleaning countdown.".into()),
+        Some(n) if n >= interval => out.push(format!("Time for a clean: {n} dabs since the last one. A {} is due a clean every {interval} dabs — clean it once fully cool, then tick the steps below.", family.label())),
+        Some(n) => out.push(format!("Next clean in about {} dabs (every {interval} on your {}).", interval.saturating_sub(n), family.label())),
+        None => out.push("No clean recorded yet. Clean the chamber, tick the three steps below and confirm — then we'll count down to the next one for you.".into()),
     }
     out.push(format!(
-        "Chamber lifetime: {} sessions · {} odometer cycles · {}",
-        d.dabs_total,
+        "Lifetime so far: {count} dabs · {} lifetime heat cycles · chamber {}",
         d.odom_cycles,
         d.chamber.label()
     ));
@@ -323,12 +324,12 @@ pub fn chamber_guidance(snap: &Snapshot, x: &crate::experience::Experience) -> V
         }
     }
     if !errors.is_empty() {
-        out.push(format!("Recent measured target tracking error: {:.1} F across {} saved records with this device label. Temperature deviations are not a chamber diagnosis.", errors.iter().sum::<f64>() / errors.len() as f64, errors.len()));
+        out.push(format!("Recent dabs averaged {:.1}°F away from target ({} saved records with this device name). That's just tracking info — not a chamber diagnosis.", errors.iter().sum::<f64>() / errors.len() as f64, errors.len()));
     } else {
-        out.push("Recent measured target tracking error unavailable for this device label.".into());
+        out.push("Recent tracking error isn't available for this device name yet.".into());
     }
     out.push(format!(
-        "Owner-confirmed maintenance entries: {}.",
+        "Confirmed cleans logged: {}.",
         x.profile()["service_log"].as_array().map_or(0, Vec::len)
     ));
     out
@@ -395,6 +396,86 @@ pub fn confirm_maintenance(
     ))
 }
 
+/// Dabs between chamber cleans: Proxy every 20, Peak Pro and CARTA every 40.
+pub fn cleaning_interval(family: dewpoint_core::fields::DeviceFamily) -> u32 {
+    match family {
+        dewpoint_core::fields::DeviceFamily::Proxy => 20,
+        _ => 40,
+    }
+}
+
+pub struct CleaningStatus {
+    pub since: u32,
+    pub interval: u32,
+    pub remaining: u32,
+    pub due: bool,
+    pub family_label: &'static str,
+}
+
+pub fn cleaning_status(snap: &Snapshot, x: &crate::experience::Experience) -> Option<CleaningStatus> {
+    let family = snap.device_family();
+    let interval = cleaning_interval(family);
+    let (total, baseline) = if let Some(d) = snap.device.as_ref().filter(|d| !d.is_demo) {
+        (d.dabs_total, x.profile()["service"].as_u64()? as u32)
+    } else if snap.carta.as_ref().is_some_and(|c| c.connected) {
+        (snap.sessions.len() as u32, x.profile()["service"].as_u64().unwrap_or(0) as u32)
+    } else {
+        return None;
+    };
+    let since = total.saturating_sub(baseline);
+    let due = since >= interval;
+    let remaining = if due { 0 } else { interval - (since % interval) };
+    Some(CleaningStatus { since, interval, remaining, due, family_label: family.label() })
+}
+
+fn cleaning_notify_key(snap: &Snapshot, x: &crate::experience::Experience) -> String {
+    let baseline = x.profile()["service"].as_u64().unwrap_or(0);
+    let threshold = cleaning_status(snap, x).map_or(0, |s| s.since / s.interval.max(1));
+    format!("{baseline}:{threshold}")
+}
+
+pub fn cleaning_popup_due(snap: &Snapshot, x: &crate::experience::Experience) -> bool {
+    let Some(status) = cleaning_status(snap, x) else {
+        return false;
+    };
+    if !status.due {
+        return false;
+    }
+    let notified = x.profile()["cleaning_notified"].as_str().unwrap_or("");
+    notified != cleaning_notify_key(snap, x)
+}
+
+pub fn mark_cleaning_notified(x: &mut crate::experience::Experience, snap: &Snapshot, live: bool) {
+    let key = cleaning_notify_key(snap, x);
+    x.set("cleaning_notified", serde_json::json!(key), live);
+}
+
+pub fn cleaning_popup_view(p: crate::Palette, s: &State, snap: &Snapshot) -> rune::El {
+    use rune::{col, row};
+    let Some(status) = cleaning_status(snap, &s.experience) else {
+        return col();
+    };
+    col().key("cleaning-popup").w_full().min_w(0.).gap(10.).padding(4.)
+        .child(crate::label("\u{2726}  Time for a chamber clean", 20., 700., crate::TEXT).wrap_anywhere())
+        .child(crate::label(
+            format!(
+                "{} dabs since the last clean — a {} is due one every {} dabs. Clean it once fully cool, then tick the steps in Device care to restart the countdown.",
+                status.since, status.family_label, status.interval
+            ),
+            13., 400., crate::MUTED,
+        ).w_full().wrap_anywhere())
+        .child(row().w_full().gap(8.).flex_wrap()
+            .child(crate::experience::chip(p, "Open Device care").key("cleaning-open-care").role("button").label("Open Device care").focusable(true)
+                .on_press(|state: &mut State, tx: &mut rune::Tx| {
+                    let snap = state.bridge.snapshot();
+                    mark_cleaning_notified(&mut state.experience, &snap, state.live_launch);
+                    state.navigation.open(crate::navigation_model::Overlay::None);
+                    state.page(6);
+                    crate::settings_nav::open(state, Some(4), tx);
+                }))
+            .child(crate::experience::chip(p, "Remind me later").key("cleaning-later").role("button").label("Remind me later").focusable(true)
+                .on_press(|state: &mut State| state.overlay(crate::navigation_model::Overlay::None))))
+}
 pub fn battery_lab(x: &crate::experience::Experience, snap: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
     let runs = x.profile()["battery_runs"]
@@ -3037,6 +3118,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         for l in chamber_guidance(&snap, x) {
             card = card.child(line(l));
         }
+        card = card.child(line("Tick each step as you do it: wipe with isopropyl alcohol, swab out residue, then let it dry completely."));
         let checklist = chamber_checklist(x);
         let mut checks = row().gap(5.).flex_wrap();
         for (i, name) in ["ISO wipe", "Swab chamber", "Dry fully"].iter().enumerate() {
@@ -3795,11 +3877,11 @@ mod tests {
         let mut x = crate::experience::Experience::default();
         x.key = "device:SERIAL-SECRET-123".into();
         let lines = chamber_guidance(&s, &x);
-        assert!(lines.iter().any(|l| l.contains("Mark an inspection")));
+        assert!(lines.iter().any(|l| l.contains("No clean recorded yet")));
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("Chamber lifetime: 50 sessions"))
+                .any(|l| l.contains("Lifetime so far: 50 dabs"))
         );
         assert!(confirm_maintenance(&mut x, &s, false).is_err());
         for i in 0..3 {
@@ -3813,7 +3895,30 @@ mod tests {
         assert_eq!(x.profile()["service"], json!(50));
         assert_eq!(chamber_checklist(&x), [false, false, false]);
         let lines = chamber_guidance(&s, &x);
-        assert!(lines.iter().any(|l| l.contains("Next chamber inspection")));
+        assert!(lines.iter().any(|l| l.contains("Next clean in about")));
+        let status = cleaning_status(&s, &x).unwrap();
+        assert_eq!((status.since, status.interval, status.remaining, status.due), (0, 40, 40, false));
+        assert!(!cleaning_popup_due(&s, &x));
+    }    #[test]
+    fn cleaning_countdown_uses_family_intervals_and_popup_once_per_threshold() {
+        let mut s = device_snapshot(); // Peak Pro, 50 lifetime dabs
+        let mut x = crate::experience::Experience::default();
+        x.key = "device:SERIAL-SECRET-123".into();
+        x.prefs["device:SERIAL-SECRET-123"]["service"] = json!(10);
+        let st = cleaning_status(&s, &x).unwrap();
+        assert_eq!((st.since, st.interval, st.remaining, st.due), (40, 40, 0, true));
+        assert!(cleaning_popup_due(&s, &x));
+        mark_cleaning_notified(&mut x, &s, false);
+        assert!(!cleaning_popup_due(&s, &x));
+        s.device.as_mut().unwrap().dabs_total = 55;
+        assert!(!cleaning_popup_due(&s, &x), "same due period does not re-notify");
+        s.device.as_mut().unwrap().dabs_total = 90;
+        assert!(cleaning_popup_due(&s, &x), "next 40-dab threshold notifies again");
+        // Proxy cleans every 20.
+        s.device.as_mut().unwrap().family = Family::Proxy;
+        s.device.as_mut().unwrap().dabs_total = 25;
+        let proxy = cleaning_status(&s, &x).unwrap();
+        assert_eq!((proxy.interval, proxy.remaining), (20, 5));
     }
 
     #[test]
@@ -4056,7 +4161,7 @@ mod tests {
         s.sessions = rows.to_vec();
         let x = crate::experience::Experience::default();
         assert!(device_events(&x, &s, "Heating").join(" ").contains("device thermal S 96.0/100"));
-        assert!(chamber_guidance(&s, &x).join(" ").contains("0.0 F across 2 saved records"));
+        assert!(chamber_guidance(&s, &x).join(" ").contains("averaged 0.0\u{00B0}F away from target (2 saved records"));
         assert!(cloud_lab_lines(&current, &rows).join(" ").contains("1 comparable peers"));
         let workspace = workspace_lines(&rows).join(" ");
         assert!(workspace.contains("average 96.0/100") && workspace.contains("1 historical scored records (separate algorithms)"));

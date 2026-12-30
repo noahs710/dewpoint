@@ -1,5 +1,5 @@
 use crate::{
-    MUTED, Palette, State,
+    MUTED, Palette, State, TEXT,
     experience::{Experience, chip, choice},
     label,
 };
@@ -7,34 +7,58 @@ use dewpoint_core::snapshot::Snapshot;
 use rune::{El, Tx, col, row};
 use serde_json::json;
 
-const LOOKS: [(&str, u32, u32, u32); 5] = [
-    ("Standard", 0, 0, 0),
-    ("Cyberpunk", 0xff4cb8, 0x35f7ff, 0x170c27),
-    ("Minimal", 0xf2f4fa, 0xb3bac4, 0x141517),
-    ("Hologram", 0x6bfff2, 0xc999ff, 0x062638),
-    ("Retro", 0xffc670, 0xf77654, 0x321826),
+/// (name, primary, secondary, base, glass tint, glass reflection, atmosphere);
+/// 255 means "leave unchanged" for tint/reflection/atmosphere.
+const LOOKS: [(&str, u32, u32, u32, u8, u8, u8); 10] = [
+    ("Standard", 0, 0, 0, 255, 255, 255),
+    ("Cyberpunk", 0xff4cb8, 0x35f7ff, 0x170c27, 60, 40, 110),
+    ("Minimal", 0xf2f4fa, 0xb3bac4, 0x141517, 20, 15, 90),
+    ("Hologram", 0x6bfff2, 0xc999ff, 0x062638, 45, 70, 125),
+    ("Retro", 0xffc670, 0xf77654, 0x321826, 55, 25, 100),
+    ("Vaporwave", 0xff71ce, 0x01cdfe, 0x1a0533, 65, 45, 120),
+    ("Forest", 0x7ee787, 0x2f9e6e, 0x0a1f14, 35, 60, 95),
+    ("Sunset", 0xffb347, 0xff5e62, 0x2d0a1e, 50, 30, 115),
+    ("Glacier", 0xa5f3fc, 0x818cf8, 0x0b1026, 25, 75, 105),
+    ("Royal", 0xffd700, 0xc9bfff, 0x1c1033, 45, 85, 110),
 ];
 pub fn rank(n: usize) -> usize {
     [1, 3, 6, 10].into_iter().filter(|v| n >= *v).count()
 }
 pub fn hud(mut p: Palette, s: &Snapshot, x: Option<&Experience>) -> Palette {
     let i = x.map_or(0, |v| v.setting("look") as usize);
-    if i > 0 && i <= rank(s.achievements.iter().filter(|a| a.unlocked).count()) {
-        let (_, fg, alt, bg) = LOOKS[i];
+    let allowed = i > 0 && i < LOOKS.len() && (i <= rank(s.achievements.iter().filter(|a| a.unlocked).count())
+        || x.is_some_and(|v| crate::unlockables::is_unlocked(v, &format!("look-{i}"))));
+    if allowed {
+        let (_, fg, alt, bg, tint, refl, atm) = LOOKS[i];
         p.primary = fg;
         p.secondary = alt;
         p.tint = fg;
         p.base = bg;
         p.bottom = bg;
+        p.blooms = [alt, fg, alt];
+        if tint != 255 {
+            p.glass = p.glass.with_value(1, tint).with_value(2, refl);
+        }
+        if atm != 255 {
+            p.atmosphere = atm;
+        }
     }
     p
 }
 pub fn hud_looks(p: Palette, x: &Experience, s: &Snapshot) -> El {
     let level = rank(s.achievements.iter().filter(|a| a.unlocked).count());
+    let extra_unlocked = (5..LOOKS.len())
+        .filter(|i| crate::unlockables::is_unlocked(x, &format!("look-{i}")))
+        .count();
     let out = col().w_full().min_w(0.).gap(10.)
-        .child(label(format!("HUD looks · {} of 5 unlocked", level + 1), 13., 600., MUTED));
+        .child(label(format!("HUD looks · {} of {} unlocked", level + 1 + extra_unlocked, LOOKS.len()), 13., 600., MUTED))
+        .child(label("A look recolours the HUD and resets its glass and glow. The HUD opens while you try looks.", 11.5, 400., MUTED).wrap_anywhere());
     let mut looks = row().gap(5.).flex_wrap();
-    for (i, (name, _, _, _)) in LOOKS.iter().enumerate() {
+    for (i, (name, _, _, _, _, _, _)) in LOOKS.iter().enumerate() {
+        let is_new = i >= 5;
+        if is_new && !crate::unlockables::is_unlocked(x, &format!("look-{i}")) {
+            continue;
+        }
         looks = looks.child(
             chip(
                 p,
@@ -48,16 +72,18 @@ pub fn hud_looks(p: Palette, x: &Experience, s: &Snapshot) -> El {
                     name
                 ),
             )
-            .disabled(i > level)
-            .on_press(move |s: &mut State| {
-                if i <= rank(
+            .disabled(i > level && !is_new)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.hud_edit_preview(tx);
+                let allowed = i <= rank(
                     s.bridge
                         .snapshot()
                         .achievements
                         .iter()
                         .filter(|a| a.unlocked)
                         .count(),
-                ) {
+                ) || crate::unlockables::is_unlocked(&s.experience, &format!("look-{i}"));
+                if allowed {
                     s.experience.set("look", json!(i), s.live_launch)
                 }
             }),
@@ -65,7 +91,6 @@ pub fn hud_looks(p: Palette, x: &Experience, s: &Snapshot) -> El {
     }
     out.child(looks)
 }
-
 pub fn presets(p:Palette,x:&Experience)->El {
     let out=col().w_full().min_w(0.).gap(10.)
         .child(choice(p,x,"preset","Preset",&["A","B","C"]))
@@ -95,11 +120,25 @@ pub fn presets(p:Palette,x:&Experience)->El {
 
 pub fn floating_controls(p: Palette, s: &State) -> El {
     let x = &s.experience;
-    row().w_full().min_w(0.).flex_wrap().center_y().gap(8.)
-        .child(choice(p, x, "mini", "Window", &["Default", "Mini-player"]))
-        .child(chip(p, if s.hud_lifecycle.wants_open() { "Hide HUD" } else { "Show HUD" })
-            .key("personalization-hud-visibility")
-            .on_press(|s: &mut State, tx: &mut Tx| s.toggle_hud(tx)))
+    let cur = (x.setting("mini"), x.setting("adaptive"));
+    let mut modes = row().w_full().min_w(0.).flex_wrap().center_y().gap(8.)
+        .child(label("HUD window", 13., 600., TEXT));
+    for (title, mini, adaptive) in [("Full", 0u64, 0u64), ("Compact", 1, 0), ("Auto-compact", 0, 1)] {
+        let active = cur == (mini, adaptive);
+        modes = modes.child(chip(p, if active { format!("• {title}") } else { title.to_string() })
+            .key(format!("hud-window-{title}"))
+            .role("button")
+            .label(title)
+            .focusable(true)
+            .on_press(move |state: &mut State, tx: &mut Tx| {
+                state.hud_edit_preview(tx);
+                state.experience.set("mini", json!(mini), state.live_launch);
+                state.experience.set("adaptive", json!(adaptive), state.live_launch);
+            }));
+    }
+    col().w_full().min_w(0.).gap(4.)
+        .child(modes)
+        .child(label("Full keeps every widget. Compact is the small player. Auto-compact shrinks only while idle and not heating.", 11.5, 400., MUTED).wrap_anywhere())
 }
 pub fn colors(mut p: Palette, x: &Experience) -> Palette {
     match x.setting("gradient") {

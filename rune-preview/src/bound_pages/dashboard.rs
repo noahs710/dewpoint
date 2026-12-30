@@ -158,11 +158,11 @@ fn control_button(
         .min_h(40.0)
         .radius(11.0)
         .center()
-        .fill(if prominent { c(role_color) } else { ca(p.chrome_surface(), 0.88) })
+        .fill(if prominent { c(role_color) } else { ca(0xffffff, 0.055) })
         .linear_gradient(2.35, [
-            (0.,ca(0xffffff,if prominent {0.13}else{0.11})),
+            (0.,ca(0xffffff,if prominent {0.13}else{0.07})),
             (0.55,ca(0xffffff,0.00)),
-            (1.,ca(0x000000,if prominent {0.035}else{0.13})),
+            (1.,ca(0x000000,if prominent {0.035}else{0.02})),
         ])
         .border(1.0, ca(if prominent { role_color } else { p.pearl() }, 0.30))
         .with_feedback(if prominent { role_color } else { p.primary }, true)
@@ -200,7 +200,7 @@ fn draft_chip(
     let button=el().key(key).role("button").label(semantic_label)
         .h(32.).min_h(32.).min_w(40.).px(10.).radius(10.).center()
         .aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
-        .fill(ca(p.chrome_surface(),0.75))
+        .fill(ca(0xffffff,0.055))
         .border(1.,ca(p.pearl(),if enabled {0.24}else{0.09}))
         .child(label(title,12.,600.,if enabled {TEXT}else{DIM}));
     if let Some(g)=available {
@@ -306,10 +306,10 @@ fn apply_target(p: Palette, s: &Snapshot, controls: Option<&DashboardControls>) 
     disabled_button(p, "Apply to active profile", true).key("physical-target-apply")
 }
 
-fn inset(p: Palette) -> El {
+fn inset(_p: Palette) -> El {
     col()
         .radius(12.0)
-        .fill(ca(p.base, 0.46))
+        .fill(ca(0xffffff, 0.035))
         .border(1.0, ca(0xffffff, 0.06))
 }
 fn disabled_button(p: Palette, text: &str, accent: bool) -> El {
@@ -709,143 +709,43 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
     };
     inset(p).key("dashboard-trace-chart").w_full().h(h).min_h(h).center().child(plot)
 }
-fn daily_card(p: Palette, m: &DeckView, width: f32) -> El {
-    use crate::dashboard_view_model::DailyAction;
-    let d = &m.daily;
-    let present = !d.id.is_empty();
-    if d.retired && !d.completed {
-        return panel(p).key("dashboard-daily-challenge").w_full().min_w(0.)
-            .padding(14.).gap(9.).border(1.,ca(p.secondary,0.18))
-            .child(row().w_full().min_w(0.).gap(8.).center_y().flex_wrap()
-                .child(label("LEGACY CHALLENGES",11.,700.,MUTED).grow(1.).min_w(0.).wrap())
-                .child(pill("RETIRED",p.secondary).key("dashboard-daily-status")))
-            .child(label("Legacy challenges retired",16.,600.,TEXT).w_full().min_w(0.).wrap())
-            .child(label("New recordings show measured telemetry only. Previously earned XP is retained.",11.,400.,MUTED).w_full().min_w(0.).wrap().key("dashboard-daily-description"));
-    }
-    if present && d.dismissed {
-        // Minimized challenges live in the sidebar under Manage Puffco instead of
-        // taking a full-width dashboard card.
-        return el();
-    }
-    let title = if present {
-        d.title.as_str()
-    } else {
-        "No challenge loaded"
+fn device_care_card(p: Palette, x: &crate::experience::Experience, snap: &Snapshot) -> El {
+    let status = crate::flow::cleaning_status(snap, x);
+    let (pill_text, headline, detail) = match &status {
+        Some(st) if st.due => (
+            "CLEAN DUE",
+            "Time for a chamber clean".to_string(),
+            format!("{} dabs since the last clean · due every {} on your {}.", st.since, st.interval, st.family_label),
+        ),
+        Some(st) => (
+            "ON TRACK",
+            "Device care".to_string(),
+            format!("Next clean in about {} dabs (every {} on your {}).", st.remaining, st.interval, st.family_label),
+        ),
+        None => (
+            "NOT STARTED",
+            "Device care".to_string(),
+            "Clean the chamber once, then tick the steps in Device care to start the countdown.".to_string(),
+        ),
     };
-    let desc = if !present {
-        "No saved daily state available"
-    } else if d.dismissed {
-        "Completed challenge dismissed"
-    } else {
-        d.description.as_str()
-    };
-    let status = if !present {
-        "UNAVAILABLE"
-    } else if d.dismissed {
-        "DISMISSED"
-    } else if d.completed {
-        if d.retired { "HISTORICALLY EARNED" } else { "COMPLETED" }
-    } else {
-        "IN PROGRESS"
-    };
-    let pct = if d.goal > 0.0 {
-        d.progress / d.goal
-    } else {
-        0.0
-    };
-    let progress_value = if present {
-        format!("{:.0} / {:.0} {}", d.progress, d.goal, d.unit)
-    } else {
-        "-- / --".into()
-    };
-    let compact = width < 520.0;
-    let streak = pill(if present { if d.retired { format!("Legacy {} day streak",d.streak) } else { format!("{} day streak", d.streak) } } else { "No data".into() },p.secondary)
-        .key("dashboard-daily-streak");
-    let mut header = row().w_full().min_w(0.0).gap(10.0).center_y()
-        .child(tile("+",p.secondary,38.0))
-        .child(col().grow(1.0).min_w(0.0).gap(5.0)
-            .child(label(if d.retired { "LEGACY CHALLENGE" } else { "DAILY CHALLENGE" },11.0,700.0,p.secondary).w_full().min_w(0.0).wrap_anywhere())
-            .child(label(title,16.0,600.0,TEXT).w_full().min_w(0.0).wrap_anywhere())
-            .child(label(desc,11.0,400.0,MUTED).w_full().min_w(0.0).wrap_anywhere().key("dashboard-daily-description")));
-    // When the description and badge do not comfortably fit in one row,
-    // preserve both using a separate aligned row; never intrude into the
-    // hardware column.
-    let mut card = panel(p).key("dashboard-daily-challenge").w_full().min_w(0.0)
-        .padding(14.0).gap(9.0).border(1.0,ca(p.secondary,0.30));
-    if compact {
-        card = card.child(header).child(row().w_full().min_w(0.0).justify_end().child(streak));
-    } else {
-        header = header.child(streak);
-        card = card.child(header);
-    }
-    if !d.retired {
-    card = card.child(progress(p,pct,p.secondary))
-        .child(row().w_full().min_w(0.0).gap(6.0).center_y().flex_wrap().justify_between()
-            .child(mono(progress_value,11.0,DIM).min_w(0.0).shrink().wrap_anywhere().key("dashboard-daily-progress-text"))
-            .child(pill(status,p.secondary).key("dashboard-daily-status")));
-    } else {
-        card=card.child(row().w_full().min_w(0.).justify_end().child(pill(status,p.secondary).key("dashboard-daily-status")));
-    }
-    if present && d.completed {
-        let mut actions = row().gap(6.0).min_w(0.0).flex_wrap();
-        for (action, title) in [
-            (DailyAction::Reroll, "Reroll"),
-            (DailyAction::Dismiss, "Dismiss"),
-            (DailyAction::Show, "Show"),
-        ] {
-            if m.daily_action(action).is_some() {
-                let date = d.date.clone();
-                let id = d.id.clone();
-                let round = d.round;
-                let dismissed = d.dismissed;
-                actions = actions.child(
-                    pill(title, p.primary)
-                        .key(format!("daily-{title}"))
-                        .role("button")
-                        .label(title)
-                        .focusable(true)
-                        .with_feedback(p.primary, true)
-                        .on_press(move |state: &mut State| {
-                            if state.bridge.pending_count() != 0 {
-                                return;
-                            }
-                            let snap = state.bridge.snapshot();
-                            let latest = DeckView::from_snapshot(
-                                &snap,
-                                &state.bridge.temperature_display(),
-                                std::time::Instant::now(),
-                            );
-                            // A click on an older challenge card must not claim or dismiss a replacement round.
-                            if latest.daily.date != date
-                                || latest.daily.id != id
-                                || latest.daily.round != round
-                                || latest.daily.dismissed != dismissed
-                            {
-                                return;
-                            }
-                            if let Some(op) = latest.daily_action(action) {
-                                state.submit_daily_action(op);
-                            }
-                        }),
-                );
-            }
-        }
-        card = card.child(
-            row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y()
-                .justify_between()
-                .child(label(
-                    if d.retired {format!("Previously earned {} XP",d.earned_xp_today)}else{format!("{} XP earned today", d.earned_xp_today)},
-                    11.0,
-                    500.0,
-                    MUTED,
-                ).min_w(0.0).shrink().wrap_anywhere())
-                .child(actions),
-        );
-    }
-    card
+    panel(p).key("dashboard-device-care").w_full().min_w(0.).padding(14.).gap(9.).border(1., ca(p.secondary, 0.18))
+        .child(row().w_full().min_w(0.).gap(8.).center_y().flex_wrap()
+            .child(label("DEVICE CARE", 11., 700., MUTED).grow(1.).min_w(0.).wrap())
+            .child(pill(pill_text, p.secondary).key("dashboard-device-care-status")))
+        .child(label(headline, 16., 600., TEXT).w_full().min_w(0.).wrap())
+        .child(label(detail, 11., 400., MUTED).w_full().min_w(0.).wrap().key("dashboard-device-care-detail"))
+        .child(row().w_full().min_w(0.).justify_end()
+            .child(pill("Open Device care", p.primary)
+                .key("dashboard-device-care-open")
+                .role("button")
+                .label("Open Device care")
+                .focusable(true)
+                .with_feedback(p.primary, true)
+                .on_press(|state: &mut State, tx: &mut rune::Tx| {
+                    state.page(6);
+                    crate::settings_nav::open(state, Some(4), tx);
+                })))
 }
-/// Start and Stop are mutually exclusive when the snapshot proves idle, but
-/// an uncertain/transitioning/pending device must retain scoped emergency Stop.
 fn session_action_visibility(s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, heating: bool) -> (bool, bool) {
     use dewpoint_core::fields::OpState;
     let now = controls.map_or_else(now_ms, |g| g.now);
@@ -867,7 +767,7 @@ fn session_status_color(s: &Snapshot, m: &DeckView, heating: bool, starting: boo
         _ => MUTED,
     }
 }
-fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32), plot: u64) -> El {
+fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, viewport: (f32, f32), plot: u64, x: &crate::experience::Experience) -> El {
     let (status, name, temperature, _) = device_status(s, m);
     let heating = m.operating_state(s).is_heating() || s.live.heating
         || s.live.state.is_heating() || s.session.active || s.curve_run.is_some();
@@ -985,9 +885,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                     info
                 } else {label("Waiting for profile",12.,500.,MUTED).wrap()}))),
         );
-    if !m.daily.dismissed {
-        left = left.child(daily_card(p, m, viewport.0));
-    }
+    left = left.child(device_care_card(p, x, s));
     left.child(
             panel(p)
                 .padding(15.0)
@@ -1515,15 +1413,15 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport:(f32,f
     }
     let mut content = col().w(width).gap(if small {10.} else {16.}).child(hero)
         .child(super::first_look::workspace(p, &snap.sessions, x, width, short));
-    if model.daily.completed && !model.daily.dismissed {
-        content = content.child(daily_card(p, model, width));
+    if crate::flow::cleaning_status(&snap, x).is_some() {
+        content = content.child(device_care_card(p, x, &snap));
     }
     col().key("dashboard-disconnected").w_full().grow(1.)
         .scroll(ScrollSpec::default()).py(4.).px(gutter)
         .child(row().w_full().justify_center().child(content))
 }
 
-fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: f32) -> El {
+fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: f32, x: &crate::experience::Experience) -> El {
     let gutter=deck_hover_clearance(viewport_width);
     let width=deck_inner_width(viewport_width);
     let (status, _, temperature, _) = device_status(snap, model);
@@ -1577,9 +1475,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
         .child(dial).child(col().key("carta-monitor-info").grow(1.).min_w(0.).child(info));
     let mut monitor = col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.).px(gutter)
         .child(layout);
-    if !model.daily.dismissed {
-        monitor = monitor.child(daily_card(p, model, width));
-    }
+    monitor = monitor.child(device_care_card(p, x, snap));
     monitor
 }
 
@@ -1591,7 +1487,7 @@ pub fn view(
     viewport: (f32, f32),x:&crate::experience::Experience,reduced:bool,
 ) -> El {
     if matches!(model.device, DeviceView::CartaReadOnly { connected:true,.. }) {
-        return carta_monitor(p, snap, model, viewport.0);
+        return carta_monitor(p, snap, model, viewport.0, x);
     }
     if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_) | DeviceView::CartaReadOnly {connected:false,..}) {
         return disconnected_landing(p, snap, model, viewport,x,reduced);
@@ -1619,14 +1515,14 @@ pub fn view(
     if let Some(tray) = hidden_tray(p, x) { page = page.child(tray); }
     if stacked || !has_right {
         let mut column = col().w_full().gap(12.0)
-            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot")).w(left_w).min_w(0.0));
+            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot"), x).w(left_w).min_w(0.0));
         if has_right {
             column = column.child(right(p, snap, model, controls, right_w, x).key("dashboard-right").w(right_w).min_w(0.0));
         }
         page.child(column)
     } else {
         page.child(row().w_full().gap(12.0)
-            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot")).w(left_w).min_w(0.0))
+            .child(left(p, snap, model, controls, (left_w, viewport.1), x.setting("plot"), x).w(left_w).min_w(0.0))
             .child(right(p, snap, model, controls, right_w, x).key("dashboard-right").w(right_w).min_w(0.0)))
     }
 }
@@ -1791,7 +1687,7 @@ mod interaction_tests {
 
     #[test]
     fn daily_hover_rim_stays_inside_scroll_clip_at_narrow_and_full_widths() {
-        for (size, scale, connected) in [((720.,960.),1.25,true),((1180.,960.),1.,true),((1440.,960.),1.25,false)] {
+        for (size, scale, connected) in [((720.,960.),1.25,true),((1180.,960.),1.,true),((1440.,960.),1.25,true)] {
             let mut snap=Snapshot::default();
             if connected {
                 snap.connection.status=ConnStatus::Connected;
@@ -1807,18 +1703,18 @@ mod interaction_tests {
             let mut rt=Runtime::new(state,crate::view,size,rune::Env::new(true,scale));
             rt.frame(0.);
             let get=|rt:&Runtime<State>, key:&str|rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key)).expect(key);
-            let resting=get(&rt,"dashboard-daily-challenge");
+            let resting=get(&rt,"dashboard-device-care");
             assert!(resting.visible[2]>0. && resting.visible[3]>8., "card not visible at {size:?}");
             let x=resting.visible[0]+resting.visible[2]/2.;
             let y=resting.visible[1]+resting.visible[3]/2.;
             rt.pointer_move(x,y);
             rt.frame(0.2);
             rt.frame(0.3);
-            let card=get(&rt,"dashboard-daily-challenge");
+            let card=get(&rt,"dashboard-device-care");
             let page=get(&rt,"dashboard-page");
             assert!((card.scale-resting.scale).abs()<0.00001 && (card.scale-1.).abs()<0.00001,
-                "passive daily card has no hover scaling: {size:?}");
-            assert_eq!(card.rect, resting.rect, "passive daily card has stable geometry on hover: {size:?}");
+                "passive device care card has no hover scaling: {size:?}");
+            assert_eq!(card.rect, resting.rect, "passive device care card has stable geometry on hover: {size:?}");
             // Leave at least one logical pixel for the glass's reflective rim on
             // each horizontal edge, not merely a nonempty clipped rectangle.
             assert!(card.rect[0]>=page.visible[0]+1. && card.rect[0]+card.rect[2]<=page.visible[0]+page.visible[2]-1.,
@@ -1828,55 +1724,46 @@ mod interaction_tests {
         }
     }
     #[test]
-    fn retired_incomplete_daily_has_no_progress_or_reward_controls() {
-        let mut snap=Snapshot::default();
-        snap.daily=dewpoint_core::daily::DailyInfo {retired:true,id:"retired".into(),title:"Old task".into(),description:"Old instructions".into(),progress:1.,goal:2.,..Default::default()};
+    fn device_care_card_replaces_daily_card_without_daily_controls() {
+        let snap = Snapshot::default();
         fn render(state:&State,cx:&mut rune::Cx<State>)->El {
             let snap=state.bridge.snapshot();
-            let model=DeckView::from_snapshot(&snap,&Default::default(),std::time::Instant::now());
             let width=cx.window_size().0;
-            daily_card(crate::palette::THEMES[0],&model,width).w(width)
+            device_care_card(crate::palette::THEMES[0],&state.experience,&snap).w(width)
         }
         for (width,scale) in [(310.,1.25),(650.,1.)] {
             let mut rt=Runtime::new(State::from_preview_snapshot(snap.clone()),render,(width,480.),rune::Env::new(true,scale));
             rt.frame(0.);
             let elements=rt.elements();
-            assert!(elements.iter().any(|e|e.text.as_deref()==Some("RETIRED")));
-            assert!(!elements.iter().any(|e|e.text.as_deref()==Some("IN PROGRESS")||e.text.as_deref()==Some("Old instructions")));
-            for key in ["dashboard-daily-progress-text","daily-Reroll","daily-Dismiss","dashboard-daily-streak"] {
-                assert!(!elements.iter().any(|e|e.key.as_deref()==Some(key)),"unexpected retired control {key}");
+            assert!(elements.iter().any(|e|e.key.as_deref()==Some("dashboard-device-care")), "device care card missing");
+            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("DEVICE CARE"))));
+            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("countdown"))), "countdown guidance missing");
+            for key in ["dashboard-daily-progress-text","daily-Reroll","daily-Dismiss","dashboard-daily-streak","dashboard-daily-challenge"] {
+                assert!(!elements.iter().any(|e|e.key.as_deref()==Some(key)),"unexpected daily control {key}");
             }
         }
     }
     #[test]
-    fn daily_badges_and_wrapped_copy_stay_inside_card_at_narrow_width_and_dpi() {
-        let mut snap=Snapshot::default();
-        snap.daily=dewpoint_core::daily::DailyInfo {
-            id:"fixture".into(),title:"Precision challenge".into(),description:"Keep your dashboard card copy readable even when a longer challenge description spans multiple lines.".into(),
-            progress:4.,goal:4.,unit:"sessions".into(),completed:true,can_reroll:true,streak:0,
-            earned_xp_today:120, ..Default::default()
-        };
+    fn device_care_card_stays_inside_bounds_at_narrow_width_and_dpi() {
+        let snap=Snapshot::default();
         fn render(state:&State,cx:&mut rune::Cx<State>)->El {
             let snap=state.bridge.snapshot();
-            let model=DeckView::from_snapshot(&snap,&Default::default(),std::time::Instant::now());
             let width=cx.window_size().0;
-            daily_card(crate::palette::THEMES[0],&model,width).w(width)
+            device_care_card(crate::palette::THEMES[0],&state.experience,&snap).w(width)
         }
         for (width,scale) in [(310.,1.25),(490.,1.0),(490.,1.25),(650.,1.25)] {
             let mut rt=Runtime::new(State::from_preview_snapshot(snap.clone()),render,(width,620.),rune::Env::new(true,scale));
             rt.frame(0.0);
             let elements=rt.elements();
             let rect=|k:&str| elements.iter().find(|e|e.key.as_deref()==Some(k)).unwrap_or_else(||panic!("missing {k}")).rect;
-            let outer=rect("dashboard-daily-challenge");
-            for key in ["dashboard-daily-streak","dashboard-daily-description","dashboard-daily-status","dashboard-daily-progress-text","daily-Reroll","daily-Dismiss"] {
+            let outer=rect("dashboard-device-care");
+            for key in ["dashboard-device-care-status","dashboard-device-care-detail","dashboard-device-care-open"] {
                 let r=rect(key);
-                assert!(r[0]>=outer[0] && r[0]+r[2]<=outer[0]+outer[2]+1.,"daily width overflow {key}, {width}/{scale}: {r:?} vs {outer:?}");
-                assert!(r[1]>=outer[1] && r[1]+r[3]<=outer[1]+outer[3]+1.,"daily height overflow {key}, {width}/{scale}: {r:?} vs {outer:?}");
+                assert!(r[0]>=outer[0] && r[0]+r[2]<=outer[0]+outer[2]+1.,"device care width overflow {key}, {width}/{scale}: {r:?} vs {outer:?}");
+                assert!(r[1]>=outer[1] && r[1]+r[3]<=outer[1]+outer[3]+1.,"device care height overflow {key}, {width}/{scale}: {r:?} vs {outer:?}");
             }
-            if width<520. { assert!(rect("dashboard-daily-streak")[1]>=rect("dashboard-daily-description")[1]+rect("dashboard-daily-description")[3]-1.); }
         }
     }
-
     #[test]
     fn flash_profiles_grid_contains_equal_width_xl_tiles_at_minimum_default_and_dpi() {
         use dewpoint_core::{fields::{Family,OpState},snapshot::DeviceInfo};
@@ -2507,7 +2394,7 @@ mod interaction_tests {
         assert!(rt.state.last_action.is_none());
     }
     #[test]
-    fn daily_action_click_is_preview_receipt_only() {
+    fn daily_sidebar_tab_click_is_navigation_only_in_preview() {
         let mut snap = Snapshot::default();
         snap.daily.id = "fixture-daily".into();
         snap.daily.date = "2026-12-26".into();
@@ -2521,16 +2408,13 @@ mod interaction_tests {
         state.page(0);
         let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        let (x, y) = rt.find("daily-Reroll").expect("reroll action visible");
+        let (x, y) = rt.find("sidebar-daily-challenge").expect("sidebar daily tab visible");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert!(
-            rt.state
-                .last_action
-                .as_ref()
-                .is_some_and(|r| r.outcome == Ok(ActionOutcome::PreviewRecorded))
-        );
+        assert_eq!(rt.state.page, 0);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+        assert!(rt.state.last_action.is_none());
         assert_eq!(rt.state.bridge.snapshot().daily, snap.daily);
     }
 }

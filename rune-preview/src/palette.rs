@@ -123,7 +123,7 @@ pub(crate) fn accent_foreground(accent: u32) -> u32 {
     if contrast(accent, 0x000000) >= contrast(accent, 0xffffff) { 0x000000 } else { 0xffffff }
 }
 
-pub const THEMES: [Palette; 16] = [
+pub const THEMES: [Palette; 26] = [
     palette!(
         "aurora",
         "Dewpoint Aurora",
@@ -348,7 +348,16 @@ pub const THEMES: [Palette; 16] = [
         0xb59b4c,
         0x5194a1
     ),
-];
+    palette!("emberline", "Emberline", "Molten copper over ash", 0xff9a5c, 0xffc46b, 0xff6b81, 0x140a08, 0x1f0f0a, 0xffe3d3, 0xb34724, 0x8a5a2b, 0x66262e),
+    palette!("verdant", "Verdant", "Moss and morning mist", 0x9fe8a8, 0x5ec8a0, 0xd8f3b0, 0x07130c, 0x0c1f12, 0xe2f7e4, 0x2e7d4f, 0x6db36a, 0x9db380),
+    palette!("ultraviolet", "Ultraviolet", "Neon violet cyber glow", 0xc77dff, 0x00e5ff, 0xff4ecd, 0x0d0218, 0x160330, 0xf0d9ff, 0x7b2ff7, 0x00b8d9, 0xf72c9d),
+    palette!("solar-flare", "Solar Flare", "Corona gold and plasma", 0xffd166, 0xff8c42, 0xfff3b0, 0x170d02, 0x241203, 0xfff1d6, 0xd97904, 0xf2a007, 0xbf5700),
+    palette!("deep-sea", "Deep Sea", "Abyssal teal depths", 0x4dd0e1, 0x26a69a, 0xa7ffeb, 0x02141a, 0x04222e, 0xd8fbff, 0x07748c, 0x0b9d8a, 0x2a9d8f),
+    palette!("sakura", "Sakura", "Cherry blossom dawn", 0xffb7c5, 0xff8fab, 0xffe5ec, 0x1c0d13, 0x2a121c, 0xfff0f3, 0xd96c85, 0xe5989b, 0xb5838d),
+    palette!("carbon", "Carbon", "Graphite monochrome", 0xe8e8e8, 0x9e9e9e, 0xffffff, 0x0a0a0a, 0x141414, 0xf5f5f5, 0x3a3a3a, 0x555555, 0x2b2b2b),
+    palette!("lagoon", "Lagoon", "Tropical shallows", 0x64ffda, 0xffab91, 0x84ffff, 0x04201c, 0x07332b, 0xe0fff8, 0x26a69a, 0xe08a6d, 0x1de9b6),
+    palette!("monarch", "Monarch", "Royal purple and gold", 0xffd700, 0xc9bfff, 0xffe680, 0x150a24, 0x1f1033, 0xfff3c4, 0x6a1fb8, 0x9a7b2d, 0x4b2a85),
+    palette!("obsidian-gold", "Obsidian Gold", "Black glass, gold vein", 0xf5c542, 0xd4af37, 0xfff2cc, 0x050505, 0x0d0c08, 0xffedb5, 0x8a6d1f, 0x33270a, 0x5c4a12),];
 
 #[cfg(test)]
 mod hig_contrast_tests {

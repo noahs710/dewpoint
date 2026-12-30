@@ -104,7 +104,7 @@ impl Experience {
     }
     pub(crate) fn persist(&self) -> Result<(), String> {
         if !self.writable {
-            return Err("Preferences are read only. Changes are in memory only.".into());
+            return Err("This device's settings can't be saved here right now — changes only last until you close the app.".into());
         }
         let file = path();
         let tmp = file.with_extension("tmp");
@@ -404,7 +404,10 @@ fn options_row(p: Palette, x: &Experience, field: &'static str, title: &str, opt
             option
         };
         choices = choices.child(crate::interactive_feedback(option, p.primary, true)
-            .on_press(move |s: &mut State| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if matches!(field, "hud_order" | "hide" | "bars" | "mini" | "adaptive" | "look") {
+                    s.hud_edit_preview(tx);
+                }
                 if s.experience.setting(field) != index as u64 {
                     s.experience.set(field, json!(index), s.live_launch);
                 }
@@ -440,7 +443,7 @@ pub fn hud_preferences(p: Palette, s: &State, snap: &Snapshot) -> El {
     col().w_full().min_w(0.).gap(12.)
         .child(panel(p).w_full().min_w(0.).padding(16.).gap(12.).key("personalization")
             .child(label("Floating HUD",16.,650.,TEXT))
-            .child(choice(p, x, "adaptive", "Layout", &["Standard", "Adaptive"]))
+            .child(label("The HUD opens while you tweak these so you can see changes live. Hide it from the top bar when done.",11.,400.,MUTED).wrap())
             .child(crate::studio::floating_controls(p,s))
             .child(crate::studio::hud_looks(p,x,snap)))
         .child(panel(p).w_full().padding(16.).child(widget_editor(p,x)))
@@ -887,24 +890,24 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("experience-expand").is_none());
         rt.click("settings-search");
-        rt.ime(rune::Ime::Commit("adaptive".into()));
+        rt.ime(rune::Ime::Commit("personalization".into()));
         rt.frame(0.1);
-        for name in ["search-personalization", "experience-adaptive-1"] {
-            let (x, y) = rt.find(name).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.);
-        }
-        assert_eq!(rt.state.experience.setting("adaptive"), 1);
+        let (x, y) = rt.find("search-personalization").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
         assert!(rt.find("widget-temp").is_some());
+        assert!(rt.find("hud-window-Compact").is_some());
         assert!(!rt.state.hud_lifecycle.wants_open());
-        rt.click("experience-mini-1");
+        rt.click("hud-window-Compact");
         rt.frame(0.2);
         assert_eq!(rt.state.experience.setting("mini"), 1);
-        assert!(!rt.state.hud_lifecycle.wants_open(), "Layout selection must not open the HUD");
-        rt.click("experience-mini-0");
+        assert_eq!(rt.state.experience.setting("adaptive"), 0);
+        assert!(rt.state.hud_lifecycle.wants_open(), "HUD window edits preview the HUD live");
+        rt.click("hud-window-Full");
         rt.frame(0.4);
         assert_eq!(rt.state.experience.setting("mini"), 0);
+        assert_eq!(rt.state.experience.setting("adaptive"), 0);
         assert_eq!(rt.state.bridge.pending_count(), 0);
     }
 }

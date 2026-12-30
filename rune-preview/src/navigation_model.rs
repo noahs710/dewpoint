@@ -9,6 +9,9 @@ pub enum Overlay {
     CurveImport,
     CurveRunConfirm,
     HistoryConfirm,
+    Profile,
+    Unlock,
+    Cleaning,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {

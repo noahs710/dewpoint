@@ -6,7 +6,7 @@ use crate::{
     live_device_control_candidate as gate,
 };
 use dewpoint_core::{
-    engine::{Op, PhysicalDeviceScope},
+    engine::{Op, PhysicalControlGuard, PhysicalControlScope, PhysicalDeviceScope},
     snapshot::Snapshot,
 };
 
@@ -92,7 +92,33 @@ impl State {
                 &op,
             )
             .map_err(|d| format!("Live device action changed: {d:?}"))?;
-            self.submit_live_scoped(scope, op)
+            // SelectSlot is a control-scoped operation (Idle guard on the
+            // active slot + exact target profile), exactly as Control Deck
+            // dispatches it. The plain device-scope route rejects it.
+            let mut matching = snap.profiles.iter().filter(|p| p.slot == slot);
+            let expected_profile = matching
+                .next()
+                .filter(|_| matching.next().is_none())
+                .ok_or("Saved slot is not uniquely available on the device.")?
+                .clone();
+            let control_scope = PhysicalControlScope::new(
+                scope,
+                PhysicalControlGuard::Idle {
+                    expected_active_slot: snap.active_slot,
+                    expected_profile,
+                },
+                snap.live.updated_ms,
+            );
+            let id = self
+                .bridge
+                .dispatch_control_scoped(control_scope, op)
+                .map_err(|e| e.to_string())?;
+            self.physical_pending.insert(id);
+            self.action_note = None;
+            self.last_action = None;
+            self.last_tracked = None;
+            self.refresh();
+            Ok(())
         })();
         if let Err(e) = result {
             self.action_note = Some(e);

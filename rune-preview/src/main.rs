@@ -32,6 +32,7 @@ mod usability_tests;
 mod intelligence;
 mod monitor;
 mod studio;
+mod unlockables;
 mod layout_editor;
 mod flow;
 mod updater;
@@ -164,6 +165,9 @@ struct State {
     error_popup: Option<ErrorPopup>,
     result_overlay: result_overlay_model::ResultOverlay,
     result_dismiss_pending: Option<(core_bridge::ActionId, String)>,
+    unlock_queue: Vec<unlockables::Unlock>,
+    hud_preview_owned: bool,
+    profile_name_edit: rune::TextEdit,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ErrorPopupKind {
@@ -313,6 +317,9 @@ impl State {
             experience: Default::default(),
             result_overlay: Default::default(),
             result_dismiss_pending: None,
+            unlock_queue: Vec::new(),
+            hud_preview_owned: false,
+            profile_name_edit: rune::TextEdit::new(""),
         }
     }
 }
@@ -657,8 +664,36 @@ impl State {
         if self.action_note.as_ref().is_some_and(|note| note.starts_with("HUD could not open:")) {
             self.action_note = None;
         }
+        if self.hud_lifecycle.wants_open() {
+            self.hud_preview_owned = false;
+        }
         self.hud_lifecycle.toggle::<State>(tx, hud_window_view);
         self.navigation.hud_open = self.hud_lifecycle.wants_open();
+    }
+    /// While HUD appearance settings are being tweaked, make sure the HUD is
+    /// visible as a live preview (opened by us, so manual closes stay manual).
+    pub(crate) fn hud_edit_preview(&mut self, tx: &mut rune::Tx) {
+        if !self.hud_lifecycle.wants_open() {
+            self.hud_preview_owned = true;
+            self.toggle_hud(tx);
+            self.hud_preview_owned = self.hud_lifecycle.wants_open();
+        }
+    }
+    fn evaluate_popups(&mut self) -> bool {
+        let snap = self.bridge.snapshot();
+        let fresh = crate::unlockables::evaluate(self, &snap);
+        let mut opened = !fresh.is_empty();
+        self.unlock_queue.extend(fresh);
+        if self.navigation.overlay == navigation_model::Overlay::None {
+            if !self.unlock_queue.is_empty() {
+                self.navigation.open(navigation_model::Overlay::Unlock);
+                opened = true;
+            } else if crate::flow::cleaning_popup_due(&snap, &self.experience) {
+                self.navigation.open(navigation_model::Overlay::Cleaning);
+                opened = true;
+            }
+        }
+        opened
     }
     pub(crate) fn start_updater(&mut self, waker: rune::Waker) {
         if self.live_launch && cfg!(windows) {
@@ -987,7 +1022,7 @@ impl State {
         let (changed, wake) = self.action_feedback.observe(next, now);
         if let Some(delay) = wake { tx.wake_after(delay); }
         else if pending_live && !pending_visible { tx.wake_after(std::time::Duration::from_millis(150)); }
-        changed
+        changed || self.evaluate_popups()
     }
     fn page(&mut self, i: usize) {
         self.experience.sample.pause();
@@ -1068,6 +1103,17 @@ impl State {
         }
     }
     fn overlay(&mut self, overlay: navigation_model::Overlay) {
+        if self.navigation.overlay == navigation_model::Overlay::Unlock && overlay == navigation_model::Overlay::None && !self.unlock_queue.is_empty() {
+            self.unlock_queue.remove(0);
+        }
+        if self.navigation.overlay == navigation_model::Overlay::Cleaning && overlay == navigation_model::Overlay::None {
+            let snap = self.bridge.snapshot();
+            crate::flow::mark_cleaning_notified(&mut self.experience, &snap, self.live_launch);
+        }
+        if overlay == navigation_model::Overlay::Profile {
+            let name = crate::unlockables::profile_string(&self.experience, "profile_name");
+            self.profile_name_edit = rune::TextEdit::new(name);
+        }
         if overlay != navigation_model::Overlay::CurveRunConfirm {
             self.curve_run_confirmation.dismiss();
             self.curve_review_last_seconds = None;
@@ -1430,13 +1476,15 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     }
     let pairing_here = s.page == 0 && !connected;
     if !pairing_here { sidebar = sidebar.child(device_button); }
-    if snap.daily.completed && snap.daily.dismissed && !snap.daily.id.is_empty() {
+    if !snap.daily.id.is_empty() {
             let title = if snap.daily.title.trim().is_empty() { if snap.daily.retired { "Legacy challenge".into() } else { "Daily challenge".into() } } else { snap.daily.title.clone() };
             let retired=snap.daily.retired;
             let date = snap.daily.date.clone();
             let id = snap.daily.id.clone();
             let round = snap.daily.round;
             let streak = snap.daily.streak;
+            let was_dismissed = snap.daily.dismissed;
+            let daily_completed = snap.daily.completed;
             let mut tab = interactive_feedback(row()
                 .w_full()
                 .center_y()
@@ -1455,6 +1503,10 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
                 .help(if retired {"Open the minimized historical challenge"} else {"Open the minimized daily challenge"})
                 .focusable(true), p.secondary, true)
                 .on_press(move |state: &mut State| {
+                    if !was_dismissed {
+                        state.page(0);
+                        return;
+                    }
                     if state.bridge.pending_count() != 0 { return; }
                     let latest_snap = state.bridge.snapshot();
                     let latest = dashboard_view_model::DeckView::from_snapshot(
@@ -1478,19 +1530,25 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
                 tab = tab.w_full().justify_center();
             } else {
                 tab = tab.child(label(title, 12.0, 600.0, TEXT).grow(1.0).min_w(0.0).truncate())
-                    .child(mono(format!("{streak}d"), 10.5, p.secondary));
+                    .child(mono(if daily_completed { "Done".into() } else { format!("{streak}d") }, 10.5, p.secondary));
             }
             sidebar = sidebar.child(tab);
     }
     if show_bottom {
-        sidebar = sidebar
-            .child(col().gap(8.0).px(1.0).py(5.0)
-                .child(row().justify_between()
-                    .child(label(format!("Level {} - {}", snap.level.level, snap.level.title), 11.0, 600.0, TEXT))
-                    .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM)))
+        let profile_button = interactive_feedback(
+            col().key("sidebar-profile").role("button").label("View profile")
+                .help("View your profile, unlocks and pinned achievement")
+                .focusable(true).gap(8.0).px(1.0).py(5.0)
+                .child(row().center_y().gap(8.0)
+                    .child(unlockables::avatar_view(p, s, 30.))
+                    .child(col().grow(1.).min_w(0.).gap(1.)
+                        .child(label(format!("Level {} - {}", snap.level.level, snap.level.title), 11.0, 600.0, TEXT))
+                        .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM))))
                 .child(el().w_full().h(6.0).radius(3.0).fill(ca(p.tint, 0.10)).border(1.0, ca(p.tint, 0.14))
                     .child(el().w(192.0 * xp_fraction).h(6.0).radius(3.0).fill(c(p.primary))))
-                .child(label(format!("Dewpoint v{BUILD_VERSION}"), 10.5, 400.0, DIM)));
+                .child(label(format!("Dewpoint v{BUILD_VERSION}"), 10.5, 400.0, DIM)), p.primary, true)
+            .on_press(|state: &mut State| state.overlay(navigation_model::Overlay::Profile));
+        sidebar = sidebar.child(profile_button);
     }
     sidebar
 }
@@ -1593,6 +1651,39 @@ pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'sta
         .child(icon(glyph, 15.0, color, false))
         .child(label(title, 11.5, 550.0, color)), color, enabled)
 }
+fn battery_indicator(p: Palette, snap: &dewpoint_core::snapshot::Snapshot, tight: bool) -> El {
+    let pct = snap.live.battery_pct;
+    let known = pct.is_finite() && (0.0..=100.0).contains(&pct) && !snap.live.stale && snap.live.updated_ms > 0;
+    let charging = known && snap.live.charging();
+    let (label_text, frac, color) = if !known {
+        ("--%".to_string(), 0.0f32, MUTED)
+    } else if pct <= 20.0 {
+        (format!("{pct:.0}%"), (pct / 100.) as f32, 0xff6b7d)
+    } else {
+        (format!("{pct:.0}%"), (pct / 100.) as f32, if charging { p.secondary } else { MUTED })
+    };
+    let help = if known {
+        format!("Battery {label_text} · {}", snap.live.charge_label())
+    } else {
+        "Battery unavailable".to_string()
+    };
+    let mut bar = row().key("topbar-battery").role("img").label(help.clone()).help(help)
+        .no_window_drag().h(34.).min_w(34.).px(9.).gap(7.).center().center_y()
+        .radius(9.).fill(ca(0xffffff, 0.05)).border(1., ca(p.tint, 0.10));
+    bar = bar.child(
+        el().size(24., 12.).radius(3.5).border(1., ca(color, 0.55))
+            .child(row().w_full().h_full()
+                .child(el().grow(frac.max(0.001)).h_full().radius(2.).fill(ca(color, 0.85)))
+                .child(el().grow((1. - frac).max(0.001)).h_full())),
+    );
+    if charging {
+        bar = bar.child(label("+", 12., 700., p.secondary));
+    }
+    if !tight {
+        bar = bar.child(mono(label_text, 11., color));
+    }
+    bar
+}
 fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
     let snap = s.bridge.snapshot();
     let (_, title, glyph) = NAV[s.page];
@@ -1620,7 +1711,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         interactive_feedback(b,p.primary,true).on_press(move |s: &mut State| s.overlay(overlay))
     };
     let mut controls = row().no_window_drag().gap(if tight {5.}else{8.}).center_y()
-        .child(action("open-command-palette", if tight {""} else if compact {"Search"} else {"Search    Ctrl K"}, "\u{E30C}", "Search commands · Ctrl K", Overlay::Palette))
+        .child(battery_indicator(p, &snap, tight))
         .child(action("open-shortcuts", "?", "", "Keyboard shortcuts", Overlay::Shortcuts));
     let hud_open = s.hud_lifecycle.wants_open();
     let hud = topbar_action(
@@ -1807,9 +1898,12 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
                     .on_press(|_:&mut State,tx:&mut rune::Tx| tx.scroll_center_in_instant("appearance-page","custom-accent")))
                 .child(experience::chip(p,"Reset theme and glass").key("reset-theme")
                     .on_press(appearance_controls::reset_theme)));
-            for start in (0..THEMES.len()).step_by(columns) {
+            let visible_themes: Vec<usize> = (0..THEMES.len())
+                .filter(|&i| unlockables::theme_unlocked(&s.experience, i))
+                .collect();
+            for chunk in visible_themes.chunks(columns) {
                 let mut line = row().w_full().gap(10.);
-                for i in start..(start+columns).min(THEMES.len()) {
+                for &i in chunk {
                     line=line.child(theme_tile(i,s.theme,p,card_w));
                 }
                 body=body.child(line);
@@ -2048,6 +2142,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     ));
     let content = match s.navigation.overlay {
         Overlay::None => None,
+        Overlay::Profile => Some(unlockables::profile_view(p, s, &snapshot)),
+        Overlay::Unlock => Some(unlockables::popup_view(p, s)),
+        Overlay::Cleaning => Some(flow::cleaning_popup_view(p, s, &snapshot)),
         Overlay::Shortcuts => Some(overlays::shortcuts(p)),
         Overlay::CurveImport => Some(curve_transfer::import_view(p, s)),
         Overlay::CurveRunConfirm => s
@@ -2953,7 +3050,7 @@ mod tests {
         assert!(rt.state.action_feedback.visible().is_none());
     }
     #[test]
-    fn daily_dismiss_and_show_do_not_flash_action_toasts() {
+    fn daily_sidebar_tab_opens_dashboard_without_toast() {
         let mut snap = dewpoint_core::snapshot::Snapshot::default();
         snap.daily.id = "daily-toast".into();
         snap.daily.date = "2026-12-26".into();
@@ -2965,7 +3062,7 @@ mod tests {
         state.page(0);
         let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        let (x, y) = rt.find("daily-Dismiss").expect("dismiss action");
+        let (x, y) = rt.find("sidebar-daily-challenge").expect("sidebar daily tab");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
@@ -3257,7 +3354,7 @@ mod tests {
             assert!(is_visible(&rt,"browse-hud-appearance"));
             let prefs=rt.state.experience.prefs.clone();
             rt.click("browse-hud-appearance");rt.frame(0.25);
-            assert!(is_visible(&rt,"experience-adaptive"),"HUD tab at {size:?}");
+            assert!(is_visible(&rt,"hud-window-Full"),"HUD tab at {size:?}");
             rt.click("browse-theme-catalogue");rt.frame(0.5);
             assert!(is_visible(&rt,"browse-hud-appearance"));
             assert_eq!(rt.state.experience.prefs,prefs);
@@ -3508,16 +3605,17 @@ mod tests {
         rt.pointer_up(x,y);rt.pointer_move(1000.0,0.0);rt.frame(0.6);
         assert_eq!(rt.state.page,6);
         assert!(read(&rt,"nav-settings").fill.a > read(&rt,"nav-dashboard").fill.a + 0.10);
-        let before = read(&rt,"open-command-palette");
-        let (x,y)=rt.find("open-command-palette").unwrap();
+        let before = read(&rt,"open-shortcuts");
+        let (x,y)=rt.find("open-shortcuts").unwrap();
         rt.pointer_move(x,y);rt.frame(0.8);
-        assert!(read(&rt,"open-command-palette").effective_fill.unwrap().a > before.effective_fill.unwrap().a + 0.04);
-        rt.click("open-command-palette");
+        assert!(read(&rt,"open-shortcuts").effective_fill.unwrap().a > before.effective_fill.unwrap().a + 0.04);
+        rt.click("open-shortcuts");
         rt.pointer_move(1000.0,0.0);
         rt.frame(0.25);
-        assert_eq!(rt.state.navigation.overlay,navigation_model::Overlay::Palette);
-        let active = read(&rt,"open-command-palette");
+        assert_eq!(rt.state.navigation.overlay,navigation_model::Overlay::Shortcuts);
+        let active = read(&rt,"open-shortcuts");
         assert!(active.fill.a > before.fill.a + 0.07, "active header paint {:?}, before {:?}", active.fill, before.fill);
+        assert!(rt.find("topbar-battery").is_some());
         assert_eq!(rt.state.bridge.pending_count(),0);
     }
     #[test]

@@ -282,7 +282,7 @@ pub(crate) fn reset_theme(s:&mut State) {
     set_hud_glass(s,crate::glass_surface_candidate::HudGlass::DEFAULT);
 }
 
-fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {
+pub(crate) fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {
     s.glass_drag_start = None;
     s.glass = glass;
     s.glass_save_failed = s
@@ -387,6 +387,23 @@ pub fn material(s: &State, p: Palette) -> El {
                 tx.instant();
             }));
     }
+    let unlocked_materials: Vec<usize> = (0..crate::unlockables::MATERIALS.len())
+        .filter(|&i| crate::unlockables::is_unlocked(&s.experience, &format!("material-{i}")))
+        .collect();
+    if !unlocked_materials.is_empty() {
+        let mut mats = row().w_full().min_w(0.).gap(6.).flex_wrap();
+        for i in unlocked_materials {
+            let v = crate::unlockables::MATERIALS[i].1;
+            mats = mats.child(crate::experience::chip(p, crate::unlockables::MATERIALS[i].0)
+                .key(format!("material-unlock-{i}"))
+                .on_press(move |state: &mut State| {
+                    let glass = crate::glass_surface_candidate::Glass::DEFAULT
+                        .with_value(0, v[0]).with_value(1, v[1]).with_value(2, v[2]).with_value(3, v[3]);
+                    set_glass(state, glass);
+                }));
+        }
+        card = card.child(label("Unlocked materials — tap to apply", 11.5, 500., MUTED)).child(mats);
+    }
     card=card.child(navigation_glass_sample(s,p));
     if s.glass_save_failed {
         card = card.child(label(
@@ -444,6 +461,7 @@ impl PreferenceRange {
             &format!("{} to {}{unit}. Arrow keys adjust by one. Home and End select the limits.",self.min,self.max));
         col().gap(3.).w_full().min_w(0.).child(header).child(track
             .on_key(move |s:&mut State,event:&KeyEvent,tx:&mut Tx| {
+                if matches!(self.field, "temp" | "score") { s.hud_edit_preview(tx); }
                 let current=self.value(&s.experience);
                 let Some(next)=percent_key(event,current,self.min,self.max) else{return false;};
                 if next!=current && s.experience.inline_preference_drag.is_none(){
@@ -452,6 +470,7 @@ impl PreferenceRange {
                 true
             })
             .on_drag(move |s:&mut State,d:&mut Drag,tx:&mut Tx| {
+                if matches!(self.field, "temp" | "score") && d.phase == Phase::Down { s.hud_edit_preview(tx); }
                 let value=drag_fraction(d).map(|f|self.encode(self.min+(f*(self.max-self.min) as f32).round() as u64));
                 workspace_drag(s,self.field,d,value); tx.instant();
             }))
@@ -485,7 +504,7 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
             crate::settings_nav::selection_face(el().key(format!("hud-glass-preset-{i}")).role("button").label(name)
                 .checked(active).focusable(true).w(0.).grow(1.).min_w(0.).h(35.).radius(7.).center(),p,active),
             p.secondary, true,
-        ).on_press(move |s: &mut State| { let next=s.hud_glass.with_style(glass); set_hud_glass(s,next); })
+        ).on_press(move |s: &mut State, tx: &mut Tx| { s.hud_edit_preview(tx); let next=s.hud_glass.with_style(glass); set_hud_glass(s,next); })
             .child(label(name, 12., if active {650.}else{550.}, TEXT).wrap()));
     }
     let mut card = panel(p).key("hud-glass-material").w_full().padding(16.).gap(8.)
@@ -506,6 +525,7 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
                 .focusable(true).size(w, 24.).radius(12.)
                 .with_slider_feedback(p.secondary, true)
                 .on_key(move |s: &mut State, event: &KeyEvent, tx: &mut Tx| {
+                    s.hud_edit_preview(tx);
                     let current = u64::from(if axis { s.hud_glass.tint } else { s.hud_glass.reflection });
                     let Some(next) = percent_key(event, current, 0, 100) else { return false; };
                     if s.hud_glass_drag_start.is_none() && next != current {
@@ -518,6 +538,7 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
                 .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
                     match d.phase {
                         Phase::Down => {
+                            s.hud_edit_preview(tx);
                             s.hud_glass_drag_start = Some(s.hud_glass);
                             s.hud_glass = s.hud_glass.with_drag(axis, d.x, d.w);
                         }
@@ -650,6 +671,7 @@ pub(crate) fn hud_position(s:&State,p:Palette)->El {
         for &anchor in anchors {
             line=line.child(position_button(p,format!("hud-anchor-{}",anchor.id()),anchor.label(),requested.anchor==anchor,true)
                 .on_press(move|s:&mut State,tx:&mut Tx|{
+                    s.hud_edit_preview(tx);
                     let result=s.move_hud_to_anchor(anchor,tx);
                     s.hud_position_panel.feedback=Some(result);
                     tx.instant();

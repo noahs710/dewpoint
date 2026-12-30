@@ -153,8 +153,11 @@ fn care_card(p: Palette, s: &State, snap: &Snapshot) -> El {
         CareStatus::NotRecorded => ("No inspection recorded".into(),"Let the device cool fully. Confirm completed work only."),
         CareStatus::Confirmed(when) => (format!("Last confirmed \u{00B7} {when}"),"Manual inspection · Check only when fully cool."),
     };
-    card(p,"Device care","progress-care-card").child(col().w_full().min_w(0.).gap(10.)
-        .child(label(title,15.,650.,TEXT).w_full().min_w(0.).wrap_anywhere()).child(text(detail))
+    let countdown = crate::flow::cleaning_status(snap,&s.experience).map(|st| if st.due { format!("Clean due now — {} dabs since the last clean (every {}).", st.since, st.interval) } else { format!("Next clean in about {} dabs (every {} on your {}).", st.remaining, st.interval, st.family_label) });
+    let mut body = col().w_full().min_w(0.).gap(10.)
+        .child(label(title,15.,650.,TEXT).w_full().min_w(0.).wrap_anywhere()).child(text(detail));
+    if let Some(c) = countdown { body = body.child(text(c)); }
+    card(p,"Device care","progress-care-card").child(body
         .child(row().w_full().flex_wrap().child(action(p,"Open device care","progress-open-care")
             .on_press(|s:&mut State,tx:&mut Tx|settings(s,4,tx)))))
 }
@@ -168,15 +171,16 @@ fn library_card(p: Palette, snap: &Snapshot) -> El {
             .child(action(p,"Curve studio","progress-open-curves").on_press(|s:&mut State|s.page(1)))
             .child(action(p,"Profiles","progress-open-profiles").on_press(|s:&mut State|s.page(2)))))
 }
-fn cosmetic_card(p: Palette, snap: &Snapshot) -> El {
+fn cosmetic_card(p: Palette, s: &State, snap: &Snapshot) -> El {
     let earned = snap.achievements.iter().filter(|a|a.unlocked).count();
     let creative = snap.achievements.iter().filter(|a|creative_badge(&a.id));
     let (creative_total,creative_earned) = creative.fold((0,0),|(n,e),a|(n+1,e+usize::from(a.unlocked)));
-    let collected = crate::studio::rank(earned)+1;
+    let extra_looks = crate::unlockables::stored_ids(&s.experience).iter().filter(|id| id.starts_with("look-")).count();
+    let collected = crate::studio::rank(earned)+1+extra_looks;
     card(p,"Cosmetic collection","progress-cosmetics-card").child(col().w_full().min_w(0.).gap(10.)
         .child(col().w_full().gap(6.)
             .child(metric("Creative badges",if creative_total == 0 {"Unavailable".into()}else{format!("{creative_earned}/{creative_total}")},p))
-            .child(metric("HUD looks available",format!("{collected}/5"),p)))
+            .child(metric("HUD looks available",format!("{collected}/10"),p)))
         .child(row().w_full().flex_wrap().child(action(p,"Customize HUD","progress-open-hud")
             .on_press(|s:&mut State,tx:&mut Tx|crate::settings_nav::show_appearance(s,"personalization",tx)))))
 }
@@ -184,7 +188,7 @@ fn cosmetic_card(p: Palette, snap: &Snapshot) -> El {
 /// Uses the same snapshot-only view for both entry points. The containing page
 /// owns scrolling, so the Settings card does not introduce nested scroll areas.
 pub(crate) fn view(p: Palette, s: &State, snap: &Snapshot, width: f32, in_settings: bool) -> El {
-    let actions = [care_card(p,s,snap),library_card(p,snap),cosmetic_card(p,snap)];
+    let actions = [care_card(p,s,snap),library_card(p,snap),cosmetic_card(p,s,snap)];
     let body = if width < 960. || in_settings {
         actions.into_iter().fold(col().w_full().min_w(0.).gap(10.),|r,card|r.child(card))
     } else {
@@ -197,10 +201,30 @@ pub(crate) fn view(p: Palette, s: &State, snap: &Snapshot, width: f32, in_settin
         action(p,"Progress settings","progress-open-settings")
             .on_press(|s:&mut State,tx:&mut Tx|settings(s,3,tx))
     };
+    let compact = s.experience.setting("progress_compact") == 1;
+    let toggle = action(p, if compact { "Full view" } else { "Compact" }, "progress-compact-toggle")
+        .on_press(|state: &mut State, tx: &mut Tx| {
+            let next = if state.experience.setting("progress_compact") == 1 { 0 } else { 1 };
+            state.experience.set("progress_compact", serde_json::json!(next), state.live_launch);
+            tx.instant();
+        });
+    let content = if compact {
+        let clean = crate::flow::cleaning_status(snap, &s.experience)
+            .map(|st| if st.due { "Clean due now".to_string() } else { format!("Next clean in ~{} dabs", st.remaining) })
+            .unwrap_or_else(|| "No clean recorded".into());
+        let grade = admitted_grade(latest_trace(snap).and_then(admitted_measurement))
+            .map(|g| format!("Thermal {} · {:.1}/100", g.grade, g.total))
+            .unwrap_or_else(|| "No thermal grade yet".into());
+        panel(p).key("progress-compact").w_full().min_w(0.).radius(12.).padding(14.).gap(6.)
+            .child(label(format!("Level {} · {} XP · {} badges · {}", snap.level.level, snap.level.xp_total, snap.achievements.iter().filter(|a| a.unlocked).count(), clean), 13., 600., TEXT).w_full().wrap_anywhere())
+            .child(text(grade))
+    } else {
+        col().w_full().min_w(0.).gap(12.).child(quality_card(p,snap,width)).child(body)
+    };
     col().key("progress-v2").w_full().min_w(0.).gap(12.)
         .child(row().key("progress-v2-title").w_full().min_w(0.).justify_between().center_y().flex_wrap()
-            .child(label("Overview",18.,650.,TEXT)).child(cross_link))
-        .child(quality_card(p,snap,width)).child(body)
+            .child(label("Overview",18.,650.,TEXT)).child(toggle).child(cross_link))
+        .child(content)
 }
 
 #[cfg(test)]
