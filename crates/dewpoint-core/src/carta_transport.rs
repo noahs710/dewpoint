@@ -12,7 +12,7 @@ use btleplug::{
     api::{CharPropFlags, Characteristic, Peripheral as _, Service, ValueNotification, WriteType},
     platform::Peripheral,
 };
-use futures::{future::{Fuse, FusedFuture}, FutureExt, Stream, StreamExt};
+use futures::{future::Fuse, FutureExt, Stream, StreamExt};
 use std::future::Future;
 use std::time::{Duration, Instant};
 use tokio::{
@@ -24,9 +24,6 @@ use uuid::Uuid;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECK_INTERVAL: Duration = Duration::from_millis(1500);
-// Bound the number of ready frames inspected before applying a failed probe.
-// An endless malformed stream must not starve link health or Stop.
-const READY_STATUS_BUDGET: usize = 16;
 const READ_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 const READ_FALLBACK_ATTEMPTS: usize = 3;
 
@@ -254,53 +251,19 @@ fn status_notification(state: &mut CartaMonitorState, uuid: Uuid, bytes: &[u8]) 
         && state.accept(bytes, Instant::now())
 }
 
-fn observe_monitor_notification(
-    n: ValueNotification, service: Uuid, state: &mut CartaMonitorState,
-    first_other: &mut bool, first_malformed: &mut bool, status_count: &mut u8,
-) -> bool {
-    if n.service_uuid != service { return false; }
-    let previous = state.received_at;
-    if status_notification(state, n.uuid, &n.value) {
-        *status_count = (*status_count).saturating_add(1);
-        if *status_count == 1 {
-            record(Event::FirstStatus);
-        } else if *status_count == 2 {
-            record(Event::Streaming);
-        } else if previous.is_some_and(|time| time.elapsed() >= Duration::from_secs(4)) {
-            record(Event::StatusResumed);
-        }
-        return true;
-    }
-    if n.uuid == crate::protocol::uuid(carta_protocol::NOTIFY_UUID) {
-        if n.value.first() == Some(&0x99) {
-            if std::mem::take(first_malformed) { record(Event::MalformedStatus); }
-        } else if std::mem::take(first_other) {
-            record(Event::OtherNotification);
-        }
-    }
-    false
-}
-
 async fn monitor_stream<F>(
     mut stream: impl Stream<Item = ValueNotification> + Unpin,
     tx: watch::Sender<CartaMonitorState>,
     mut stop_rx: oneshot::Receiver<()>,
     check_link: impl Fn() -> F,
     fallback: impl Future<Output = Result<Vec<u8>, CoreError>>,
-    check_interval: Duration,
 ) where
     F: Future<Output = Result<bool, CoreError>>,
 {
     let mut state = CartaMonitorState::waiting();
     let mut check =
-        tokio::time::interval_at(tokio::time::Instant::now() + check_interval, check_interval);
+        tokio::time::interval_at(tokio::time::Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL);
     check.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // Health checks may await OS GATT work. Poll them beside the stream,
-    // rather than blocking notification receipt (and its freshness timestamp).
-    let probe = Fuse::<F>::terminated();
-    tokio::pin!(probe);
-    let mut status_epoch = 0u64;
-    let mut probe_epoch = 0u64;
     let service = crate::protocol::uuid(carta_protocol::SERVICE_UUID);
     let mut misses = 0;
     let mut first_other = true;
@@ -308,63 +271,46 @@ async fn monitor_stream<F>(
     let mut status_count = 0u8;
     let fallback = fallback.fuse();
     tokio::pin!(fallback);
-    'monitor: loop {
+    loop {
         tokio::select! {
             biased;
             _ = &mut stop_rx => break,
             _ = tx.closed() => break,
-            _ = check.tick(), if probe.is_terminated() => {
-                probe_epoch = status_epoch;
-                probe.set(check_link().fuse());
-            }
-            result = &mut probe => {
-                if matches!(result, Ok(true)) {
+            _ = check.tick() => {
+                if matches!(check_link().await, Ok(true)) {
                     misses = 0;
-                } else if probe_epoch == status_epoch {
-                    // A newer valid status is stronger evidence of current
-                    // receipt than a delayed health probe begun before it.
-                    // If completion and receipt are ready together, consume
-                    // a bounded ready prefix so the valid status wins. Never
-                    // wait here or let malformed traffic starve health/Stop.
-                    for _ in 0..READY_STATUS_BUDGET {
-                        match stream.next().now_or_never() {
-                            Some(Some(n)) => {
-                                if observe_monitor_notification(n, service, &mut state,
-                                    &mut first_other, &mut first_malformed, &mut status_count)
-                                {
-                                    misses = 0;
-                                    status_epoch = status_epoch.wrapping_add(1);
-                                    fallback.set(Fuse::terminated());
-                                    tx.send_replace(state.clone());
-                                    break;
-                                }
-                            }
-                            Some(None) => { record(Event::StreamEnded); break 'monitor; }
-                            None => break,
-                        }
-                    }
-                    if probe_epoch == status_epoch {
-                        misses += 1;
-                        if misses >= 2 { record(Event::LinkLost); break; }
-                    }
+                } else {
+                    misses += 1;
+                    if misses >= 2 { record(Event::LinkLost); break; }
                 }
             }
             notification = stream.next() => {
                 let Some(n) = notification else { record(Event::StreamEnded); break };
-                if observe_monitor_notification(n, service, &mut state,
-                    &mut first_other, &mut first_malformed, &mut status_count)
-                {
+                if n.service_uuid != service { continue; }
+                let previous = state.received_at;
+                if status_notification(&mut state, n.uuid, &n.value) {
                     misses = 0;
-                    status_epoch = status_epoch.wrapping_add(1);
                     fallback.set(Fuse::terminated());
+                    status_count = status_count.saturating_add(1);
+                    if status_count == 1 {
+                        record(Event::FirstStatus);
+                    } else if status_count == 2 {
+                        record(Event::Streaming);
+                    } else if previous.is_some_and(|time| time.elapsed() >= Duration::from_secs(4)) {
+                        record(Event::StatusResumed);
+                    }
                     tx.send_replace(state.clone());
+                } else if n.uuid == crate::protocol::uuid(carta_protocol::NOTIFY_UUID) {
+                    if n.value.first() == Some(&0x99) {
+                        if std::mem::take(&mut first_malformed) { record(Event::MalformedStatus); }
+                    } else if std::mem::take(&mut first_other) {
+                        record(Event::OtherNotification);
+                    }
                 }
             }
             result = &mut fallback => {
                 match result {
                     Ok(bytes) if state.accept(&bytes, Instant::now()) => {
-                        misses = 0;
-                        status_epoch = status_epoch.wrapping_add(1);
                         record(Event::ReadStatus);
                         tx.send_replace(state.clone());
                     }
@@ -471,7 +417,6 @@ pub(crate) async fn connect(
             stop_rx,
             || bounded(peripheral.is_connected()),
             read,
-            CHECK_INTERVAL,
         )
         .await;
         owned.cleanup().await;
@@ -607,7 +552,6 @@ mod monitor_replay_tests {
             stop_rx,
             || async { Ok(true) },
             async move { read_rx.await.map_err(|_| CoreError::Interrupted) },
-            CHECK_INTERVAL,
         ));
         let mut foreign = notification();
         foreign.service_uuid = Uuid::nil();
@@ -626,7 +570,7 @@ mod monitor_replay_tests {
             .unwrap()
             .unwrap();
         assert!(read_tx.send(notification().value).is_err());
-        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().battery_percent, Some(82));
+        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().battery_percent, 82);
         let mut second = notification();
         second.value[12] = 81;
         feed.unbounded_send(second).unwrap();
@@ -634,112 +578,12 @@ mod monitor_replay_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().battery_percent, Some(81));
+        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().battery_percent, 81);
         drop(feed);
         timeout(Duration::from_secs(1), task)
             .await
             .unwrap()
             .unwrap();
-        assert!(!rx.borrow().connected);
-        assert!(rx.borrow().telemetry.is_none());
-    }
-
-    struct ProbeFixture {
-        feed: mpsc::UnboundedSender<ValueNotification>,
-        stop: oneshot::Sender<()>,
-        rx: watch::Receiver<CartaMonitorState>,
-        probes: tokio::sync::mpsc::UnboundedReceiver<oneshot::Sender<Result<bool, CoreError>>>,
-        task: JoinHandle<()>,
-    }
-
-    fn probe_fixture() -> ProbeFixture {
-        let (feed, stream) = mpsc::unbounded();
-        let (stop, stop_rx) = oneshot::channel();
-        let (tx, rx) = watch::channel(CartaMonitorState::waiting());
-        let (probe_tx, probes) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(monitor_stream(
-            stream, tx, stop_rx,
-            move || {
-                let (reply, result) = oneshot::channel();
-                let _ = probe_tx.send(reply);
-                async move { result.await.unwrap_or(Err(CoreError::Interrupted)) }
-            },
-            std::future::pending::<Result<Vec<u8>, CoreError>>(),
-            Duration::from_millis(10),
-        ));
-        ProbeFixture { feed, stop, rx, probes, task }
-    }
-
-    #[tokio::test]
-    async fn pending_health_probe_does_not_stall_status_or_monitor_stop() {
-        let ProbeFixture { feed, stop, mut rx, mut probes, task } = probe_fixture();
-        let pending = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        // Keep the health probe blocked. Actual data and stop must not wait for
-        // a health response or be stamped afresh after its eventual timeout.
-        let arrival = Instant::now();
-        feed.unbounded_send(notification()).unwrap();
-        timeout(Duration::from_secs(1), rx.changed()).await.unwrap().unwrap();
-        assert!(rx.borrow().received_at.is_some_and(|at| at >= arrival));
-        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().battery_percent, Some(82));
-        stop.send(()).unwrap();
-        timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-        assert!(pending.send(Ok(true)).is_err(), "pending health probe must be dropped");
-        assert!(!rx.borrow().connected);
-        assert!(rx.borrow().received_at.is_none());
-    }
-
-    #[tokio::test]
-    async fn delayed_health_failure_cannot_cancel_newer_valid_status() {
-        let ProbeFixture { feed, stop: _stop, mut rx, mut probes, task } = probe_fixture();
-        let first = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        first.send(Ok(false)).unwrap();
-        let second = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        feed.unbounded_send(notification()).unwrap();
-        timeout(Duration::from_secs(1), rx.changed()).await.unwrap().unwrap();
-        let status = rx.borrow().clone();
-        assert!(status.connected && status.telemetry.is_some());
-        second.send(Ok(false)).unwrap(); // stale: began before valid status
-        let third = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        third.send(Ok(false)).unwrap();
-        let fourth = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        assert_eq!(*rx.borrow(), status, "stale health result must not count against newer receipt");
-        fourth.send(Ok(false)).unwrap(); // two real misses without newer evidence
-        timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-        assert!(!rx.borrow().connected);
-        assert!(rx.borrow().telemetry.is_none());
-    }
-
-    #[tokio::test]
-    async fn simultaneous_valid_status_wins_over_second_health_miss() {
-        let ProbeFixture { feed, stop, mut rx, mut probes, task } = probe_fixture();
-        let first = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        first.send(Ok(false)).unwrap();
-        let second = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        let mut foreign = notification();
-        foreign.service_uuid = Uuid::nil();
-        feed.unbounded_send(foreign).unwrap();
-        feed.unbounded_send(notification()).unwrap();
-        // Both the stream and the failing probe are ready before yielding.
-        second.send(Ok(false)).unwrap();
-        timeout(Duration::from_secs(1), rx.changed()).await.unwrap().unwrap();
-        assert!(rx.borrow().connected && rx.borrow().telemetry.is_some());
-        stop.send(()).unwrap();
-        timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn ready_invalid_notifications_do_not_starve_health_failure() {
-        let ProbeFixture { feed, stop: _stop, rx, mut probes, task } = probe_fixture();
-        let first = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        first.send(Ok(false)).unwrap();
-        let second = timeout(Duration::from_secs(1), probes.recv()).await.unwrap().unwrap();
-        let mut malformed = notification();
-        malformed.value.pop();
-        for _ in 0..(READY_STATUS_BUDGET + 1) {
-            feed.unbounded_send(malformed.clone()).unwrap();
-        }
-        second.send(Ok(false)).unwrap();
-        timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
         assert!(!rx.borrow().connected);
         assert!(rx.borrow().telemetry.is_none());
     }
@@ -755,7 +599,6 @@ mod monitor_replay_tests {
             stop_rx,
             || async { Ok(true) },
             async { Err::<Vec<u8>, CoreError>(CoreError::Timeout) },
-            CHECK_INTERVAL,
         ));
         tokio::task::yield_now().await;
         assert!(!rx.has_changed().unwrap());
@@ -764,7 +607,7 @@ mod monitor_replay_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().battery_percent, Some(82));
+        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().battery_percent, 82);
         stop.send(()).unwrap();
         timeout(Duration::from_secs(1), task)
             .await
@@ -784,7 +627,6 @@ mod monitor_replay_tests {
             stop_rx,
             || async { Ok(true) },
             async { Ok(notification().value) },
-            CHECK_INTERVAL,
         ));
         timeout(Duration::from_secs(1), rx.changed())
             .await

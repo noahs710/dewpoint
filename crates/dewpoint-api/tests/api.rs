@@ -447,9 +447,6 @@ async fn extended_read_and_curve_tools() {
     assert_eq!(spec["openapi"], "3.0.3");
     assert!(spec["paths"]["/api/ws"].is_object());
     assert!(spec["paths"]["/api/curves/validate"].is_object());
-    let telemetry_help = spec["paths"]["/api/telemetry"]["get"]["description"].as_str().unwrap();
-    assert!(telemetry_help.contains("carta.sample.battery_percent"));
-    assert!(telemetry_help.contains("null for an unavailable value"));
 
     // Curve validation
     let good = json!({

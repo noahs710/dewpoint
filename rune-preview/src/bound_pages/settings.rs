@@ -272,14 +272,13 @@ fn snapshot_device_rows(snap: &Snapshot) -> Vec<(&'static str, String)> {
         };
         let mut rows: Vec<(&'static str, String)> = vec![
             ("Device", nonempty(&c.name)),
-            ("Advertised model hint", c.model_hint.as_deref().filter(|m| !m.trim().is_empty())
-                .map(|m| format!("{m} (not verified)")).unwrap_or_else(|| "Not identified".into())),
+            ("Model", c.model_hint.as_deref().map(nonempty).unwrap_or_else(|| "Unavailable".into())),
             ("Monitor", monitor.into()),
-            ("Clock sync", "UTC clock sync attempted on connect; result not reported".into()),
+            ("Clock sync", "UTC clock-sync handshake on connect".into()),
         ];
         let fresh = c.connected && !c.stale;
         if let Some(v) = c.sample.as_ref().filter(|_| fresh) {
-            rows.push(("Battery", format!("{} · {}", v.battery_display(), if v.charging { "Charging" } else { "Not charging" })));
+            rows.push(("Battery", format!("{}% · {}", v.battery_percent, if v.charging { "Charging" } else { "Not charging" })));
             rows.push(("Reported setting", if v.reported_setting_f.is_finite() && v.reported_setting_f > 0.0 {
                 format!("{:.0} °F", v.reported_setting_f)
             } else {
@@ -354,8 +353,6 @@ fn snapshot_device_rows(snap: &Snapshot) -> Vec<(&'static str, String)> {
     };
     let mut rows = vec![
         ("Device family", dev.family.label().to_string()),
-        ("Identity evidence", if dev.is_demo { "Simulator; no physical identity" }
-            else { "Protocol family; exact marketed model not verified" }.into()),
         ("Chamber", dev.chamber.label().to_owned()),
         ("Device name", nonempty(&dev.device_name)),
         ("Serial", nonempty(&dev.serial)),
@@ -517,24 +514,21 @@ pub fn view(
                     c.name.clone()
                 },
                 match (c.connected, c.stale, c.sample.is_some()) {
-                    (false, _, _) => "CARTA · monitor disconnected",
-                    (_, true, _) => "CARTA · monitor only · status paused",
-                    (_, _, false) => "CARTA · monitor only · waiting for status",
-                    _ => "CARTA · Bluetooth LE · monitor only",
+                    (false, _, _) => "CARTA · disconnected",
+                    (_, true, _) => "CARTA · status paused",
+                    (_, _, false) => "CARTA · waiting for status",
+                    _ => "CARTA · Bluetooth LE · telemetry only",
                 }
                 .into(),
             )
-        } else if let Some(d) = snap.device.as_ref().filter(|_| snap.connection.status==ConnStatus::Connected) {
+        } else if let Some(d) = &snap.device {
             (
                 if d.name.trim().is_empty() {
                     d.family.label().into()
                 } else {
                     d.name.clone()
                 },
-                format!("{} · {} · firmware {}", d.family.label(),
-                    if live && !d.is_demo { "Lorax family verified" }
-                    else if d.is_demo || simulated { "Simulator" } else { "Preview" },
-                    if d.fw.trim().is_empty() { "not reported" } else { &d.fw }),
+                format!("{} · Bluetooth LE · firmware {}", d.model, d.fw),
             )
         } else if family == dewpoint_core::fields::DeviceFamily::Carta {
             (
@@ -860,7 +854,6 @@ mod interaction_tests {
         assert_eq!(rows["Serial"], "SyntheticSerial");
         assert_eq!(rows["Bluetooth MAC"], "SyntheticMAC");
         assert_eq!(rows["Device family"], "Peak Pro");
-        assert!(rows["Identity evidence"].contains("exact marketed model not verified"));
         assert_eq!(rows["Device name"], "SyntheticName");
         assert_eq!(rows["Hardware rev"], "7");
         assert_eq!(rows["Protocol API"], "65539 (series 1)");
@@ -913,21 +906,9 @@ mod interaction_tests {
         });
         let carta_rows = super::snapshot_device_rows(&snap).into_iter().collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(carta_rows["Device"], "Synthetic CARTA");
-        assert_eq!(carta_rows["Advertised model hint"], "Not identified");
         assert_eq!(carta_rows["Monitor"], "Waiting for status");
         assert_eq!(carta_rows["Reported setting"], "Unavailable");
-        assert!(carta_rows["Clock sync"].contains("result not reported"));
-        snap.carta.as_mut().unwrap().model_hint=Some("S3BL".into());
-        let hinted=super::snapshot_device_rows(&snap).into_iter().collect::<std::collections::BTreeMap<_,_>>();
-        assert_eq!(hinted["Advertised model hint"],"S3BL (not verified)");
-        let fixture = crate::synthetic_fixture();
-        snap.carta = fixture.carta;
-        for (level, expected) in [(Some(0), "0%"), (Some(100), "100%"), (None, "Unavailable"), (Some(101), "Unavailable"), (Some(255), "Unavailable")] {
-            snap.carta.as_mut().unwrap().sample.as_mut().unwrap().battery_percent = level;
-            let rows = super::snapshot_device_rows(&snap).into_iter().collect::<std::collections::BTreeMap<_, _>>();
-            assert!(rows["Battery"].starts_with(expected));
-            assert_eq!(rows["Selection"], "Preset 1");
-        }
+        assert!(carta_rows.contains_key("Clock sync"));
         snap.carta = None;
         snap.connection.status = ConnStatus::Disconnected;
         let offline = super::snapshot_device_rows(&snap).into_iter().collect::<std::collections::BTreeMap<_, _>>();

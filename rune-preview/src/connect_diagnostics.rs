@@ -252,50 +252,14 @@ impl Health {
     }
 }
 
-/// Current connection evidence only; do not promote a remembered family or
-/// advertised marketed variant to verified identity. The monitor path verifies
-/// a status channel, not CARTA generation. Raw advertisement strings stay out
-/// of this privacy-safe diagnostics panel.
-fn identity(s: &Snapshot, health: Health) -> (&'static str, &'static str) {
-    if health == Health::Inactive || s.device.as_ref().is_some_and(|d| d.is_demo) {
-        return ("Not measured", "No physical identity verified in device-free mode.");
-    }
+fn live_model(s: &Snapshot) -> &'static str {
     if s.carta.is_some() {
-        return if s.connection.status == ConnStatus::Connected && s.carta.as_ref().is_some_and(|c| c.connected) {
-            ("CARTA", "Monitor only; exact marketed model not verified.")
-        } else {
-            ("CARTA (last monitor)", "Monitor not connected; exact marketed model not verified.")
-        };
-    }
-    if s.connection.status != ConnStatus::Connected {
-        return ("Not identified", "Awaiting a verified current connection.");
+        return "CARTA monitor";
     }
     match s.device.as_ref().map(|d| d.family) {
-        Some(dewpoint_core::fields::Family::Peak) => ("Peak Pro", "Lorax firmware API family verified; generation and colorway not verified."),
-        Some(dewpoint_core::fields::Family::Proxy) => ("Proxy", "Lorax firmware API family verified; exact marketed model not verified."),
-        None => ("Not identified", "Awaiting a verified current connection."),
-    }
-}
-
-fn transport_label(s: &Snapshot, health: Health) -> &'static str {
-    if health == Health::Inactive || s.device.as_ref().is_some_and(|d| d.is_demo) {
-        "Not measured in device-free mode"
-    } else if s.carta.is_some() {
-        // The read-only limitation applies while waiting or stale as well as
-        // while reporting fresh telemetry. Connection loss is not connected.
-        if s.connection.status == ConnStatus::Connected && s.carta.as_ref().is_some_and(|c| c.connected) {
-            "Bluetooth LE - read-only monitor"
-        } else {
-            "Bluetooth LE - monitor disconnected"
-        }
-    } else if s.connection.status == ConnStatus::Connected {
-        "Bluetooth LE - connected"
-    } else if s.scan.scanning {
-        "Bluetooth discovery in progress"
-    } else if s.scan.last_scan.is_some() && s.scan.bluetooth_on {
-        "Adapter available at last scan"
-    } else {
-        "Adapter status not yet verified"
+        Some(dewpoint_core::fields::Family::Peak) => "Peak Pro",
+        Some(dewpoint_core::fields::Family::Proxy) => "Proxy",
+        None => "Not identified",
     }
 }
 
@@ -478,13 +442,31 @@ pub fn view(p: Palette, snap: &Snapshot, history: &DiagnosticsHistory, live_owne
         Health::Stale | Health::ConnectionError | Health::ClockUnavailable => 0xfbbf24,
         _ => DIM,
     };
-    let transport = transport_label(snap, health);
-    let (family, provenance) = identity(snap, health);
+    let transport = if health == Health::Inactive {
+        "Not measured in device-free mode"
+    } else if health == Health::Receiving && snap.carta.is_some() {
+        "Bluetooth LE - read-only monitor"
+    } else if snap.connection.status == ConnStatus::Connected {
+        "Bluetooth LE - connected"
+    } else if snap.scan.scanning {
+        "Bluetooth discovery in progress"
+    } else if snap.scan.last_scan.is_some() && snap.scan.bluetooth_on {
+        "Adapter available at last scan"
+    } else {
+        "Adapter status not yet verified"
+    };
     let mut current = card("CONNECTION HEALTH", p)
         .child(pill(health.title(), level).key("diagnostic-health"))
         .child(value_row("Transport", transport, p))
-        .child(value_row("Device family", family, p))
-        .child(note(provenance))
+        .child(value_row(
+            "Device family",
+            if health == Health::Inactive {
+                "Not measured"
+            } else {
+                live_model(snap)
+            },
+            p,
+        ))
         .child(note(health.guidance(snap)))
         .child(note(
             "No device names, addresses or serial numbers are included in this panel.",
@@ -664,37 +646,6 @@ mod tests {
         assert!(history.command_acks.is_empty());
         history.observe(&Snapshot::default(), true);
         assert!(history.command_acks.is_empty());
-    }
-
-    #[test]
-    fn diagnostics_identity_and_transport_keep_monitor_only_when_waiting_or_stale() {
-        use dewpoint_core::{fields::Family, snapshot::CartaPreviewInfo};
-        let mut s=sample(1,1);
-        s.device.as_mut().unwrap().model="Unverified marketed model".into();
-        assert_eq!(identity(&s,Health::Receiving).0,"Peak Pro");
-        assert!(identity(&s,Health::Receiving).1.contains("generation and colorway not verified"));
-        s.device.as_mut().unwrap().family=Family::Proxy;
-        assert_eq!(identity(&s,Health::Waiting).0,"Proxy");
-        s.device.as_mut().unwrap().is_demo=true;
-        assert_eq!(identity(&s,Health::Receiving).0,"Not measured");
-        assert_eq!(transport_label(&s,Health::Receiving),"Not measured in device-free mode");
-        s.device.as_mut().unwrap().is_demo=false;
-        s.connection.status=ConnStatus::Error;
-        assert_eq!(identity(&s,Health::ConnectionError).0,"Not identified");
-        assert_eq!(identity(&s,Health::Inactive).0,"Not measured");
-        s.device=None;
-        s.connection.status=ConnStatus::Connected;
-        s.carta=Some(CartaPreviewInfo{name:"private fixture alias".into(),model_hint:Some("private fixture model".into()),connected:true,stale:false,sample:None});
-        for (stale,health) in [(false,Health::Waiting),(true,Health::Stale)] {
-            s.carta.as_mut().unwrap().stale=stale;
-            assert_eq!(Health::classify(&s,true,0),health);
-            assert_eq!(transport_label(&s,health),"Bluetooth LE - read-only monitor");
-            assert_eq!(identity(&s,health),("CARTA","Monitor only; exact marketed model not verified."));
-        }
-        s.carta.as_mut().unwrap().connected=false;
-        assert_eq!(transport_label(&s,Health::Stale),"Bluetooth LE - monitor disconnected");
-        assert_eq!(identity(&s,Health::Stale).0,"CARTA (last monitor)");
-        assert_eq!(transport_label(&s,Health::Inactive),"Not measured in device-free mode");
     }
 
     #[test]

@@ -182,7 +182,7 @@ impl<'a> HudModel<'a> {
                 if let Some(sample) = c.sample.as_ref() {
                     d.temp_f = sample.current_temp_f.and_then(|x| valid(x as f64));
                     d.display_temp_f=d.temp_f; // CARTA read-only sample remains exact.
-                    d.battery_pct = sample.reported_battery_percent().map(f64::from);
+                    d.battery_pct = battery(sample.battery_percent as f64);
                     d.charging = sample.charging;
                     // CARTA's reported setting and timer are not verified active session/target.
                 }
@@ -1611,7 +1611,7 @@ mod tests {
             sample: Some(CartaStatusView {
                 current_temp_f: Some(88.),
                 reported_setting_f: 500.,
-                battery_percent: Some(77),
+                battery_percent: 77,
                 charging: false,
                 atomizer_present: true,
                 remaining_s: 30,
@@ -1626,13 +1626,6 @@ mod tests {
         assert_eq!(d.remaining_s, None);
         assert!(!d.hot);
         assert_eq!(d.source_label(), Some("READ ONLY"));
-        for (level, expected) in [(Some(0), Some(0.)), (Some(100), Some(100.)), (None, None), (Some(101), None), (Some(255), None)] {
-            s.carta.as_mut().unwrap().sample.as_mut().unwrap().battery_percent = level;
-            let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
-            assert_eq!(d.battery_pct, expected);
-            assert_eq!(d.temp_f, Some(88.));
-            assert_eq!(d.battery_label().is_some(), expected.is_some());
-        }
         s.carta.as_mut().unwrap().stale = true;
         let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
         assert_eq!(d.temp_f, None);
