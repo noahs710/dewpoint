@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-29
+
 - Make Clear glass neutral and more transmissive without losing contrast or refractive edges; add keyboard-operable appearance sliders, including 25-250% workspace scale, discrete glass detents, and correct pointer-release opacity. Preserve existing appearance preferences and voice control bindings.
 - Improve idle connection reliability: reset Lorax transport failure streak only for exact matching device replies (including rejected optional commands), clear intentional sleep after verified explicit Wake, and mark unknown operating state stale instead of connected-ready. Preserve opt-in reacquisition and mandatory physical guards.
 - Fix remembered-device discovery and failed setup cleanup, Proxy curve terminal races and urgent Stop during setup, spoken-reply lifecycle and coherent wake status snapshots; restore complete synthetic updater package verification.
