@@ -29,9 +29,9 @@ pub fn hud(mut p: Palette, s: &Snapshot, x: Option<&Experience>) -> Palette {
     }
     p
 }
-pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
+pub fn hud_looks(p: Palette, x: &Experience, s: &Snapshot) -> El {
     let level = rank(s.achievements.iter().filter(|a| a.unlocked).count());
-    let mut out = col().w_full().min_w(0.).gap(10.)
+    let out = col().w_full().min_w(0.).gap(10.)
         .child(label(format!("HUD looks · {} of 5 unlocked", level + 1), 13., 600., MUTED));
     let mut looks = row().gap(5.).flex_wrap();
     for (i, (name, _, _, _)) in LOOKS.iter().enumerate() {
@@ -63,15 +63,18 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
             }),
         );
     }
-    out=out.child(looks)
-        .child(choice(p,x,"gradient","Gradient",&["Theme","Dusk","Glacier","Citrus"]))
-        .child(choice(p,x,"density","Glass tint",&["Theme","Clear","Soft","Deep"]))
+    out.child(looks)
+}
+
+pub fn presets(p:Palette,x:&Experience)->El {
+    let out=col().w_full().min_w(0.).gap(10.)
         .child(choice(p,x,"preset","Preset",&["A","B","C"]))
         .child(row().gap(6.).flex_wrap()
-        .child(chip(p,"Save look").on_press(|s:&mut State|{
+        .child(chip(p,"Save look").key("save-look").on_press(|s:&mut State|{
             let x=&mut s.experience;let slot=format!("saved{}",x.setting("preset"));
-            let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"atmosphere":x.setting("atmosphere"),"accent":x.profile()["accent"],"look":x.setting("look")});
-            x.set(&slot,value,s.live_launch)
+            let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"atmosphere":x.setting("atmosphere"),"accent":x.profile()["accent"],"look":x.setting("look"),"ambient":x.setting("ambient"),"type_size":x.setting("type_size")});
+            x.set(&slot,value,s.live_launch);
+            x.note="Look saved on this computer.".into();
         })).child(chip(p,"Apply look").on_press(|s:&mut State|{
             let slot=format!("saved{}",s.experience.setting("preset"));
             let v=s.experience.profile()[slot].clone();
@@ -79,7 +82,9 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
                 s.select_theme(i as usize);
                 let level=rank(s.bridge.snapshot().achievements.iter().filter(|a|a.unlocked).count());
                 let x=&mut s.experience;
-                for k in ["gradient","density","accent"]{x.prefs[&x.key][k]=v[k].clone()}
+                for k in ["gradient","accent","ambient","type_size"] {
+                    if let Some(value) = v.get(k) { x.prefs[&x.key][k] = value.clone(); }
+                }
                 x.prefs[&x.key]["atmosphere"]=json!(v["atmosphere"].as_u64().filter(|n|*n<=200).unwrap_or(100));
                 if let Some(n)=v["look"].as_u64().filter(|n|*n<=level as u64){x.prefs[&x.key]["look"]=json!(n)}
                 x.accent=None;x.save(s.live_launch);
@@ -91,7 +96,7 @@ pub fn presets(p: Palette, x: &Experience, s: &Snapshot) -> El {
 pub fn floating_controls(p: Palette, s: &State) -> El {
     let x = &s.experience;
     row().w_full().min_w(0.).flex_wrap().center_y().gap(8.)
-        .child(choice(p, x, "mini", "Floating HUD", &["Default", "Mini-player"]))
+        .child(choice(p, x, "mini", "Window", &["Default", "Mini-player"]))
         .child(chip(p, if s.hud_lifecycle.wants_open() { "Hide HUD" } else { "Show HUD" })
             .key("personalization-hud-visibility")
             .on_press(|s: &mut State, tx: &mut Tx| s.toggle_hud(tx)))
@@ -106,9 +111,6 @@ pub fn colors(mut p: Palette, x: &Experience) -> Palette {
     if matches!(x.setting("gradient"), 1..=3) {
         p.base = crate::mix(p.base, p.blooms[0], 0.24);
         p.bottom = crate::mix(p.bottom, p.blooms[2], 0.34);
-    }
-    if let n @ 1..=3 = x.setting("density") {
-        p.glass.0[1] = n as u8 - 1
     }
     p.atmosphere = x.setting("atmosphere") as u8;
     p
@@ -128,7 +130,7 @@ fn earned_styles_and_saved_gradient() {
     x.set("gradient", json!(2), false);
     x.set("density", json!(3), false);
     assert_ne!(colors(p, &x).blooms, p.blooms);
-    assert_eq!(colors(p, &x).glass.0[1], 2);
+    assert_eq!(colors(p, &x).glass, p.glass);
     assert_eq!([0, 1, 3, 6, 10].map(rank), [0, 1, 2, 3, 4]);
     x.set("look", json!(1), false);
     assert_eq!(hud(p, &Default::default(), Some(&x)).primary, p.primary);

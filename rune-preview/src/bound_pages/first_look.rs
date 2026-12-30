@@ -315,7 +315,8 @@ fn recent(p: Palette, sessions: &[SessionSummary], x: &Experience, compact: bool
                     if s.bridge.snapshot().sessions.iter().any(|r| r.id == id) {
                         s.select_history_record(&id);
                     }
-                    tx.scroll_to_instant("history-page", 0., 0.);
+                    tx.scroll_to_instant("history-record-list", 0., 0.);
+                    super::history::reveal_detail(tx);
                 })
                 .child(
                     col()

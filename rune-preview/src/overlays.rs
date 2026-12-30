@@ -556,14 +556,14 @@ mod result_modal_tests {
     #[test]
     fn regular_sheet_preserves_transmitted_backdrop_and_opaque_fallback() {
         use crate::glass_surface_candidate::Glass;
-        let clear = sheet_opacity(Glass([1, 0, 2]), false);
-        let dense = sheet_opacity(Glass([2, 2, 0]), false);
+        let clear = sheet_opacity(Glass::from_levels([1, 0, 2]), false);
+        let dense = sheet_opacity(Glass::from_levels([2, 2, 0]), false);
         assert!(clear >= 0.75 && clear < 0.8);
         assert!(dense > clear && dense <= 0.86);
-        assert_eq!(sheet_opacity(Glass([0, 0, 2]), false), clear);
-        assert_eq!(sheet_opacity(Glass([0, 2, 0]), false), dense);
-        assert_eq!(sheet_opacity(Glass([0, 0, 2]), true), 1.);
-        assert_eq!(sheet_opacity(Glass([1, 2, 0]), true), 1.);
+        assert_eq!(sheet_opacity(Glass::from_levels([0, 0, 2]), false), clear);
+        assert_eq!(sheet_opacity(Glass::from_levels([0, 2, 0]), false), dense);
+        assert_eq!(sheet_opacity(Glass::from_levels([0, 0, 2]), true), 1.);
+        assert_eq!(sheet_opacity(Glass::from_levels([1, 2, 0]), true), 1.);
     }
 
     #[test]

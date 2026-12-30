@@ -45,7 +45,6 @@ pub struct Lab {
     kind: usize,
     device: String,
     chamber: String,
-    rating: u64,
     period: usize,
     date: Option<NaiveDate>,
     calendar: Option<NaiveDate>,
@@ -73,7 +72,6 @@ impl Lab {
         self.query = None;
         self.device.clear();
         self.chamber.clear();
-        self.rating = 0;
         self.period = 0;
         self.page = 0;
         self.calendar = None;
@@ -144,7 +142,6 @@ struct FilterQuery<'a> {
     kind: usize,
     device: &'a str,
     chamber: &'a str,
-    rating: u64,
     period: usize,
     date: Option<NaiveDate>,
     today: NaiveDate,
@@ -178,7 +175,7 @@ struct FilterCache {
 const MAX_CACHED_LIBRARY_ROWS: usize = 16_384;
 const MAX_CACHED_FILTER_BYTES: usize = 4096;
 
-fn filter_indices(entries: &[Entry], q: FilterQuery<'_>, mut overall_rating: impl FnMut(&str) -> Option<u64>) -> Vec<usize> {
+fn filter_indices(entries: &[Entry], q: FilterQuery<'_>) -> Vec<usize> {
     let words = q.text.to_lowercase();
     let terms: Vec<_> = words.split_whitespace().collect();
     let start = match q.period {
@@ -191,25 +188,21 @@ fn filter_indices(entries: &[Entry], q: FilterQuery<'_>, mut overall_rating: imp
         ((q.kind == 0 || (q.kind == 1) == (r.kind == dewpoint_core::scoring::SessionKind::Profile))
             && (q.device.is_empty() || q.device == e.device)
             && (q.chamber.is_empty() || q.chamber == e.chamber())
-            && (q.rating == 0 || overall_rating(&r.id) == Some(q.rating))
             && (q.date.is_none() || q.date == e.day)
             && start.is_none_or(|a| e.day.is_some_and(|d| d >= a && d <= q.today))
             && terms.iter().all(|w| e.search.contains(w))).then_some(index)
     }).collect()
 }
 impl Library {
-    fn filtered(&self, q: FilterQuery<'_>, overall_rating: impl FnMut(&str) -> Option<u64>) -> std::sync::Arc<[usize]> {
-        // Ratings can be edited directly in Experience preferences without a
-        // Library revision. Never reuse those results across calls; retain the
-        // existing query/filter semantics for oversized projections as well.
-        let cacheable = q.rating == 0 && self.len() <= MAX_CACHED_LIBRARY_ROWS
+    fn filtered(&self, q: FilterQuery<'_>) -> std::sync::Arc<[usize]> {
+        let cacheable = self.len() <= MAX_CACHED_LIBRARY_ROWS
             && q.text.len().saturating_add(q.device.len()).saturating_add(q.chamber.len()) <= MAX_CACHED_FILTER_BYTES;
-        if !cacheable { return filter_indices(&self.entries, q, overall_rating).into(); }
+        if !cacheable { return filter_indices(&self.entries, q).into(); }
         let mut cache = self.cache.borrow_mut();
         if let Some(cached) = cache.as_ref().filter(|cache| cache.key.matches(q)) {
             return cached.indices.clone();
         }
-        let indices: std::sync::Arc<[usize]> = filter_indices(&self.entries, q, overall_rating).into();
+        let indices: std::sync::Arc<[usize]> = filter_indices(&self.entries, q).into();
         *cache = Some(FilterCache { key: FilterKey::new(q), indices: indices.clone() });
         indices
     }
@@ -281,11 +274,6 @@ fn local_day(value: &str) -> Option<NaiveDate> {
 }
 fn score(r: &SessionSummary) -> Option<f64> {
     (r.scoring_version < 3 && r.total.is_finite() && r.grade != "-" && !r.grade.trim().is_empty()).then_some(r.total)
-}
-fn overall(x: &Experience, id: &str) -> Option<u64> {
-    x.prefs["ratings"][id]["Overall"]
-        .as_u64()
-        .filter(|n| (1..=5).contains(n))
 }
 fn text(value: impl Into<String>) -> El {
     label(value, 12., 450., MUTED)
@@ -622,8 +610,8 @@ fn library(p: Palette, s: &State) -> El {
     let q = lab.query.as_ref().unwrap_or(&empty);
     let today = Local::now().date_naive();
     let found = lab.library.filtered(FilterQuery { text: &q.text, kind: lab.kind,
-        device: &lab.device, chamber: &lab.chamber, rating: lab.rating,
-        period: lab.period, date: lab.date, today }, |id| overall(x,id));
+        device: &lab.device, chamber: &lab.chamber,
+        period: lab.period, date: lab.date, today });
     let filters = || {
         line()
             .child(
@@ -641,23 +629,6 @@ fn library(p: Palette, s: &State) -> El {
             )
             .child(cycle_filter(p, lab, true))
             .child(cycle_filter(p, lab, false))
-            .child(
-                option(
-                    p,
-                    if lab.rating == 0 {
-                        "All ratings".into()
-                    } else {
-                        format!("Overall {}/5", lab.rating)
-                    },
-                    lab.rating != 0,
-                )
-                .key("lab-rating")
-                .on_press(|s: &mut State| {
-                    let l = &mut s.experience.lab;
-                    l.rating = (l.rating + 1) % 6;
-                    l.page = 0;
-                }),
-            )
             .child(
                 option(
                     p,
@@ -691,7 +662,6 @@ fn library(p: Palette, s: &State) -> El {
         lab.kind != 0,
         !lab.device.is_empty(),
         !lab.chamber.is_empty(),
-        lab.rating > 0,
         lab.period != 0,
     ]
     .into_iter()
@@ -815,13 +785,7 @@ fn detail(p: Palette, s: &State) -> El {
     } else {
         d = d.child(text("No score was recorded."));
     }
-    d.child(crate::insights::ratings(
-        p,
-        x,
-        r,
-        &s.bridge.snapshot().sessions,
-        s.can_curve_persist(),
-    ))
+    d
 }
 
 pub fn version(v: u32) -> String {

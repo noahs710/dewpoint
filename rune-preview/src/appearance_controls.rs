@@ -10,7 +10,7 @@ use rune::{Drag, El, Key, KeyEvent, Mods, Phase, Tx, col, el, row};
 
 /// Match the existing one-percent pointer detents, without stealing modified
 /// keyboard shortcuts from the containing page.
-fn percent_key(event: &KeyEvent, current: u64, min: u64, max: u64) -> Option<u64> {
+pub(crate) fn percent_key(event: &KeyEvent, current: u64, min: u64, max: u64) -> Option<u64> {
     if event.mods != Mods::NONE { return None; }
     let current = current.clamp(min, max);
     Some(match &event.key {
@@ -162,92 +162,46 @@ pub fn view(p: Palette, model: &OpacityModel, width: f32, native_alpha: bool) ->
         ).wrap())
 }
 
-fn set_atmosphere(s: &mut State, value: u64, layout: bool) {
-    if layout {
-        s.experience.preview_layout("atmosphere", serde_json::json!(value));
-    } else {
-        s.experience.prefs[&s.experience.key]["atmosphere"] = serde_json::json!(value);
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) enum Tab {
+    #[default]
+    Themes,
+    Glass,
+    Workspace,
+    Hud,
+}
+
+impl Tab {
+    pub(crate) fn for_control(key:&str)->Self {
+        match key {
+            "appearance-toast-style" | "appearance-spacing-slider" | "appearance-workspace-scale" | "settings-edit-layout" => Self::Workspace,
+            "personalization" | "experience-adaptive" | "experience-hud_order" | "experience-bars" | "experience-mini" | "widget-temp" | "widget-score" | "hud-position-panel" | "hud-glass-tint-slider" | "hud-glass-reflection-slider" => Self::Hud,
+            _ if key.starts_with("glass-") || key.starts_with("opacity-") => Self::Glass,
+            _ => Self::Themes,
+        }
     }
 }
 
-pub fn atmosphere_slider(p: Palette, x: &Experience, layout: bool, width: f32) -> El {
-    let w = width.max(100.);
-    let knob = 16.;
-    let bar = 6.;
-    let value = x.setting("atmosphere");
-    let dragging = x.atmosphere_drag_start.is_some();
-    let travel = w - knob;
-    let progress = value as f32 / 200.;
-    let label_text = if dragging {
-        format!("Preview {value}%")
-    } else {
-        format!("{value}%")
-    };
-    col().w_full().gap(4.)
-        .child(row().w_full().center_y()
-            .child(label("Intensity · 0–200%", 12., 600., TEXT))
-            .child(el().grow(1.))
-            .child(mono(label_text, 11.5, if dragging { p.iris } else { p.secondary })))
-        .child(el().key(if layout { "layout-atmosphere-slider" } else { "appearance-atmosphere-slider" })
-            .role("slider")
-            .label("Atmosphere intensity")
-            .help("0% removes color blooms; 100% is standard; 200% strengthens them. Arrow keys adjust by 1%; Home and End select the bounds.")
-            .focusable(true)
-            .size(w, 24.)
-            .radius(12.)
-            .with_slider_feedback(p.secondary, true)
-            .on_key(move |s: &mut State, event: &KeyEvent, tx: &mut Tx| {
-                let current = s.experience.setting("atmosphere");
-                let Some(next) = percent_key(event, current, 0, 200) else { return false; };
-                if s.experience.atmosphere_drag_start.is_none() && next != current {
-                    set_atmosphere(s, next, layout);
-                    if !layout { s.experience.save(s.live_launch); }
-                    tx.instant();
-                }
-                true
-            })
-            .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| {
-                let value = if d.w.is_finite() && d.w > 0. && d.x.is_finite() {
-                    (200. * d.x / d.w).round().clamp(0., 200.) as u64
-                } else {
-                    s.experience.setting("atmosphere")
-                };
-                match d.phase {
-                    Phase::Down => {
-                        let start = s.experience.setting("atmosphere");
-                        s.experience.atmosphere_drag_start = Some(start);
-                        set_atmosphere(s, value, layout);
-                    }
-                    Phase::Move => set_atmosphere(s, value, layout),
-                    Phase::Up => {
-                        let start = s.experience.atmosphere_drag_start.take()
-                            .unwrap_or_else(|| s.experience.setting("atmosphere"));
-                        if d.cancelled() {
-                            set_atmosphere(s, start, layout);
-                        } else {
-                            set_atmosphere(s, value, layout);
-                            if !layout { s.experience.save(s.live_launch); }
-                        }
-                    }
-                }
+pub(crate) fn tabs(s:&State,p:Palette)->El {
+    let mut bar=row().key("appearance-tabs").w_full().min_w(0.).gap(4.).padding(4.).radius(12.).fill(ca(p.base,0.32));
+    for (tab,key,title) in [
+        (Tab::Themes,"browse-theme-catalogue","Themes"),
+        (Tab::Glass,"appearance-glass","Glass"),
+        (Tab::Workspace,"appearance-workspace-tab","Workspace"),
+        (Tab::Hud,"browse-hud-appearance","HUD")
+    ] {
+        let active=s.experience.appearance_tab==tab;
+        let item=el().key(key).label(title).role("button").focusable(true).checked(active)
+            .h(34.).grow(1.).flex_basis(0.).min_w(0.).center().radius(8.)
+            .child(label(title,13.,if active {650.}else{500.},if active {TEXT}else{MUTED}));
+        bar=bar.child(crate::interactive_feedback(crate::settings_nav::selection_face(item,p,active),p.primary,true)
+            .on_press(move |s:&mut State,tx:&mut Tx|{
+                s.experience.appearance_tab=tab;
+                tx.scroll_to_instant("appearance-page",0.,0.);
                 tx.instant();
-            })
-            .child(el().absolute(0., (24. - bar) / 2.)
-                .size(w, bar).radius(bar / 2.).fill(ca(0xffffff, 0.14)))
-            .child(el().absolute(0., (24. - bar) / 2.)
-                .size(knob / 2. + progress * travel, bar)
-                .radius(bar / 2.).fill(ca(p.secondary, 0.85)))
-            .child(el().absolute(progress * travel, (24. - knob) / 2.)
-                .size(knob, knob).radius(knob / 2.)
-                .gradient(c(crate::mix(p.secondary, 0xffffff, 0.18)), c(p.secondary))
-                .border_gradient(if dragging { 2. } else { 1. },
-                    ca(0xffffff, if dragging { 0.95 } else { 0.55 }), ca(p.secondary, 0.30))))
-}
-
-pub fn atmosphere(p: Palette, x: &Experience, width: f32) -> El {
-    panel(p).key("appearance-atmosphere").w_full().padding(16.).gap(8.)
-        .child(label("Background colors", 16., 600., TEXT))
-        .child(atmosphere_slider(p, x, false, (width - 32.).max(100.)))
+            }));
+    }
+    bar
 }
 
 // Notification appearance is an app preference, not a device profile.
@@ -314,6 +268,20 @@ fn appearance_slider(p:Palette,key:&str,title:&str,value:&str,fraction:f32,help:
         .with_slider_feedback(p.secondary,true).child(preference_track(p,fraction));
     (header,slider)
 }
+pub(crate) fn reset_theme(s:&mut State) {
+    s.select_theme(0);
+    let x=&mut s.experience;
+    x.accent=None;
+    if let Some(profile)=x.prefs.get_mut(&x.key).and_then(serde_json::Value::as_object_mut) {
+        for field in ["accent","ambient","atmosphere","density","gradient","look","reward"] {
+            profile.remove(field);
+        }
+    }
+    x.save(s.live_launch);
+    set_glass(s,crate::glass_surface_candidate::Glass::DEFAULT);
+    set_hud_glass(s,crate::glass_surface_candidate::HudGlass::DEFAULT);
+}
+
 fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {
     s.glass_drag_start = None;
     s.glass = glass;
@@ -327,8 +295,8 @@ fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {
 /// preview is explicitly illustrative, not a claim to blur the desktop.
 fn navigation_glass_sample(s: &State, mut p: Palette) -> El {
     p.glass = s.glass;
-    let tint=["Clear","Smoked","Dark"][usize::from(s.glass.0[1])];
-    let light=["Matte","Satin","Gloss"][usize::from(s.glass.0[2])];
+    let tint=material_label(s.glass,1);
+    let light=material_label(s.glass,2);
     let backdrop=row().absolute(0.,0.).w_full().h_full().clip_rounded(12.).a11y_hidden()
         .child(el().grow(1.).h_full().fill(ca(crate::mix(p.base,p.tint,0.40),1.)))
         .child(el().grow(1.).h_full().fill(ca(crate::mix(p.base,p.primary,0.37),1.)))
@@ -344,6 +312,15 @@ fn navigation_glass_sample(s: &State, mut p: Palette) -> El {
                 .child(label(light,11.,500.,TEXT))))
 }
 
+fn material_label(glass: crate::glass_surface_candidate::Glass, axis: usize) -> String {
+    match (axis,glass.level(axis)) {
+        (0,_) => format!("{} px",glass.value(axis)),
+        (1,Some(i)) => ["Clear","Smoked","Dark"][i as usize].into(),
+        (2,Some(i)) => ["Matte","Satin","Gloss"][i as usize].into(),
+        _ => format!("{}%",glass.value(axis)),
+    }
+}
+
 pub fn material(s: &State, p: Palette) -> El {
     let mut card = panel(p)
         .key("liquid-glass")
@@ -354,7 +331,7 @@ pub fn material(s: &State, p: Palette) -> El {
             row()
                 .center_y()
                 .w_full()
-                .child(label("Navigation glass", 16., 650., TEXT))
+                .child(label("Glass and refraction", 16., 650., TEXT))
                 .child(el().grow(1.))
                 .child(
                     crate::interactive_feedback(
@@ -376,44 +353,39 @@ pub fn material(s: &State, p: Palette) -> El {
                     .child(label("Reset glass", 11., 600., p.secondary)),
                 ),
         );
-    for (axis, (key, title, names)) in [
-        ("blur", "Backdrop blur", ["Off", "12 px", "26 px"]),
-        ("tint", "Glass tint", ["Clear", "Smoked", "Dark"]),
-        ("light", "Reflections", ["Matte", "Satin", "Gloss"]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let active=usize::from(s.glass.0[axis]).min(2);
-        let (header,slider)=appearance_slider(p,&format!("glass-{key}-slider"),title,names[active],active as f32/2.,
-            "Three fixed positions. Arrow keys step between choices; Home and End select the bounds.");
+    for (axis, (key, title)) in [
+        ("blur", "Backdrop blur"), ("tint", "Glass tint"), ("light", "Reflections"), ("refraction","Refraction"),
+    ].into_iter().enumerate() {
+        let max = crate::glass_surface_candidate::Glass::MAX[axis];
+        let current = s.glass.value(axis);
+        let label = if axis == 0 { format!("{current} px") } else { format!("{current}%") };
+        let (header,slider)=appearance_slider(p,&format!("glass-{key}-slider"),title,&label,
+            f32::from(current)/f32::from(max),"Arrow keys adjust by one. Home and End select the limits.");
         card=card.child(header).child(slider
             .on_key(move |s:&mut State,event:&KeyEvent,tx:&mut Tx| {
-                let Some(next)=percent_key(event,u64::from(s.glass.0[axis]),0,2) else {return false;};
-                if s.glass_drag_start.is_none() && next!=u64::from(s.glass.0[axis]) {
-                    let mut glass=s.glass; glass.0[axis]=next as u8; set_glass(s,glass); tx.instant();
+                let current = u64::from(s.glass.value(axis));
+                let Some(next)=percent_key(event,current,0,u64::from(max)) else {return false;};
+                if s.glass_drag_start.is_none() && next!=current {
+                    set_glass(s,s.glass.with_value(axis,next as u8)); tx.instant();
                 }
                 true
             })
             .on_drag(move |s:&mut State,d:&mut Drag,tx:&mut Tx| {
-                let value=drag_fraction(d).map(|v|(v*2.).round() as u8);
+                let value=drag_fraction(d).map(|v|(v*f32::from(max)).round() as u8);
                 match d.phase {
-                    Phase::Down if value.is_some() => { s.glass_drag_start=Some((axis,s.glass)); s.glass.0[axis]=value.unwrap(); }
+                    Phase::Down if value.is_some() => { s.glass_drag_start=Some((axis,s.glass)); s.glass=s.glass.with_value(axis,value.unwrap()); }
                     Phase::Move if s.glass_drag_start.is_some_and(|(a,_)|a==axis) => {
-                        if let Some(value)=value { s.glass.0[axis]=value; }
+                        if let Some(value)=value { s.glass=s.glass.with_value(axis,value); }
                     }
                     Phase::Up if s.glass_drag_start.is_some_and(|(a,_)|a==axis) => {
                         let (_,start)=s.glass_drag_start.take().unwrap();
                         if d.cancelled() || value.is_none() {s.glass=start;}
-                        else {let mut glass=s.glass;glass.0[axis]=value.unwrap();set_glass(s,glass);}
+                        else {set_glass(s,s.glass.with_value(axis,value.unwrap()));}
                     }
                     _=>return,
                 }
                 tx.instant();
-            }))
-            .child(row().w_full().min_w(0.).justify_between().gap(4.)
-                .child(label(names[0],10.5,500.,MUTED)).child(label(names[1],10.5,500.,MUTED))
-                .child(label(names[2],10.5,500.,MUTED)));
+            }));
     }
     card=card.child(navigation_glass_sample(s,p));
     if s.glass_save_failed {
@@ -439,19 +411,55 @@ fn workspace_drag(s:&mut State,field:&'static str,d:&Drag,value:Option<serde_jso
     } else {s.experience.inline_preference_gesture(field,d.phase,d.cancelled(),value,s.live_launch);}
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PreferenceRange {
+    field: &'static str,
+    min: u64,
+    max: u64,
+    presets: [u64;3],
+}
+
+impl PreferenceRange {
+    pub const TEMP: Self = Self { field:"temp", min:26, max:38, presets:[34,26,38] };
+    pub const SCORE: Self = Self { field:"score", min:90, max:108, presets:[100,90,108] };
+    pub const SPACING: Self = Self { field:"spacing", min:8, max:18, presets:[18,8,12] };
+    const SCALE: Self = Self { field:"scale", min:crate::layout_editor::WORKSPACE_SCALE_MIN,
+        max:crate::layout_editor::WORKSPACE_SCALE_MAX, presets:[100;3] };
+
+    pub fn value(self, x:&Experience) -> u64 {
+        let raw=x.setting(self.field);
+        if (self.min..=self.max).contains(&raw) { raw }
+        else { self.presets.get(raw as usize).copied().unwrap_or(self.presets[0]) }
+    }
+
+    fn encode(self,value:u64) -> serde_json::Value {
+        let level=self.presets.iter().position(|v| *v==value).filter(|_|self.field!="scale");
+        serde_json::json!(level.map_or(value,|i|i as u64))
+    }
+
+    pub fn slider(self, p:Palette, x:&Experience, key:&str, title:&str, unit:&str) -> El {
+        let current=self.value(x);
+        let (header,track)=appearance_slider(p,key,title,&format!("{current}{unit}"),
+            (current-self.min) as f32/(self.max-self.min) as f32,
+            &format!("{} to {}{unit}. Arrow keys adjust by one. Home and End select the limits.",self.min,self.max));
+        col().gap(3.).w_full().min_w(0.).child(header).child(track
+            .on_key(move |s:&mut State,event:&KeyEvent,tx:&mut Tx| {
+                let current=self.value(&s.experience);
+                let Some(next)=percent_key(event,current,self.min,self.max) else{return false;};
+                if next!=current && s.experience.inline_preference_drag.is_none(){
+                    set_workspace_value(s,self.field,self.encode(next)); tx.instant();
+                }
+                true
+            })
+            .on_drag(move |s:&mut State,d:&mut Drag,tx:&mut Tx| {
+                let value=drag_fraction(d).map(|f|self.encode(self.min+(f*(self.max-self.min) as f32).round() as u64));
+                workspace_drag(s,self.field,d,value); tx.instant();
+            }))
+    }
+}
+
 pub(crate) fn workspace(s:&State,p:Palette)->El {
-    use crate::layout_editor::{WORKSPACE_SCALE_MIN as MIN,WORKSPACE_SCALE_MAX as MAX};
     let x=&s.experience;
-    let scale=x.workspace_scale_percent();
-    let (header,slider)=appearance_slider(p,"appearance-workspace-scale","Interface scale",&format!("{scale}%"),
-        (scale-MIN) as f32/(MAX-MIN) as f32,"25 to 250%. Drag in 5% steps, use arrow keys, or Home and End.");
-    // Model order is historical (Classic, Close, Balanced), so expose an
-    // ordered slider without changing stored values or voice bindings.
-    let spacing_values=[1u64,2,0];
-    let spacing_names=["Close · 8 px","Balanced · 12 px","Classic · 18 px"];
-    let spacing=spacing_values.iter().position(|v|*v==x.setting("spacing")).unwrap_or(2);
-    let (spacing_header,spacing_slider)=appearance_slider(p,"appearance-spacing-slider","Workspace spacing",spacing_names[spacing],
-        spacing as f32/2.,"Three fixed spacing positions. Arrow keys step between choices; Home and End select the bounds.");
     panel(p).key("appearance-workspace").w_full().min_w(0.).padding(16.).gap(7.)
         .child(row().w_full().center_y().gap(6.).flex_wrap()
             .child(label("Workspace",16.,650.,TEXT)).child(el().grow(1.).min_w(0.))
@@ -459,39 +467,8 @@ pub(crate) fn workspace(s:&State,p:Palette)->El {
                 .h(26.).radius(8.).px(8.).center().focusable(true).fill(ca(p.tint,0.08)),p.secondary,true)
                 .on_press(|s:&mut State|s.experience.reset_workspace_scale(s.live_launch))
                 .child(label("Reset scale",11.,600.,p.secondary))))
-        .child(header).child(slider
-            .on_key(|s:&mut State,event:&KeyEvent,tx:&mut Tx| {
-                if event.mods!=Mods::NONE{return false;}
-                let current=s.experience.workspace_scale_percent();
-                let next=match &event.key {
-                    Key::Left|Key::Down=>current.saturating_sub(5).max(MIN),
-                    Key::Right|Key::Up=>(current+5).min(MAX),
-                    Key::Home=>MIN,Key::End=>MAX,_=>return false,
-                };
-                if next!=current && s.experience.inline_preference_drag.is_none() {
-                    set_workspace_value(s,"scale",serde_json::json!(next));tx.instant();
-                }
-                true
-            })
-            .on_drag(|s:&mut State,d:&mut Drag,tx:&mut Tx| {
-                let value=drag_fraction(d).map(|f|serde_json::json!(MIN+(f*((MAX-MIN)/5) as f32).round() as u64*5));
-                workspace_drag(s,"scale",d,value);tx.instant();
-            }))
-        .child(row().w_full().justify_between().child(label("25%",10.5,500.,MUTED)).child(label("250%",10.5,500.,MUTED)))
-        .child(spacing_header).child(spacing_slider
-            .on_key(move |s:&mut State,event:&KeyEvent,tx:&mut Tx| {
-                let current=spacing_values.iter().position(|v|*v==s.experience.setting("spacing")).unwrap_or(2);
-                let Some(next)=percent_key(event,current as u64,0,2) else{return false;};
-                if next!=current as u64 && s.experience.inline_preference_drag.is_none(){
-                    set_workspace_value(s,"spacing",serde_json::json!(spacing_values[next as usize]));tx.instant();
-                }
-                true
-            })
-            .on_drag(move |s:&mut State,d:&mut Drag,tx:&mut Tx| {
-                let value=drag_fraction(d).map(|f|serde_json::json!(spacing_values[(f*2.).round() as usize]));
-                workspace_drag(s,"spacing",d,value);tx.instant();
-            }))
-        .child(row().w_full().justify_between().child(label("Close",10.5,500.,MUTED)).child(label("Classic",10.5,500.,MUTED)))
+        .child(PreferenceRange::SCALE.slider(p,x,"appearance-workspace-scale","Interface scale","%"))
+        .child(PreferenceRange::SPACING.slider(p,x,"appearance-spacing-slider","Workspace spacing"," px"))
 }
 
 fn set_hud_glass(s: &mut State, glass: crate::glass_surface_candidate::HudGlass) {
@@ -838,7 +815,7 @@ mod accessible_slider_tests {
         key(&mut rt,Key::Home);
         assert_eq!(rt.state.experience.workspace_scale_percent(),25);
         key(&mut rt,Key::Right);
-        assert_eq!(rt.state.experience.workspace_scale_percent(),30);
+        assert_eq!(rt.state.experience.workspace_scale_percent(),26);
         key(&mut rt,Key::End);
         assert_eq!(rt.state.experience.workspace_scale_percent(),250);
         rt.click("appearance-scale-reset");rt.frame(0.2);
@@ -847,7 +824,7 @@ mod accessible_slider_tests {
         key(&mut rt,Key::Home);
         assert_eq!(rt.state.experience.setting("spacing"),1);
         key(&mut rt,Key::Right);
-        assert_eq!(rt.state.experience.setting("spacing"),2);
+        assert_eq!(rt.state.experience.gutter(),9.);
         key(&mut rt,Key::End);
         assert_eq!(rt.state.experience.setting("spacing"),0);
         let saved=rt.state.experience.prefs.clone();
@@ -860,18 +837,11 @@ mod accessible_slider_tests {
     }
 
     #[test]
-    fn atmospheric_and_hud_material_keyboard_settings_are_independent() {
+    fn hud_material_keyboard_settings_are_independent() {
         let mut rt = Runtime::new(State::default(), |s: &State, _: &mut Cx<State>|
-            col().w_full().gap(8.)
-                .child(atmosphere(crate::palette::THEMES[0], &s.experience, 360.))
-                .child(hud_material(s, crate::palette::THEMES[0], 360.)),
+            hud_material(s, crate::palette::THEMES[0], 360.),
             (360., 720.), Env::new(true, 1.));
         rt.frame(0.);
-        rt.focus_by_role("slider", "Atmosphere intensity");
-        key(&mut rt, Key::End);
-        assert_eq!(rt.state.experience.setting("atmosphere"), 200);
-        key(&mut rt, Key::Down);
-        assert_eq!(rt.state.experience.setting("atmosphere"), 199);
         let prior = rt.state.hud_glass;
         rt.focus_by_role("slider", "HUD tint");
         key(&mut rt, Key::Home);
@@ -883,7 +853,7 @@ mod accessible_slider_tests {
         assert_eq!(rt.state.hud_glass.reflection, 99);
         assert_eq!(rt.state.hud_glass.tint, 0);
         assert_eq!(rt.state.hud_glass.native_blur_requested, prior.native_blur_requested);
-        assert_eq!(rt.state.experience.setting("atmosphere"), 199);
+        assert_eq!(rt.state.experience.setting("atmosphere"), 100);
         assert_eq!(rt.state.bridge.pending_count(), 0);
     }
 }
@@ -905,9 +875,9 @@ mod glass_sample_tests {
             sample.label.expect("sample describes material")
         };
         rt.focus_by_role("slider","Glass tint");
-        for (i,(key,name)) in [(Key::Home,"Clear"),(Key::Right,"Smoked"),(Key::Right,"Dark")].into_iter().enumerate() {
+        for (i,(key,name)) in [(Key::Home,"Clear"),(Key::Right,"1%"),(Key::End,"100%")].into_iter().enumerate() {
             rt.key(KeyEvent{key,mods:Mods::NONE});rt.frame(0.1+i as f64*0.1);
-            assert_eq!(rt.state.glass.0[1],i as u8);
+            assert_eq!((rt.state.glass.tint()*100.).round() as u8,[0,1,100][i]);
             assert!(sample_label(&rt).contains(name));
         }
         rt.focus_by_role("slider","Reflections");
@@ -917,11 +887,11 @@ mod glass_sample_tests {
         assert!(sample_label(&rt).contains("Gloss"));
         let [x,y,w,h]=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("glass-blur-slider")).unwrap().rect;
         rt.pointer_down(x+w*0.9,y+h/2.);rt.frame(0.7);
-        assert!(sample_label(&rt).contains("26 pixel blur"));
+        assert!(sample_label(&rt).contains("23 pixel blur"));
         rt.cancel_pointer();rt.frame(0.7);
-        assert_eq!(rt.state.glass.0[0],crate::glass_surface_candidate::Glass::DEFAULT.0[0]);
+        assert_eq!(rt.state.glass.sigma(),crate::glass_surface_candidate::Glass::DEFAULT.sigma());
         rt.pointer_down(x+w*0.9,y+h/2.);rt.pointer_up(x+w*0.9,y+h/2.);rt.frame(0.7);
-        assert!(sample_label(&rt).contains("26 pixel blur"));
+        assert!(sample_label(&rt).contains("23 pixel blur"));
         rt.click("glass-reset");rt.frame(0.8);
         assert_eq!(rt.state.glass,crate::glass_surface_candidate::Glass::DEFAULT);
         assert!(sample_label(&rt).contains("Smoked"));

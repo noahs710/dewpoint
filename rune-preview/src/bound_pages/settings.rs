@@ -441,7 +441,7 @@ pub fn view(
 ) -> El {
     use crate::{
         experience::{chip, choice},
-        settings_nav::{self, API, DIAGNOSTICS, HUD, VOICE},
+        settings_nav::{self, API, DIAGNOSTICS, VOICE},
     };
     let x = &state.experience;
     let form_width = settings_nav::content_width(width, x.section, p.arrangement == 1);
@@ -458,7 +458,6 @@ pub fn view(
     }
     let shell = |body| settings_nav::shell(p, state, width, page.child(body));
     match x.section {
-        Some(HUD) => return shell(crate::experience::personalize(p, state, snap)),
         Some(3) => return shell(col().w_full().min_w(0.).gap(12.)
             .child(card(p, "Tracking and reminders").key("settings-tool-3")
                 .child(crate::intelligence::preferences(p, x)))

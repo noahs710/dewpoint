@@ -102,6 +102,14 @@ impl State {
             self.selected_session.as_deref(),
             self.selected_session_detail.as_ref(),
         ) {
+            let snapshot = self.bridge.snapshot();
+            let visible = crate::read_views::history_for_device(
+                &snapshot, self.history_filter, Some(id), Some(displayed),
+                self.experience.profile()["history_device"].as_str().unwrap_or(""),
+            );
+            if !visible.selected_explicitly || !matches!(visible.detail,crate::read_views::SelectedDetail::Complete { .. }) {
+                return;
+            }
             self.history_actions
                 .request_delete(&self.bridge, self.live_launch, id, displayed)
         } else {

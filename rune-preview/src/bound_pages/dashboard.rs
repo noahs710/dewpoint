@@ -357,9 +357,16 @@ fn gauge_diameter(card_width: f32) -> f32 {
     let usable=(card_width-32.).max(80.);
     (usable*0.57).clamp(210.,330.).min(usable)
 }
-fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str, target:Option<f64>, carta: bool, heating: bool, card_width: f32) -> El {
-    let diameter = gauge_diameter(card_width);
+fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str, target:Option<f64>, carta: bool, heating: bool, viewport: (f32, f32)) -> El {
+    let compact = !carta && viewport.1 < 560.;
+    let mut diameter = gauge_diameter(viewport.0);
+    if compact {
+        diameter = diameter.min((viewport.1 - 132.).max(200.));
+    }
     let scale = diameter/248.;
+    let inset = if compact { 38. * scale } else { 0. };
+    let limits_y = if compact { 202. } else { 228. };
+    let height = if compact { 224. * scale } else { diameter + 12. };
     let arc = |start: f32, end: f32, radius: f32| -> Vec<[f32; 2]> {
         (0..=48)
             .map(|i| {
@@ -382,12 +389,12 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
     }
     let cooling = temperature.filter(|v|v.is_finite()&&*v>90.&& !heating && !carta)
         .map(|v|((v-90.)/550.).clamp(0.,1.) as f32);
-    el().key("dashboard-gauge").w_full().h(diameter+12.).center()
+    el().key("dashboard-gauge").w_full().h(height).center()
         .help(raw.map_or_else(||"No fresh accepted temperature".into(),
             |v|if carta {format!("Latest accepted CARTA reading: {v} F.")}
                 else {format!("Latest accepted sensor reading: {v} F. Display easing only; no predicted temperature.")}))
         .child(
-        el().key("dashboard-gauge-dial").size(diameter, 240.*scale)
+        el().key("dashboard-gauge-dial").size(diameter, (240.*scale).min(height))
             .center()
             .child(
                 el().absolute(0.0, 0.0)
@@ -426,7 +433,7 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
                     ),
             )
             .child(
-                el().absolute(0.0, 228.*scale).w(diameter).child(
+                el().absolute(inset, limits_y * scale).w(diameter - 2. * inset).child(
                     row()
                         .w_full()
                         .child(mono(if carta { "" } else { "400°F" }, 11.0, MUTED))
@@ -900,7 +907,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                             .child(el().size(7.,7.).radius(3.5).fill(c(session_status_color(s,m,heating,starting))))
                             .child(label(status,11.5,650.,session_status_color(s,m,heating,starting)))),
                 )
-                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,temperature.and_then(|_|if state_pending {None} else if s.live.heating {Some(s.live.target_f)} else if heating {None} else {active_profile(s,m).map(|a|a.temp_f)}).filter(|v|*v>0.),false,heating,viewport.0))
+                .child(gauge(p,temperature,temperature.and(m.displayed_temperature()),subtitle,temperature.and_then(|_|if state_pending {None} else if s.live.heating {Some(s.live.target_f)} else if heating {None} else {active_profile(s,m).map(|a|a.temp_f)}).filter(|v|*v>0.),false,heating,viewport))
                 .child(row().w_full().center()
                     .child(col().key("dashboard-control-cluster").w(control_width).min_w(0.).gap(10.)
                     .child({
@@ -1565,7 +1572,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
     };
     let dial = panel(p).grow(1.).gap(12.).padding(16.)
         .child(row().center_y().child(pill(status, p.secondary)))
-        .child(gauge(p,temperature,temperature,subtitle,None,true,false,if width<730. {width}else{(width-12.)*0.5}));
+        .child(gauge(p,temperature,temperature,subtitle,None,true,false,(if width<730. {width}else{(width-12.)*0.5},0.)));
     let layout = (if width < 730. { col() } else { row() }).gap(12.).w_full()
         .child(dial).child(col().key("carta-monitor-info").grow(1.).min_w(0.).child(info));
     let mut monitor = col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.).px(gutter)
@@ -1642,7 +1649,7 @@ pub(crate) fn profile_hover_fixture(s: &mut State, hovered:bool) {
         profile.duration_s = [80., 60., 80., 110.][i];
     }
     *s = State::from_preview_snapshot(snap);
-    s.glass = crate::glass_surface_candidate::Glass([2,1,2]);
+    s.glass = crate::glass_surface_candidate::Glass::from_levels([2,1,2]);
     s.page(0);
     if hovered { rune::scene_hover("dashboard-slot-1"); }
 }
@@ -1718,7 +1725,7 @@ mod interaction_tests {
         fn view(s:&State,_:&mut rune::Cx<State>)->El {
             let snap=s.bridge.snapshot();
             let model=DeckView::from_snapshot(&snap,&Default::default(),std::time::Instant::now());
-            let palette=Palette { glass:crate::glass_surface_candidate::Glass([2,1,2]), ..crate::palette::THEMES[0] };
+            let palette=Palette { glass:crate::glass_surface_candidate::Glass::from_levels([2,1,2]), ..crate::palette::THEMES[0] };
             col().size(530.,300.).padding(8.).child(flash_profiles_grid(palette,&snap,&model,None,498.))
         }
         let mut snap=Snapshot::default();

@@ -103,7 +103,7 @@ pub(crate) fn history_for_device<'a>(
     };
     let matching = || device_sessions.iter().copied().filter(|s| filter.accepts(s.kind));
     let selected = requested_id
-        .and_then(|id| matching().find(|s| s.id == id))
+        .and_then(|id| matching().take(HISTORY_LIST_LIMIT).find(|s| s.id == id))
         .or_else(|| matching().next());
     let selected_id = selected.map(|s| s.id.as_str());
     let n = matching().count();

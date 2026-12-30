@@ -1,203 +1,6 @@
-use crate::{
-    MUTED, Palette, State, TEXT,
-    experience::{Experience, chip},
-    label,
-};
-use dewpoint_core::{session::SessionRecord, snapshot::SessionSummary};
-use rune::{El, col, row};
-use serde_json::json;
+use crate::experience::Experience;
+use dewpoint_core::snapshot::SessionSummary;
 use std::time::{Duration, Instant};
-
-const DIMENSIONS: [&str; 4] = ["Flavor", "Clouds", "Smoothness", "Overall"];
-fn insight(x: &Experience, r: &SessionRecord, rows: &[SessionSummary]) -> String {
-    let mut rated = std::collections::BTreeMap::new();
-    let mut peers = vec![];
-    for a in rows
-        .iter()
-        .filter(|a| a.family == r.family && a.kind == r.kind)
-    {
-        if a.id != r.id && legacy_points(a).is_some()
-            && r.score.as_ref().is_some_and(|s| s.scoring_version == a.scoring_version)
-        {
-            peers.push(a.total);
-        }
-        let Some(v) = x.prefs["ratings"][&a.id]["Overall"]
-            .as_u64()
-            .filter(|v| (1..=5).contains(v))
-        else {
-            continue;
-        };
-        if !(400.0..=590.0).contains(&a.target_temp_f) {
-            continue;
-        }
-        let bucket = (a.target_temp_f / 10.).floor() as u32 * 10;
-        let (total, count) = rated.entry(bucket).or_insert((0u64, 0u64));
-        *total += v;
-        *count += 1;
-    }
-    let mut text = format!("Target {:.0}°F", r.target_temp_f);
-    if let Some(sc) = &r.score {
-        if sc.scoring_version>=3 {
-            if let Some(q)=sc.measurement.as_ref().filter(|_|sc.scoring_version==3) {
-                text += &format!(" · Target tracking {} · Coverage {}", crate::intelligence::measured_value(q.target_tracking_pct,0,"%"), crate::intelligence::measured_value(q.coverage_pct,0,"%"));
-            } else { text += " · Measured telemetry unavailable."; }
-        } else if sc.metrics.samples>=2 {
-        text += &format!(" · {:.1}°F spread", sc.metrics.stability_f);
-        if let Some(d) = &sc.draw_estimate {
-            text += &format!(
-                " · {} inferred thermal events · {:.0}% pattern consistency",
-                d.events, d.consistency_pct
-            );
-        }
-        if peers.len() >= 3 {
-            let avg = peers.iter().sum::<f64>() / peers.len() as f64;
-            text += &format!(
-                "\n{:+.1} points vs your {} other scores for this family and session type.",
-                r.total() - avg,
-                peers.len()
-            );
-        }
-        if sc.metrics.completion_pct >= 80. && sc.metrics.stability_f <= 5. {
-            text += "\nLegacy score reports at least 80% planned time elapsed and at most 5°F spread.";
-        }
-        if sc.metrics.overshoot_f > 4. {
-            text += &format!(
-                "\nRecorded peak was {:.0}°F over target.",
-                sc.metrics.overshoot_f
-            );
-        } else if sc.metrics.stability_f > 6. {
-            text += &format!(
-                "\nRecorded temperature spread: {:.1}°F. Cause cannot be established from this data.",
-                sc.metrics.stability_f
-            );
-        }
-        if sc.metrics.completion_pct < 85.
-            && sc.metrics.planned_duration_s > 0.5
-            && r.planned_duration_s >= 20.
-            && r.planned_duration_s <= 120.
-        {
-            text += &format!(
-                "\nLegacy timing estimate: {:.0}% of planned {:.0}s elapsed; about {:.0}s difference.",
-                sc.metrics.completion_pct,
-                r.planned_duration_s,
-                ((r.planned_duration_s as f64 * (1. - sc.metrics.completion_pct / 100.)) / 5.)
-                    .round()
-                    * 5.
-            );
-        }
-        if sc.metrics.extraction_pct < 70. && sc.metrics.completion_pct >= 60. {
-            text += &format!(
-                "\nLegacy range estimate: {:.0}% of sampled intervals in the 430–590°F temperature band, not material extraction.",
-                sc.metrics.extraction_pct
-            );
-        }
-        }
-    }
-    let mut groups = rated
-        .into_iter()
-        .filter(|(_, (_, n))| *n >= 3)
-        .map(|(t, (sum, n))| (sum as f64 / n as f64, t, n))
-        .collect::<Vec<_>>();
-    groups.sort_by(|a, b| b.0.total_cmp(&a.0));
-    if groups.len() >= 2 && groups[0].0 > groups[1].0 {
-        let (avg, t, n) = groups[0];
-        text += &format!(
-            "\nPersonal favorite: {t}–{}°F averaged {avg:.1}/5 across {n} ratings. Compare saved profiles in that range.",
-            (t + 9).min(590)
-        );
-        let mut profiles = std::collections::BTreeMap::new();
-        for a in rows.iter().filter(|a| {
-            a.family == r.family
-                && a.kind == r.kind
-                && a.profile_slot.is_some()
-                && !a.title.trim().is_empty()
-                && (t as f64..(t + 10) as f64).contains(&a.target_temp_f)
-                && a.target_temp_f <= 590.
-        }) {
-            if let Some(v) = x.prefs["ratings"][&a.id]["Overall"]
-                .as_u64()
-                .filter(|v| (1..=5).contains(v))
-            {
-                let (sum, count) = profiles.entry(a.title.as_str()).or_insert((0u64, 0u64));
-                *sum += v;
-                *count += 1;
-            }
-        }
-        if let Some((name, mean, count)) = profiles
-            .into_iter()
-            .filter(|(_, (_, n))| *n >= 3)
-            .map(|(name, (sum, n))| (name, sum as f64 / n as f64, n))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-        {
-            text += &format!(
-                "\nProfile to revisit: {name} · {mean:.1}/5 from {count} ratings in your favorite range."
-            );
-        }
-    } else {
-        text += "\nNo clear favorite yet. Comparisons need three overall ratings in each of two 10°F ranges.";
-    }
-    text
-}
-pub fn ratings(
-    p: Palette,
-    x: &Experience,
-    r: &SessionRecord,
-    rows: &[SessionSummary],
-    enabled: bool,
-) -> El {
-    let mut card = col()
-        .w_full().min_w(0.)
-        .gap(8.)
-        .child(label("Session ratings", 16., 600., TEXT))
-        .child(label(insight(x, r, rows), 12., 450., MUTED).w_full().wrap());
-    for name in DIMENSIONS {
-        let current = x.prefs["ratings"][&r.id][name].as_u64();
-        let mut line = row().w_full().min_w(0.)
-            .gap(4.).flex_wrap()
-            .center_y()
-            .child(label(name, 12., 500., TEXT).w(84.).wrap());
-        for value in 1..=5u64 {
-            let id = r.id.clone();
-            let selected = current == Some(value);
-            line = line.child(
-                chip(p, value.to_string())
-                    .key(format!("rating-{name}-{value}"))
-                    .label(format!("{name} {value} of 5"))
-                    .checked(selected)
-                    .fill(crate::ca(0xffffff, if selected {0.16} else {0.035}))
-                    .border(1., crate::ca(p.primary, if selected { 0.7 } else { 0.08 }))
-                    .disabled(!enabled)
-                    .on_press(move |s: &mut State| {
-                        if !s.can_curve_persist()
-                            || s.selected_session_detail
-                                .as_ref()
-                                .is_none_or(|a| a.id != id)
-                        {
-                            return;
-                        }
-                        let x = &mut s.experience;
-                        if !x.prefs["ratings"][&id].is_object() {
-                            x.prefs["ratings"][&id] = json!({});
-                        }
-                        let field = &mut x.prefs["ratings"][&id][name];
-                        *field = if *field == value {
-                            json!(null)
-                        } else {
-                            json!(value)
-                        };
-                        x.save(s.live_launch);
-                    }),
-            );
-        }
-        card = card.child(line);
-    }
-    card.child(label(
-        "1 low · 5 high · select again to clear",
-        11.,
-        400.,
-        MUTED,
-    ))
-}
 
 fn legacy_points(row: &SessionSummary) -> Option<f64> {
     (row.scoring_version < 3
@@ -383,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn insights_need_repeated_ratings_and_followup_expires() {
+    fn history_followup_expires() {
         use dewpoint_voice::VoiceStatusQuery::*;
         let mut r = crate::scored_result_fixture::scored_result_fixture(Default::default())
             .last_result
@@ -410,13 +213,8 @@ mod tests {
                 format!("Profile {i}")
             };
             a.target_temp_f = if i < 3 { 480. } else { 520. };
-            x.prefs["ratings"][&a.id]["Overall"] = json!(if i < 3 { 5 } else { 3 });
             rows.push(a);
         }
-        assert!(insight(&x, &r, &rows[..5]).contains("No clear favorite"));
-        let answer = insight(&x, &r, &rows);
-        assert!(answer.contains("480–489") && answer.contains("6 other scores"));
-        assert!(answer.contains("Profile to revisit: Citrus"));
         let t = Instant::now();
         assert!(
             history_answer(&mut x, &rows, WeekBest, t)

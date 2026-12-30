@@ -178,7 +178,7 @@ fn cosmetic_card(p: Palette, snap: &Snapshot) -> El {
             .child(metric("Creative badges",if creative_total == 0 {"Unavailable".into()}else{format!("{creative_earned}/{creative_total}")},p))
             .child(metric("HUD looks available",format!("{collected}/5"),p)))
         .child(row().w_full().flex_wrap().child(action(p,"Customize HUD","progress-open-hud")
-            .on_press(|s:&mut State,tx:&mut Tx|settings(s,crate::settings_nav::HUD,tx)))))
+            .on_press(|s:&mut State,tx:&mut Tx|crate::settings_nav::show_appearance(s,"personalization",tx)))))
 }
 
 /// Uses the same snapshot-only view for both entry points. The containing page

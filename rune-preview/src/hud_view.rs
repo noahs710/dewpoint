@@ -903,14 +903,17 @@ fn full(
         header=header.child(b);
     }
     let option=|name:&str| prefs.map_or(0,|x|x.setting(name));
-    let temperature=temperature(p,d,match option("temp"){1=>26.,2=>38.,_=>34.},14.);
+    use crate::appearance_controls::PreferenceRange;
+    let temp_px=prefs.map_or(34,|x|PreferenceRange::TEMP.value(x));
+    let score_pct=prefs.map_or(100,|x|PreferenceRange::SCORE.value(x));
+    let temperature=temperature(p,d,temp_px as f32,14.);
     let mut score=row().gap(8.).center_y();
     if let Some(sc)=d.score.filter(|_| option("hide")==0){
         if layout.score_bars && option("bars")==0 { score=score.child(score_bars(p,sc)); }
-        score=score.child(score_cluster(p,sc,option("score")!=1).scale(if option("score")==2 {1.08}else{1.}));
+        score=score.child(score_cluster(p,sc,score_pct>90).scale(score_pct as f32/100.));
     }
     let mut main=row().w_full().center_y().gap(14.);
-    if option("order")==1{
+    if option("hud_order")==1{
         main=main.child(score).child(el().grow(1.)).child(temperature);
     }else{
         main=main.child(temperature);
@@ -1744,6 +1747,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn refine_161_hud_middle_press_over_start_only_requests_close() {
+        fn fixture(_: &crate::State, cx: &mut rune::Cx<crate::State>) -> El {
+            let snapshot = physical_fixture();
+            let gate = HudControls::capture(Some(SessionMode::CallerOwnedStore), true, false, &snapshot, 10_000, false);
+            view_with_hud_glass(THEMES[0], &snapshot, &Default::default(), cx.window_size(),
+                Instant::now(), gate.as_ref(), None, crate::glass_surface_candidate::HudGlass::CLEAR, None, None)
+                .on_middle_press(crate::close_floating_hud)
+        }
+        let mut rt = rune::Runtime::new(crate::State::default(), fixture, (470.,88.), rune::Env::new(true,1.));
+        rt.frame(0.);
+        let (x,y) = rt.find("hud-live-start").unwrap();
+        rt.button_down(x,y,rune::PointerButton::Middle);
+        rt.button_up(x,y,rune::PointerButton::Middle);
+        rt.frame(0.1);
+        assert!(rt.take_user_close_request());
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+
     #[test]
     fn hud_glass_and_caption_use_real_separate_drawn_regions() {
         use crate::glass_surface_candidate::HudGlass;

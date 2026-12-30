@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 pub const WORKSPACE_SCALE_MIN: u64 = 25;
 pub const WORKSPACE_SCALE_MAX: u64 = 250;
 pub const WORKSPACE_SCALE_DEFAULT: u64 = 100;
-const WORKSPACE_SCALE_STEP: u64 = 5;
+const WORKSPACE_SCALE_STEP: u64 = 1;
 
 fn normalized_scale(value: &Value) -> u64 {
     value.as_u64()
@@ -103,7 +103,15 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
         .key("layout-divider")
         .role("slider")
         .label("Control Deck column width")
-        .help("Drag left or right to resize columns")
+        .focusable(true)
+        .help("Drag or use the arrow keys to resize columns")
+        .on_key(|s:&mut State, event:&rune::KeyEvent, tx:&mut rune::Tx| {
+            let current=(split(&s.experience)*100.).round() as u64;
+            let Some(next)=crate::appearance_controls::percent_key(event,current,40,65) else { return false; };
+            s.experience.preview_layout("column_percent",json!(next));
+            tx.instant();
+            true
+        })
         .w_full()
         .h(66.)
         .gap(4.)
@@ -143,16 +151,12 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
             }
         })
 }
-const FIELDS: [&str; 14] = [
+const FIELDS: [&str; 10] = [
     "column_percent",
     "scale",
     "spacing",
     "split",
     "plot",
-    "gradient",
-    "density",
-    "atmosphere",
-    "ambient",
     "order",
     "profiles_size",
     "target_size",
@@ -162,6 +166,9 @@ const FIELDS: [&str; 14] = [
 
 impl Experience {
     pub fn layout_value(&self, field: &str) -> &Value {
+        if field=="hud_order" && self.profile()[field].is_null() && self.profile()["order"].is_u64() {
+            return &self.profile()["order"];
+        }
         if let Some((key,name,value)) = &self.inline_preference_drag && key == &self.key && *name == field { return value; }
         self.layout
             .as_ref()
@@ -177,11 +184,13 @@ impl Experience {
         self.moving_card = None;
         self.dashboard_drag = None;
         self.dashboard_module_rects = [None;4];
-        self.atmosphere_drag_start = None;
         self.inline_preference_drag = None;
         if let Some(Value::Object(values)) = self.layout.take()
             && save
         {
+            if values.contains_key("order") && self.profile()["hud_order"].is_null() && self.profile()["order"].is_u64() {
+                self.prefs[&self.key]["hud_order"]=self.profile()["order"].clone();
+            }
             for (field, value) in values {
                 let value = if field == "scale" { json!(normalized_scale(&value)) } else { value };
                 self.prefs[&self.key][field] = value;
@@ -207,11 +216,7 @@ impl Experience {
         }
     }
     pub fn gutter(&self) -> f32 {
-        match self.setting("spacing") {
-            1 => 8.,
-            2 => 12.,
-            _ => 18.,
-        }
+        crate::appearance_controls::PreferenceRange::SPACING.value(self) as f32
     }
 }
 
@@ -238,44 +243,6 @@ fn option(p: Palette, x: &Experience, field: &'static str, name: &str, choices: 
     row().w_full().min_w(0.).center_y().gap(6.)
         .child(label(name.to_owned(), 12., 500., TEXT).grow(1.).min_w(0.).wrap())
         .child(control)
-}
-
-fn swatches(p: Palette, x: &Experience, theme: usize) -> El {
-    let mut strip = row().gap(6.).w_full();
-    for (i, (name, colors)) in [
-        ("Theme", crate::palette::THEMES[theme].blooms),
-        ("Dusk", [0xaa426f, 0x572676, 0x375199]),
-        ("Glacier", [0x126c90, 0x5089ab, 0x38b8b0]),
-        ("Citrus", [0xcb681a, 0x837b24, 0x397058]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let selected = x.setting("gradient") == i as u64;
-        strip = strip.child(
-            el().grow(1.)
-                .h(30.)
-                .radius(9.)
-                .gradient(c(colors[0]), c(colors[2]))
-                .border(
-                    if selected { 2. } else { 1. },
-                    ca(
-                        if selected { TEXT } else { p.tint },
-                        if selected { 1. } else { 0.3 },
-                    ),
-                )
-                .role("button")
-                .label(name)
-                .help(name)
-                .focusable(true)
-                .checked(selected)
-                .key(format!("layout-color-{i}"))
-                .focus_ring(2.,1.,c(p.primary))
-                .cursor(rune::Cursor::Pointer)
-                .on_press(move |s: &mut State| s.experience.preview_layout("gradient", json!(i))),
-        );
-    }
-    strip
 }
 
 pub fn inspector(s: &State, p: Palette, nav: El) -> El {
@@ -327,24 +294,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                         }),
                 ),
         )
-        .child(option(
-            p,
-            x,
-            "spacing",
-            "Spacing",
-            &["Classic", "Close", "Balanced"],
-        ))
-        .child(heading("Atmosphere"))
-        .child(crate::appearance_controls::atmosphere_slider(p, x, true, 196.))
-        .child(swatches(p, x, s.theme))
-        .child(option(
-            p,
-            x,
-            "density",
-            "Glass",
-            &["Theme", "Clear", "Soft", "Deep"],
-        ))
-        .child(option(p, x, "ambient", "Particles", &["Off", "On"]));
+        .child(crate::appearance_controls::PreferenceRange::SPACING.slider(p,x,"layout-spacing","Spacing"," px"));
     let page = s.page.min(ARRANGEMENTS.len() - 1);
     let (key, name, options) = ARRANGEMENTS[page];
     tools = tools
@@ -386,7 +336,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                             field,
                             if field == "order" {
                                 json!([0, 1, 2, 3])
-                            } else if field == "atmosphere" || field == "scale" {
+                            } else if field == "scale" {
                                 json!(100)
                             } else {
                                 json!(0)
@@ -440,17 +390,6 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         *time += 0.1;
-        rt.frame(*time);
-    }
-
-    fn drag(rt: &mut Runtime<State>, key: &str, dx: f32, time: &mut f64) {
-        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-        rt.pointer_down(x, y);
-        rt.pointer_move(x + dx, y);
-        *time += 0.05;
-        rt.frame(*time);
-        rt.pointer_up(x + dx, y);
-        *time += 0.05;
         rt.frame(*time);
     }
 
@@ -522,38 +461,28 @@ mod tests {
             assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("layout-smaller") && e.disabled));
             rt.click("layout-larger");
             rt.frame(1.4);
-            assert_eq!(rt.state.experience.workspace_scale_percent(), 30);
+            assert_eq!(rt.state.experience.workspace_scale_percent(), 26);
             assert_eq!(rt.state.bridge.pending_count(), 0);
         }
     }
 
     #[test]
-    fn atmosphere_slider_previews_and_saves_or_discards_with_layout() {
-        let mut state = State::from_preview_snapshot(Snapshot::default());
+    fn layout_defaults_leave_appearance_alone() {
+        let mut state = State::default();
         state.page(0);
-        let mut rt = Runtime::new(state, crate::view, (1440., 900.), Env::new(true, 1.));
+        for (field,value) in [("atmosphere",145),("gradient",2),("ambient",1)] {
+            state.experience.set(field,json!(value),false);
+        }
+        let mut rt=Runtime::new(state,crate::view,(1440.,900.),Env::new(true,1.));
         rt.frame(0.);
-        let initial = rt.state.experience.prefs.clone();
-        let mut time = 0.;
-
-        click(&mut rt, "edit-layout", &mut time);
-        assert!(rt.find("layout-atmosphere-slider").is_some());
-        drag(&mut rt, "layout-atmosphere-slider", 49., &mut time);
-        assert!(rt.state.experience.setting("atmosphere") > 100);
-        assert_eq!(rt.state.experience.prefs, initial);
-        click(&mut rt, "layout-cancel", &mut time);
-        assert_eq!(rt.state.experience.setting("atmosphere"), 100);
-        assert_eq!(rt.state.experience.prefs, initial);
-
-        click(&mut rt, "edit-layout", &mut time);
-        drag(&mut rt, "layout-atmosphere-slider", 88., &mut time);
-        let saved = rt.state.experience.setting("atmosphere");
-        assert!(saved > 180);
-        assert_eq!(rt.state.experience.prefs, initial);
-        click(&mut rt, "layout-save", &mut time);
-        assert_eq!(rt.state.experience.setting("atmosphere"), saved);
-        let key = rt.state.experience.key.clone();
-        assert_eq!(rt.state.experience.prefs[&key]["atmosphere"], json!(saved));
+        let mut time=0.;
+        for key in ["edit-layout","layout-defaults","layout-save"] {
+            click(&mut rt,key,&mut time);
+            assert!(rt.find("layout-atmosphere-slider").is_none());
+        }
+        assert_eq!(rt.state.experience.setting("atmosphere"),145);
+        assert_eq!(rt.state.experience.setting("gradient"),2);
+        assert_eq!(rt.state.experience.setting("ambient"),1);
     }
 
     #[test]
@@ -592,13 +521,14 @@ mod tests {
         assert!(rt.find("dashboard-drag-0").is_none());
         click(&mut rt, "show-profiles_size");
         click(&mut rt, "layout-larger");
-        assert_eq!(rt.state.experience.zoom(), 1.05);
+        assert_eq!(rt.state.experience.zoom(), 1.01);
         assert_eq!(rt.state.experience.prefs, initial);
         click(&mut rt, "layout-cancel");
         assert!(rt.state.experience.layout.is_none());
         assert_eq!(rt.state.experience.zoom(), 1.);
         click(&mut rt, "edit-layout");
-        click(&mut rt, "layout-spacing");
+        rt.focus_by_role("slider","Spacing");
+        rt.key(rune::KeyEvent{key:rune::Key::Home,mods:rune::Mods::NONE});
         click(&mut rt, "layout-save");
         assert_eq!(rt.state.experience.setting("spacing"), 1);
         assert!(rt.find("dashboard-hide-0").is_none());

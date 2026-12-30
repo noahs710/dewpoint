@@ -193,16 +193,8 @@ impl Coach {
     }
 }
 
-fn parse_started(r: &SessionSummary) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(&r.started_at)
-        .ok()
-        .map(|d| d.with_timezone(&chrono::Utc))
-}
-fn within(r: &SessionSummary, now: chrono::DateTime<chrono::Utc>, days: i64) -> bool {
-    parse_started(r).is_some_and(|d| d <= now && d > now - chrono::Duration::days(days))
-}
 
-pub fn palette(mut p: Palette, x: &crate::experience::Experience, snap: &Snapshot) -> Palette {
+pub fn palette(mut p: Palette, x: &crate::experience::Experience, _snap: &Snapshot) -> Palette {
     if x.setting("a11y_contrast") == 1 {
         p.base = 0x05070c;
         p.bottom = 0x020409;
@@ -211,15 +203,7 @@ pub fn palette(mut p: Palette, x: &crate::experience::Experience, snap: &Snapsho
         p.tint = p.tint.max(0xbcc8ff);
         p.blooms = [0x202944, 0x17273b, 0x22213d];
     }
-    if x.setting("a11y_motion") == 1 {
-        crate::studio::hud(p, snap, Some(x))
-    } else if x.setting("a11y_large") == 1 {
-        let mut h = crate::studio::hud(p, snap, Some(x));
-        h.tint = h.tint.max(0xffffff);
-        h
-    } else {
-        crate::studio::hud(p, snap, Some(x))
-    }
+    p
 }
 
 #[cfg(test)]
@@ -1179,50 +1163,6 @@ pub fn forecast_lines(snap: &Snapshot, x: &crate::experience::Experience) -> Vec
     ]
 }
 
-pub fn taste_guide(
-    rows: &[SessionSummary],
-    x: &crate::experience::Experience,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Vec<String> {
-    let mut bands: std::collections::BTreeMap<i64, (Vec<f64>, usize)> =
-        std::collections::BTreeMap::new();
-    for r in rows.iter().filter(|r| {
-        r.trace_len >= 2 && r.target_temp_f > 1. && within(r, now, 180)
-    }) {
-        let Some(rating) = x.prefs["ratings"][&r.id]["Overall"]
-            .as_u64()
-            .filter(|v| (1..=5).contains(v))
-        else {
-            continue;
-        };
-        let band = (r.target_temp_f / 25.0).floor() as i64;
-        let entry = bands.entry(band).or_insert((Vec::new(), 0));
-        entry.0.push(rating as f64);
-        entry.1 += r.trace_len;
-    }
-    let best = bands
-        .into_iter()
-        .filter(|(_, (scores, _))| scores.len() >= 2)
-        .max_by(|a, b| {
-            let av = a.1.0.iter().sum::<f64>() / a.1.0.len() as f64;
-            let bv = b.1.0.iter().sum::<f64>() / b.1.0.len() as f64;
-            av.total_cmp(&bv)
-        });
-    let Some((band, (scores, samples))) = best else {
-        return vec!["Please rate at least two sessions in the same temperature range.".into()];
-    };
-    let avg = scores.iter().sum::<f64>() / scores.len() as f64;
-    let mut out = vec![format!(
-        "Golden range: {}-{} F · average rating {avg:.1}/5 across {} sessions ({} trace samples).",
-        band * 25,
-        band * 25 + 24,
-        scores.len(),
-        samples
-    )];
-    out.push("Explainable comparison: based on your saved ratings and recorded temperature samples, not an estimate of material, flavor or airflow.".into());
-    out
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionItem {
     pub slot: u8,
@@ -1368,6 +1308,8 @@ pub fn theme_presets_json(
                 "density": saved["density"],
                 "atmosphere": saved["atmosphere"].as_u64().filter(|v| *v <= 200).unwrap_or(100),
                 "look": saved["look"],
+                "ambient": saved["ambient"],
+                "type_size": saved["type_size"],
             }));
         }
     }
@@ -2541,10 +2483,19 @@ fn coach_pace_slider(p: Palette, x: &crate::experience::Experience) -> El {
         .child(label(format!("Every {interval:.1} s · {}", if x.coach.learned_ms.is_some() {"Adaptive"} else {"Default"}), 11., 450., MUTED).w_full().wrap())
         .child(row().w_full().gap(6.).center_y().flex_wrap()
             .child(crate::experience::chip(p,"−").key("coach-pace-minus").label("Fewer status updates")
-                .on_press(move |s:&mut State| {let next=coach_pace(&s.experience).saturating_sub(10);set_coach_pace(s,next,true);}))
+                .on_press(move |s:&mut State| {let next=coach_pace(&s.experience).saturating_sub(1);set_coach_pace(s,next,true);}))
             .child(rune::el().key("coach-pace-slider").role("slider").label("Status update frequency")
                 .help("Fewer notifications at the left; more frequent status updates at the right. Not a device control.")
-                .size(w,24.).radius(12.).with_slider_feedback(p.secondary,true)
+                .size(w,24.).radius(12.).focusable(true).with_slider_feedback(p.secondary,true)
+                .on_key(|s:&mut State,event:&rune::KeyEvent,tx:&mut rune::Tx| {
+                    let current = coach_pace(&s.experience);
+                    let Some(next) = crate::appearance_controls::percent_key(event,current,0,100) else { return false; };
+                    if next != current && s.experience.inline_preference_drag.is_none() {
+                        set_coach_pace(s,next,true);
+                        tx.instant();
+                    }
+                    true
+                })
                 .on_drag(move |s:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx|{
                     let value=(d.w>0.&&d.x.is_finite()).then(||json!((100.*d.x/d.w).round().clamp(0.,100.) as u64));
                     s.experience.inline_preference_gesture("coach_pace",d.phase,d.cancelled(),value,s.live_launch);
@@ -2554,12 +2505,34 @@ fn coach_pace_slider(p: Palette, x: &crate::experience::Experience) -> El {
                 .child(rune::el().absolute(0.,9.).size(knob/2.+progress*travel,6.).radius(3.).fill(ca(p.secondary,0.85)))
                 .child(rune::el().absolute(progress*travel,4.).size(knob,knob).radius(knob/2.).fill(c(p.secondary))))
             .child(crate::experience::chip(p,"+").key("coach-pace-plus").label("More frequent status updates")
-                .on_press(move |s:&mut State| {let next=(coach_pace(&s.experience)+10).min(100);set_coach_pace(s,next,true); })))
+                .on_press(move |s:&mut State| {let next=(coach_pace(&s.experience)+1).min(100);set_coach_pace(s,next,true); })))
+}
+
+pub fn theme_files(p: Palette, s:&State) -> El {
+    row().gap(6.).flex_wrap().key("flow-theme-studio")
+        .child(crate::experience::chip(p, "Export presets").key("theme-export").disabled(!s.live_launch).on_press(|s:&mut State|{
+            let id=crate::THEMES[s.theme].id;
+            let path=dewpoint_core::store::data_dir().join("theme-presets.json");
+            let res=theme_presets_json(&s.experience,id).and_then(|raw|{if let Some(d)=path.parent(){std::fs::create_dir_all(d).map_err(|e|e.to_string())?;}std::fs::write(&path,raw).map_err(|e|e.to_string())});
+            s.experience.note=match res{Ok(())=>format!("Theme presets exported locally to {}.",path.display()),Err(e)=>format!("Theme export failed: {e}")};
+        }))
+        .child(crate::experience::chip(p, "Import presets").key("theme-import").disabled(!s.live_launch).on_press(|s:&mut State|{
+            let path=dewpoint_core::store::data_dir().join("theme-presets.json");
+            let res=std::fs::read_to_string(&path).map_err(|e|e.to_string()).and_then(|raw|import_theme_presets(&mut s.experience,&raw,s.live_launch));
+            match res{Ok(n)=>{s.experience.set("theme_preset",json!(0),s.live_launch);s.experience.note=format!("Imported {n} validated local theme preset(s).");},Err(e)=>s.experience.note=format!("Theme import failed: {e}")}
+        }))
+        .child(crate::experience::chip(p, "Apply imported preset").key("theme-apply").on_press(|s:&mut State|{
+            let next=(s.experience.setting("theme_preset")+1).max(1);
+            s.experience.set("theme_preset",json!(next),s.live_launch);
+            match apply_theme_preset(&mut s.experience,s.live_launch){
+                Some(id)=>{ if let Some(i)=crate::THEMES.iter().position(|t|t.id==id){s.select_theme(i);} s.experience.note=format!("Applied local theme preset ({id})."); }
+                None=>s.experience.note="Import local theme presets first.".into(),
+            }
+        }))
 }
 
 pub fn flow_panel(p: Palette, s: &State) -> El {
     let snap = s.bridge.snapshot();
-    let now = chrono::Utc::now();
     let monotonic = Instant::now();
     let x = &s.experience;
     let mut card = col()
@@ -2591,7 +2564,7 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         ));
         let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
             else if !s.live_launch { "Coach audio: Preview only." }
-            else if !dewpoint_rune_preview::local_tts::status_for(x.tts_provider(true)).present { "Captions only · Install a voice in Hands-Free & AI." }
+            else if !dewpoint_rune_preview::local_tts::status_for(dewpoint_rune_preview::local_tts::Provider::Pocket).present { "Captions only · Install a voice in Hands-Free & AI." }
             else if coach_can_speak(s) { "Voice files installed · Verified before playback" }
             else { "Captions only · Stop the microphone to hear prompts." };
         card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"));
@@ -2601,7 +2574,8 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
         if let Some(hint) = conversation_hint(x, monotonic) {
             card = card.child(line(hint).key("flow-conversation"));
         }
-        card = card.child(head(p, "Accessibility", "flow-accessibility"));
+        card = card.child(head(p, "Accessibility", "flow-accessibility"))
+            .child(crate::experience::choice(p, x, "type_size", "Caption text size", &["Standard", "Compact", "Large"]));
         for (field, title, options) in [
             ("a11y_large", "Large HUD", &["Off", "On"]),
             ("a11y_contrast", "High contrast", &["Off", "On"]),
@@ -2626,10 +2600,6 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             }));
     }
     if section == 1 {
-        for l in taste_guide(&snap.sessions, x, now) {
-            card = card.child(line(l));
-        }
-
         card = card.child(head(p, "Session comparison", "flow-cloud-lab"));
         if let Some(record) = s.selected_session_detail.as_ref() {
             for l in cloud_lab_lines(record, &snap.sessions) {
@@ -2986,38 +2956,6 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             );
         }
 
-        card = card.child(head(p, "Theme settings", "flow-theme-studio"));
-        card = card.child(row().gap(6.).flex_wrap()
-        .child(crate::experience::choice(p, x, "gradient", "Gradient", &["Theme", "Dusk", "Glacier", "Citrus"]))
-        .child(crate::experience::choice(p, x, "density", "Glass depth", &["Theme", "Clear", "Soft", "Deep"]))
-        .child(crate::experience::choice(p, x, "ambient", "Particles", &["Off", "On"]))
-        .child(crate::experience::choice(p, x, "type_size", "Text size", &["Standard", "Compact", "Large"]))
-        .child(crate::experience::choice(p, x, "adaptive", "HUD style", &["Standard", "Adaptive"]))
-        .child(crate::experience::chip(p, "Save studio preset").key("theme-save-preset").on_press(|s:&mut State|{
-            let x=&mut s.experience;let slot=format!("saved{}",x.setting("preset"));
-            let value=json!({"theme":s.theme,"gradient":x.setting("gradient"),"density":x.setting("density"),"look":x.setting("look"),"ambient":x.setting("ambient"),"type_size":x.setting("type_size")});
-            x.set(&slot,value,s.live_launch);
-            s.experience.note="Studio preset saved locally.".into();
-        }))
-        .child(crate::experience::chip(p, "Export presets").key("theme-export").disabled(!s.live_launch).on_press(|s:&mut State|{
-            let id=crate::THEMES[s.theme].id;
-            let path=dewpoint_core::store::data_dir().join("theme-presets.json");
-            let res=theme_presets_json(&s.experience,id).and_then(|raw|{if let Some(d)=path.parent(){std::fs::create_dir_all(d).map_err(|e|e.to_string())?;}std::fs::write(&path,raw).map_err(|e|e.to_string())});
-            s.experience.note=match res{Ok(())=>format!("Theme presets exported locally to {}.",path.display()),Err(e)=>format!("Theme export failed: {e}")};
-        }))
-        .child(crate::experience::chip(p, "Import presets").key("theme-import").disabled(!s.live_launch).on_press(|s:&mut State|{
-            let path=dewpoint_core::store::data_dir().join("theme-presets.json");
-            let res=std::fs::read_to_string(&path).map_err(|e|e.to_string()).and_then(|raw|import_theme_presets(&mut s.experience,&raw,s.live_launch));
-            match res{Ok(n)=>{s.experience.set("theme_preset",json!(0),s.live_launch);s.experience.note=format!("Imported {n} validated local theme preset(s).");},Err(e)=>s.experience.note=format!("Theme import failed: {e}")}
-        }))
-        .child(crate::experience::chip(p, "Apply imported preset").key("theme-apply").on_press(|s:&mut State|{
-            let next=(s.experience.setting("theme_preset")+1).max(1);
-            s.experience.set("theme_preset",json!(next),s.live_launch);
-            match apply_theme_preset(&mut s.experience,s.live_launch){
-                Some(id)=>{ if let Some(i)=crate::THEMES.iter().position(|t|t.id==id){s.select_theme(i);} s.experience.note=format!("Applied local theme preset ({id})."); }
-                None=>s.experience.note="Import local theme presets first.".into(),
-            }
-        })));
     }
     if section == 2 {
         card = card.child(head(
@@ -3395,7 +3333,7 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
         s.hud_subtitle.set_coach(text, now);
         #[cfg(windows)]
         if live && enabled && !muted && audio_ready && s.experience.setting("voice") != 0 {
-            dewpoint_rune_preview::local_tts::speak_once_for(s.experience.tts_provider(true),reply,s.experience.tts_speaker(true));
+            dewpoint_rune_preview::local_tts::speak_once_for(dewpoint_rune_preview::local_tts::Provider::Pocket,reply,0);
         }
         changed = true;
     } else if enabled && live && !muted && (snap.live.heating || snap.session.active || pulse) {
@@ -3595,15 +3533,15 @@ mod tests {
         rt.frame(0.);
         assert_eq!(coach_pace(&rt.state.experience),50);
         rt.click("coach-pace-plus");
-        assert_eq!(coach_pace(&rt.state.experience),60);
+        assert_eq!(coach_pace(&rt.state.experience),51);
         let rect=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("coach-pace-slider")).unwrap().rect;
         rt.pointer_down(rect[0]+rect[2]*0.2,rect[1]+rect[3]*0.5);
         rt.pointer_move(rect[0]+rect[2]*0.1,rect[1]+rect[3]*0.5);
         rt.frame(0.1);
         assert!(coach_pace(&rt.state.experience)<30);
-        assert_eq!(rt.state.experience.profile()["coach_pace"],60);
+        assert_eq!(rt.state.experience.profile()["coach_pace"],51);
         rt.cancel_pointer();rt.frame(0.1);
-        assert_eq!(coach_pace(&rt.state.experience),60);
+        assert_eq!(coach_pace(&rt.state.experience),51);
         rt.pointer_down(rect[0]+rect[2]*0.85,rect[1]+rect[3]*0.5);
         rt.pointer_up(rect[0]+rect[2]*0.85,rect[1]+rect[3]*0.5);
         rt.frame(0.1);
@@ -3658,35 +3596,6 @@ mod tests {
         );
         let f = forecast(&s, &x);
         assert!(f.heat_up_s > 0. && f.battery_use_pct > 0. && f.evidence >= 1);
-    }
-
-    #[test]
-    fn taste_guide_reports_golden_range_and_evidence() {
-        let mut x = crate::experience::Experience::default();
-        x.prefs["journal"]["r0"]["note"] = json!("obsolete private data");
-        for id in ["r0", "r1"] {
-            x.prefs["ratings"][id]["Overall"] = json!(5);
-        }
-        let mut rows = Vec::new();
-        for (i, score) in [(0, 92.0), (1, 88.0), (2, 70.0)] {
-            let mut r = record(
-                &format!("r{i}"),
-                if i < 2 { "Gelato" } else { "Hot" },
-                score,
-            );
-            r.target_temp_f = if i < 2 { 505.0 } else { 560.0 };
-            rows.push(SessionSummary::from(&r));
-        }
-        let now = chrono::Utc::now();
-        let lines = taste_guide(&rows, &x, now);
-        assert!(
-            lines[0].contains("Golden range: 500-524 F")
-                && lines[0].contains("across 2 sessions")
-                && lines[0].contains("trace samples")
-        );
-        assert!(lines[1].contains("saved ratings") && lines[1].contains("Explainable"));
-        assert!(!lines.join(" ").contains("obsolete private data"));
-        assert!(taste_guide(&[], &x, now)[0].contains("rate at least two"));
     }
 
     #[test]
@@ -3852,14 +3761,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_legacy_preferences_survive_unrelated_settings_and_do_not_influence_rating_guide() {
+    fn unknown_legacy_preferences_survive_unrelated_settings() {
         let mut x = crate::experience::Experience::default();
         x.key = "default".into();
         let old = json!({"old-session":{"note":"opaque private text","tags":["old"]}});
         x.prefs["journal"] = old.clone();
         x.set("share_size", json!(2), false);
         assert_eq!(x.prefs["journal"], old);
-        assert!(!taste_guide(&[], &x, chrono::Utc::now()).join(" ").contains("opaque private text"));
     }
 
     #[test]

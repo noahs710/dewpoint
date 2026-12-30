@@ -24,13 +24,13 @@ fn binding(id: SettingId) -> Option<Binding> {
         Ambient => ("ambient", false, 0),
         TextSize => ("type_size", false, 0),
         Gradient => ("gradient", false, 0),
-        GlassDepth => ("density", false, 0),
+        GlassDepth => return None,
         ReplyStyle => ("voice", false, 0),
         ReplyLength => ("length", false, 0),
         AdaptiveHud => ("adaptive", false, 0),
         HudTempSize => ("temp", false, 0),
         HudScoreSize => ("score", false, 0),
-        HudOrder => ("order", false, 0),
+        HudOrder => ("hud_order", false, 0),
         HudScoreVisible => ("hide", true, 0),
         HudBreakdownVisible => ("bars", true, 0),
         UsageSummary => ("awareness", false, 0),
@@ -101,12 +101,15 @@ fn apply(x: &mut Experience, request: SettingRequest, live: bool, expected_key: 
         let suffix = if x.layout.is_some() && id != SettingId::ToastStyle { " (layout preview)" } else { "" };
         return match before.and_then(|value| display(id, value)) {
             Some(value) => format!("{}: {value}{suffix}.", id.label()),
+            None if id == SettingId::Spacing => format!("Workspace spacing {:.0} pixels.", x.gutter()),
+            None if id == SettingId::HudTempSize => format!("Temperature size {} pixels.", crate::appearance_controls::PreferenceRange::TEMP.value(x)),
+            None if id == SettingId::HudScoreSize => format!("Score size {} percent.", crate::appearance_controls::PreferenceRange::SCORE.value(x)),
             None => format!("{} is unavailable; review the setting in Dewpoint.", id.label()),
         };
     }
     // A pending layout transaction can shadow the same preference values. Avoid
     // changing them behind the editor; an explicit layout Save/Cancel resolves it.
-    if x.layout.is_some() || x.atmosphere_drag_start.is_some() || x.inline_preference_drag.is_some() || x.moving_card.is_some() || x.dashboard_drag.is_some() {
+    if x.layout.is_some() || x.inline_preference_drag.is_some() || x.moving_card.is_some() || x.dashboard_drag.is_some() {
         return "Finish or cancel the current layout edit before changing local settings by voice. Nothing was changed.".into();
     }
     let value = match request {
@@ -242,7 +245,7 @@ fn general_dispatch(
 
 fn glass_axis(id: SettingId) -> Option<usize> {
     use SettingId::*;
-    match id { BackdropBlur => Some(0), GlassTint => Some(1), GlassReflections => Some(2), _ => None }
+    match id { BackdropBlur => Some(0), GlassTint | GlassDepth => Some(1), GlassReflections => Some(2), _ => None }
 }
 
 fn opacity_window(id: SettingId) -> Option<bool> {
@@ -258,7 +261,7 @@ fn opacity_percent(snapshot: &dewpoint_core::snapshot::Snapshot, window: bool) -
 fn appearance_value(s: &State, id: SettingId, snap: &dewpoint_core::snapshot::Snapshot) -> Option<SettingValue> {
     use crate::glass_surface_candidate::HudGlass;
     use SettingId::*;
-    if let Some(axis) = glass_axis(id) { return Some(SettingValue::Choice(s.glass.0[axis])); }
+    if let Some(axis) = glass_axis(id) { return s.glass.level(axis).map(|v|SettingValue::Choice(if id==GlassDepth {v+1} else {v})); }
     if let Some(window) = opacity_window(id) { return opacity_percent(snap, window).map(SettingValue::Percent); }
     match id {
         HudGlassStyle => HudGlass::PRESETS.iter().position(|(_, preset)| s.hud_glass.same_style(*preset)).map(|n| SettingValue::Choice(n as u8)),
@@ -284,7 +287,7 @@ fn appearance_desired(id: SettingId, request: SettingRequest, before: Option<Set
 
 fn appearance_drag_active(s: &State) -> bool {
     let x = &s.experience;
-    x.layout.is_some() || x.atmosphere_drag_start.is_some() || x.inline_preference_drag.is_some() || x.moving_card.is_some() || x.dashboard_drag.is_some()
+    x.layout.is_some() || x.inline_preference_drag.is_some() || x.moving_card.is_some() || x.dashboard_drag.is_some()
         || s.glass_drag_start.is_some() || s.hud_glass_drag_start.is_some() || s.opacity_model.is_dragging(true) || s.opacity_model.is_dragging(false)
 }
 
@@ -298,6 +301,7 @@ fn appearance_dispatch(s: &mut State, request: SettingRequest, snap: &dewpoint_c
     let before = appearance_value(s, id, snap);
     if matches!(request, SettingRequest::Read(_)) {
         let status = if let Some(value) = before.and_then(|v| display(id, v)) { value }
+            else if let Some(axis) = glass_axis(id) { format!("{}{}", s.glass.value(axis), if axis == 0 {" px"} else {"%"}) }
             else if id == HudGlassStyle { "custom".into() }
             else { return format!("{} confirmed value unavailable.", id.label()); };
         let suffix = if opacity_window(id).is_some() {
@@ -334,8 +338,8 @@ fn appearance_dispatch(s: &mut State, request: SettingRequest, snap: &dewpoint_c
     if before == Some(value) { return format!("{} is already {label}.", id.label()); }
     if let Some(axis) = glass_axis(id) {
         let SettingValue::Choice(n) = value else { return "Invalid glass choice. Nothing changed.".into(); };
-        let mut next = s.glass;
-        next.0[axis] = n;
+        let level=if id==GlassDepth {n.checked_sub(1).unwrap_or(1)} else {n};
+        let next = s.glass.with_level(axis,level);
         if s.live_launch {
             let saved = s.glass_file.as_ref().is_some_and(|p| next.save(p).is_ok());
             if !saved { s.experience.note = "Could not save glass preferences. Previous appearance retained.".into(); return format!("Could not save {}. Previous appearance retained.", id.label()); }
@@ -455,7 +459,7 @@ mod tests {
             assert!(result.contains(label) && result.contains("preview only"), "{result}");
             assert!(dispatch(&mut s, SettingRequest::Read(id)).contains(label));
         }
-        assert_eq!(s.glass.0,[2,2,0]);
+        assert_eq!(s.glass,Glass::from_levels([2,2,0]));
         assert_eq!(s.hud_glass, HudGlass { tint:0, reflection:100, native_blur_requested:true });
         assert!(dispatch(&mut s, SettingRequest::Read(HudGlassStyle)).contains("custom"));
         assert!(dispatch(&mut s, SettingRequest::Adjust { id: HudTint, delta: 5 }).contains("5%"));
@@ -488,10 +492,10 @@ mod tests {
         assert_eq!((s.glass,s.hud_glass),old);
         s.hud_glass_drag_start=None;
         s.glass_drag_start=Some((1,s.glass));
-        s.glass.0[1]=0;
+        s.glass=s.glass.with_level(1,0);
         assert!(dispatch(&mut s,SettingRequest::Read(GlassTint)).contains("appearance preview"));
         assert!(dispatch(&mut s,set(BackdropBlur,SettingValue::Choice(2))).contains("current appearance or layout edit"));
-        assert_eq!(s.glass.0[1],0);
+        assert_eq!(s.glass.level(1),Some(0));
         s.glass=s.glass_drag_start.take().unwrap().1;
         assert_eq!((s.glass,s.hud_glass),old);
         s.experience.key="device:wrong".into();

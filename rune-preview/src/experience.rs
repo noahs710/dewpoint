@@ -10,7 +10,7 @@ use std::{
 #[derive(Default, Debug)]
 pub struct Experience {
     pub layout: Option<Value>,
-    pub(crate) atmosphere_drag_start: Option<u64>,
+    pub(crate) appearance_tab: crate::appearance_controls::Tab,
     pub(crate) inline_preference_drag: Option<(String, &'static str, Value)>,
     pub moving_card: Option<usize>,
     pub(crate) dashboard_drag: Option<crate::bound_pages::dashboard::ModuleDrag>,
@@ -34,6 +34,7 @@ pub struct Experience {
     pub key: String,
     pub monitor:crate::monitor::Monitor,
     pub search: Option<TextEdit>,
+    pub search_pending: Option<(String,Instant)>,
     pub accent: Option<TextEdit>,
     pub note: String,
     pub ptt: bool,
@@ -93,32 +94,6 @@ impl Experience {
     }
     pub fn profile(&self) -> &Value {
         &self.prefs[&self.key]
-    }
-    pub fn tts_provider(&self, live: bool) -> dewpoint_rune_preview::local_tts::Provider {
-        use dewpoint_rune_preview::local_tts::{Provider, provider_from_preference};
-        let saved = self.prefs["default"]["tts_provider"].as_str();
-        match saved {
-            Some("pocket") => Provider::Pocket,
-            Some("kokoro") => Provider::Kokoro,
-            _ if !live => Provider::Pocket,
-            _ => provider_from_preference(saved),
-        }
-    }
-    pub fn tts_speaker(&self, live: bool) -> u64 {
-        use dewpoint_rune_preview::local_tts::Provider;
-        match self.tts_provider(live) {
-            Provider::Pocket => 0,
-            Provider::Kokoro => self.setting("speaker"),
-        }
-    }
-    fn choose_tts(&mut self, provider: dewpoint_rune_preview::local_tts::Provider, live: bool) {
-        use dewpoint_rune_preview::local_tts::Provider;
-        self.prefs["default"]["tts_provider"] = json!(match provider {
-            Provider::Pocket => "pocket",
-            Provider::Kokoro => "kokoro",
-        });
-        if live { dewpoint_rune_preview::local_tts::interrupt(); }
-        self.save(live);
     }
     pub fn setting(&self, name: &str) -> u64 {
         if name=="mini" && self.routine_mini_set{return 1;}
@@ -345,9 +320,10 @@ impl State {
         }
     }
     pub fn poll_experience(&mut self, tx: &mut Tx) -> bool {
+        let navigated = crate::settings_nav::poll_search(self, tx, Instant::now());
         let snap = self.bridge.snapshot();
         let x = &mut self.experience;
-        let mut changed = x.observe(&snap, Instant::now(), self.live_launch);
+        let mut changed = x.observe(&snap, Instant::now(), self.live_launch) || navigated;
         if x.summary.is_some() {
             tx.wake_after(Duration::from_millis(if x.reveal < 1. { 32 } else { 250 }));
         }
@@ -459,15 +435,19 @@ fn accent_input(edit: &TextEdit, p: Palette) -> El {
             Some(s.experience.accent.get_or_insert_with(|| TextEdit::new(format!("{:06X}", p.primary))))
         })
 }
-pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
+pub fn hud_preferences(p: Palette, s: &State, snap: &Snapshot) -> El {
     let x = &s.experience;
-    let card = panel(p).w_full().min_w(0.).padding(18.).gap(12.).key("personalization")
-        .child(row().w_full().center_y().justify_between().flex_wrap().gap(8.)
-            .child(label("Layout", 16., 650., TEXT))
-            .child(crate::layout_editor::enter(p, "settings-edit-layout")))
-        .child(choice(p, x, "adaptive", "HUD layout", &["Standard", "Adaptive"]))
-        .child(choice(p, x, "ambient", "Ambient effects", &["Off", "On"]))
-        .child(crate::studio::floating_controls(p, s));
+    col().w_full().min_w(0.).gap(12.)
+        .child(panel(p).w_full().min_w(0.).padding(16.).gap(12.).key("personalization")
+            .child(label("Floating HUD",16.,650.,TEXT))
+            .child(choice(p, x, "adaptive", "Layout", &["Standard", "Adaptive"]))
+            .child(crate::studio::floating_controls(p,s))
+            .child(crate::studio::hud_looks(p,x,snap)))
+        .child(panel(p).w_full().padding(16.).child(widget_editor(p,x)))
+}
+
+pub fn theme_preferences(p:Palette,s:&State,snap:&Snapshot)->El {
+    let x=&s.experience;
     let initial = TextEdit::new(format!("{:06X}", p.primary));
     let edit = x.accent.as_ref().unwrap_or(&initial);
     let mut colors = row()
@@ -500,31 +480,27 @@ pub fn personalize(p: Palette, s: &State, snap: &Snapshot) -> El {
     } else {
         colors = colors.child(line("Solar unlocks with your first badge").w(220.));
     }
-    col().w_full().min_w(0.).gap(12.)
-        .child(card)
-        .child(panel(p).w_full().padding(18.).child(widget_editor(p, x)))
-        .child(panel(p).w_full().padding(18.).gap(12.)
-            .child(label("Colors and presets", 16., 650., TEXT))
-            .child(colors)
-            .child(crate::studio::presets(p, x, snap)))
+    panel(p).w_full().padding(16.).gap(12.)
+        .child(label("Custom colors", 16., 650., TEXT))
+        .child(colors)
+        .child(choice(p,x,"gradient","Background",&["Theme","Dusk","Glacier","Citrus"]))
+        .child(choice(p,x,"ambient","Ambient effects",&["Off","On"]))
+        .child(crate::settings_nav::separator())
+        .child(crate::studio::presets(p,x))
+        .child(crate::flow::theme_files(p,s))
 }
 pub fn speech_preferences(p: Palette, s: &State) -> El {
     use dewpoint_rune_preview::local_tts::{self, Provider};
     let x=&s.experience;
-    let provider=x.tts_provider(s.live_launch);
+    let provider=Provider::Pocket;
     let mut body=col().w_full().gap(8.)
-        .child(label("Voice engine",16.,650.,TEXT))
-        .child(row().gap(3.).flex_wrap().padding(3.).radius(9.).fill(ca(0x000000,0.18))
-            .child(crate::settings_nav::selection_face(chip(p,"Pocket").key("tts-provider-pocket").checked(provider==Provider::Pocket),p,provider==Provider::Pocket).on_press(|s:&mut State|s.experience.choose_tts(Provider::Pocket,s.live_launch)))
-            .child(crate::settings_nav::selection_face(chip(p,"Kokoro").key("tts-provider-kokoro").checked(provider==Provider::Kokoro),p,provider==Provider::Kokoro).on_press(|s:&mut State|s.experience.choose_tts(Provider::Kokoro,s.live_launch))))
-        .child(crate::settings_nav::separator())
+        .child(label(format!("Pocket TTS · {}",provider.voice_names()[0]),16.,650.,TEXT).key("tts-provider-pocket"))
         .child(label("Replies",16.,650.,TEXT))
         .child(row().gap(6.).flex_wrap()
             .child(choice(p,x,"voice","Style",&["Off","Minimal","Friendly","Professional","Playful"]))
             .child(choice(p,x,"length","Length",&["Normal","Short","Detailed"]))
             .child(chip(p,"Interrupt reply").on_press(|_:&mut State|{#[cfg(windows)] dewpoint_rune_preview::interrupt();})))
         .child(line("Captions work with audio off."));
-    body=if provider==Provider::Kokoro {body.child(choice(p,x,"speaker","Kokoro voice",provider.voice_names()))} else {body.child(line(format!("Pocket voice: {}",provider.voice_names()[0])))};
     if s.live_launch {
         let status=local_tts::status_for(provider);
         body=body.child(label(status.text,12.,600.,if status.verified{p.primary}else{MUTED}).w_full().wrap().key("local-tts-status").role("status"))
@@ -533,7 +509,7 @@ pub fn speech_preferences(p: Palette, s: &State) -> El {
             body=body.child(chip(p,"Cancel voice install").key("local-tts-cancel").on_press(|_:&mut State|local_tts::cancel_install()));
         } else {
             body=body.child(chip(p,if status.present{format!("Verify / repair {} voice",provider.name())}else{format!("Install {} voice",provider.name())}).key("local-tts-install").on_press(move |s:&mut State|{
-                if s.live_launch && s.experience.tts_provider(true)==provider && let Err(error)=local_tts::request_install_for(provider){s.experience.note=error;}
+                if s.live_launch && let Err(error)=local_tts::request_install_for(provider){s.experience.note=error;}
             }));
         }
     } else {body=body.child(line("Voice installation requires the live app."));}
@@ -554,44 +530,16 @@ pub fn health_panel(p: Palette, x: &Experience, snap: &Snapshot) -> El {
 
 fn widget_editor(p: Palette, x: &Experience) -> El {
     let mut area=col().w_full().min_w(0.).gap(10.).child(label("HUD widgets",16.,650.,TEXT));
-    for (field, title) in [("temp", "Temperature"), ("score", "Score")] {
-        let size = x.setting(field).min(2);
-        let width = [0.67, 0.34, 1.0][size as usize];
-        area = area.child(
-            row().w_full().min_w(0.).flex_wrap()
-                .gap(8.)
-                .center_y()
-                .child(label(title, 13.5, 550., TEXT).w(100.))
-                .child(
-                    el().w(180.)
-                        .h(22.)
-                        .radius(9.)
-                        .fill(ca(p.tint, 0.12))
-                        .key(format!("widget-{field}"))
-                        .label(title)
-                        .child(
-                            el().w(180. * width)
-                                .h(22.)
-                                .radius(9.)
-                                .fill(ca(p.primary, 0.55)),
-                        )
-                        .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
-                            let value = (d.w > 0. && d.x.is_finite()).then(|| json!(if d.x < d.w / 3. { 1 } else if d.x > d.w * 0.67 { 2 } else { 0 }));
-                            s.experience.inline_preference_gesture(field,d.phase,d.cancelled(),value,s.live_launch);
-                            tx.instant();
-                        }),
-                )
-                .child(el().grow(1.))
-                .child(options_row(p, x, field, &format!("{title} size"), &["Medium", "Small", "Large"])),
-        );
-    }
+    use crate::appearance_controls::PreferenceRange;
+    area = area.child(PreferenceRange::TEMP.slider(p,x,"widget-temp","Temperature size"," px"))
+        .child(PreferenceRange::SCORE.slider(p,x,"widget-score","Score size","%"));
     area.child(
         row().w_full().min_w(0.).flex_wrap()
             .gap(8.)
             .child(choice(
                 p,
                 x,
-                "order",
+                "hud_order",
                 "Order",
                 &["Temp first", "Score first"],
             ))
@@ -607,10 +555,11 @@ pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
         return wallpaper;
     }
     let hot = snap.live.heating && !snap.live.stale;
+    let light = |color| crate::palette::limit_luminance(color, crate::background::MAX_WALLPAPER_LUMINANCE);
     let mut stars=el().absolute(0.,0.).w_full().h_full().a11y_hidden();
     for i in 0..24{
         let size=2.+(i%4) as f32;
-        stars=stars.child(el().absolute(((i*283)%1536) as f32,((i*157)%925) as f32).size(size,size).radius(size/2.).fill(ca(if hot{0xffbc80}else{p.secondary},0.55)).looping(rune::LoopSpec::opacity(2.5+(i%6) as f64,i as f64*0.11,0.05,0.9)));
+        stars=stars.child(el().absolute(((i*283)%1536) as f32,((i*157)%925) as f32).size(size,size).radius(size/2.).fill(ca(light(if hot{0xffbc80}else{p.secondary}),0.55)).looping(rune::LoopSpec::opacity(2.5+(i%6) as f64,i as f64*0.11,0.05,0.9)));
     }
     el().absolute(0., 0.)
         .w_full()
@@ -621,8 +570,8 @@ pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
                 .w_full()
                 .h_full()
                 .gradient(
-                    ca(if hot { 0xff7438 } else { p.primary }, 0.18 * atmosphere as f32 / 100.),
-                    ca(p.secondary, 0.03 * atmosphere as f32 / 100.),
+                    ca(light(if hot { 0xff7438 } else { p.primary }), 0.18 * atmosphere as f32 / 100.),
+                    ca(light(p.secondary), 0.03 * atmosphere as f32 / 100.),
                 )
                 .looping(rune::LoopSpec::opacity(
                     if hot { 3. } else { 8. },
@@ -730,58 +679,12 @@ pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
         r.total() - avg
     )
 }
-fn report(r: &SessionRecord) -> String {
-    let escape = |s: &str| {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    let end = r.trace.iter().map(|p| p.t).fold(1., f64::max);
-    let points = |target: bool| {
-        r.trace
-            .iter()
-            .map(|p| {
-                let v = if target { p.target_f } else { p.actual_f };
-                format!("{:.1},{:.1}", p.t / end * 800., 250. - v / 650. * 250.)
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let tags = r
-        .tags()
-        .iter()
-        .map(|t| format!("<span>{}</span>", escape(crate::intelligence::display_score_tag(t))))
-        .collect::<String>();
-    format!(
-        r##"<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>Dewpoint session</title>
-<style>body{{background:#09111d;color:#eef6ff;font:16px system-ui;margin:6vw auto;max-width:860px}}main{{padding:5%;border:1px solid #36516a;border-radius:26px;background:linear-gradient(145deg,#19354a,#111526)}}b{{color:#79ebdd;font-size:3em}}span{{display:inline-block;background:#31465d;padding:7px 14px;margin:4px;border-radius:20px}}svg{{background:#0a1525;border-radius:16px;margin:22px 0;width:100%}}</style>
-<main>DEWPOINT &nbsp; / &nbsp; {}<h1>{}</h1><b>{}</b>
-<svg viewBox="0 0 800 250" role="img" aria-label="Temperature over time" fill="none" stroke-width="3"><polyline points="{}" stroke="#ffcf83" stroke-dasharray="7 6"/><polyline points="{}" stroke="#79ebdd"/></svg>
-0 to {end:.1}s · 0 to 650°F · Mint: chamber · Gold: target<p>{tags}</p><p>A qualified device thermal grade reflects recorded target tracking, not a user rating, material extraction or airflow.</p></main>"##,
-        escape(&r.started_at),
-        escape(&r.display_title()),
-        escape(&crate::flow::share_thermal_text(r)),
-        points(true),
-        points(false)
-    )
-}
-pub fn export(r: &SessionRecord) -> std::io::Result<String> {
-    use std::io::Write;
-    let dir = dewpoint_core::store::data_dir().join("reports");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!(
-        "session-{}.html",
-        chrono::Utc::now().timestamp_millis()
-    ));
-    fs::File::create_new(&path)?.write_all(report(r).as_bytes())?;
-    Ok(format!("Saved {}", path.display()))
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn recap_report_and_result_timing() {
+    fn recap_and_result_timing() {
         let mut s = crate::scored_result_fixture::scored_result_fixture(Snapshot::default());
         let r = s.last_result.as_mut().unwrap();
         let now = chrono::Utc::now();
@@ -791,10 +694,6 @@ mod tests {
             target_f: 500.,
             actual_f: 480.,
         });
-        r.score.as_mut().unwrap().tags.push("<script>&".into());
-        let html = report(r);
-        assert!(html.contains("&lt;script&gt;&amp;") && !html.contains("<script>"));
-        assert!(html.contains("800.0,65.4") && html.contains("Recorded thermal telemetry") && !html.contains("98.4"));
         let mut other = SessionSummary::from(&*r);
         other.id = "other".into();
         other.total = 78.4;
@@ -853,24 +752,13 @@ mod tests {
         assert_eq!(x.setting("voice"), 1);
     }
     #[test]
-    fn local_tts_provider_is_explicit_and_preserves_legacy_speaker() {
-        use dewpoint_rune_preview::local_tts::Provider;
-        let mut x=Experience::default();
-        x.key="device:one".into();
-        x.prefs["device:one"]["speaker"]=json!(3);
-        assert_eq!(x.tts_provider(false),Provider::Pocket);
-        assert_eq!(x.tts_speaker(false),0);
-        x.choose_tts(Provider::Kokoro,false);
-        assert_eq!(x.tts_provider(false),Provider::Kokoro);
-        assert_eq!(x.tts_speaker(false),3);
-        x.choose_tts(Provider::Pocket,false);
-        assert_eq!(x.tts_speaker(false),0);
-        assert_eq!(x.prefs["device:one"]["speaker"],json!(3));
-        x.key="device:two".into();
-        assert_eq!(x.tts_provider(false),Provider::Pocket);
-        x.choose_tts(Provider::Kokoro,false);
-        x.key="device:one".into();
-        assert_eq!(x.tts_speaker(false),3);
+    fn legacy_speech_preferences_leave_only_pocket_available() {
+        let mut s=State::default();
+        s.experience.prefs["default"]["tts_provider"]=json!("retired");
+        let mut rt=rune::Runtime::new(s, |state,_| speech_preferences(crate::THEMES[0],state), (700.,600.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        assert!(rt.find("tts-provider-pocket").is_some());
+        assert_eq!(rt.elements().iter().filter(|el|el.key.as_deref().is_some_and(|key|key.starts_with("tts-provider-"))).count(),1);
     }
     #[test]
     fn atmosphere_defaults_bounds_and_keeps_readable_palette_colors() {
@@ -961,7 +849,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.);
-        assert_eq!(rt.state.experience.section,Some(crate::settings_nav::HUD));
+        assert_eq!(rt.state.page,7);
         assert!(rt.find("custom-accent").is_some());
         assert!(rt.find("search-section-voice").is_none());
     }
@@ -997,7 +885,11 @@ mod tests {
         let mut rt =
             rune::Runtime::new(state, crate::view, (1440., 900.), rune::Env::new(true, 1.));
         rt.frame(0.);
-        for name in ["experience-expand", "experience-adaptive-1"] {
+        assert!(rt.find("experience-expand").is_none());
+        rt.click("settings-search");
+        rt.ime(rune::Ime::Commit("adaptive".into()));
+        rt.frame(0.1);
+        for name in ["search-personalization", "experience-adaptive-1"] {
             let (x, y) = rt.find(name).unwrap();
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);

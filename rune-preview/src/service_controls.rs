@@ -455,7 +455,7 @@ impl State {
         match self.bridge.request_service(action.clone()) {
             Ok(()) => {
                 if self.live_launch && matches!(&action,HostRequest::Mute(true)|HostRequest::Voice(None)|HostRequest::RetryVoiceRelease) {
-                    dewpoint_rune_preview::local_tts::maintain_for(self.experience.tts_provider(true),false);
+                    dewpoint_rune_preview::local_tts::maintain_for(dewpoint_rune_preview::local_tts::Provider::Pocket,false);
                     dewpoint_rune_preview::local_tts::interrupt();
                 }
                 if matches!(&action, HostRequest::Poll) {
@@ -579,7 +579,7 @@ impl State {
         if self.voice_auto_setup_pending() { tx.wake_after(Duration::from_millis(100)); }
         if self.live_launch {
             let active=tts_can_reside(self.can_live_services(),self.experience.setting("voice")!=0,self.service_ui.status.as_ref(),self.service_ui.pending_control.as_ref());
-            dewpoint_rune_preview::local_tts::maintain_for(self.experience.tts_provider(true),active);
+            dewpoint_rune_preview::local_tts::maintain_for(dewpoint_rune_preview::local_tts::Provider::Pocket,active);
         }
         let now = Instant::now();
         let voice_generation = self.service_ui.status.as_ref().and_then(|h| {

@@ -1,6 +1,3 @@
-//! Functional navigation/toolbar glass sampling already-painted application pixels.
-//! The material paints before the chrome fill and text, so foreground controls
-//! remain sharp; passive content has no optical pass.
 use crate::glass_surface_candidate::Glass;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectPhase;
@@ -14,30 +11,31 @@ pub(crate) fn is_panel_mark(mark: Option<u32>) -> bool {
 
 pub(crate) fn panel_data(g: Glass) -> Option<[f32; 4]> {
     let sigma = g.sigma();
-    if sigma > 12.0 {
+    if g.value(3)==0 && g.light()==0.0 {
         return None;
     }
-    Some([sigma, g.light(), g.tint(), 0.0])
+    Some([sigma, g.light(), g.tint(), f32::from(g.value(3))/100.])
 }
 
 pub(crate) fn sample_bleed(data: [f32; 4]) -> f32 {
     // Lens has unit center magnification: refraction lives near the edge.
     // Bound the copy to that edge displacement and the selected frost halo.
-    24.0 + 3.0 * data[0].clamp(0.0, 12.0)
+    24.0 + 3.0 * data[0].clamp(0.0, 26.0)
 }
 
 fn lens_parameters(data: [f32; 4]) -> LensParams {
-    let sigma = data[0].clamp(0.0, 12.0);
+    let sigma = data[0].clamp(0.0, 26.0);
     let light = data[1].clamp(0.0, 1.0);
+    let bend = data[3].clamp(0.0,1.0);
     LensParams {
         bevel: 10.0,
-        depth: 5.0 + light * 3.2,
-        dispersion: 0.010 + light * 0.024,
+        depth: 14.0 * bend,
+        dispersion: 0.04 * bend,
         magnification: 1.0,
         frost: if sigma > 0.0 { 1.0 } else { 0.0 },
         frost_sigma: sigma,
         shadow: 0.0,
-        rim: 0.34 + light * 0.76,
+        rim: 0.145 * light,
         light_angle: -2.09,
         // Lens refraction changes position, not the backdrop's body color.
         // Tint is authored separately by the material; never stack a second veil.
@@ -145,7 +143,7 @@ mod tests {
 
     #[test]
     fn choices_control_backdrop_lens_and_sampling_budget() {
-        let clear = panel_data(Glass([0, 1, 2])).unwrap();
+        let clear = panel_data(Glass::from_levels([0, 1, 2])).unwrap();
         let medium = panel_data(Glass::DEFAULT).unwrap();
         let clear_lens = lens_parameters(clear);
         let medium_lens = lens_parameters(medium);
@@ -158,16 +156,18 @@ mod tests {
         assert_eq!((medium_lens.tint_amount,medium_lens.veil),(0.,0.));
         assert!(sample_bleed(clear) >= clear_lens.depth + clear_lens.bevel);
         assert!(sample_bleed(medium) >= 3.0 * medium_lens.frost_blur_pt() + medium_lens.depth);
-        assert!(panel_data(Glass([2, 1, 2])).is_none());
+        assert_eq!(lens_parameters(panel_data(Glass::from_levels([2,1,2])).unwrap()).frost_blur_pt(),26.);
     }
 
     #[test]
     fn reflective_light_setting_changes_actual_lens_strength() {
-        let low = lens_parameters(panel_data(Glass([0, 1, 0])).unwrap());
-        let high = lens_parameters(panel_data(Glass([0, 1, 2])).unwrap());
-        assert!(high.depth > low.depth);
+        let low = lens_parameters(panel_data(Glass::from_levels([0, 1, 0])).unwrap());
+        let high = lens_parameters(panel_data(Glass::from_levels([0, 1, 2])).unwrap());
+        assert_eq!(high.depth,low.depth);
         assert!(high.rim > low.rim);
-        assert!(high.dispersion > low.dispersion);
+        let bent=lens_parameters(panel_data(Glass::DEFAULT.with_value(3,100)).unwrap());
+        assert!(bent.dispersion>high.dispersion && bent.depth>high.depth);
+        assert_eq!(bent.rim,high.rim);
         assert_eq!(high.magnification, low.magnification);
     }
 }

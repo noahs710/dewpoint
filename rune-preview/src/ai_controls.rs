@@ -1924,6 +1924,28 @@ mod tests {
         assert!(state.hud_subtitle.current(std::time::Instant::now()).is_none());
         assert_eq!(state.bridge.pending_count(),0);
     }
+    #[test]
+    fn refine_161_ai_search() {
+        for query in ["files","downloaded files","uninstall","installed files","downloads","model management"] {
+            let mut state = State::default();
+            state.page(6);
+            state.ai = Some(AiService::new(fixture(InstallState::Installed),None));
+            let mut rt = rune::Runtime::new(state,view,(720.,520.),rune::Env::new(true,1.));
+            rt.frame(0.);
+            rt.click("settings-search");
+            rt.ime(rune::Ime::Commit(query.into()));
+            rt.frame(0.1);
+            assert!(rt.find("search-section-voice").is_some(),"{query}");
+            rt.click("search-section-voice");
+            rt.frame(0.4);
+            let elements=rt.elements();
+            let file=elements.iter().find(|e| !e.exiting && e.key.as_deref()==Some("ai-refresh"));
+            assert!(file.is_some_and(|e|e.visible[3] + 1. >= e.rect[3]),"{query}");
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
+    }
+
+
 }
 
 #[cfg(test)]

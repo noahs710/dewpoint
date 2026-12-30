@@ -257,7 +257,15 @@ impl State {
                     1 => "curves-page",
                     2 => "profiles-page",
                     3 => "lantern-page",
-                    4 if self.experience.lab.tab == crate::intelligence::Tab::Recent => "history-page",
+                    4 if self.experience.lab.tab == crate::intelligence::Tab::Recent => {
+                        let inner = if self.selected_session.is_some() { "history-inspector" } else { "history-record-list" };
+                        match action {
+                            HandsFree::Top => tx.scroll_to_instant(inner, 0., 0.),
+                            HandsFree::Bottom => tx.scroll_to_bottom_instant(inner),
+                            _ => tx.scroll_by_f64(inner, None, Some(if action == HandsFree::Down { 240. } else { -240. })),
+                        }
+                        "history-page"
+                    }
                     4 => "lab-body",
                     5 if self.achievement_progress => "achievements-progress-page",
                     5 => "achievements-page",
@@ -278,7 +286,7 @@ impl State {
         #[cfg(windows)]
         if self.live_launch && self.experience.setting("voice") != 0 && safe_reply(&text) {
             dewpoint_rune_preview::local_tts::speak_for(
-                self.experience.tts_provider(true), text, self.experience.tts_speaker(true),
+                dewpoint_rune_preview::local_tts::Provider::Pocket, text, 0,
             );
         }
         #[cfg(not(windows))]

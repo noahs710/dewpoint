@@ -1238,8 +1238,8 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 // Semantic text tiers against the dark functional/content materials. Do not
 // encode urgency, availability or selected state through color alone.
 const TEXT: u32 = 0xf4f5f7;
-const MUTED: u32 = 0xc5c8d0;
-const DIM: u32 = 0xadb3c0;
+const MUTED: u32 = 0xe8ebf2;
+const DIM: u32 = 0xdde1e9;
 fn label(txt: impl Into<String>, size: f32, weight: f32, color: u32) -> El {
     text(txt.into())
         .font(TextStyle::new(size, weight))
@@ -1533,7 +1533,7 @@ fn voice_header(s: &State, _compact: bool) -> VoiceHeader {
     if !s.can_live_services() {
         return setup("Hands-Free: open Settings. Microphone is unavailable in this preview or simulator.");
     }
-    if s.bridge.service_pending() {
+    if s.service_ui.control_pending() {
         return busy();
     }
     let Some(host) = s.service_ui.status.as_ref() else {
@@ -1763,7 +1763,7 @@ fn preview(t: Palette, selected: bool, width: f32) -> El {
 fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
     let t = THEMES[i];
     let selected = i == current;
-    interactive_feedback(panel(p)
+    interactive_feedback(col()
         .radius(18.0)
         .key(format!("theme-{}", t.id))
         .role("button")
@@ -1794,121 +1794,52 @@ fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
         .child(label(t.name, 13.5, 600.0, TEXT).pl(2.0))
 }
 fn appearance(s: &State, p: Palette, width: f32) -> El {
-    let columns = catalogue_columns(width).min([4, 2, 1][p.arrangement.min(2)]);
-    let card_w = ((width - 10.0 * (columns - 1) as f32) / columns as f32)
-        .floor()
-        .max(1.0);
-    let intro = panel(p)
-        .w_full()
-        .padding(18.0)
-        .gap(10.0)
-        .child(
-            row()
-                .center_y()
-                .w_full()
-                .min_w(0.0)
-                .gap(11.0)
-                .child(tile("\u{E6C8}", p.primary, 44.0))
-                .child(
-                    col()
-                        .gap(4.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(label("Themes and glass", 20.0, 600.0, TEXT).wrap()),
-                ),
-        )
-        .child(
-            row()
-                .gap(9.0)
-                .center_y()
-                .w_full()
-                .min_w(0.)
-                .flex_wrap()
-                .child(pill("16 THEMES", p.primary))
-                .child(pill(format!("ACTIVE  •  {}", p.name), p.secondary))
-                .child(
-                    interactive_feedback(el().key("browse-theme-catalogue")
-                        .role("button").label("Browse themes").focusable(true)
-                        .px(10.).h(30.).radius(10.).center()
-                        .fill(ca(p.tint,0.07)),p.secondary,true)
-                        .on_press(|_:&mut State,tx:&mut rune::Tx| {
-                            tx.scroll_center_in_instant("appearance-page","theme-catalogue-heading");
-                        })
-                        .child(label("Browse themes",12.,600.,p.secondary)),
-                )
-                .child(
-                    interactive_feedback(el().key("browse-hud-appearance")
-                        .role("button").label("HUD appearance").focusable(true)
-                        .px(10.).h(30.).radius(10.).center()
-                        .fill(ca(p.tint,0.07)),p.secondary,true)
-                        .on_press(|_:&mut State,tx:&mut rune::Tx| {
-                            tx.scroll_center_in_instant("appearance-page","hud-appearance-heading");
-                        })
-                        .child(label("HUD appearance",12.,600.,p.secondary)),
-                )
-                .child(
-                    interactive_feedback(el().key("reset-theme")
-                        .role("button")
-                        .label("Reset to Aurora")
-                        .focusable(true)
-                        .px(10.0)
-                        .h(30.0)
-                        .radius(10.0)
-                        .center()
-                        .fill(ca(p.tint, 0.07)), p.primary, true)
-                        .on_press(|s: &mut State| s.select_theme(0))
-                        .child(label("Reset to Aurora", 12.0, 500.0, MUTED)),
-                ),
-        );
-    let mut grid = col().gap(12.0).w_full();
-    for start in (0..THEMES.len()).step_by(columns) {
-        let mut line = row().w_full().gap(10.0);
-        for i in start..(start + columns).min(THEMES.len()) {
-            line = line.child(theme_tile(i, s.theme, p, card_w));
+    use appearance_controls::Tab;
+    let width = width.min(1152.);
+    let mut body = col().w_full().min_w(0.).gap(12.);
+    match s.experience.appearance_tab {
+        Tab::Themes => {
+            let columns = catalogue_columns(width).min([4,2,1][p.arrangement.min(2)]);
+            let card_w = ((width - 10. * (columns - 1) as f32) / columns as f32).floor().max(1.);
+            body = body.child(row().w_full().min_w(0.).center_y().gap(8.).flex_wrap()
+                .child(label(p.name,18.,650.,TEXT).key("theme-catalogue-heading").grow(1.).min_w(0.).truncate())
+                .child(experience::chip(p,"Custom colors").key("appearance-colors")
+                    .on_press(|_:&mut State,tx:&mut rune::Tx| tx.scroll_center_in_instant("appearance-page","custom-accent")))
+                .child(experience::chip(p,"Reset theme and glass").key("reset-theme")
+                    .on_press(appearance_controls::reset_theme)));
+            for start in (0..THEMES.len()).step_by(columns) {
+                let mut line = row().w_full().gap(10.);
+                for i in start..(start+columns).min(THEMES.len()) {
+                    line=line.child(theme_tile(i,s.theme,p,card_w));
+                }
+                body=body.child(line);
+            }
+            body=body.child(experience::theme_preferences(p,s,&s.bridge.snapshot()));
         }
-        grid = grid.child(line);
+        Tab::Glass => {
+            let split=width>=760.;
+            let w=if split {(width-12.)*0.5} else {width};
+            let panes=if split {row().items_start()} else {col()};
+            body=body.child(panes.w_full().gap(12.)
+                .child(appearance_controls::material(s,p).w(w))
+                .child(appearance_controls::view(p,&s.opacity_model,w,s.native_alpha_preview).w(w)));
+        }
+        Tab::Workspace => {
+            body=body.child(appearance_controls::workspace(s,p))
+                .child(appearance_controls::toast_style(s,p))
+                .child(crate::layout_editor::enter(p,"settings-edit-layout"));
+        }
+        Tab::Hud => {
+            body=body.child(experience::hud_preferences(p,s,&s.bridge.snapshot()))
+                .child(appearance_controls::hud_material(s,p,width))
+                .child(appearance_controls::hud_position(s,p));
+        }
     }
-    let half = (width - 12.) * 0.5;
-    let window_glass = if width >= 760. {
-        row().w_full().gap(12.)
-            .child(appearance_controls::material(s, p).w(half))
-            .child(appearance_controls::view(p, &s.opacity_model, half, s.native_alpha_preview).w(half))
-    } else {
-        col().w_full().gap(12.)
-            .child(appearance_controls::material(s, p).w_full())
-            .child(appearance_controls::view(p, &s.opacity_model, width, s.native_alpha_preview).w_full())
-    };
-    col().key("appearance-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.).gap(12.)
-        .child(intro)
-        .child(appearance_controls::atmosphere(p, &s.experience, width))
-        .child(window_glass)
-        .child(appearance_controls::workspace(s, p))
-        .child(appearance_controls::toast_style(s, p))
-        .child(row().key("theme-catalogue-heading").w_full().center_y().gap(8.).flex_wrap()
-            .child(label("THEME CATALOGUE",12.,600.,MUTED))
-            .child(el().grow(1.))
-            .child(interactive_feedback(el().key("appearance-back-to-top")
-                .role("button").label("Back to top").focusable(true)
-                .px(10.).h(30.).radius(10.).center().fill(ca(p.tint,0.07)),
-                p.secondary,true)
-                .on_press(|_:&mut State,tx:&mut rune::Tx| {
-                    tx.scroll_to_instant("appearance-page",0.,0.);
-                })
-                .child(label("Back to top",12.,600.,p.secondary))))
-        .child(grid)
-        .child(row().key("hud-appearance-heading").w_full().center_y().gap(8.).flex_wrap()
-            .child(label("HUD APPEARANCE",12.,600.,MUTED))
-            .child(el().grow(1.))
-            .child(interactive_feedback(el().key("appearance-hud-back-to-top")
-                .role("button").label("Back to top").focusable(true)
-                .px(10.).h(30.).radius(10.).center().fill(ca(p.tint,0.07)),
-                p.secondary,true)
-                .on_press(|_:&mut State,tx:&mut rune::Tx| {
-                    tx.scroll_to_instant("appearance-page",0.,0.);
-                })
-                .child(label("Back to top",12.,600.,p.secondary))))
-        .child(appearance_controls::hud_material(s, p, width))
-        .child(appearance_controls::hud_position(s,p))
+    col().w_full().grow(1.).min_h(0.).gap(10.).items_center()
+        .child(appearance_controls::tabs(s,p).max_w(width))
+        .child(col().key("appearance-page").grow(1.).min_h(0.).w_full().max_w(width)
+            .scroll(ScrollSpec::default()).py(4.)
+            .child(body.key(format!("appearance-{:?}",s.experience.appearance_tab)).mount_whole()))
 }
 fn unported(s: &State, p: Palette) -> El {
     panel(p)
@@ -2416,7 +2347,11 @@ fn hud_window_view(s: &State, cx: &mut Cx<State>) -> El {
         s.hud_glass,
         s.hud_lifecycle.subtitle_reserve(),
         Some(&s.display_observer),
-    )
+    ).on_middle_press(close_floating_hud)
+}
+
+fn close_floating_hud(_: &mut State, tx: &mut rune::Tx) {
+    tx.request_user_close();
 }
 /// Caller must independently register actual tray integration and update
 /// keep_running_configured to the same value. Do not opt in to keep_running unless
@@ -2662,6 +2597,20 @@ fn main() {
                 let n=action_feedback::candidate(0,false,s.last_action.as_ref(),None,None);
                 s.action_feedback.observe(n,0.);
             }),
+            ("fixture-idle",|s|{
+                let mut snap=synthetic_fixture();
+                snap.carta=None;
+                snap.device=Some(dewpoint_core::snapshot::DeviceInfo{name:"Peak Pro".into(),..Default::default()});
+                snap.live.updated_ms=physical_control_render::now_ms();
+                snap.live.state=dewpoint_core::fields::OpState::Idle;
+                snap.live.heating=false;
+                snap.live.stale=false;
+                snap.active_slot=Some(3);
+                snap.live.temp_f=73.;
+                snap.live.temp_display_epoch=Some(1);
+                *s=State::from_preview_snapshot(snap);
+                s.page(0);
+            }),
             ("fixture-peak",|s|{
                 let mut snap=synthetic_fixture();
                 snap.carta=None;
@@ -2709,8 +2658,8 @@ fn main() {
             }),
             #[cfg(feature = "devtools")]
             ("prefs-hud", |s| {
-                s.page(6);
-                s.experience.section = Some(8);
+                s.experience.appearance_tab=appearance_controls::Tab::Hud;
+                s.page(7);
             }),
             #[cfg(feature = "devtools")]
             ("prefs-themes", |s| {
@@ -2750,8 +2699,10 @@ fn main() {
             ("fixture-recent", |s| intelligence::fixture(s,intelligence::Tab::Recent)),
             ("fixture-voice", |s| {s.page(6);s.experience.section=Some(settings_nav::VOICE);}),
             ("fixture-appearance", |s| { *s = State::default(); s.page(7); }),
-            ("fixture-appearance-clear", |s| { *s = State::default(); s.glass.0[1]=0; s.page(7); }),
-            ("fixture-appearance-dark", |s| { *s = State::default(); s.glass.0[1]=2; s.page(7); }),
+            ("fixture-glass", |s| { *s=State::default(); s.experience.appearance_tab=appearance_controls::Tab::Glass; s.page(7); }),
+            ("fixture-workspace", |s| { *s=State::default(); s.experience.appearance_tab=appearance_controls::Tab::Workspace; s.page(7); }),
+            ("fixture-appearance-clear", |s| { *s = State::default(); s.glass=s.glass.with_level(1,0); s.page(7); }),
+            ("fixture-appearance-dark", |s| { *s = State::default(); s.glass=s.glass.with_level(1,2); s.page(7); }),
             #[cfg(feature = "devtools")]
             ("fixture-local-ai", |s| {
                 *s = State::default(); s.page(6); s.experience.section=Some(settings_nav::VOICE); s.experience.voice_panel=2;
@@ -3290,6 +3241,7 @@ mod tests {
             rt.frame(0.);
             let rect=|rt:&Runtime<State>,key:&str| rt.elements().into_iter()
                 .find(|e|!e.exiting && e.key.as_deref()==Some(key)).expect(key).rect;
+            rt.click("appearance-glass");rt.frame(0.1);
             let glass=rect(&rt,"liquid-glass");
             let opacity=rect(&rt,"appearance-transparency");
             if narrow {
@@ -3305,8 +3257,8 @@ mod tests {
             assert!(is_visible(&rt,"browse-hud-appearance"));
             let prefs=rt.state.experience.prefs.clone();
             rt.click("browse-hud-appearance");rt.frame(0.25);
-            assert!(is_visible(&rt,"appearance-hud-back-to-top"),"HUD jump at {size:?}");
-            rt.click("appearance-hud-back-to-top");rt.frame(0.5);
+            assert!(is_visible(&rt,"experience-adaptive"),"HUD tab at {size:?}");
+            rt.click("browse-theme-catalogue");rt.frame(0.5);
             assert!(is_visible(&rt,"browse-hud-appearance"));
             assert_eq!(rt.state.experience.prefs,prefs);
             assert_eq!(rt.state.bridge.pending_count(),0);
@@ -3334,12 +3286,8 @@ mod tests {
                 rt.pointer_up(x,y);
                 rt.frame(t);
             };
-            // Extra HUD controls legitimately make this page scroll. Use actual
-            // UI jump buttons (not direct state changes or an offscreen click).
-            click(&mut rt,"browse-theme-catalogue",0.25);
             click(&mut rt,"theme-nord",0.5);
             assert_eq!(rt.state.theme,1,"visible theme control failed at {size:?}");
-            click(&mut rt,"appearance-back-to-top",0.75);
             click(&mut rt,"reset-theme",1.0);
             assert_eq!(rt.state.theme,0,"visible reset failed at {size:?}");
             assert_eq!(rt.state.bridge.pending_count(),0);
@@ -4218,6 +4166,23 @@ mod tests {
         rt.update(|s, tx| { s.install_voice_setup_fixture_for_header_test(); s.poll_service_runtime(tx); });
         wait(&mut rt, VoiceState::Listening);
         assert_eq!(observed(), ["voice-start"]);
+        let rects = |rt: &Runtime<State>| {
+            let els = rt.elements();
+            ["topbar", "open-native-hud", "header-voice-control"].map(|key| {
+                els.iter().find(|el| !el.exiting && el.key.as_deref() == Some(key)).unwrap().rect
+            })
+        };
+        rt.frame(0.5);
+        let before = rects(&rt);
+        rt.update(|s,_| s.bridge.request_service(live_service_host_candidate::HostRequest::Poll).unwrap());
+        rt.frame(0.6);
+        rt.frame(0.8);
+        let during = rects(&rt);
+        assert_eq!(voice_header(&rt.state,false).title,"Mute", "{before:?} -> {during:?}");
+        wait(&mut rt, VoiceState::Listening);
+        for (a,b) in before.into_iter().flatten().zip(during.into_iter().flatten()) {
+            assert!((a-b).abs()<0.1, "Background status poll moved toolbar controls {before:?} -> {during:?}");
+        }
         assert_eq!(voice_header(&rt.state, true).action, VoiceHeaderAction::Mute(true));
         rt.click("header-voice-control");
         wait(&mut rt, VoiceState::Muted);
@@ -4279,6 +4244,10 @@ mod tests {
             rune::Env::new(true, 1.),
         );
         rt.frame(0.0);
+        rt.click("nav-appearance");
+        rt.frame(0.0);
+        rt.click("appearance-glass");
+        rt.frame(0.0);
         let (x, y) = rt.find("opacity-window-slider").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_move(x - 240., y);
@@ -4291,6 +4260,10 @@ mod tests {
             engine_session::EngineSession::temporary_in_memory().unwrap(),
         );
         let mut rt = Runtime::new(state, view, (1440., 1600.), rune::Env::new(true, 1.));
+        rt.frame(0.0);
+        rt.click("nav-appearance");
+        rt.frame(0.0);
+        rt.click("appearance-glass");
         rt.frame(0.0);
         let (x, y) = rt.find("opacity-window-slider").unwrap();
         rt.pointer_down(x, y);
@@ -4325,28 +4298,28 @@ mod glass_checks {
     use rune::Runtime;
 
     #[test]
-    fn navigation_paints_functional_glass_without_passive_optics() {
+    fn navigation_and_content_cards_paint_bounded_glass() {
         let mut rt = Runtime::new(State::default(), view, (1180., 780.), rune::Env::new(true, 1.));
         rt.frame(0.);
         for key in ["nav-dashboard", "nav-profiles", "nav-settings", "nav-appearance"] {
             rt.click(key);
             rt.frame(0.016);
             let surface = |key| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
-            // Named functional layers only: the settings page has a legitimate
-            // secondary navigation pane, not a refractive content card.
             let mut chrome = vec![("sidebar", surface("sidebar")), ("topbar", surface("topbar"))];
             if key == "nav-settings" {
                 chrome.push(("settings-navigation-chrome", surface("settings-navigation-chrome")));
             }
             if key == "nav-appearance" {
-                chrome.push(("navigation-glass-sample", surface("navigation-glass-sample")));
+                rt.click("appearance-glass");
+                rt.frame(0.2);
+                chrome.push(("navigation-glass-sample", rt.elements().into_iter().find(|e|e.key.as_deref()==Some("navigation-glass-sample")).unwrap().rect));
             }
             let matches = |a:[f32;4], b:[f32;4]| a.iter().zip(b).all(|(x,y)| (*x-y).abs()<2.);
             let optics:Vec<_>=rt.instances().iter().filter(|q| glass_optics::is_panel_mark(q.effect_mark())).map(|q|q.rect).collect();
             for (name, bounds) in &chrome {
                 assert!(optics.iter().any(|rect| matches(*rect,*bounds)), "{key}: missing {name} glass");
             }
-            assert!(optics.iter().all(|rect| chrome.iter().any(|(_,bounds)| matches(*rect,*bounds))), "{key}: unexpected content optics: {optics:?}");
+            assert!(optics.iter().any(|rect| !chrome.iter().any(|(_,bounds)| matches(*rect,*bounds))), "{key}: missing content optics");
         }
     }
 
@@ -4354,6 +4327,7 @@ mod glass_checks {
     fn liquid_material_choices_drive_actual_runtime_and_survive_navigation() {
         let mut rt = Runtime::new(State::default(), view, (1180., 780.), rune::Env::new(true, 1.));
         rt.frame(0.);
+        rt.click("appearance-glass");rt.frame(0.);
         for (name,key) in [("Backdrop blur", rune::Key::Home), ("Glass tint", rune::Key::End), ("Reflections", rune::Key::Home)] {
             rt.focus_by_role("slider",name);
             rt.key(rune::KeyEvent{key, mods:rune::Mods::NONE});
@@ -4362,7 +4336,7 @@ mod glass_checks {
         for key in ["nav-dashboard", "nav-appearance"] {
             rt.click(key); rt.frame(0.);
         }
-        assert_eq!(rt.state.glass.0, [0, 2, 0]);
+        assert_eq!(rt.state.glass, glass_surface_candidate::Glass::from_levels([0,2,0]).with_value(1,100));
         assert_eq!(rt.state.glass.sigma(), 0.);
         assert_eq!(rt.state.bridge.pending_count(), 0);
         let (x, y) = rt.find("glass-reset").unwrap();
@@ -4375,7 +4349,7 @@ mod glass_checks {
     #[test]
     fn malformed_glass_settings_never_enter_the_renderer() {
         use glass_surface_candidate::Glass;
-        assert_eq!(Glass::decode("[1,2,0]").unwrap().0, [1,2,0]);
+        assert_eq!(Glass::decode("[1,2,0]").unwrap(), Glass::from_levels([1,2,0]));
         for bad in ["[3,0,0]", "[0,255,0]", "[-1,1,1]", "[]", "null"] {
             assert!(Glass::decode(bad).is_none());
         }

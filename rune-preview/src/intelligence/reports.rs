@@ -150,27 +150,6 @@ fn ranked(rows: &[&Entry], kind: &str) -> Vec<String> {
 }
 fn patterns(x: &Experience, rows: &[&Entry]) -> Vec<String> {
     let mut lines = vec![];
-    let mut by_rating: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
-    for e in rows {
-        let r = e.row();
-        if let Some(n) =
-            overall(x, &r.id).filter(|_| r.target_temp_f.is_finite() && r.target_temp_f > 0.)
-        {
-            by_rating.entry(n).or_default().push(r.target_temp_f);
-        }
-    }
-    if by_rating.len() >= 2 {
-        for (n, v) in by_rating {
-            lines.push(format!(
-                "Overall {n}/5 · Mean recorded target {}",
-                measure(v.into_iter(), "°F")
-            ));
-        }
-    } else {
-        lines.push(
-            "Need two different Overall ratings with saved targets to compare settings.".into(),
-        );
-    }
     let mut devices: BTreeMap<&str, Vec<&Entry>> = BTreeMap::new();
     for e in rows {
         if !e.index.serial.is_empty() {
@@ -506,7 +485,7 @@ pub(super) fn reports(p: Palette, s: &State) -> El {
         body = body.child(text(name));
     }
     if detailed {
-        body = body.child(title(p, "Ratings & care")).child(text(
+        body = body.child(title(p, "Device care")).child(text(
             "These are associations. Different profiles, durations and devices can affect results.",
         ));
         for msg in patterns(x, &rows) {

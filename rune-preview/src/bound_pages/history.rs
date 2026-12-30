@@ -3,7 +3,7 @@ use crate::bound_pages::PageFeedback;
 use crate::palette::Palette;
 use crate::read_views::{self, HistoryRow, HistoryView, SelectedDetail, SessionFilter};
 use crate::{DIM, MUTED, TEXT, c, ca, label, mono, panel, pill, tile};
-use dewpoint_core::scoring::{ScoreBreakdown, SessionKind};
+use dewpoint_core::scoring::ScoreBreakdown;
 use dewpoint_core::snapshot::SessionSummary;
 use rune::{El, ScrollSpec, col, el, row};
 
@@ -57,20 +57,14 @@ fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: SessionFilt
         .checked(selected)
         .focusable(true)
         .with_feedback(p.primary, true)
-        .on_press(move |state: &mut crate::State| {
+        .on_press(move |state: &mut crate::State, tx: &mut rune::Tx| {
+            reset_scroll(tx);
             state.history_filter = filter;
             let snapshot = state.bridge.snapshot();
-            let visible = state.selected_session.as_deref().is_some_and(|id| {
-                snapshot.sessions.iter().any(|s| {
-                    s.id == id
-                        && (filter == SessionFilter::All
-                            || matches!(
-                                (filter, s.kind),
-                                (SessionFilter::Profile, SessionKind::Profile)
-                                    | (SessionFilter::Curve, SessionKind::Curve)
-                            ))
-                })
-            });
+            let visible = read_views::history_for_device(
+                &snapshot, filter, state.selected_session.as_deref(), None,
+                state.experience.profile()["history_device"].as_str().unwrap_or(""),
+            ).selected_explicitly;
             if !visible {
                 state.selected_session = None;
                 state.selected_session_detail = None;
@@ -90,6 +84,17 @@ fn chip(name: impl Into<String>, selected: bool, p: Palette, filter: SessionFilt
 }
 pub(super) fn device_label(session: &SessionSummary) -> String {
     read_views::history_device_label(session)
+}
+
+fn reset_scroll(tx: &mut rune::Tx) {
+    tx.scroll_to_instant("history-record-list", 0., 0.);
+    tx.scroll_to_instant("history-inspector", 0., 0.);
+}
+
+pub(super) fn reveal_detail(tx: &mut rune::Tx) {
+    tx.instant();
+    tx.scroll_to_instant("history-inspector", 0., 0.);
+    tx.scroll_to_instant("history-page", 0., 0.);
 }
 
 fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
@@ -128,7 +133,10 @@ fn session_row(p: Palette, r: &HistoryRow<'_>) -> El {
         .with_feedback(p.primary, true)
         .on_press({
             let id = s.id.clone();
-            move |state: &mut crate::State| state.select_history_record(&id)
+            move |state: &mut crate::State, tx: &mut rune::Tx| {
+                state.select_history_record(&id);
+                reveal_detail(tx);
+            }
         })
         .w_full().min_w(0.).min_h(70.).radius(8.).padding(10.).gap(10.).center_y()
         .fill(ca(0xffffff, if r.selected { 0.11 } else { 0.025 }))
@@ -332,7 +340,7 @@ pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
                 .child(metric("SAMPLES", m.samples.to_string())),
         )
 }
-fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::SessionSummary],x:&crate::experience::Experience,owned_storage:bool,stacked:bool) -> El {
+fn detail(p: Palette, model: &HistoryView<'_>, x: &crate::experience::Experience, stacked: bool) -> El {
     let mut d = panel(p).key("history-inspector").padding(20.).radius(12.).gap(14.).min_w(0.);
     d = if stacked { d.w_full() } else { d.grow(1.25) };
     match &model.detail {
@@ -346,7 +354,7 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
                 ).w_full().wrap())
         }
         SelectedDetail::SummaryOnly(s) => d
-            .child(detail_header(p, s))
+            .child(detail_header(p, s).key("history-detail-title"))
             .child(label(
                 "Summary only",
                 13.0,
@@ -365,21 +373,10 @@ fn detail(p: Palette, model: &HistoryView<'_>,rows:&[dewpoint_core::snapshot::Se
             trace: _, score,
         } => {
             d = d
-                .child(detail_header(p, summary))
+                .child(detail_header(p, summary).key("history-detail-title"))
                 .child(crate::session_replay::view(p, x, record, grade_color(p, &crate::intelligence::session_grade(summary))));
-            d=d.child(crate::insights::ratings(p,x,record,rows,owned_storage));
-            if record.score.is_some(){
-                let id=record.id.clone();
-                d=d.child(label(crate::experience::comparison(rows,record),12.,500.,MUTED).w_full().wrap())
-                    .child(crate::experience::chip(p,"Save report card").key("save-report").disabled(!owned_storage).on_press(move|s:&mut crate::State|{
-                        if !s.can_curve_persist(){return}
-                        if let Some(r)=s.selected_session_detail.as_ref().filter(|r|r.id==id){
-                            s.action_note=Some(crate::experience::export(r).unwrap_or_else(|e|format!("Report failed: {e}")));
-                        }
-                    }));
-            }
             if let Some(score) = score {
-                d.child(label(crate::intelligence::version(score.scoring_version),11.,450.,MUTED).w_full().wrap()).child(score_details(p, score))
+                d.child(score_details(p, score))
             } else {
                 d.child(label(
                     "No score was saved for this record.",
@@ -405,6 +402,8 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     .child(deck))
                 .child(super::first_look::sample(p, &x.sample, w, w < 750.))));
     }
+    let stacked = width < 760.;
+    let inspecting = stacked && model.selected_explicitly;
     let s = model.stats;
     let f = model.filter;
     let mut devices = std::collections::BTreeSet::new();
@@ -432,7 +431,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
         .grow(1.0)
         .w_full()
         .gap(12.0)
-        .scroll(ScrollSpec::default())
+        .min_h(0.)
         .py(4.0)
         .child(
             row()
@@ -441,7 +440,17 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                 .gap(8.0)
                 .flex_wrap()
                 .center_y()
-                .child(pill(if owned_storage {"Saved sessions"} else {"Read-only session history"}, p.secondary))
+                .child(if inspecting {
+                    crate::experience::chip(p, "Back to sessions").key("history-back-to-list")
+                        .on_press(|s: &mut crate::State, tx: &mut rune::Tx| {
+                            s.selected_session = None;
+                            s.selected_session_detail = None;
+                            tx.scroll_to_instant("history-page", 0., 0.);
+                            tx.instant();
+                        })
+                } else {
+                    pill(if owned_storage {"Saved sessions"} else {"Read-only session history"}, p.secondary)
+                })
                 .child(el().grow(1.0).min_w(8.0))
                 .child(
                     row()
@@ -487,12 +496,13 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                         )
                         .child(
                             crate::experience::chip(p,if x.history_totals {"Hide totals"} else {"All-time totals"})
-                                .key("history-totals").h(32.).checked(x.history_totals)
+                                .key("history-totals").h(32.).checked(x.history_totals && !inspecting).disabled(inspecting)
                                 .on_press(|s:&mut crate::State|s.experience.history_totals=!s.experience.history_totals)
                         ),
                 ),
         );
-    if x.history_totals {
+    if stacked { page = page.scroll(ScrollSpec::default()); }
+    if x.history_totals && !inspecting {
         page=page.child(row()
                 .gap(10.)
                 .w_full()
@@ -561,7 +571,8 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                     SessionFilter::Curve,
                 )))
                 .child(el().grow(1.0).min_w(0.0))
-                .child(el().key("history-device-filter").role("button").label("Filter history by device").focusable(true).min_h(30.).max_w(width.max(1.)).min_w(0.).padding(8.).center().radius(8.).fill(ca(0xffffff,0.045)).border(1.,ca(0xffffff,0.08)).with_feedback(p.primary,true).on_press(move |s:&mut crate::State|{
+                .child(el().key("history-device-filter").role("button").label("Filter history by device").focusable(true).min_h(30.).max_w(width.max(1.)).min_w(0.).padding(8.).center().radius(8.).fill(ca(0xffffff,0.045)).border(1.,ca(0xffffff,0.08)).with_feedback(p.primary,true).on_press(move |s:&mut crate::State,tx:&mut rune::Tx|{
+                    reset_scroll(tx);
                     let current=s.experience.profile()["history_device"].as_str().unwrap_or("").to_string();
                     let snap=s.bridge.snapshot();
                     let mut names=std::collections::BTreeSet::new();
@@ -579,7 +590,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
             .child(crate::experience::chip(p, if device.is_empty() { "Show all sessions" } else { "All session types" }).key("history-reset-kind")
                 .on_press(|s:&mut crate::State|s.history_filter=SessionFilter::All)));
     }
-    let mut list = col().key("history-record-list").grow([1.0, 1.6, 0.75][p.arrangement.min(2)]).gap(4.0).min_w(0.0)
+    let mut list = col().key("history-record-list").gap(4.0).min_w(0.0)
         .child(label("Recorded sessions",14.,600.,TEXT).w_full().min_w(0.).wrap());
     for r in visible {
         list = list.child(session_row(p, r));
@@ -587,12 +598,18 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
     if model.truncated {
         list = list.child(label("Showing first 80 matching records", 11.0, 400.0, DIM).min_w(0.0).wrap_anywhere());
     }
-    let stacked = width < 760.0;
-    let detail = detail(p, model, rows, x, owned_storage, stacked);
-    if stacked {
-        page = page.child(col().w_full().min_w(0.0).gap(12.0).child(list.w_full()).child(detail));
+    let detail = detail(p, model, x, stacked);
+    if !stacked { list = list.min_h(0.).scroll(ScrollSpec::default()); }
+    if inspecting {
+        page = page.child(detail);
+    } else if stacked {
+        page = page.child(list.w_full());
+
     } else {
-        page = page.child(row().w_full().min_w(0.0).gap(12.0).child(list.grow(1.0)).child(detail));
+        let ratio = [1., 1.6, 0.75][p.arrangement.min(2)];
+        page = page.child(row().w_full().min_w(0.).min_h(0.).grow(1.).flex_basis(0.).gap(12.)
+            .child(list.grow(ratio).flex_basis(0.).h_full())
+            .child(detail.flex_basis(0.).min_h(0.).h_full().scroll(ScrollSpec::default())));
     }
     page
 }
@@ -680,9 +697,10 @@ mod tests {
         let export = find_rect(&els, "history-export");
         let delete = find_rect(&els, "history-delete-selected");
         let totals = find_rect(&els, "history-totals");
-        // HIG-style filter group and list/detail remain inside a narrow column.
+        // HIG-style filter group and record list remain inside a narrow column;
+        // the inspector replaces the list only after an explicit selection (below).
         for key in ["history-filter-all", "history-filter-profile", "history-filter-curve",
-            "history-device-filter", "history-record-list", "history-inspector"] {
+            "history-device-filter", "history-record-list"] {
             let rect = find_rect(&els,key);
             assert!(rect[0]>=-1. && rect[0]+rect[2]<=361., "{key} overflows: {rect:?}");
         }
@@ -715,5 +733,15 @@ mod tests {
             export[1] >= pill[1] + pill[3] - 1.0,
             "narrow actions wrap below the status pill: pill {pill:?} export {export:?}"
         );
+        // Explicitly selecting a record swaps the narrow column to its inspector,
+        // which must stay inside the same bounds.
+        rt.update(|s, _| {
+            s.selected_session = s.bridge.snapshot().sessions.first().map(|r| r.id.clone());
+            s.selected_session_detail = None;
+        });
+        rt.frame(0.0);
+        let els = rt.elements();
+        let inspector = find_rect(&els, "history-inspector");
+        assert!(inspector[0] >= -1. && inspector[0] + inspector[2] <= 361., "narrow inspector overflows: {inspector:?}");
     }
 }

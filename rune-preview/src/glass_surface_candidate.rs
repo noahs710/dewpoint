@@ -3,14 +3,43 @@ use rune::{BackdropBlur, El, col};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Glass(pub [u8; 3]);
+pub struct Glass([u8; 4]);
 
 impl Glass {
-    pub const DEFAULT: Self = Self([1, 1, 2]);
+    pub const DEFAULT: Self = Self([12, 20, 100, 60]);
+    pub const MAX: [u8; 4] = [26, 100, 100, 100];
+    const PRESETS: [[u8; 3]; 3] = [[0, 12, 26], [0, 20, 51], [0, 58, 100]];
+
+    pub fn from_levels(levels: [u8; 3]) -> Self {
+        levels.into_iter().enumerate().fold(Self::DEFAULT, |glass,(axis,level)| glass.with_level(axis,level))
+    }
+
+    pub fn level(self, axis: usize) -> Option<u8> {
+        Self::PRESETS[axis].iter().position(|v| *v == self.0[axis]).map(|i| i as u8)
+    }
+
+    pub fn with_level(self, axis: usize, level: u8) -> Self {
+        self.with_value(axis, Self::PRESETS[axis][level.min(2) as usize])
+    }
+
+    pub fn value(self, axis: usize) -> u8 { self.0[axis] }
+
+    pub fn with_value(mut self, axis: usize, value: u8) -> Self {
+        self.0[axis] = value.min(Self::MAX[axis]);
+        self
+    }
 
     pub fn decode(json: &str) -> Option<Self> {
-        let levels = serde_json::from_str::<[u8; 3]>(json).ok()?;
-        levels.iter().all(|v| *v <= 2).then_some(Self(levels))
+        let raw: serde_json::Value = serde_json::from_str(json).ok()?;
+        if raw.is_array() {
+            let levels: [u8;3] = serde_json::from_value(raw).ok()?;
+            return levels.iter().all(|v| *v <= 2).then(|| Self::from_levels(levels));
+        }
+        let read = |key: &str, i: usize| {
+            u8::try_from(raw[key].as_u64()?).ok().filter(|v| *v <= Self::MAX[i])
+        };
+        Some(Self([read("blur_px",0)?, read("tint_percent",1)?, read("reflection_percent",2)?,
+            if raw.get("refraction_percent").is_some() {read("refraction_percent",3)?} else {Self::DEFAULT.0[3]}]))
     }
 
     pub fn load(path: &Path) -> Self {
@@ -26,23 +55,18 @@ impl Glass {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&self.0)?)?;
+        let body = match [0, 1, 2].map(|i| self.level(i)) {
+            [Some(a), Some(b), Some(c)] if self.0[3]==Self::DEFAULT.0[3] => serde_json::json!([a,b,c]),
+            _ => serde_json::json!({"blur_px":self.0[0],"tint_percent":self.0[1],"reflection_percent":self.0[2],"refraction_percent":self.0[3]}),
+        };
+        std::fs::write(&tmp, serde_json::to_vec(&body)?)?;
         std::fs::rename(tmp, path)
     }
 
-    pub fn sigma(self) -> f32 {
-        [0., 12., 26.][self.0[0] as usize]
-    }
-
-    pub fn tint(self) -> f32 {
-        [0.04, 0.20, 0.51][self.0[1] as usize]
-    }
-
+    pub fn sigma(self) -> f32 { f32::from(self.0[0]) }
+    pub fn tint(self) -> f32 { f32::from(self.0[1]) / 100. }
     pub(crate) fn is_clear_tint(self) -> bool { self.0[1] == 0 }
-
-    pub fn light(self) -> f32 {
-        [0.12, 0.58, 1.][self.0[2] as usize]
-    }
+    pub fn light(self) -> f32 { f32::from(self.0[2]) / 100. }
 }
 
 pub(crate) fn inset_shadow(x: f32, y: f32, blur: f32, color: rune::Color) -> rune::Shadow {
@@ -61,37 +85,32 @@ fn atmospheric_alpha(p: Palette, alpha: f32) -> f32 {
     alpha * (p.atmosphere as f32 / 100.).clamp(0., 2.)
 }
 
-/// Translucent standard material. A narrow asymmetric edge carries glass
-/// highlights while the content center transmits the colored wallpaper.
-/// Passive cards are composited, not extra GPU backdrop-copy passes.
 pub fn panel(p: Palette) -> El {
     let light = if p.high_contrast {0.}else{p.glass.light()};
     let pearl = p.pearl();
     let clear = p.glass.is_clear_tint();
     let edge_tint = if clear { 0xffffff } else { p.tint };
     let shade = if clear { 0x000000 } else { p.base };
-    col().radius(14.)
+    let surface = col().radius(14.)
         .fill(ca(p.content_surface(), p.material_alpha(false)))
         .linear_gradient(2.35, [
             (0., ca(pearl, if clear { 0.002 + 0.002*light } else { 0.004 + 0.007*light })),
             (0.28, ca(edge_tint, if clear {0.}else{0.003})),
             (0.66, ca(p.content_surface(), if clear {0.}else{0.015})),
-            (1., ca(shade, if clear {0.012}else{0.08})),
+            (1., ca(shade, 0.06*p.glass.tint())),
         ])
         .border_linear_gradient(1., 2.32, [
-            (0., ca(pearl, 0.22 + 0.28*light)),
-            (0.12, ca(pearl, 0.17 + 0.14*light)),
-            (0.42, ca(edge_tint, 0.10)),
-            (0.76, ca(edge_tint, 0.055)),
-            (1., ca(pearl, 0.14 + 0.18*light)),
+            (0., ca(pearl, 0.03 + 0.09*light)),
+            (0.12, ca(pearl, 0.025 + 0.05*light)),
+            (0.42, ca(edge_tint, 0.05)),
+            (0.76, ca(edge_tint, 0.025)),
+            (1., ca(pearl, 0.025 + 0.055*light)),
         ])
-        .box_shadow(inset_shadow(0., 1.0, 1.4,ca(pearl,0.055+0.17*light)))
-        .box_shadow(inset_shadow(0., -1.1, 3.,ca(shade,if clear {0.14}else{0.28})))
+        .box_shadow(inset_shadow(0., 1.0, 1.4,ca(pearl,0.035*light)))
+        .box_shadow(inset_shadow(0., -1.1, 3.,ca(shade,0.10*light)));
+    refract(surface,p)
 }
 
-/// True functional glass uses Rune's sampled in-app backdrop where supported.
-/// Regular text backing is independent; CPU fallback keeps the same steady
-/// edge reflection and translucent tint, without claiming native refraction.
 pub fn chrome(p: Palette) -> El {
     let g = p.glass;
     let light = if p.high_contrast {0.}else{g.light()};
@@ -106,17 +125,22 @@ pub fn chrome(p: Palette) -> El {
             (0.19, ca(edge_tint, if clear {0.}else{0.005})),
             (0.55, ca(p.chrome_surface(), if clear {0.}else{0.015})),
             (0.87, ca(shade, if clear {0.}else{0.035})),
-            (1., ca(shade, if clear {0.012}else{0.10})),
+            (1., ca(shade, 0.08*g.tint())),
         ])
-        .border_linear_gradient(1.2, 2.20, [
-            (0., ca(pearl, 0.25 + 0.36*light)),
-            (0.15, ca(pearl, 0.18 + 0.18*light)),
-            (0.40, ca(edge_tint, 0.10)),
-            (0.74, ca(edge_tint, 0.07)),
-            (1., ca(pearl, 0.17 + 0.22*light)),
+        .border_linear_gradient(1., 2.20, [
+            (0., ca(pearl, 0.04 + 0.10*light)),
+            (0.15, ca(pearl, 0.025 + 0.065*light)),
+            (0.40, ca(edge_tint, 0.05)),
+            (0.74, ca(edge_tint, 0.035)),
+            (1., ca(pearl, 0.02 + 0.06*light)),
         ])
-        .box_shadow(inset_shadow(0.,1.1,1.7,ca(pearl,0.085+0.20*light)))
-        .box_shadow(inset_shadow(0.,-1.5,3.5,ca(shade,if clear {0.14}else{0.28})));
+        .box_shadow(inset_shadow(0.,1.1,1.7,ca(pearl,0.045*light)))
+        .box_shadow(inset_shadow(0.,-1.5,3.5,ca(shade,0.14*light)));
+    refract(surface,p)
+}
+
+fn refract(surface: El, p: Palette) -> El {
+    let g = p.glass;
     if p.high_contrast { return surface; }
     if let Some(data) = crate::glass_optics::panel_data(g) {
         surface.effect(crate::glass_optics::PANEL_MARK)
@@ -313,7 +337,7 @@ mod hover_paint_tests {
     #[test]
     fn static_glass_card_does_not_reorder_or_scale_on_hover() {
         fn view(_: &(), _: &mut Cx<()>) -> El {
-            let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
+            let p = Palette { glass: Glass::from_levels([0, 0, 0]), ..crate::palette::THEMES[0] };
             row().size(400., 140.)
                 .child(col().key("left-column").size(200., 140.).padding(12.)
                     .child(panel(p).key("hover-card").size(176., 116.)))
@@ -345,7 +369,7 @@ mod hover_paint_tests {
     #[test]
     fn shared_glass_panel_has_no_outer_shadow_or_hover_scale() {
         fn view(_: &(), _: &mut Cx<()>) -> El {
-            let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
+            let p = Palette { glass: Glass::from_levels([0, 0, 0]), ..crate::palette::THEMES[0] };
             col().size(260., 160.).padding(12.)
                 .child(panel(p).key("glass-card").grow(1.).w_full())
         }
@@ -368,7 +392,7 @@ mod hover_paint_tests {
     fn glass_card_hover_keeps_static_fill_and_reflective_border() {
         fn view(_: &(), _: &mut Cx<()>) -> El {
             // Full reflection is the strongest case for the old white flash.
-            let p = Palette { glass: Glass([0, 1, 2]), ..crate::palette::THEMES[0] };
+            let p = Palette { glass: Glass::from_levels([0, 1, 2]), ..crate::palette::THEMES[0] };
             col().size(260., 160.).padding(12.)
                 .child(panel(p).key("stable-glass").grow(1.).w_full())
         }
@@ -403,7 +427,7 @@ mod hover_paint_tests {
     #[test]
     fn opt_in_clickable_glass_can_still_paint_over_later_sibling() {
         fn view(_: &(), _: &mut Cx<()>) -> El {
-            let p = Palette { glass: Glass([0, 0, 0]), ..crate::palette::THEMES[0] };
+            let p = Palette { glass: Glass::from_levels([0, 0, 0]), ..crate::palette::THEMES[0] };
             col().size(180., 100.)
                 .child(panel(p).key("hover-card").absolute(10., 10.).size(100., 80.)
                     .role("button").focusable(true).on_press(|_: &mut ()| {})

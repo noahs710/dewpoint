@@ -441,3 +441,471 @@ fn command_toast_covers_the_first_frame_and_does_not_return_after_dismissal() {
         assert!(rt.state.action_feedback.visible().is_none());
     }
 }
+
+#[test]
+fn refine_161_history_keeps_each_pane_independent() {
+    use dewpoint_core::{scoring::SessionKind, store::Store};
+    let mut store = Store::load_in_memory();
+    for i in 0..81 {
+        let mut r = scored_result_fixture::scored_result_fixture(Default::default())
+            .last_result
+            .unwrap();
+        r.trace = (0..=48)
+            .map(|j| dewpoint_core::scoring::TracePoint {
+                t: f64::from(j),
+                actual_f: 480.,
+                target_f: 490.,
+            })
+            .collect();
+        r.id = format!("item-{i}");
+        r.kind = if i == 80 {
+            SessionKind::Curve
+        } else {
+            SessionKind::Profile
+        };
+        store.data.sessions.push(r);
+    }
+    let (mut state, owner) = State::from_owned_session(
+        engine_session::EngineSession::temporary_fixture_store(store).unwrap(),
+    );
+    state.page(4);
+    let mut rt = Runtime::new(
+        state,
+        view,
+        main_window_spec::DEFAULT_SIZE,
+        Env::new(true, 1.),
+    );
+    rt.frame(0.);
+    rt.click("history-row-item-0");
+    rt.frame(0.2);
+    let rect = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .expect(key)
+            .rect
+    };
+    let before = rect(&rt, "history-row-item-0");
+    let replay = rect(&rt, "replay-section");
+    rt.wheel(before[0] + 40., before[1] + 30., -210.);
+    rt.frame(0.5);
+    rt.frame(0.9);
+    let after = rect(&rt, "history-row-item-0");
+    assert!(after[1] < before[1] - 50., "{before:?} -> {after:?}");
+    assert_eq!(replay, rect(&rt, "replay-section"));
+    let inspector = rect(&rt, "history-inspector");
+    rt.wheel(inspector[0] + 30., inspector[1] + 45., -160.);
+    rt.frame(1.2);
+    rt.frame(1.6);
+    assert!(rect(&rt, "replay-section")[1] < replay[1] - 30.);
+    assert_eq!(after, rect(&rt, "history-row-item-0"));
+    assert!(rt.find("save-report").is_none());
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Session ratings"))
+    );
+    for (i, key) in [
+        "history-filter-curve",
+        "history-row-item-80",
+        "history-filter-all",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.click(key);
+        rt.frame(2. + i as f64 * 0.3);
+    }
+    assert!(rt.find("history-row-item-80").is_none());
+    rt.click("history-delete-selected");
+    rt.frame(3.);
+    assert!(rt.state.history_actions.confirmation().is_none());
+    rt.update(|s, _| {
+        s.select_history_record("item-80");
+        s.request_history_confirmation(false);
+        assert!(s.history_actions.confirmation().is_none());
+    });
+    assert_eq!(rt.state.bridge.snapshot().sessions.len(), 81);
+    drop(rt);
+    let _ = owner.shutdown(std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn refine_161_dial_fits_session_actions_without_scrolling() {
+    use dewpoint_core::{
+        fields::OpState,
+        snapshot::{ConnStatus, DeviceInfo, Snapshot},
+    };
+    for size in [
+        main_window_spec::DEFAULT_SIZE,
+        main_window_spec::MIN_SIZE,
+        (896., 650.),
+        (3440., 1440.),
+    ] {
+        for (hot, key) in [(false, "physical-start"), (true, "physical-stop")] {
+            let mut snap = Snapshot::default();
+            snap.connection.status = ConnStatus::Connected;
+            snap.device = Some(DeviceInfo {
+                name: "Peak Pro".into(),
+                ..Default::default()
+            });
+            snap.live.updated_ms = chrono::Utc::now().timestamp_millis() as u64;
+            snap.live.state = if hot { OpState::Preheat } else { OpState::Idle };
+            snap.live.heating = hot;
+            snap.live.stale = false;
+            let mut state = State::from_preview_snapshot(snap);
+            state.page(0);
+            let mut rt = Runtime::new(state, view, size, Env::new(true, 1.));
+            rt.frame(0.);
+            let els = rt.elements();
+            let get = |key: &str| {
+                els.iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .expect(key)
+            };
+            let action = get(key);
+            let dial = get("dashboard-gauge-dial").rect;
+            assert!(
+                action.visible[3] >= 39.,
+                "{size:?} {key} {:?} visible {:?}",
+                action.rect,
+                action.visible
+            );
+            for tag in ["400°F", "640°F"] {
+                let limit = els
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(tag))
+                    .unwrap()
+                    .rect;
+                assert!(limit[1] + limit[3] < action.rect[1]);
+                if size.1 <= 650. {
+                    assert!(
+                        limit[0] > dial[0] + 10. && limit[0] + limit[2] < dial[0] + dial[2] - 10.
+                    );
+                }
+            }
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn refine_161_settings_routes() {
+    for size in [
+        main_window_spec::DEFAULT_SIZE,
+        main_window_spec::MIN_SIZE,
+        (3440., 1440.),
+    ] {
+        let mut misses = Vec::new();
+        for (query, key, control) in [
+            ("recover", "search-tools-5", "settings-recover-history"),
+            ("diagnostics", "search-tools-5", "diagnostic-preview"),
+            ("backup retention", "search-tools-5", "backup-keep-2"),
+            ("clear history", "search-tools-5", "history-clear"),
+            ("style", "search-section-voice", "experience-voice-1"),
+            ("reply style", "search-section-voice", "experience-voice-1"),
+            ("hold to record", "search-section-voice", "experience-key-1"),
+            ("pocket", "search-section-voice", "tts-provider-pocket"),
+            ("pock", "search-section-voice", "tts-provider-pocket"),
+            (
+                "practice shortcut",
+                "search-section-voice",
+                "experience-key-1",
+            ),
+            (
+                "voice engine",
+                "search-section-voice",
+                "tts-provider-pocket",
+            ),
+            ("custom shortcut", "search-section-voice", "alias-input"),
+            ("timeout", "search-section-voice", "service-voice-window"),
+            ("vocab", "search-section-voice", "vocab-input"),
+            (
+                "wake window",
+                "search-section-voice",
+                "service-voice-window",
+            ),
+            (
+                "device serial",
+                "search-nav-general",
+                "settings-device-value-Serial",
+            ),
+            (
+                "serial",
+                "search-nav-general",
+                "settings-device-value-Serial",
+            ),
+            ("widget size", "search-personalization", "widget-temp"),
+            ("toasts", "search-personalization", "toast-style-1"),
+            ("blur", "search-personalization", "glass-blur-slider"),
+            (
+                "hud opacity",
+                "search-personalization",
+                "opacity-hud-slider",
+            ),
+            ("order", "search-personalization", "experience-hud_order-0"),
+            ("accent", "search-personalization", "custom-accent"),
+        ] {
+            let mut snap = dewpoint_core::snapshot::Snapshot::default();
+            snap.connection.status = dewpoint_core::snapshot::ConnStatus::Connected;
+            snap.device = Some(dewpoint_core::snapshot::DeviceInfo {
+                serial: "SyntheticSerial".into(),
+                ..Default::default()
+            });
+            let mut s = State::from_preview_snapshot(snap);
+            s.page(6);
+            let mut rt = Runtime::new(s, view, size, Env::new(true, 1.));
+            rt.frame(0.);
+            rt.click("settings-search");
+            rt.ime(rune::Ime::Commit(query.into()));
+            rt.frame(0.1);
+            if rt.find(key).is_none() {
+                println!("no result: {query}");
+                misses.push((size, query));
+                continue;
+            }
+            rt.click(key);
+            rt.frame(0.4);
+            let elements = rt.elements();
+            let el = elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(control));
+            if !el.is_some_and(|e| e.visible[3] + 1. >= e.rect[3]) {
+                misses.push((size, query));
+            }
+            assert_eq!(rt.state.bridge.pending_count(), 0);
+        }
+        assert!(misses.is_empty(), "Controls not fully visible: {misses:?}");
+    }
+}
+#[test]
+fn refine_161_open_recent_reveals_details() {
+    for size in [
+        main_window_spec::DEFAULT_SIZE,
+        main_window_spec::MIN_SIZE,
+        (3440., 1440.),
+    ] {
+        use dewpoint_core::{session::SessionRecord, store::Store};
+        let mut hidden = Vec::new();
+        for count in [6, 80] {
+            let mut store = Store::load_in_memory();
+            for i in 0..count {
+                let mut record = SessionRecord::new(
+                    format!("item-{i}"),
+                    "2026-12-25T10:00:00Z",
+                    "2026-12-25T10:00:05Z",
+                );
+                record.profile_name = format!("Session {i}");
+                store.data.sessions.push(record);
+            }
+            let (mut state, owner) = State::from_owned_session(
+                engine_session::EngineSession::temporary_fixture_store(store).unwrap(),
+            );
+            state.page(0);
+            let mut rt = Runtime::new(state, view, size, Env::new(true, 1.));
+            rt.frame(0.);
+            rt.click("landing-open-latest");
+            rt.frame(0.4);
+            rt.frame(0.9);
+            assert_eq!(rt.state.selected_session.as_deref(), Some("item-0"));
+            assert!(rt.state.selected_session_detail.is_some());
+            let elements = rt.elements();
+            let title = elements
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some("history-detail-title"))
+                .unwrap();
+            if title.visible[3] + 1. < title.rect[3] {
+                hidden.push((size, count, title.visible));
+            }
+            drop(rt);
+            let _ = owner.shutdown(std::time::Duration::from_secs(2));
+        }
+        assert!(
+            hidden.is_empty(),
+            "Opening latest leaves details below the viewport with these session counts {hidden:?}"
+        );
+    }
+}
+
+#[test]
+fn refine_161_middle_click_closes_only_the_hud() {
+    for (window, close) in [
+        (hud_window_view as fn(&State, &mut Cx<State>) -> El, true),
+        (view, false),
+    ] {
+        let mut rt = Runtime::new(
+            State::default(),
+            window,
+            if close {
+                (470., 88.)
+            } else {
+                main_window_spec::DEFAULT_SIZE
+            },
+            Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        rt.button_down(132., 45., rune::PointerButton::Middle);
+        rt.button_up(132., 45., rune::PointerButton::Middle);
+        rt.frame(0.1);
+        assert_eq!(rt.take_user_close_request(), close);
+        assert!(!rt.take_user_close_request());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+}
+
+#[test]
+fn refine_161_chrome_bounds_stay_stable_across_updates() {
+    for size in [
+        main_window_spec::DEFAULT_SIZE,
+        main_window_spec::MIN_SIZE,
+        (3440., 1440.),
+    ] {
+        let mut s = State::from_preview_snapshot(synthetic_fixture());
+        s.page(0);
+        let mut rt = Runtime::new(s, view, size, Env::new(true, 1.25));
+        rt.frame(0.);
+        let bounds = |rt: &Runtime<State>| {
+            let els = rt.elements();
+            ["topbar", "sidebar", "open-native-hud"].map(|k| {
+                els.iter()
+                    .find(|e| !e.exiting && e.key.as_deref() == Some(k))
+                    .expect(k)
+                    .rect
+            })
+        };
+        let initial = bounds(&rt);
+        for i in 1..=90 {
+            rt.state.page([0, 4, 6, 7, 0][i / 20]);
+            rt.frame(i as f64 / 60.);
+            assert_eq!(bounds(&rt), initial, "{size:?} frame {i}");
+        }
+    }
+}
+
+#[test]
+fn refine_161_glass_roundtrip_preserves_fine_settings() {
+    use glass_surface_candidate::Glass;
+    let path = std::env::temp_dir().join(format!(
+        "dewpoint-material-test-{}.json",
+        std::process::id()
+    ));
+    let glass =
+        Glass::decode(r#"{"blur_px":11,"tint_percent":19,"reflection_percent":67}"#).unwrap();
+    assert_eq!(
+        (glass.sigma(), glass.tint(), glass.light()),
+        (11., 0.19, 0.67)
+    );
+    glass.save(&path).unwrap();
+    assert_eq!(Glass::load(&path), glass);
+    std::fs::remove_file(path).unwrap();
+    assert!(Glass::decode(r#"{"blur_px":27,"tint_percent":19,"reflection_percent":67}"#).is_none());
+}
+
+#[test]
+fn refine_161_widget_sizes_take_one_step_and_keep_legacy_presets() {
+    let mut s = State::default();
+    s.experience.appearance_tab = appearance_controls::Tab::Hud;
+    s.page(7);
+    let mut rt = Runtime::new(s, view, main_window_spec::DEFAULT_SIZE, Env::new(true, 1.));
+    rt.frame(0.);
+    for (title, field, next) in [
+        ("Temperature size", "temp", 35),
+        ("Score size", "score", 101),
+    ] {
+        rt.focus_by_role("slider", title);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.experience.setting(field), next);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Home,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.2);
+        assert_eq!(rt.state.experience.setting(field), 1);
+    }
+}
+
+#[test]
+fn refine_161_appearance_sections_keep_independent_settings() {
+    for size in [
+        main_window_spec::DEFAULT_SIZE,
+        main_window_spec::MIN_SIZE,
+        (3440., 1440.),
+    ] {
+        let mut s = State::default();
+        s.page(7);
+        s.experience
+            .set("order", serde_json::json!([2, 1, 0, 3]), false);
+        s.experience.set("density", serde_json::json!(3), false);
+        let mut rt = Runtime::new(s, view, size, Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("theme-nord").is_some());
+        assert!(rt.find("liquid-glass").is_none());
+        assert!(rt.find("appearance-atmosphere-slider").is_none());
+        rt.click("appearance-glass");
+        rt.frame(0.2);
+        rt.focus_by_role("slider", "Refraction");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Right,
+            mods: rune::Mods::NONE,
+        });
+        rt.frame(0.3);
+        rt.click("browse-hud-appearance");
+        rt.frame(0.5);
+        rt.update(|_, tx| tx.scroll_center_in_instant("appearance-page", "experience-hud_order"));
+        rt.frame(0.6);
+        rt.click("experience-hud_order-1");
+        rt.frame(0.7);
+        assert_eq!(studio::order(&rt.state.experience), vec![2, 1, 0, 3]);
+        assert_eq!(rt.state.experience.setting("hud_order"), 1);
+        rt.click("appearance-workspace-tab");
+        rt.frame(0.8);
+        assert!(rt.find("appearance-toast-style").is_some());
+        rt.click("browse-theme-catalogue");
+        rt.frame(1.);
+        rt.click("reset-theme");
+        rt.frame(1.1);
+        assert_eq!(rt.state.glass, glass_surface_candidate::Glass::DEFAULT);
+        assert_eq!(studio::order(&rt.state.experience), vec![2, 1, 0, 3]);
+        assert_eq!(rt.state.experience.setting("hud_order"), 1);
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+}
+
+#[test]
+fn refine_161_typing_toasts_opens_the_control_without_writes() {
+    for size in [
+        main_window_spec::DEFAULT_SIZE,
+        main_window_spec::MIN_SIZE,
+        (3440., 1440.),
+    ] {
+        let mut s = State::default();
+        s.page(6);
+        let prefs = s.experience.prefs.clone();
+        let mut rt = Runtime::new(s, view, size, Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("settings-search");
+        rt.ime(rune::Ime::Commit("toasts".into()));
+        rt.frame(0.05);
+        let now = std::time::Instant::now();
+        rt.update(|s, tx| {
+            settings_nav::poll_search(s, tx, now);
+        });
+        rt.frame(0.1);
+        rt.update(|s, tx| {
+            settings_nav::poll_search(s, tx, now + std::time::Duration::from_millis(500));
+        });
+        rt.frame(0.6);
+        assert_eq!(rt.state.page, 7);
+        let toast = rt
+            .elements()
+            .into_iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some("toast-style-1"))
+            .unwrap();
+        assert_eq!(toast.visible[3], toast.rect[3]);
+        assert_eq!(rt.state.experience.prefs, prefs);
+    }
+}

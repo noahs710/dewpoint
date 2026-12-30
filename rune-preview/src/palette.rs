@@ -56,7 +56,7 @@ impl Palette {
     /// 100% atmosphere the wallpaper blends its dark base with colorful light;
     /// clear material must not impose a dark veil when that light is absent.
     fn glass_backdrop_bound(&self) -> f32 {
-        if self.ambient_wash { return 1.; }
+        if self.ambient_wash { return crate::background::MAX_WALLPAPER_LUMINANCE; }
         let full = crate::background::MAX_WALLPAPER_LUMINANCE;
         let base = luminance(self.base).max(luminance(self.bottom)).min(full);
         let t = (self.atmosphere as f32 / 100.).clamp(0.,1.);
@@ -65,21 +65,8 @@ impl Palette {
     fn interior_highlight_alpha(&self) -> f32 {
         if self.glass.is_clear_tint() { 0.004 } else { 0.012 }
     }
-    /// Regular text material, with a real transparency preference distinct
-    /// from the native window-opacity setting. Ambient animation may contain
-    /// bright small highlights so tighten the readability guard in that mode.
-    pub fn material_alpha(&self, chrome: bool) -> f32 {
-        if self.high_contrast { return 1.0; }
-        let backing = luminance(if chrome { self.chrome_surface() } else { self.content_surface() });
-        let backdrop = self.glass_backdrop_bound();
-        let text_limit = (luminance(crate::DIM) + 0.05) / 4.5 - 0.05;
-        // The clear body receives almost no white sheen; its edge still
-        // reflects. Apply only the luminance guard needed for legibility.
-        let highlight = self.interior_highlight_alpha();
-        let interior = (text_limit - highlight) / (1.0 - highlight);
-        let guard = ((backdrop - interior) / (backdrop - backing).max(0.001)).clamp(0., 1.);
-        let desired = if self.glass.is_clear_tint() { 0.08 } else if chrome { 0.55 + 0.80 * self.glass.tint() } else { 0.58 + 0.56 * self.glass.tint() };
-        desired.max(guard).min(1.)
+    pub fn material_alpha(&self, _chrome: bool) -> f32 {
+        if self.high_contrast { 1. } else { self.glass.tint() }
     }
     fn surface_luminance(&self, chrome: bool) -> f32 {
         let backing = luminance(if chrome {self.chrome_surface()} else {self.content_surface()});
@@ -117,7 +104,7 @@ fn luminance(color: u32) -> f32 {
     };
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
 }
-fn limit_luminance(color: u32, limit: f32) -> u32 {
+pub(crate) fn limit_luminance(color: u32, limit: f32) -> u32 {
     let l = luminance(color);
     if l <= limit { return color; }
     let scale = limit / l;
@@ -371,7 +358,7 @@ mod hig_contrast_tests {
         for p in THEMES {
             for tone in 0..=2 {
                 for ambient_wash in [false,true] {
-                    let p = Palette { glass: crate::glass_surface_candidate::Glass([1,tone,2]), ambient_wash, ..p };
+                    let p = Palette { glass: crate::glass_surface_candidate::Glass::from_levels([1,tone,2]), ambient_wash, ..p };
                     let safe = p.with_readable_accents();
                     for chrome in [false,true] {
                         let surface_l = p.surface_luminance(chrome);
@@ -401,9 +388,9 @@ mod hig_contrast_tests {
     #[test]
     fn clear_tint_has_neutral_backing_and_less_optical_veil() {
         for p in THEMES {
-            let clear = Palette { glass: crate::glass_surface_candidate::Glass([1,0,2]), ..p };
-            let smoked = Palette { glass: crate::glass_surface_candidate::Glass([1,1,2]), ..p };
-            let dark = Palette { glass: crate::glass_surface_candidate::Glass([1,2,2]), ..p };
+            let clear = Palette { glass: crate::glass_surface_candidate::Glass::from_levels([1,0,2]), ..p };
+            let smoked = Palette { glass: crate::glass_surface_candidate::Glass::from_levels([1,1,2]), ..p };
+            let dark = Palette { glass: crate::glass_surface_candidate::Glass::from_levels([1,2,2]), ..p };
             for chrome in [false,true] {
                 let backing = if chrome { clear.chrome_surface() } else { clear.content_surface() };
                 assert_eq!(backing,0x020202,"{} Clear must not color its backdrop",p.name);
@@ -411,7 +398,8 @@ mod hig_contrast_tests {
                 assert!(smoked.material_alpha(chrome) < dark.material_alpha(chrome));
                 assert!((luminance(crate::DIM)+0.05)/(clear.surface_luminance(chrome)+0.05) >= 4.5-0.0001);
                 let unlit = Palette { atmosphere: 0, ..clear };
-                assert!(unlit.material_alpha(chrome) < clear.material_alpha(chrome));
+                assert_eq!(unlit.material_alpha(chrome), 0.);
+                assert_eq!(clear.material_alpha(chrome), 0.);
             }
         }
     }
