@@ -368,12 +368,13 @@ impl<'a> HudModel<'a> {
     }
 }
 fn capsule(txt: impl Into<String>, accent: u32, height: f32) -> El {
-    el().h(height)
+    el().h(height).min_h(height)
         .radius(height / 2.)
         .px(8.)
         .center()
-        .fill(ca(0x080d18, 0.46))
-        .border(1., ca(0xffffff, 0.09))
+        .fill(ca(0x080d18, 0.54))
+        .linear_gradient(2.35,[(0.,ca(0xffffff,0.08)),(1.,ca(0xffffff,0.0))])
+        .border(1., ca(0xffffff, 0.18))
         .child(label(txt, 10.5, 550., accent))
 }
 fn dot(d: &HudModel<'_>, radius: f32) -> El {
@@ -391,11 +392,14 @@ fn temperature(p: Palette, d: &HudModel<'_>, size: f32, unit: f32) -> El {
         detail.push_str(&heater.detail());
     }
     row()
-        .gap(2.)
+        .key("hud-temperature-readout")
+        .gap(3.)
         .center_y()
+        .role("status")
+        .label(d.temp_f.map_or_else(||"Temperature unavailable".into(),|v|format!("Measured temperature {v:.0} degrees Fahrenheit")))
         .help(detail)
         .child(mono(d.temp_label(), size, d.temp_color(p)))
-        .child(label("\u{00b0}F", unit, 600., d.temp_color(p)))
+        .child(label("\u{00b0}F", unit, 550., MUTED))
 }
 fn heater_warning(d: &HudModel<'_>, compact: bool) -> Option<El> {
     let heater = d.heater_readout?;
@@ -585,7 +589,7 @@ fn device_tag(d: &HudModel<'_>, p: Palette) -> Option<El> {
 fn disabled_action(text: &str, glyph: &str, accent: u32, circular: bool, d: f32) -> El {
     let mut b = el()
         .radius(d / 2.)
-        .h(d)
+        .h(d).min_h(d)
         .center()
         .fill(ca(0xffffff, 0.06))
         .border(1., ca(accent, 0.17))
@@ -713,10 +717,15 @@ fn live_action(
     let mut b = el()
         .key(key)
         .radius(d / 2.)
-        .h(d)
+        .h(d).min_h(d)
         .center()
-        .fill(if primary { c(accent) } else { ca(0xffffff, 0.08) })
-        .border(1., ca(accent, if primary { 0.30 } else { 0.22 }))
+        .fill(if primary { c(accent) } else { ca(0x0d1421, 0.82) })
+        .linear_gradient(2.35,[
+            (0.,ca(0xffffff,if primary{0.12}else{0.15})),
+            (0.65,ca(0xffffff,0.00)),
+            (1.,ca(0x000000,0.05)),
+        ])
+        .border(1., if primary { ca(accent,0.42) } else { ca(0xffffff,0.24) })
         .role("button")
         .label(text)
         .focusable(true)
@@ -874,7 +883,9 @@ fn full(
         main=main.child(temperature);
         if d.score.is_none() || width>=600. {
             if let Some(t)=d.target_f{
-                main=main.child(col().gap(2.).child(label("SETPOINT",9.,500.,DIM)).child(mono(format!("{t:.0}°F"),13.,p.secondary)));
+                main=main.child(col().key("hud-target-setpoint").gap(2.)
+                    .child(label("Target",10.5,550.,MUTED))
+                    .child(mono(format!("{t:.0}\u{00b0}F"),13.,p.secondary).key("hud-target-value")));
             }
         }
         main=main.child(el().grow(1.)).child(score);
@@ -1264,7 +1275,7 @@ fn subtitle_layer(
     if subtitle.kind!=HudSubtitleKind::Coach && prefs.is_some_and(|x| x.setting("a11y_captions") == 1) { return None; }
     let large = prefs.is_some_and(|x| x.setting("a11y_large") == 1 || x.setting("type_size") == 2);
     let compact = prefs.is_some_and(|x| x.setting("type_size") == 1 && x.setting("a11y_large") == 0);
-    let title_px = if large { 10.0 } else if compact { 7.8 } else { 8.5 };
+    let title_px = if large { 11.0 } else if compact { 8.5 } else { 10.0 };
     let body_px = if large { 14.8 } else if compact { 11.4 } else { 12.5 };
     let body_lh = if large { 20.0 } else if compact { 15.5 } else { 17.0 };
     let (accent, title, reply, notice)=match (subtitle.kind, subtitle.partial) {
@@ -1301,13 +1312,13 @@ fn subtitle_layer(
         .child(row().key("hud-subtitle-title-row").w_full().gap(5.).center_y()
             .child(el().key("hud-subtitle-dot").size(5.,5.).radius(2.5)
                 .fill(ca(accent,if subtitle.partial {0.95} else {0.78})))
-            .child(text(title).font(TextStyle::new(title_px,700.).tracking(0.85))
+            .child(text(title).font(TextStyle::new(title_px,650.).tracking(0.45))
                 .color(c(title_color)).key("hud-subtitle-title")))
         // If display bounds constrain growth, keep the newest words visible
         // and let the user scroll back through the preceding transcript.
         .child(col().key("hud-subtitle-viewport").w_full().grow(1.).min_h(0.)
             .scroll(rune::ScrollSpec::stick_bottom())
-            .child(text(raw).reveal_graphemes(if prefs.is_some_and(|x|x.setting("a11y_motion")==1){0.}else{0.08}).font(TextStyle::new(body_px,600.).lh(body_lh).tracking(0.05))
+            .child(text(raw).reveal_graphemes(if prefs.is_some_and(|x|x.setting("a11y_motion")==1){0.}else{0.08}).font(TextStyle::new(body_px,500.).lh(body_lh).tracking(0.05))
                 .color(c(body_color)).key("hud-subtitle-text")
                 .w_full().wrap_anywhere().min_w(0.)))
         .mount_whole().transition(rune::Transition::asymmetric(
@@ -1728,7 +1739,14 @@ mod tests {
             rt.frame(0.);
             let elements=rt.elements();
             assert_eq!(elements.iter().any(|e|e.text.as_deref()==Some("SESSION COMPLETE")),!active);
-            assert_eq!(elements.iter().any(|e|e.text.as_deref()==Some("SETPOINT")),active);
+            let observed_target=elements.iter().find(|e|e.key.as_deref()==Some("hud-target-value"));
+            assert_eq!(observed_target.is_some(),active);
+            if active {
+                let value=observed_target.expect("active telemetry takes priority over completed-session summary");
+                assert_eq!(value.text.as_deref(),Some("500\u{00b0}F"));
+                assert!(value.visible[2]>0.&&value.visible[3]>0.,"active target must be visible");
+                assert!(elements.iter().any(|e|e.text.as_deref()==Some("Target")));
+            }
         }
     }
     #[test]
@@ -1931,6 +1949,9 @@ mod tests {
             rt.frame(0.);
             let text=rt.elements().into_iter().filter_map(|e|e.text).collect::<Vec<_>>();
             assert!(text.iter().any(|t|t=="\u{00b0}F"),"{size:?}: {text:?}");
+            let temperature=rt.elements().into_iter()
+                .find(|e|e.key.as_deref()==Some("hud-temperature-readout")).expect("temperature readout");
+            assert_eq!(temperature.label.as_deref(),Some("Temperature unavailable"));
             assert!(text.iter().any(|t|t=="\u{2014}"),"{size:?}: {text:?}");
             if size.0>=460. {
                 assert!(text.iter().any(|t|t=="480\u{00b0}F"),"{size:?}: {text:?}");

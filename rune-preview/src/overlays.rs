@@ -4,15 +4,23 @@ use crate::{DIM, MUTED, TEXT, ca, label, mono, palette::Palette, pill};
 use dewpoint_core::snapshot::{ConnStatus, Snapshot};
 use rune::{El, ScrollSpec, col, el, row};
 /// Regular glass for a transient functional layer, with an opaque fallback
-/// whenever the existing glass preference turns blurring off.
+/// for the explicit high-contrast preference. Clear/no-frost still transmits
+/// the backdrop; it is not equivalent to reduce transparency.
+fn sheet_opacity(glass: crate::glass_surface_candidate::Glass, high_contrast: bool) -> f32 {
+    // The modal already has a dark scrim behind it. Leave enough transmitted
+    // backdrop for optical depth, but use a denser regular material than
+    // navigation because titles, explanations and actions need legibility.
+    if high_contrast { 1. } else { (0.76 + glass.tint() * 0.16).min(0.86) }
+}
+
 pub(crate) fn sheet_panel(p: Palette) -> El {
     crate::glass_surface_candidate::chrome(p)
-        .radius(18.0)
-        .fill(ca(p.chrome_surface(), if p.glass.sigma() == 0. { 1. } else { 0.92 }))
-        .shadow(12.0, 36.0, ca(0x000000, 0.46))
+        .radius(20.)
+        .fill(ca(p.chrome_surface(), sheet_opacity(p.glass, p.high_contrast)))
+        .shadow(10., 34., ca(0x000000, 0.44))
 }
 #[derive(Clone, Copy)]
-pub(crate) enum SheetAction { Primary, Secondary, Destructive, Utility }
+pub(crate) enum SheetAction { Primary, Secondary, Destructive }
 
 /// A consistent modal button style. Preserve the actual admission and
 /// dismissal handlers at the caller, and never focus disabled actions.
@@ -27,24 +35,40 @@ pub(crate) fn sheet_action(
         match emphasis {
             SheetAction::Primary | SheetAction::Destructive =>
                 (ca(accent, 1.), crate::palette::accent_foreground(accent)),
-            SheetAction::Secondary => (ca(0xffffff, 0.09), TEXT),
-            SheetAction::Utility => (ca(0xffffff, 0.025), MUTED),
+            SheetAction::Secondary => if p.high_contrast { (ca(0xffffff, 0.11), TEXT) }
+                else { (ca(p.chrome_surface(), 0.58), TEXT) },
         }
     };
-    crate::interactive_feedback(
-        el().key(key).role("button").label(title.to_owned())
-            .aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
-            .min_h(36.).px(13.).py(7.).center().radius(9.).fill(fill)
-            .child(label(title, 13., 600., text).wrap().min_w(0.)),
-        if matches!(emphasis, SheetAction::Primary | SheetAction::Destructive) { accent } else { MUTED },
-        enabled,
-    )
+    let prominent = matches!(emphasis, SheetAction::Primary | SheetAction::Destructive);
+    let button = el().key(key).role("button").label(title.to_owned())
+        .aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
+        .min_h(36.).px(13.).py(7.).center().radius(11.).fill(fill)
+        .child(label(title, 13., 600., text).wrap().min_w(0.));
+    // Static bevels only; prominence is expressed by the filled accent,
+    // not by brighter hover flashes or changing geometry.
+    let button = if enabled && !prominent && !p.high_contrast {
+        let pearl = p.pearl();
+        let light = p.glass.light();
+        button.linear_gradient(2.3, [
+                (0., ca(pearl, 0.065 + 0.045 * light)),
+                (0.42, ca(pearl, 0.012)),
+                (1., ca(p.base, 0.06)),
+            ])
+            .border_linear_gradient(1., 2.25, [
+                (0., ca(pearl, 0.20 + 0.12 * light)),
+                (0.46, ca(pearl, 0.10)),
+                (1., ca(pearl, 0.16 + 0.06 * light)),
+            ])
+    } else if enabled {
+        button.border(1., ca(0xffffff, if p.high_contrast { 0.38 } else { 0.16 }))
+    } else { button };
+    crate::interactive_feedback(button, if prominent { accent } else { MUTED }, enabled)
 }
 
 /// No ornamental close button: the shell owns real dismissal.
 pub(crate) fn sheet_title(name: &str, detail: &str) -> El {
-    col().w_full().min_w(0.).gap(4.)
-        .child(label(name, 19., 650., TEXT).role("heading").wrap_anywhere().min_w(0.))
+    col().w_full().min_w(0.).gap(5.)
+        .child(label(name, 20., 650., TEXT).role("heading").wrap_anywhere().min_w(0.))
         .child(label(detail, 13., 400., MUTED).w_full().wrap().min_w(0.))
 }
 
@@ -73,7 +97,7 @@ fn shortcut(name: &str, caps: &[&str]) -> El {
         .child(label(name, 13., 500., TEXT).grow(1.).min_w(0.).wrap())
         .child(keys)
 }
-pub fn shortcuts(p: Palette) -> El {
+pub fn shortcuts(_p: Palette) -> El {
     let mut nav = col()
         .gap(3.0)
         .child(label("NAVIGATION", 11.5, 600.0, MUTED));
@@ -528,6 +552,19 @@ mod result_modal_tests {
             .find(|(i, e)| under(elements, *i, ancestor) && e.text.as_deref() == Some(text))
             .unwrap_or_else(|| panic!("missing text {text:?}"))
             .1
+    }
+
+    #[test]
+    fn regular_sheet_preserves_transmitted_backdrop_and_opaque_fallback() {
+        use crate::glass_surface_candidate::Glass;
+        let clear = sheet_opacity(Glass([1, 0, 2]), false);
+        let dense = sheet_opacity(Glass([2, 2, 0]), false);
+        assert!(clear >= 0.75 && clear < 0.8);
+        assert!(dense > clear && dense <= 0.86);
+        assert_eq!(sheet_opacity(Glass([0, 0, 2]), false), clear);
+        assert_eq!(sheet_opacity(Glass([0, 2, 0]), false), dense);
+        assert_eq!(sheet_opacity(Glass([0, 0, 2]), true), 1.);
+        assert_eq!(sheet_opacity(Glass([1, 2, 0]), true), 1.);
     }
 
     #[test]

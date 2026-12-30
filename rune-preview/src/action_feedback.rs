@@ -388,10 +388,11 @@ impl ToastStyle {
     fn from_pref(value: u64) -> Self {
         match value { 1 => Self::ClearGlass, 2 => Self::Solid, _ => Self::Compact }
     }
-    fn material(self, sigma: f32) -> (f32, f32, f32) {
+    fn material(self, sigma: f32, high_contrast: bool) -> (f32, f32, f32) {
+        if high_contrast { return (1., 0., 0.36); }
         match self {
-            Self::Compact => (if sigma == 0. { 1. } else { 0.95 }, sigma.min(12.), 0.18),
-            Self::ClearGlass => (if sigma == 0. { 1. } else { 0.88 }, if sigma == 0. { 0. } else { sigma.clamp(10., 16.) }, 0.24),
+            Self::Compact => (0.91, sigma.min(12.), 0.18),
+            Self::ClearGlass => (0.82, if sigma == 0. { 0. } else { sigma.clamp(10., 18.) }, 0.24),
             Self::Solid => (1., 0., 0.12),
         }
     }
@@ -412,7 +413,8 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
     };
     let compact = crate::is_narrow_window(width);
     let card_width = if compact { 228. } else { 216. };
-    let (opacity, blur, border) = ToastStyle::from_pref(style_pref).material(p.glass.sigma());
+    let style = ToastStyle::from_pref(style_pref);
+    let (opacity, blur, border) = style.material(p.glass.sigma(), p.high_contrast);
     // The active navigation lens may itself lift above the sidebar when hovered.
     // Scope the anchored layer to that lens: its paint-pass dependency covers
     // the parent sidebar and the independently lifted navigation child without
@@ -464,7 +466,7 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
         .px(7.)
         .py(4.)
         .gap(3.)
-        .radius(13.)
+        .radius(14.)
         // Restrained near-neutral surface, not a saturated blue/teal card.
         .fill(ca(mix(p.chrome_surface(), 0x171a20, 0.70), opacity))
         .border(1., ca(0xffffff, border))
@@ -497,7 +499,29 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
             .fill(ca(accent, 0.13)).clip_rounded(1.).a11y_hidden().child(shine));
     }
     if blur > 0. {
-        lens = lens.backdrop_blur(BackdropBlur::new(blur));
+        lens = lens.backdrop_blur(BackdropBlur::new(blur).saturate(1.06));
+    }
+    if style != ToastStyle::Solid && !p.high_contrast {
+        // Real backdrop blur with an asymmetric optical rim and gentle inset
+        // highlights. The clear variant transmits more of the background, while
+        // compact remains regular glass. No-frost keeps the rim, whereas
+        // Solid and high contrast remain visually simple.
+        let pearl = p.pearl();
+        let glass_light = p.glass.light();
+        let optical = if style == ToastStyle::ClearGlass { 1. } else { 0.62 };
+        lens = lens.linear_gradient(2.34, [
+                (0., ca(pearl, (0.045 + 0.06 * glass_light) * optical)),
+                (0.38, ca(pearl, 0.012)),
+                (1., ca(p.base, 0.055)),
+            ])
+            .border_linear_gradient(1., 2.20, [
+                (0., ca(pearl, border + 0.14 * glass_light * optical)),
+                (0.42, ca(pearl, 0.10)),
+                (0.72, ca(p.secondary, 0.075 * optical)),
+                (1., ca(pearl, border + 0.08 * glass_light * optical)),
+            ])
+            .box_shadow(crate::glass_surface_candidate::inset_shadow(
+                0., 0.8, 1.2, ca(pearl, 0.10 * glass_light * optical)));
     }
     Some(lens.mount_whole().transition(rune::Transition::asymmetric(
         rune::Transition::offset(0., -4.),
@@ -518,18 +542,24 @@ mod tests {
     fn toast_styles_are_distinct_and_unknown_preference_uses_compact() {
         assert_eq!(ToastStyle::from_pref(0), ToastStyle::Compact);
         assert_eq!(ToastStyle::from_pref(99), ToastStyle::Compact);
-        let compact = ToastStyle::from_pref(0).material(8.);
-        let clear = ToastStyle::from_pref(1).material(8.);
-        let solid = ToastStyle::from_pref(2).material(8.);
+        let compact = ToastStyle::from_pref(0).material(8., false);
+        let clear = ToastStyle::from_pref(1).material(8., false);
+        let solid = ToastStyle::from_pref(2).material(8., false);
         assert!(clear.0 < compact.0 && compact.0 < solid.0);
+        assert!(clear.0 >= 0.80 && clear.0 <= 0.84);
+        assert!(compact.0 >= 0.90);
         assert!(clear.1 > compact.1 && compact.1 > solid.1);
         assert_eq!(solid.0, 1.);
         assert_eq!(solid.1, 0.);
-        // Reduce transparency/no blur applies to all styles, including Clear.
+        // No frost is distinct from explicit high contrast/opaque material.
+        let no_frost = ToastStyle::from_pref(1).material(0., false);
+        assert_eq!(no_frost.0, clear.0);
+        assert_eq!(no_frost.1, 0.);
         for pref in 0..=2 {
-            let material = ToastStyle::from_pref(pref).material(0.);
+            let material = ToastStyle::from_pref(pref).material(8., true);
             assert_eq!(material.0, 1.);
             assert_eq!(material.1, 0.);
+            assert!(material.2 >= 0.30);
         }
     }
 

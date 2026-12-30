@@ -10,11 +10,32 @@ pub const DIAGNOSTICS: usize = 9;
 /// Quiet rules group settings without competing with translucent navigation.
 pub(crate) fn separator() -> El { el().h(1.).w_full().fill(ca(0xffffff, 0.10)) }
 
+/// Material face for a single functional control. Uses the shared selected
+/// lens without backdrop sampling; ordinary controls have only a modest rim
+/// and a top highlight. Never use it on a passive content group.
+pub(crate) fn selection_face(node: El, p: Palette, selected: bool) -> El {
+    if selected {
+        crate::glass_surface_candidate::lens(node, p)
+    } else {
+        node.fill(ca(0xffffff,0.04))
+            .border(1.,ca(0xffffff,0.075))
+    }
+}
+
 /// A common desktop push-button treatment. Only the principal action is tinted.
 pub(crate) fn control_surface(node: El, p: Palette, prominent: bool, enabled: bool) -> El {
-    let surface = node.radius(7.)
-        .fill(if prominent && enabled { ca(p.primary, 0.20) } else { ca(0xffffff, if enabled { 0.075 } else { 0.035 }) })
-        .border(1., ca(if prominent && enabled { p.primary } else { 0xffffff }, if prominent && enabled { 0.45 } else if enabled { 0.13 } else { 0.06 }));
+    let node=node.radius(8.);
+    let surface = if prominent && enabled {
+        selection_face(node,p,true)
+    } else if enabled {
+        let light=p.glass.light();
+        node.fill(ca(0xffffff,0.055))
+            .linear_gradient(2.35,[(0.,ca(p.pearl(),0.025+0.055*light)),(0.42,ca(0xffffff,0.012)),(1.,ca(0x000000,0.025))])
+            .border_linear_gradient(1.,2.2,[(0.,ca(p.pearl(),0.12+0.12*light)),(0.5,ca(0xffffff,0.065)),(1.,ca(p.pearl(),0.10))])
+            .box_shadow(crate::glass_surface_candidate::inset_shadow(0.,0.6,1.,ca(0xffffff,0.03+0.04*light)))
+    } else {
+        node.fill(ca(0xffffff,0.035)).border(1.,ca(0xffffff,0.06))
+    };
     interactive_feedback(surface, p.primary, enabled)
 }
 
@@ -33,7 +54,8 @@ pub(crate) fn disclosure(p: Palette, s: &State, key: &'static str, title: &'stat
         .child(col().grow(1.).min_w(0.).gap(3.)
             .child(label(title, 13., 650., TEXT).wrap().min_w(0.))
             .child(label(summary, 11.5, 400., MUTED).wrap().min_w(0.)))
-        .child(label(if open { "Hide  \u{25BE}" } else { "Show  \u{203A}" }, 12., 550., MUTED));
+        .child(selection_face(el().radius(7.).px(9.).py(5.).center(),p,open)
+            .child(label(if open { "Hide  \u{25BE}" } else { "Show  \u{203A}" }, 12., 550., if open{TEXT}else{MUTED})));
     content = content.child(interactive_feedback(header, p.primary, true)
         .on_press(move |s: &mut State| {
             if !s.experience.settings_expanded.remove(key) {
@@ -374,9 +396,8 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
             .center_y()
             .px(10.)
             .gap(8.)
-            .radius(8.)
-            .fill(if on { ca(p.primary, 0.16) } else if compact { ca(0xffffff, 0.06) } else { ca(0xffffff, 0.) })
-            .border(1., ca(if on {p.primary} else {0xffffff}, if on {0.35} else if compact {0.08} else {0.}));
+            .radius(8.);
+        btn = if on || compact { selection_face(btn,p,on) } else { btn };
         if !compact {
             // A checked row has a geometric selection marker, not just color.
             btn = btn.w_full().child(el().w(3.).h(17.).radius(1.5)

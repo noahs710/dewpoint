@@ -203,10 +203,10 @@ fn simulator_action(
 ) -> El {
     let live_key = live_key.cloned();
     let caption = match (live_key.is_some(), save) {
-        (true, true) => "Save to flash",
-        (true, false) => "Select saved",
-        (false, true) => "Save simulator slot",
-        (false, false) => "Select simulator slot",
+        (true, true) => "Save to Flash",
+        (true, false) => "Select Saved",
+        (false, true) => "Save Simulator Slot",
+        (false, false) => "Select Simulator Slot",
     };
     if !enabled {
         return inactive(caption).role("button").label(caption).aria_disabled(true).disabled(true);
@@ -516,9 +516,9 @@ fn native_mood_panel(
         return el();
     };
     let supported = mood_supported(draft, saved, family, *kind, params);
-    let mut grid = col().gap(4.0).w_full();
+    let mut grid = col().gap(6.).w_full().min_w(0.);
     for chunk in LanternKind::ALL.chunks(3) {
-        let mut line = row().gap(4.0).w_full();
+        let mut line = row().gap(6.).w_full().min_w(0.).flex_wrap();
         for &choice in chunk {
             let can = enabled && mood_supported(draft, saved, family, choice, params);
             line = line.child(lighting_pick(
@@ -538,11 +538,11 @@ fn native_mood_panel(
         }
         grid = grid.child(line);
     }
-    let mut palette_grid = col().gap(4.0).w_full();
+    let mut palette_grid = col().gap(6.).w_full().min_w(0.);
     let mut palettes = vec![(None, "Effect default")];
     palettes.extend(lantern::PALETTES.iter().map(|v| (Some(v.id), v.name)));
     for chunk in palettes.chunks(3) {
-        let mut line = row().gap(4.0).w_full();
+        let mut line = row().gap(6.).w_full().min_w(0.).flex_wrap();
         for &(id, name) in chunk {
             let mut next = params.clone();
             next.palette = id.map(str::to_owned);
@@ -568,10 +568,10 @@ fn native_mood_panel(
     let mut body = col()
         .gap(6.0)
         .w_full()
-        .child(label("NATIVE EFFECT", 10.0, 650.0, DIM))
+        .child(label("Native Effect", 13., 600., TEXT))
         .child(grid)
-        .child(label(kind.description(), 11.0, 400.0, MUTED))
-        .child(label("EFFECT PALETTE", 10.0, 650.0, DIM))
+        .child(label(kind.description(), 12., 400., MUTED).wrap())
+        .child(label("Effect Palette", 13., 600., TEXT))
         .child(palette_grid);
     for (key, title, value, field) in [
         (
@@ -642,7 +642,7 @@ fn native_mood_panel(
     }
     body.child(label(
         if supported {
-            "NATIVE ENCODER: supported parameters"
+            "Native Encoder: Supported Parameters"
         } else {
             "Not encodable with current observed format or parameters; save disabled"
         },
@@ -651,7 +651,7 @@ fn native_mood_panel(
         if supported { p.primary } else { p.iris },
     ))
     .child(label(
-        "LOCAL EFFECT PREVIEW - NOT DEVICE OUTPUT",
+        "Local Effect Preview · Not Device Output",
         10.0,
         600.0,
         DIM,
@@ -708,8 +708,8 @@ fn profile_card(
                 400.0,
                 MUTED,
             ))
-            .child(inactive("Select saved"))
-            .child(inactive("Save to flash"));
+            .child(inactive("Select Saved"))
+            .child(inactive("Save to Flash"));
     }
     let fallback = Profile::default_slot(slot);
     let draft = model.draft(slot).unwrap_or(&fallback);
@@ -729,17 +729,17 @@ fn profile_card(
         .unwrap_or(ProfileLightingFormat::Unknown);
     let (format_badge, format_note) = match format {
         ProfileLightingFormat::Unknown => (
-            "FORMAT UNKNOWN",
+            "Format Unknown",
             if ui_family.puffco() == Some(Family::Proxy) {
                 "Proxy lighting format unverified; connect to see supported flash animations."
             } else { "Lighting will be preserved until format is verified." },
         ),
         ProfileLightingFormat::Opaque => (
-            "OPAQUE FORMAT",
+            "Opaque Format",
             "Unrecognized lighting; only preservation is allowed.",
         ),
         ProfileLightingFormat::Compact => (
-            "COMPACT COLOR",
+            "Compact Color",
             if ui_family.puffco() == Some(Family::Proxy) {
                 "Compact RGB colour; raw animation allowed, no flash mood."
             } else {
@@ -747,19 +747,19 @@ fn profile_card(
             },
         ),
         ProfileLightingFormat::CborColor => (
-            "CBOR COLOR",
+            "CBOR Color",
             "Observed color record; native mood depends on device capability.",
         ),
         ProfileLightingFormat::CborMood => (
-            "NATIVE MOOD",
+            "Native Mood",
             "Saved native mood; exact effect not decoded.",
         ),
         ProfileLightingFormat::ToadCborColor => (
-            "PROXY LED3 COLOR",
+            "Proxy LED3 Color",
             "Observed Proxy numeric projector; supported native moods can be saved.",
         ),
         ProfileLightingFormat::ToadCborMood => (
-            "PROXY LED3 MOOD",
+            "Proxy LED3 Mood",
             "Saved native numeric projector; exact effect not decoded.",
         ),
     };
@@ -963,7 +963,7 @@ fn profile_card(
                         .label(format!("Selecting saved slot {}; awaiting response", slot + 1))
                         .aria_disabled(true).disabled(true)
                 } else if active {
-                    pill("ACTIVE", p.primary)
+                    pill("Active", p.primary)
                 } else if simulator_enabled || live_key.is_some() {
                     simulator_action(p, slot, false, can_select, live_key)
                 } else {el().w(0.)})
@@ -1014,20 +1014,20 @@ fn profile_card(
                             }
                             s.profile_text.reset_slot(&s.profile_model, &snap, slot);
                         })
-                        .child(label("Revert draft", 11.0, 600.0, TEXT))
+                        .child(label("Revert Draft", 11.0, 600.0, TEXT))
                 } else {
-                    inactive("Revert draft")
+                    inactive("Revert Draft")
                 })
                 .child(if simulator_enabled || live_key.is_some() {simulator_action(p, slot, true, can_save, live_key)}else{el().w(0.)}),
         )
-        .child(label(save_note, 11.0, 400.0, DIM).wrap())
+        .child(label(save_note, 12., 450., MUTED).wrap())
         .child(if let Some(note) = select_note {
-            label(note, 11.0, 400.0, MUTED).wrap()
+            label(note, 12., 400., MUTED).wrap()
         } else {
             el()
         })
         .child(el().w_full().h(1.).fill(ca(TEXT, 0.10)))
-        .child(label("Session Settings", 15., 650., TEXT))
+        .child(label("Session Settings", 17., 650., TEXT))
         .child(editable_field(
             "Temperature",
             format!("{temperature:.0}°F"),
@@ -1082,7 +1082,7 @@ fn profile_card(
                         } else if can_author_xl { "+ / - adjust 0-100%; XL is a separate 3DXL preset." }
                         else { "Preset shortcuts; use + or - for finer control." }, 10.0, 400.0, DIM).wrap())
                 } else {
-                    label("Read-only profile value.", 10.0, 400.0, DIM)
+                    label("Read-only profile value.", 11.5, 400., MUTED)
                 })
         } else {
             el()
@@ -1092,7 +1092,7 @@ fn profile_card(
                 .w_full().min_w(0.)
                 .gap(8.)
                 .child(el().w_full().h(1.).fill(ca(TEXT, 0.10)))
-                .child(label("BOOST", 13., 650., TEXT))
+                .child(label("Boost", 15., 650., TEXT))
                 .child(
                     (if compact { col() } else { row() }).w_full().min_w(0.)
                         .gap(12.)
@@ -1129,7 +1129,7 @@ fn profile_card(
                 .child(
                     row().w_full().min_w(0.).flex_wrap()
                         .center_y()
-                        .child(label("Flash Lighting", 15., 650., TEXT))
+                        .child(label("Flash Lighting", 17., 650., TEXT))
                         .child(el().grow(1.0))
                         .child(pill(format_badge, p.iris)),
                 )
@@ -1193,7 +1193,7 @@ fn profile_card(
                     }
                     col()
                         .gap(5.0)
-                        .child(label("LED ANIMATION", 9.5, 600.0, DIM))
+                        .child(label("LED Animation", 12., 600., TEXT))
                         .child(row_anims)
                 } else {
                     el()
@@ -1226,7 +1226,7 @@ fn profile_card(
                         )
                     },
                 )
-                .child(label(mode, 11.0, 500.0, DIM))
+                .child(label(mode, 12., 500., MUTED))
                 .child(if mood_mode {
                     native_mood_panel(
                         p,
@@ -1264,7 +1264,7 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
             .child(col().grow(1.0).min_w(0.0).gap(4.0)
                 .child(label("CARTA monitor", 18.0, 650.0, TEXT).wrap())
                 .child(label("Profiles live on your CARTA. Dewpoint only shows the status CARTA reports.", 12.0, 400.0, MUTED).wrap()))
-            .child(pill("READ ONLY", p.secondary)));
+            .child(pill("Read Only", p.secondary)));
     let read_only_note = "Dewpoint writes only the UTC clock sync handshake when a CARTA session starts; heat, profile, preset and LED settings are never written.";
     let Some(c) = &snap.carta else {
         return page.child(header).child(
@@ -1706,7 +1706,7 @@ mod family_tests {
         let rt = render(connected(Family::Peak, ProfileLightingFormat::CborMood), 2, (1440., 1200.));
         let t = texts(&rt);
         assert!(t.contains("Peak Pro profile preview"), "{t}");
-        assert!(t.contains("Vapor intensity") && t.contains("BOOST"), "{t}");
+        assert!(t.contains("Vapor intensity") && t.contains("Boost"), "{t}");
         assert!(t.contains("Native mood"), "{t}");
         assert!(rt.find("profile-0-mode-mood").is_some());
         assert!(rt.find("profile-0-mode-color").is_some());
@@ -1721,7 +1721,7 @@ mod family_tests {
         assert!(t.contains("Proxy profile preview"), "{t}");
         assert!(t.contains("Vapor control"), "{t}");
         assert!(!t.contains("Vapor intensity"), "Proxy uses its own vapor wording: {t}");
-        assert!(!t.contains("BOOST"), "Proxy hides Peak-only boost options: {t}");
+        assert!(!t.contains("Boost"), "Proxy hides Peak-only boost options: {t}");
         assert!(!t.contains("BoostTemperature") && rt.find("profile-0-BoostTemperature-plus").is_none());
         assert!(rt.find("profile-0-BoostTime-plus").is_none());
         assert!(!t.contains("Native mood"), "Proxy has no CBOR mood: {t}");
@@ -1739,7 +1739,7 @@ mod family_tests {
         snap.settings.last_device_family = DeviceFamily::Carta;
         let rt = render(snap, 2, (1440., 1100.));
         let t = texts(&rt);
-        assert!(t.contains("CARTA monitor") && t.contains("READ ONLY"), "{t}");
+        assert!(t.contains("CARTA monitor") && t.contains("Read Only"), "{t}");
         assert!(t.contains("Reported setting") && t.contains("480°F"), "{t}");
         assert!(t.contains("Selection") && t.contains("Preset 1") && t.contains("Atomizer"), "{t}");
         assert!(rt.find("profiles-carta").is_some());
@@ -1756,7 +1756,7 @@ mod family_tests {
         let rt = render(disconnected(DeviceFamily::Peak), 2, (1440., 1200.));
         let t = texts(&rt);
         assert!(t.contains("Peak Pro local profile examples"), "{t}");
-        assert!(t.contains("Vapor intensity") && t.contains("BOOST") && t.contains("Native mood"), "{t}");
+        assert!(t.contains("Vapor intensity") && t.contains("Boost") && t.contains("Native mood"), "{t}");
         assert!(rt.find("profile-0-BoostTemperature-plus").is_some());
         assert!(rt.find("profile-0-mode-mood").is_some());
         let settings = render(disconnected(DeviceFamily::Peak), 6, (1440., 1400.));
@@ -1769,7 +1769,7 @@ mod family_tests {
         let rt = render(disconnected(DeviceFamily::Proxy), 2, (1440., 1200.));
         let t = texts(&rt);
         assert!(t.contains("Proxy local profile examples") && t.contains("Vapor control"), "{t}");
-        assert!(!t.contains("Vapor intensity") && !t.contains("BOOST") && !t.contains("Native mood"), "{t}");
+        assert!(!t.contains("Vapor intensity") && !t.contains("Boost") && !t.contains("Native mood"), "{t}");
         assert!(rt.find("profile-0-BoostTemperature-plus").is_none());
         assert!(rt.find("profile-0-mode-mood").is_none());
         for anim in [1, 5, 6, 7, 21] {
@@ -1827,7 +1827,7 @@ mod family_tests {
         rt.update(|s, _| s.page(2));
         rt.frame(0.0);
         let t = texts(&rt);
-        assert!(t.contains("Vapor control") && !t.contains("BOOST") && t.contains("Native mood"), "{t}");
+        assert!(t.contains("Vapor control") && !t.contains("Boost") && t.contains("Native mood"), "{t}");
         // Select the supported native numeric projector, not a raw V2 animation.
         let (x, y) = rt.find("profile-0-mode-mood").expect("proxy native mood chip");
         rt.pointer_down(x, y);

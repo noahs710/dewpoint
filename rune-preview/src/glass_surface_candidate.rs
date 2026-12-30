@@ -54,52 +54,62 @@ pub(crate) fn inset_shadow(x: f32, y: f32, blur: f32, color: rune::Color) -> run
     }
 }
 
+#[cfg(test)]
 fn atmospheric_alpha(p: Palette, alpha: f32) -> f32 {
     alpha * (p.atmosphere as f32 / 100.).clamp(0., 2.)
 }
 
-/// The content layer is intentionally distinct from the floating functional
-/// material. No backdrop capture, strong rim, outer shadow or pointer response
-/// belongs to a passive content group (Apple HIG Layout and Materials).
+/// Translucent standard material. A narrow asymmetric edge carries glass
+/// highlights while the content center transmits the colored wallpaper.
+/// Passive cards are composited, not extra GPU backdrop-copy passes.
 pub fn panel(p: Palette) -> El {
-    col()
-        .radius(14.)
-        .fill(ca(p.content_surface(), 1.))
+    let light = if p.high_contrast {0.}else{p.glass.light()};
+    let pearl = p.pearl();
+    col().radius(14.)
+        .fill(ca(p.content_surface(), p.material_alpha(false)))
         .linear_gradient(2.35, [
-            (0., ca(p.tint, 0.045)),
-            (0.70, ca(p.tint, 0.005)),
-            (1., ca(p.base, 0.04)),
+            (0., ca(pearl, 0.004 + 0.007 * light)),
+            (0.28, ca(p.tint, 0.003)),
+            (0.66, ca(p.content_surface(), 0.015)),
+            (1., ca(p.base, 0.08)),
         ])
-        .border(1., ca(p.tint, 0.10))
-        .box_shadow(inset_shadow(0., 0.8, 1., ca(0xffffff, 0.035)))
+        .border_linear_gradient(1., 2.32, [
+            (0., ca(pearl, 0.22 + 0.28*light)),
+            (0.12, ca(pearl, 0.17 + 0.14*light)),
+            (0.42, ca(p.tint, 0.10)),
+            (0.76, ca(p.tint, 0.055)),
+            (1., ca(pearl, 0.14 + 0.18*light)),
+        ])
+        .box_shadow(inset_shadow(0., 1.0, 1.4,ca(pearl,0.055+0.17*light)))
+        .box_shadow(inset_shadow(0., -1.1, 3.,ca(p.base,0.28)))
 }
 
-/// Functional glass: navigation, toolbars and transient controls sit above
-/// the content layer. User-controlled blur/tint/reflection remain meaningful.
-/// The regular dark backing and restrained edge highlights protect text;
-/// reduce the sample count by never applying this to passive content groups.
+/// True functional glass uses Rune's sampled in-app backdrop where supported.
+/// Regular text backing is independent; CPU fallback keeps the same steady
+/// edge reflection and translucent tint, without claiming native refraction.
 pub fn chrome(p: Palette) -> El {
     let g = p.glass;
-    let light = g.light();
+    let light = if p.high_contrast {0.}else{g.light()};
     let pearl = p.pearl();
-    let surface = col()
-        .radius(20.)
-        .fill(ca(p.chrome_surface(), (0.66 + g.tint() * 0.44).min(0.92)))
-        .linear_gradient(2.40, [
-            (0., ca(pearl, 0.04 + 0.07 * light)),
-            (0.18, ca(p.tint, atmospheric_alpha(p, 0.035 + 0.035 * light))),
-            (0.56, ca(p.base, 0.035)),
-            (0.84, ca(p.secondary, atmospheric_alpha(p, 0.018 + 0.015 * light))),
-            (1., ca(pearl, 0.025 + 0.045 * light)),
+    let surface = col().radius(20.)
+        .fill(ca(p.chrome_surface(), p.material_alpha(true)))
+        .linear_gradient(2.43, [
+            (0., ca(pearl, 0.006 + 0.006 * light)),
+            (0.19, ca(p.tint, 0.005)),
+            (0.55, ca(p.chrome_surface(), 0.015)),
+            (0.87, ca(p.base, 0.035)),
+            (1., ca(p.base, 0.10)),
         ])
-        .border_linear_gradient(1., 2.20, [
-            (0., ca(pearl, 0.11 + 0.17 * light)),
-            (0.33, ca(p.tint, 0.11)),
-            (0.68, ca(p.secondary, 0.08 + 0.045 * light)),
-            (1., ca(pearl, 0.10 + 0.12 * light)),
+        .border_linear_gradient(1.2, 2.20, [
+            (0., ca(pearl, 0.25 + 0.36*light)),
+            (0.15, ca(pearl, 0.18 + 0.18*light)),
+            (0.40, ca(p.tint, 0.10)),
+            (0.74, ca(p.tint, 0.07)),
+            (1., ca(pearl, 0.17 + 0.22*light)),
         ])
-        .box_shadow(inset_shadow(0., 1.0, 1.4, ca(pearl, 0.055 + 0.12 * light)))
-        .box_shadow(inset_shadow(0., -1., 3., ca(p.base, 0.15)));
+        .box_shadow(inset_shadow(0.,1.1,1.7,ca(pearl,0.085+0.20*light)))
+        .box_shadow(inset_shadow(0.,-1.5,3.5,ca(p.base,0.28)));
+    if p.high_contrast { return surface; }
     if let Some(data) = crate::glass_optics::panel_data(g) {
         surface.effect(crate::glass_optics::PANEL_MARK)
             .effect_data(data)
@@ -114,17 +124,19 @@ pub fn chrome(p: Palette) -> El {
     }
 }
 
-/// Stable selection inside the functional layer. Desktop pointer interaction
-/// uses color and focus rather than scale, refraction or bright white flashes.
+/// Selected functional glass visually nests inside its parent using a small
+/// reflection, never another GPU optical pass or a pointer-hover scale lift.
 pub fn lens(node: El, p: Palette) -> El {
-    let light = p.glass.light();
-    node.fill(ca(p.primary, 0.19))
+    let light = if p.high_contrast {0.}else{p.glass.light()};
+    let pearl = p.pearl();
+    node.fill(ca(p.primary, 0.16))
         .linear_gradient(2.4, [
-            (0., ca(p.pearl(), 0.025 + 0.035 * light)),
-            (1., ca(p.primary, 0.035)),
+            (0., ca(pearl, 0.01 + 0.018 * light)),
+            (0.65, ca(p.primary, 0.025)),
+            (1., ca(p.base, 0.10)),
         ])
-        .border(1., ca(p.primary, 0.18 + 0.08 * light))
-        .box_shadow(inset_shadow(0., 0.8, 1., ca(0xffffff, 0.055)))
+        .border_linear_gradient(1., 2.2,[(0.,ca(pearl,0.25+0.27*light)),(0.5,ca(p.primary,0.18)),(1.,ca(pearl,0.16+0.14*light))])
+        .box_shadow(inset_shadow(0., 0.8, 1.6, ca(pearl, 0.08+0.15*light)))
 }
 
 /// Independent, continuous HUD appearance. These are composited glass styles,

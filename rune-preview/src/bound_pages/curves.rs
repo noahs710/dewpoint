@@ -49,6 +49,7 @@ fn local_control(
         .key(key.to_owned())
         .role("button")
         .label(title)
+        .aria_disabled(!enabled)
         .disabled(!enabled);
     if enabled {
         button
@@ -124,7 +125,7 @@ fn editor_controls(p: Palette, m: &CurveViewModel) -> El {
         .unwrap_or_else(||"Select a point on the chart".into());
     let can_remove=m.draft().is_some_and(|c|c.keyframes.len()>2) && active.is_some() && !pending;
     let mut interpolation=row().w_full().gap(6.).flex_wrap().center_y()
-        .child(label("Segment",11.,500.,MUTED));
+        .child(label("Segment",12.,550.,MUTED));
     for (mode,key,title) in [(Interp::Linear,"curve-interp-linear","Linear"),
         (Interp::Smooth,"curve-interp-smooth","Smooth"),(Interp::Hold,"curve-interp-hold","Hold")] {
         let selected=active.is_some_and(|(_,k)|k.interp==mode);
@@ -132,7 +133,7 @@ fn editor_controls(p: Palette, m: &CurveViewModel) -> El {
             if let Some(i)=s.curve_model.selected_keyframe(){let _=s.curve_model.set_interpolation(i,mode);}
         }).checked(selected));
     }
-    let time=row().w_full().gap(5.).flex_wrap()
+    let time=row().w_full().gap(6.).flex_wrap()
         .child(local_control(p,"curve-time-minus","Time −1 s",false,90.,!pending && can_move(m,-1.,0.),|s|move_point(s,-1.,0.)))
         .child(local_control(p,"curve-time-plus","Time +1 s",false,90.,!pending && can_move(m,1.,0.),|s|move_point(s,1.,0.)))
         .child(local_control(p,"curve-temp-minus","Temp −5°F",false,90.,!pending && can_move(m,0.,-5.),|s|move_point(s,0.,-5.)))
@@ -141,14 +142,16 @@ fn editor_controls(p: Palette, m: &CurveViewModel) -> El {
             if let Some(i)=s.curve_model.selected_keyframe(){let _=s.curve_model.remove_keyframe(i);}
         }));
     let duration=row().w_full().gap(6.).flex_wrap().center_y()
-        .child(label(format!("Duration: {:.0} s",m.draft().map_or(0.,|c|c.duration_s)),12.,600.,TEXT))
+        .child(label(format!("Duration: {:.0} s",m.draft().map_or(0.,|c|c.duration_s)),13.,600.,TEXT))
         .child(local_control(p,"curve-duration-minus","-5s",false,68.,!pending&&can_duration(m,-5.),|s|step_duration(s,-5.)))
         .child(local_control(p,"curve-duration-plus","+5s",false,68.,!pending&&can_duration(m,5.),|s|step_duration(s,5.)))
-        .child(label("Rescales point times together",11.,400.,DIM).wrap());
-    glass_panel(p).key("curve-editor-controls").w_full().padding(12.).gap(8.)
-         .child(label("Point Inspector",15.,650.,TEXT))
+        .child(label("Rescales point times together",12.,400.,MUTED).wrap());
+    glass_panel(p).key("curve-editor-controls").w_full().padding(12.).gap(10.)
+         .child(label("Point Inspector",17.,650.,TEXT))
         .child(label(active_text,13.,550.,MUTED).wrap())
-        .child(time).child(interpolation).child(duration)
+        .child(time).child(interpolation)
+        .child(el().h(1.).w_full().fill(ca(TEXT,0.10)))
+        .child(duration)
 }
 fn summary(curve: &Curve) -> String {
     let mut text = curve
@@ -166,8 +169,8 @@ fn summary(curve: &Curve) -> String {
 fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
     let kind = if c.builtin {
         let edited = Curve::builtin_presets().into_iter().find(|b| b.id == c.id).is_some_and(|factory| factory != *c);
-        if edited { "EDITED PRESET" } else { "PRESET" }
-    } else { "CUSTOM" };
+        if edited { "Edited Preset" } else { "Preset" }
+    } else { "Custom" };
     let accent = if c.builtin { p.primary } else { p.secondary };
     let card = row()
         .w_full()
@@ -229,15 +232,15 @@ fn starter_card(p:Palette,shape:CurveShape,enabled:bool)->El {
 fn catalogue(p: Palette, s: &Snapshot, m: &CurveViewModel, width: f32) -> El {
     let enabled=m.draft().is_none()&&!m.is_pending();
     let mut cards=col().w_full().gap(6.)
-        .child(label("My Curves",15.,650.,TEXT));
+        .child(label("My Curves",17.,650.,TEXT));
     for c in s.curves.iter().filter(|c|saved_curve(s,c)) {
         cards=cards.child(curve_card(p,c,m.selected_id()==Some(c.id.as_str()),enabled));
     }
     if !s.curves.iter().any(|c|saved_curve(s,c)) {
         cards=cards.child(label("Nothing saved yet. Create your own curve or choose a starter below.",11.,450.,MUTED).w_full().wrap());
     }
-    cards=cards.child(label("Starter Shapes",15.,650.,TEXT).pt(8.))
-        .child(label("Every shape opens a local editable draft, not a device session.",10.5,450.,DIM).w_full().wrap());
+    cards=cards.child(label("Starter Shapes",17.,650.,TEXT).pt(8.))
+        .child(label("Each starter opens a local draft, not a device session.",11.5,450.,MUTED).w_full().wrap());
     for shape in CurveShape::ALL {cards=cards.child(starter_card(p,shape,enabled));}
     glass_panel(p).w(width).min_w(0.).padding(13.).gap(9.).key("curve-catalogue").child(cards)
 }
@@ -435,7 +438,7 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32), generat
     for i in 0..=6 {
         ts = ts.child(mono(
             duration
-                .map(|d| format!("{:.0}s", d * i as f64 / 6.0))
+                .map(|d| format!("{:.0} s", d * i as f64 / 6.0))
                 .unwrap_or_else(|| "--".into()),
             10.0,
             if i == 0 || i == 6 { mix(p.primary, DIM, 0.35) } else { DIM },
@@ -461,7 +464,7 @@ fn chart(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32), generat
             .child(el().w(3.).h(12.).radius(1.5).fill(ca(if live.is_some() { p.secondary } else { p.primary }, 0.92)))
             .child(label(if m.draft().is_some(){"Drag Points to Edit"}else if live.is_some() { "Live Curve Telemetry" } else { "Curve Preview" }, 12., 600., TEXT))
             .child(el().grow(1.))
-            .child(label(curve.map(|c| format!("{} pts", c.keyframes.len())).unwrap_or_else(|| "no curve".into()), 9.5, 600., DIM)))
+            .child(label(curve.map(|c| format!("{} Points", c.keyframes.len())).unwrap_or_else(|| "No Curve".into()), 11., 550., MUTED)))
         .child(
             row().h(plot_size.1)
                 .gap(4.0)
@@ -537,16 +540,16 @@ fn stage(
         .unwrap_or("Choose a saved curve to inspect its keyframes and preview.");
     let kind = if m.draft().is_some() {
         if m.is_dirty() {
-            "UNSAVED DRAFT"
+            "Unsaved Draft"
         } else {
-            "DRAFT"
+            "Draft"
         }
     } else if let Some(c) = curve.filter(|c| c.builtin) {
-        if preset_edited(s, c) { "EDITED PRESET" } else { "PRESET" }
+        if preset_edited(s, c) { "Edited Preset" } else { "Preset" }
     } else if curve.is_some() {
-        "SAVED"
+        "Saved"
     } else {
-        "UNAVAILABLE"
+        "Unavailable"
     };
     let preview_setpoint = curve
         .filter(|c| c.validate().is_ok())
@@ -686,7 +689,7 @@ fn stage(
                 ))
                 .child({
                     let enabled=!m.is_pending()&&m.selected(s).is_some();
-                    let node=control(p,"Copy share code",false,132.).key("curve-share").role("button")
+                    let node=control(p,"Copy Share Code",false,132.).key("curve-share").role("button")
                         .label("Copy selected curve share code").disabled(!enabled);
                     if enabled {node.focusable(true).with_feedback(p.primary,true)
                         .on_press(|s:&mut State,tx:&mut rune::Tx|s.copy_selected_curve_code(tx))}else{node}
@@ -720,24 +723,24 @@ fn stage(
             row().w_full().gap(7.0).flex_wrap()
                 .child(stat(
                     p,
-                    "ELAPSED TIME",
+                    "Elapsed Time",
                     &duration(run.map(|r| r.elapsed_s)),
                     TEXT,
                 ))
                 .child(stat(
                     p,
                     if run.is_some() {
-                        "CURVE SETPOINT"
+                        "Curve Setpoint"
                     } else {
-                        "PREVIEW START"
+                        "Preview Start"
                     },
                     &temp(run.map(|r| r.setpoint_f).or(preview_setpoint)),
                     p.primary,
                 ))
-                .child(stat(p, "CHAMBER", &temp(actual), p.secondary))
+                .child(stat(p, "Chamber", &temp(actual), p.secondary))
                 .child(stat(
                     p,
-                    "DURATION",
+                    "Duration",
                     &duration(run.map(|r| r.duration_s).or(curve.map(|c| c.duration_s))),
                     TEXT,
                 )),
@@ -774,7 +777,7 @@ fn stage(
             MUTED,
         ))
         .child(el().w_full().h(1.0).fill(ca(TEXT, 0.10)))
-        .child(label("Keyframes",15.,650.,TEXT));
+        .child(label("Keyframes",17.,650.,TEXT));
     if let Some(curve) = curve {
         let keyframes = curve.sorted();
         let columns=((size.0-32.)/145.).floor().clamp(1.,4.)as usize;
@@ -877,7 +880,7 @@ pub fn view(
         .child(local_control(
             p,
             "curve-import",
-            "Import code",
+            "Import Code",
             false,
             104.0,
             model.draft().is_none() && !model.is_pending(),

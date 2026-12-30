@@ -168,10 +168,10 @@ fn show_action(
 ) -> El {
     let live_key = live_key.cloned();
     let title = match (live_key.is_some(), stop) {
-        (true, true) => "Stop show",
-        (true, false) => "Run show",
-        (false, true) => "Stop simulator show",
-        (false, false) => "Run simulator show",
+        (true, true) => "Stop Show",
+        (true, false) => "Run Show",
+        (false, true) => "Stop Simulator Show",
+        (false, false) => "Run Simulator Show",
     };
     if !enabled {
         return el().key(format!(
@@ -458,9 +458,9 @@ fn hero(
             row()
                 .flex_wrap()
                 .gap(7.0)
-                .child(simulator_action(p,"Start effect","lantern-simulator-start",LightingAction::Start,verified_device&&!stealth,live_key))
+                .child(simulator_action(p,"Start Effect","lantern-simulator-start",LightingAction::Start,verified_device&&!stealth,live_key))
                 .child(simulator_action(p,"Stop","lantern-simulator-stop",LightingAction::Stop,verified_device&&(active.is_some()||s.live.lantern_on),live_key))
-                .child(toggle_state(simulator_action(p,if stealth{"Disable stealth"}else{"Enable stealth"},"lantern-simulator-stealth",LightingAction::Stealth,verified_device,live_key),p,stealth&&connected(s)))
+                .child(toggle_state(simulator_action(p,if stealth{"Disable Stealth"}else{"Enable Stealth"},"lantern-simulator-stealth",LightingAction::Stealth,verified_device,live_key),p,stealth&&connected(s)))
         } else {el().h(0.)})
         .child(label(device_state, 12.0, 500.0, DIM).min_w(0.0).wrap())
         .child(if let Some(action) = lighting_pending {
@@ -574,7 +574,7 @@ fn effects(p: Palette, m: &LanternViewModel, width: f32) -> El {
     }
     panel(p).key("lantern-effect-library")
         .padding(16.).gap(10.).w_full().min_w(0.)
-        .child(section(p, "Effect Library", format!("{} effects", vm::effects().len())))
+        .child(section(p, "Effect Library", format!("{} Effects", vm::effects().len())))
         .child(label("Choose an effect to preview. Apply it to a verified device with the controls above.",12.,400.,MUTED).wrap())
         .child(grid)
 }
@@ -636,7 +636,7 @@ fn color_card(
                 .child(el().grow(1.0))
                 .child(simulator_action(
                     p,
-                    "Apply color",
+                    "Apply Color",
                     "lantern-simulator-color",
                     LightingAction::Color,
                     simulator_enabled || live_key.is_some(),
@@ -692,8 +692,8 @@ fn scene_card(p: Palette, s: &Snapshot, width: f32) -> El {
         .w_full()
         .child(section(
             p,
-            "Lighting scenes",
-            format!("{} SCENES", vm::scenes(s).len()),
+            "Lighting Scenes",
+            format!("{} Scenes", vm::scenes(s).len()),
         ))
         .child(list)
 }
@@ -718,16 +718,16 @@ fn tuning(
         .w_full()
         .child(section(
             p,
-            "Effect tuning",
+            "Effect Tuning",
             if m.params_dirty() {
-                "UNSAVED DRAFT"
+                "Unsaved Draft"
             } else {
-                "SAVED PREFERENCES"
+                "Saved Preferences"
             },
         ))
-        .child(label("Palette", 12.0, 500.0, MUTED))
+        .child(label("Palette", 13., 600., TEXT))
         .child(strip(&palette_colors(s, m)))
-        .child(label(palette, 12.0, 500.0, TEXT))
+        .child(label(palette, 12., 500., MUTED))
         .child(palette_picker(p, s, m))
         .child(local_slider(
             "Speed",
@@ -755,7 +755,7 @@ fn tuning(
         ))
         .child(simulator_action(
             p,
-            "Apply tuning",
+            "Apply Tuning",
             "lantern-simulator-tuning",
             LightingAction::Params,
             simulator_enabled || live_key.is_some(),
@@ -771,7 +771,7 @@ fn tuning(
                 .focusable(true)
                 .with_feedback(p.primary, true)
                 .on_press(|s: &mut State| s.lantern_model.revert_effect())
-                .child(label("Revert local draft", 12.0, 600.0, TEXT)),
+                .child(label("Revert Local Draft", 12.0, 600.0, TEXT)),
         );
     if let Some(caps) = LanternViewModel::actual_capabilities(s) {
         body = body
@@ -826,7 +826,7 @@ fn tuning(
                 )
                 .child(simulator_action(
                     p,
-                    "Apply device brightness",
+                    "Apply Device Brightness",
                     "lantern-device-brightness-apply",
                     LightingAction::Brightness,
                     allowed && m.brightness_dirty() && m.request_brightness(s).is_ok(),
@@ -845,7 +845,7 @@ fn studio_button(
     enabled: bool,
     cb: impl Fn(&mut State) + 'static,
 ) -> El {
-    let primary = matches!(title, "Save show" | "New light show" | "Save schedule");
+    let primary = matches!(title, "Save Show" | "New Light Show" | "Save Schedule");
     let destructive = matches!(title, "Remove" | "Delete" | "Confirm delete");
     let accent = if destructive { 0xff776f } else { p.primary };
     let node = el().key(key.into()).min_h(32.).px(10.)
@@ -943,7 +943,7 @@ fn editor_controls(
     .child(
         row().key("show-draft-toolbar").w_full().min_w(0.).flex_wrap()
             .gap(6.)
-            .child(studio_button(p, "show-save", "Save show", save, move |s| {
+            .child(studio_button(p, "show-save", "Save Show", save, move |s| {
                 if let Some(k) = &scope {
                     s.request_lantern_studio(k, Intent::Save(expected.clone()));
                 }
@@ -957,7 +957,7 @@ fn editor_controls(
     )
         .child(local_text(p, editor, Field::Name))
         .child(local_text(p, editor, Field::Description))
-        .child(label("Steps",15.,650.,TEXT));
+        .child(label("Steps",17.,650.,TEXT));
     for (i, step) in d.steps.iter().enumerate() {
         let mut next = step.clone();
         let kinds = LanternKind::ALL;
@@ -994,9 +994,9 @@ fn editor_controls(
                         .center_y()
                         .gap(4.0)
                         .child(tile(&(i + 1).to_string(), p.primary, 23.0))
-                        .child(label(step.effect.name(), 12.0, 500.0, TEXT))
+                        .child(label(step.effect.name(), 13., 550., TEXT).wrap())
                         .child(el().grow(1.0))
-                        .child(mono(format!("{:.1}s", step.hold_s), 11.0, MUTED)),
+                        .child(mono(format!("{:.1} s", step.hold_s), 12., MUTED)),
                 )
                 .child(
                     row().w_full().min_w(0.).flex_wrap()
@@ -1368,7 +1368,7 @@ fn schedule_edit(
                     studio_button(
                         p,
                         "schedule-save",
-                        "Save schedule",
+                        "Save Schedule",
                         save,
                         move |s| {
                             if let Some(k) = &scope {
@@ -1450,11 +1450,11 @@ fn shows(
                         )
                         .child(pill(
                             if current {
-                                "ACTIVE"
+                                "Active"
                             } else if show.builtin {
-                                "BUILT-IN"
+                                "Built-in"
                             } else {
-                                "CUSTOM"
+                                "Custom"
                             },
                             if current { p.primary } else { p.iris },
                         )),
@@ -1567,12 +1567,12 @@ fn shows(
         .padding(14.0)
         .gap(10.0)
         .w_full()
-        .child(section(p, "Light shows", format!("{} SAVED", shows.len())))
+        .child(section(p, "Light Shows", format!("{} Saved", shows.len())))
         .child(
             studio_button(
                 p,
                 "show-new",
-                "New light show",
+                "New Light Show",
                 !editor.locked() && m.show().is_none(),
                 |s| {
                     if !s.lantern_editor.locked() && s.lantern_model.show().is_none() {
@@ -1589,7 +1589,7 @@ fn shows(
     }
     body = body.child(list);
     if let Some(note) = editor.note.as_deref() {
-        body = body.child(label(note, 10.5, 400.0, DIM).w_full().wrap());
+        body = body.child(label(note, 12., 400., MUTED).w_full().wrap());
     }
     body
 }
@@ -1602,11 +1602,11 @@ fn schedule(
 ) -> El {
     let staged = m.schedule();
     let state = if m.schedule_dirty() {
-        "UNSAVED DRAFT"
+        "Unsaved Draft"
     } else if staged.enabled {
-        "ENABLED"
+        "Enabled"
     } else {
-        "DISABLED"
+        "Disabled"
     };
     panel(p)
         .key("lantern-schedule-panel")

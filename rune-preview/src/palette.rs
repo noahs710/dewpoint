@@ -16,6 +16,8 @@ pub struct Palette {
     pub tint: u32,
     pub blooms: [u32; 3],
     pub atmosphere: u8,
+    pub high_contrast: bool,
+    pub ambient_wash: bool,
 }
 macro_rules! palette {
     ($id:literal, $name:literal, $detail:literal, $p:expr, $s:expr, $i:expr,
@@ -34,29 +36,49 @@ macro_rules! palette {
             tint: $tint,
             blooms: [$b1, $b2, $b3],
             atmosphere: 100,
+            high_contrast: false,
+            ambient_wash: false,
         }
     };
 }
 impl Palette {
-    /// Quiet content surface independent of the optical navigation layer.
-    /// A small contribution from the original theme keeps every palette distinct.
+    /// A small theme-colored backing, not a gray plate. Limit luminance in
+    /// linear light so a translucent card remains legible over the wallpaper.
     pub fn content_surface(&self) -> u32 {
-        mix(self.base, 0x272a30, 0.58)
+        limit_luminance(mix(self.base, self.blooms[0], 0.24), 0.012)
     }
-    /// Dark backing for functional overlays, preserving theme identity while
-    /// keeping labels readable when the wallpaper or desktop is bright.
     pub fn chrome_surface(&self) -> u32 {
-        mix(self.base, 0x24272e, 0.63)
+        limit_luminance(mix(self.base, self.blooms[0], 0.30), 0.017)
+    }
+    /// Regular text material, with a real transparency preference distinct
+    /// from the native window-opacity setting. Ambient animation may contain
+    /// bright small highlights so tighten the readability guard in that mode.
+    pub fn material_alpha(&self, chrome: bool) -> f32 {
+        if self.high_contrast { return 1.0; }
+        let backing = luminance(if chrome { self.chrome_surface() } else { self.content_surface() });
+        let backdrop = if self.ambient_wash { 1.0 } else { crate::background::MAX_WALLPAPER_LUMINANCE };
+        let text_limit = (luminance(crate::DIM) + 0.05) / 4.5 - 0.05;
+        // Interior sheen never exceeds this maximum white overlay. Bright rim
+        // highlights are on the perimeter, beyond text and controls.
+        let interior = (text_limit - 0.012) / (1.0 - 0.012);
+        let guard = ((backdrop - interior) / (backdrop - backing).max(0.001)).clamp(0., 1.);
+        let desired = if chrome { 0.55 + 0.80 * self.glass.tint() } else { 0.58 + 0.56 * self.glass.tint() };
+        desired.max(guard).min(1.)
+    }
+    fn surface_luminance(&self, chrome: bool) -> f32 {
+        let backing = luminance(if chrome {self.chrome_surface()} else {self.content_surface()});
+        let alpha = self.material_alpha(chrome);
+        let backdrop = if self.ambient_wash {1.}else{crate::background::MAX_WALLPAPER_LUMINANCE};
+        let base = backing * alpha + backdrop * (1. - alpha);
+        base * (1. - 0.012) + 0.012
     }
     /// Display-only adaptation for low-contrast custom accents. The source
     /// preference/hex and raw device-light colors are never rewritten.
     pub fn with_readable_accents(mut self) -> Self {
-        let base = self.content_surface();
-        let surface_l = 0.955 * luminance(base) + 0.045 * luminance(self.tint);
+        let surface_l = self.surface_luminance(false).max(self.surface_luminance(true));
         let readable = |accent: u32| -> u32 {
             let qualifies = |color| (luminance(color) + 0.05) / (surface_l + 0.05) >= 4.5;
             if qualifies(accent) { return accent; }
-            // Minimum useful white mix, rather than overwriting a custom hue.
             (1..=100).map(|n| mix(accent, 0xffffff, n as f32 / 100.))
                 .find(|&color| qualifies(color)).unwrap_or(0xffffff)
         };
@@ -77,6 +99,16 @@ fn luminance(color: u32) -> f32 {
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     };
     0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+fn limit_luminance(color: u32, limit: f32) -> u32 {
+    let l = luminance(color);
+    if l <= limit { return color; }
+    let scale = limit / l;
+    let channel = |shift| {
+        let value = ((color >> shift) & 255u32) as f32 / 255.;
+        (rune::color::srgb_encode(rune::color::srgb_decode(value) * scale) * 255.).floor() as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 fn contrast(a: u32, b: u32) -> f32 {
     let (a,b) = (luminance(a), luminance(b));
@@ -318,16 +350,24 @@ pub const THEMES: [Palette; 16] = [
 mod hig_contrast_tests {
     use super::*;
     #[test]
-    fn all_stock_content_layers_meet_normal_text_contrast() {
+    fn all_stock_glass_layers_meet_normal_text_contrast() {
         for p in THEMES {
-            // Worst authored tint at the brightest content gradient stop,
-            // in the renderer's linear-light composition domain.
-            let surface_l = 0.955 * luminance(p.content_surface()) + 0.045 * luminance(p.tint);
-            for color in [crate::TEXT, crate::MUTED, crate::DIM, p.primary, p.secondary] {
-                assert!((luminance(color)+0.05)/(surface_l+0.05) >= 4.5, "{}: #{color:06x}", p.name);
+            for tone in 0..=2 {
+                for ambient_wash in [false,true] {
+                    let p = Palette { glass: crate::glass_surface_candidate::Glass([1,tone,2]), ambient_wash, ..p };
+                    let safe = p.with_readable_accents();
+                    for chrome in [false,true] {
+                        let surface_l = p.surface_luminance(chrome);
+                        for color in [crate::TEXT, crate::MUTED, crate::DIM, safe.primary, safe.secondary] {
+                            assert!((luminance(color)+0.05)/(surface_l+0.05) >= 4.5-0.0001, "{}: #{color:06x}", p.name);
+                        }
+                    }
+                }
             }
-            let safe = p.with_readable_accents();
-            assert_eq!((safe.primary,safe.secondary,safe.iris),(p.primary,p.secondary,p.iris));
+            assert!(p.material_alpha(false) < 0.85 && p.material_alpha(true) < 0.9, "default glass must reveal wallpaper");
+            let high = Palette { high_contrast: true, ..p };
+            assert_eq!(high.material_alpha(false),1.);
+            assert_eq!(high.material_alpha(true),1.);
         }
     }
     #[test]

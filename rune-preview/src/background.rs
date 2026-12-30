@@ -1,6 +1,10 @@
 use crate::palette::Palette;
 use rune::{El, Pixels, SurfaceFit, el};
 use std::cell::RefCell;
+// Bound texture luminance, not saturation. Preserve themed blue/purple/teal
+// wavelengths while limiting the lightest point under normal text glass.
+pub(crate) const MAX_WALLPAPER_LUMINANCE: f32 = 0.12;
+const WALLPAPER_ENCODE_LIMIT: f32 = 0.115;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CacheKey {
@@ -35,6 +39,10 @@ fn wallpaper_bytes(p: Palette) -> [Vec<u8>; 3] {
     let bottom = rgb(p.bottom);
     let colors = p.blooms.map(rgb);
     let intensities = [0.0, 1.0, 2.0];
+    let mut srgb_lut = [0.0f32; 256];
+    for (i, value) in srgb_lut.iter_mut().enumerate() {
+        *value = rune::color::srgb_decode(i as f32 / 255.);
+    }
     for i in 0..W {
         let x = i as f32 / (W - 1) as f32;
         let crest = 0.53 - 0.29 * (4.9 * x + 2.4).cos() - 0.19 * x;
@@ -64,11 +72,18 @@ fn wallpaper_bytes(p: Palette) -> [Vec<u8>; 3] {
                             1. => weight,
                             _ => weight * (2. - weight),
                         };
-                        // Theme blooms remain adjustable, but are subdued enough
-                        // to keep desktop chrome legible and content dominant.
-                        channel += (color[k] - channel) * weight * 0.32;
+                        // Rich colored light behind the glass, not colored panels.
+                        channel += (color[k] - channel) * weight * 0.92;
                     }
                     frame[offset + k] = channel.round().clamp(0., 255.) as u8;
+                }
+                let linear = [srgb_lut[frame[offset] as usize],srgb_lut[frame[offset+1] as usize],srgb_lut[frame[offset+2] as usize]];
+                let luminance = linear[0]*0.2126 + linear[1]*0.7152 + linear[2]*0.0722;
+                if luminance > WALLPAPER_ENCODE_LIMIT {
+                    let scale = WALLPAPER_ENCODE_LIMIT / luminance;
+                    for k in 0..3 {
+                        frame[offset+k] = (rune::color::srgb_encode(linear[k]*scale)*255.).floor() as u8;
+                    }
                 }
             }
         }
@@ -130,6 +145,22 @@ mod tests {
         assert_ne!(base, standard);
         assert_ne!(standard, strong);
         assert_eq!(wallpaper_bytes(palette)[1], standard);
+    }
+
+    #[test]
+    fn generated_light_is_colorful_but_bounded_under_text_glass() {
+        let palette = crate::palette::THEMES[0];
+        let [_,standard,strong] = wallpaper_bytes(palette);
+        let mut saturated = 0;
+        for frame in [&standard,&strong] {
+            for px in frame.chunks_exact(4) {
+                let channel = |k:usize| rune::color::srgb_decode(px[k] as f32 / 255.);
+                let luminance = channel(0)*0.2126 + channel(1)*0.7152 + channel(2)*0.0722;
+                assert!(luminance <= MAX_WALLPAPER_LUMINANCE);
+                if px[..3].iter().max().unwrap() - px[..3].iter().min().unwrap() >= 28 {saturated += 1;}
+            }
+        }
+        assert!(saturated > 30_000, "authored color must survive as visible wallpaper light");
     }
 
     #[test]

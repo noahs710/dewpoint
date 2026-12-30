@@ -233,12 +233,10 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
     for (style, title) in [(0, "Compact"), (1, "Clear glass"), (2, "Solid")] {
         let active = selected == style;
         styles = styles.child(crate::interactive_feedback(
-            el().key(format!("toast-style-{style}"))
+            crate::settings_nav::selection_face(el().key(format!("toast-style-{style}"))
                 .role("button").label(format!("Toast style: {title}"))
                 .checked(active).focusable(true).h(30.).px(12.).radius(7.).center()
-                .fill(ca(0xffffff, if active { 0.16 } else { 0.035 }))
-                .border(1., ca(0xffffff,if active { 0.24 } else { 0.06 }))
-                .child(label(title, 12., if active { 650. } else { 500. }, TEXT)),
+                .child(label(title, 12., if active { 650. } else { 500. }, TEXT)),p,active),
             p.primary, true,
         ).on_press(move |s: &mut State| s.experience.set_toast_style(style, s.live_launch)));
     }
@@ -263,6 +261,27 @@ fn set_glass(s: &mut State, glass: crate::glass_surface_candidate::Glass) {
         .glass_file
         .as_ref()
         .is_some_and(|path| glass.save(path).is_err());
+}
+
+/// The actual navigation material over an authored contrast pattern. The
+/// preview is explicitly illustrative, not a claim to blur the desktop.
+fn navigation_glass_sample(s: &State, mut p: Palette) -> El {
+    p.glass = s.glass;
+    let tint=["Clear","Smoked","Dark"][usize::from(s.glass.0[1])];
+    let light=["Matte","Satin","Gloss"][usize::from(s.glass.0[2])];
+    let backdrop=row().absolute(0.,0.).w_full().h_full().clip_rounded(12.).a11y_hidden()
+        .child(el().grow(1.).h_full().fill(ca(crate::mix(p.base,p.tint,0.40),1.)))
+        .child(el().grow(1.).h_full().fill(ca(crate::mix(p.base,p.primary,0.37),1.)))
+        .child(el().grow(1.).h_full().fill(ca(crate::mix(p.base,p.secondary,0.45),1.)))
+        .child(el().grow(1.).h_full().fill(ca(crate::mix(p.base,p.iris,0.37),1.)));
+    col().w_full().min_w(0.).gap(5.)
+        .child(label("Live material sample",11.,600.,MUTED))
+        .child(col().w_full().h(72.).radius(12.).center().fill(ca(p.base,1.)).child(backdrop)
+            .child(crate::glass_surface_candidate::chrome(p).key("navigation-glass-sample")
+                .role("img").label(format!("Navigation glass sample: {tint}, {light}, {} pixel blur",s.glass.sigma()))
+                .size(158.,50.).radius(15.).center().gap(2.)
+                .child(label(tint,13.,650.,TEXT))
+                .child(label(light,11.,500.,TEXT))))
 }
 
 pub fn material(s: &State, p: Palette) -> El {
@@ -297,7 +316,7 @@ pub fn material(s: &State, p: Palette) -> El {
                     .child(label("Reset glass", 11., 600., p.secondary)),
                 ),
         )
-        .child(label("Adjust the floating navigation and control material. Content remains readable on quiet surfaces.",11.5,400.,MUTED).wrap());
+        .child(label("Tune the glass over navigation and controls. Clear reveals more color; Dark softens distraction; Gloss strengthens edge reflections. Content remains on quiet surfaces.",11.5,400.,MUTED).wrap());
     for (axis, (key, title, names)) in [
         ("blur", "Backdrop blur", ["Off", "12 px", "26 px"]),
         ("tint", "Glass tint", ["Clear", "Smoked", "Dark"]),
@@ -325,13 +344,8 @@ pub fn material(s: &State, p: Palette) -> El {
                 .grow(1.)
                 .h(28.)
                 .center()
-                .radius(6.)
-                .fill(if active {
-                    ca(0xffffff, 0.15)
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .border(1.,ca(0xffffff,if active {0.23}else{0.}));
+                .radius(6.);
+            let tab=crate::settings_nav::selection_face(tab,p,active);
             tabs = tabs.child(
                 crate::interactive_feedback(tab, p.secondary, true)
                     .on_press(move |s: &mut State| {
@@ -356,6 +370,7 @@ pub fn material(s: &State, p: Palette) -> El {
                 .child(tabs),
         );
     }
+    card=card.child(navigation_glass_sample(s,p));
     if s.glass_save_failed {
         card = card.child(label(
             "Glass changed for this session only. Could not save preferences.",
@@ -379,10 +394,8 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
     for (i, (name, glass)) in HudGlass::PRESETS.into_iter().enumerate() {
         let active = s.hud_glass.same_style(glass);
         tabs = tabs.child(crate::interactive_feedback(
-            el().key(format!("hud-glass-preset-{i}")).role("button").label(name)
-                .checked(active).focusable(true).w(0.).grow(1.).min_w(0.).h(35.).radius(7.).center()
-                .fill(ca(0xffffff, if active { 0.17 } else { 0.035 }))
-                .border(1., ca(0xffffff, if active { 0.24 } else { 0.06 })),
+            crate::settings_nav::selection_face(el().key(format!("hud-glass-preset-{i}")).role("button").label(name)
+                .checked(active).focusable(true).w(0.).grow(1.).min_w(0.).h(35.).radius(7.).center(),p,active),
             p.secondary, true,
         ).on_press(move |s: &mut State| { let next=s.hud_glass.with_style(glass); set_hud_glass(s,next); })
             .child(label(name, 12., if active {650.}else{550.}, TEXT).wrap()));
@@ -647,6 +660,40 @@ mod hud_position_panel_tests {
     }
 }
 
+
+#[cfg(test)]
+mod glass_sample_tests {
+    use super::*;
+    use rune::{Env,Runtime};
+
+    #[test]
+    fn navigation_sample_follows_actual_material_selection_without_device_actions() {
+        let mut rt=Runtime::new(State::default(),
+            |s:&State,_:&mut rune::Cx<State>| material(s,crate::palette::THEMES[0]),
+            (480.,520.),Env::new(true,1.));
+        rt.frame(0.);
+        let sample_label=|rt:&Runtime<State>| {
+            let sample=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("navigation-glass-sample")).expect("sample exists");
+            assert_eq!(sample.role,"img");assert!(!sample.focusable);
+            sample.label.expect("sample describes material")
+        };
+        for (i,label) in ["Clear","Smoked","Dark"].into_iter().enumerate() {
+            rt.click(&format!("glass-tint-{i}"));rt.frame(0.1+i as f64*0.1);
+            assert_eq!(rt.state.glass.0[1],i as u8);
+            assert!(sample_label(&rt).contains(label));
+        }
+        rt.click("glass-light-0");rt.frame(0.5);
+        assert!(sample_label(&rt).contains("Matte"));
+        rt.click("glass-light-2");rt.frame(0.6);
+        assert!(sample_label(&rt).contains("Gloss"));
+        rt.click("glass-blur-2");rt.frame(0.7);
+        assert!(sample_label(&rt).contains("26 pixel blur"));
+        rt.click("glass-reset");rt.frame(0.8);
+        assert_eq!(rt.state.glass,crate::glass_surface_candidate::Glass::DEFAULT);
+        assert!(sample_label(&rt).contains("Smoked"));
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+}
 
 #[cfg(test)]
 mod toast_style_tests {

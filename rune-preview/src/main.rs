@@ -2014,6 +2014,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Palette {
             arrangement: layout_editor::arrangement(&s.experience, s.page),
             glass: s.glass,
+            high_contrast: s.experience.setting("a11y_contrast") == 1,
+            ambient_wash: s.experience.setting("ambient") == 1 && s.experience.setting("a11y_motion") != 1,
             ..THEMES[s.theme]
         },
         &s.bridge.snapshot(),
@@ -4302,6 +4304,9 @@ mod glass_checks {
             let mut chrome = vec![("sidebar", surface("sidebar")), ("topbar", surface("topbar"))];
             if key == "nav-settings" {
                 chrome.push(("settings-navigation-chrome", surface("settings-navigation-chrome")));
+            }
+            if key == "nav-appearance" {
+                chrome.push(("navigation-glass-sample", surface("navigation-glass-sample")));
             }
             let matches = |a:[f32;4], b:[f32;4]| a.iter().zip(b).all(|(x,y)| (*x-y).abs()<2.);
             let optics:Vec<_>=rt.instances().iter().filter(|q| glass_optics::is_panel_mark(q.effect_mark())).map(|q|q.rect).collect();

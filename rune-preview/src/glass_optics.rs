@@ -30,14 +30,14 @@ fn lens_parameters(data: [f32; 4]) -> LensParams {
     let sigma = data[0].clamp(0.0, 12.0);
     let light = data[1].clamp(0.0, 1.0);
     LensParams {
-        bevel: 8.0,
-        depth: 3.5 + light * 2.0,
-        dispersion: 0.008 + light * 0.018,
+        bevel: 10.0,
+        depth: 5.0 + light * 3.2,
+        dispersion: 0.010 + light * 0.024,
         magnification: 1.0,
         frost: if sigma > 0.0 { 1.0 } else { 0.0 },
         frost_sigma: sigma,
         shadow: 0.0,
-        rim: 0.25 + light * 0.42,
+        rim: 0.34 + light * 0.76,
         light_angle: -2.09,
         preserve_backdrop_alpha: true,
         ..LensParams::default()
@@ -81,22 +81,24 @@ impl<S: 'static> Compositor<S> for GlassCompositor {
                 && s.data.iter().all(|q| q.is_finite())
                 && s.scale.is_finite() && s.scale > 0.0
                 && s.rect[2] >= 48.0 * s.scale && s.rect[3] >= 40.0 * s.scale)
-            .map(|s| (s.index, *s.instance, s.data))
+            .map(|s| (s.index, *s.instance, s.data, s.opacity))
             .collect();
         if slots.is_empty() {
             f.draw_ui();
             return;
         }
-        let layers: Vec<FxLayer> = slots.iter().map(|(_, i, data)| {
+        let layers: Vec<FxLayer> = slots.iter().map(|(_, i, data, opacity)| {
             let k = i.params[3];
             let [x, y, w, h] = i.rect.map(|v| v / k);
             let radius = i.radii.iter().fold(0.0_f32, |a, v| a.max(v.abs())) / k;
             Fx::lens(lens_parameters(*data))
                 .on(Shape::rounded(x, y, w, h, radius))
                 .at(1.0)
-                .opacity(i.fill[3])
+                // SDK slot paint opacity is independent of the node's authored
+                // backing tint; it preserves window/root dim and transitions.
+                .opacity(*opacity)
         }).collect();
-        let placements: Vec<_> = slots.iter().map(|(_, i, _)| {
+        let placements: Vec<_> = slots.iter().map(|(_, i, _, _)| {
             FxSlot::default().scale(i.params[3]).clip(i.clip, i.fade)
         }).collect();
         fx.set_srgb_blend(f.srgb_blend());
@@ -112,7 +114,7 @@ impl<S: 'static> Compositor<S> for GlassCompositor {
         // unsampled pixels. The index uniquely identifies the frame's layer.
         let mut bound = vec![false; slots.len()];
         f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, site| {
-            let Ok(k) = slots.binary_search_by_key(&site.index, |(i, _, _)| *i) else {
+            let Ok(k) = slots.binary_search_by_key(&site.index, |(i, _, _, _)| *i) else {
                 return;
             };
             match phase {

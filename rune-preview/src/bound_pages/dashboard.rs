@@ -155,10 +155,16 @@ fn control_button(
         .focusable(true)
         .grow(1.0)
         .h(40.0)
+        .min_h(40.0)
         .radius(11.0)
         .center()
-        .fill(if prominent { c(role_color) } else { ca(0xffffff, 0.07) })
-        .border(1.0, ca(if prominent { role_color } else { p.tint }, 0.22))
+        .fill(if prominent { c(role_color) } else { ca(p.chrome_surface(), 0.88) })
+        .linear_gradient(2.35, [
+            (0.,ca(0xffffff,if prominent {0.13}else{0.11})),
+            (0.55,ca(0xffffff,0.00)),
+            (1.,ca(0x000000,if prominent {0.035}else{0.13})),
+        ])
+        .border(1.0, ca(if prominent { role_color } else { p.pearl() }, 0.30))
         .with_feedback(if prominent { role_color } else { p.primary }, true)
         .on_press(move |s: &mut State| s.request_physical_control(expected.clone(), action.clone()))
         .child(label(
@@ -182,17 +188,26 @@ fn draft_chip(
         TargetEdit::Current => "physical-target-current".into(),
         TargetEdit::Reset => "physical-target-reset".into(),
     };
-    let Some(g) = controls.filter(|g| g.allows_edit(s, edit)) else {
-        return pill(title, DIM).key(key).role("button").label(title).aria_disabled(true).disabled(true);
+    let available = controls.filter(|g| g.allows_edit(s, edit));
+    let enabled = available.is_some();
+    let semantic_label = match edit {
+        TargetEdit::Minus => "Lower draft target by five degrees Fahrenheit".into(),
+        TargetEdit::Plus => "Raise draft target by five degrees Fahrenheit".into(),
+        TargetEdit::Preset(value) => format!("Set draft target to {value:.0} degrees Fahrenheit"),
+        TargetEdit::Current => "Use current target".into(),
+        TargetEdit::Reset => "Reset draft target".into(),
     };
-    let expected = g.expected.clone();
-    pill(title, p.primary)
-        .key(key)
-        .role("button")
-        .label(title)
-        .focusable(true)
-        .with_feedback(p.primary, true)
-        .on_press(move |s: &mut State| s.edit_physical_target(expected.clone(), edit))
+    let button=el().key(key).role("button").label(semantic_label)
+        .h(32.).min_h(32.).min_w(40.).px(10.).radius(10.).center()
+        .aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
+        .fill(ca(p.chrome_surface(),0.75))
+        .border(1.,ca(p.pearl(),if enabled {0.24}else{0.09}))
+        .child(label(title,12.,600.,if enabled {TEXT}else{DIM}));
+    if let Some(g)=available {
+        let expected=g.expected.clone();
+        button.with_feedback(p.primary, true)
+            .on_press(move |s:&mut State| s.edit_physical_target(expected.clone(),edit))
+    } else { button }
 }
 
 fn target_slider_value(x: f32, width: f32) -> Option<f64> {
@@ -227,7 +242,8 @@ fn target_slider_surface<S: 'static>(
         .role("slider")
         .label("Draft target temperature")
         .w_full()
-        .h(26.0)
+        .h(30.0)
+        .min_h(30.0)
         .center_y()
         .aria_disabled(!enabled)
         .child(track);
@@ -288,6 +304,7 @@ fn disabled_button(p: Palette, text: &str, accent: bool) -> El {
         .disabled(true)
         .grow(1.0)
         .h(40.0)
+        .min_h(40.0)
         .radius(11.0)
         .center()
         .fill(if accent {
@@ -302,7 +319,7 @@ fn pending_button(p: Palette, text: &str) -> El {
     el().role("button")
         .label(format!("{text} requested; awaiting response"))
         .aria_disabled(true).disabled(true)
-        .grow(1.0).h(40.0).radius(11.0).center()
+        .grow(1.0).h(40.0).min_h(40.0).radius(11.0).center()
         .fill(ca(p.secondary, 0.10))
         .border(1.0, ca(p.secondary, 0.40))
         .child(label(format!("{text}…"), 13.0, 650.0, p.secondary))
@@ -311,8 +328,8 @@ fn heading(_p: Palette, title: &str, trailing: &str) -> El {
     row().w_full().min_w(0.0).gap(8.0)
         .center_y()
         .justify_between()
-        .child(label(title, 15.0, 650.0, TEXT).min_w(0.0).wrap())
-        .child(label(trailing, 11.5, 500.0, MUTED).min_w(0.0).shrink().wrap_anywhere())
+        .child(label(title, 16.0, 650.0, TEXT).min_w(0.0).wrap())
+        .child(label(trailing, 12.0, 500.0, MUTED).min_w(0.0).shrink().wrap_anywhere())
 }
 /// Dial marks are 400–640 F for Puffco, so below/above-range values
 /// saturate at the corresponding end without inventing a different scale.
@@ -376,7 +393,7 @@ fn gauge(p: Palette, raw: Option<f64>, temperature: Option<f64>, subtitle: &str,
                         col()
                             .gap(5.0)
                             .center()
-                            .child(label(if carta { "ATOMIZER" } else { "CHAMBER" }, 12.0, 550.0, MUTED))
+                            .child(label(if carta { "Atomizer" } else { "Chamber" }, 13.0, 600.0, MUTED))
                             .child(
                                 row().key("chamber-temperature-display")
                                     .gap(7.0)
@@ -862,10 +879,11 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                     row().w_full().min_w(0.).gap(12.).flex_wrap()
                         .center_y()
                         .child(col().grow(1.).min_w(0.).gap(3.)
-                            .child(label("Temperature", 16., 650., TEXT))
-                            .child(label(name, 12., 500., MUTED).min_w(0.0).wrap_anywhere()))
+                            .child(label("Temperature", 17., 650., TEXT))
+                            .child(label(name, 13., 500., MUTED).min_w(0.0).wrap_anywhere()))
                         .child(row().key("dashboard-session-state").role("status")
-                            .gap(6.).center_y()
+                            .gap(6.).center_y().min_h(26.).px(9.).radius(10.)
+                            .fill(ca(p.chrome_surface(),0.78)).border(1.,ca(p.pearl(),0.14))
                             .child(el().size(7.,7.).radius(3.5).fill(c(session_status_color(s,m,heating,starting))))
                             .child(label(status,11.5,650.,session_status_color(s,m,heating,starting)))),
                 )
@@ -939,7 +957,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                         .padding(10.).radius(9.).fill(ca(p.base,0.28)).border(1.,ca(0xffffff,0.055))
                         .child(el().size(12.,12.).radius(6.).fill(c(color)).border(1.,ca(TEXT,0.6)))
                         .child(col().grow(1.).min_w(96.).gap(3.)
-                            .child(label(format!("CURRENT PROFILE  ·  SLOT {}",a.slot+1),10.,650.,MUTED))
+                            .child(label(format!("Current profile  \u{00b7}  Slot {}",a.slot+1),12.,500.,MUTED))
                             .child(label(&a.name,15.,650.,TEXT).w_full().wrap_anywhere()))
                         .child(mono(format!("{:.0}°F",a.temp_f),16.,p.primary))
                         .child(mono(format!("{:.0}s",a.duration_s),15.,TEXT));
@@ -1303,7 +1321,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                     row()
                         .center_y()
                         .justify_between()
-                        .child(mono(number(setting, " F"), 32.0, TEXT))
+                        .child(mono(number(setting, "\u{00b0}F"), 32.0, TEXT))
                         .child(
                             row()
                                 .gap(5.0)
@@ -1316,14 +1334,14 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                     .child(label(format!("{TARGET_MIN_F:.0}\u{00b0}F"),11.,500.,MUTED))
                     .child(label(format!("{TARGET_MAX_F:.0}\u{00b0}F"),11.,500.,MUTED)))
                 .child(
-                    row()
-                        .gap(5.0)
+                    row().w_full().flex_wrap()
+                        .gap(6.0)
                         .child(draft_chip(p, s, controls, "450", TargetEdit::Preset(450.)))
                         .child(draft_chip(p, s, controls, "485", TargetEdit::Preset(485.)))
                         .child(draft_chip(p, s, controls, "520", TargetEdit::Preset(520.)))
                         .child(draft_chip(p, s, controls, "Reset", TargetEdit::Reset)),
                 )
-                .child(apply_target(p, s, controls))
+                .child(row().w_full().h(40.).min_h(40.).child(apply_target(p,s,controls)))
                 .child(label(
                     if controls.is_some() {
                         if s.reset_target_f.is_some() { "Reset restores the original setpoint. Select Apply to save." } else { "Edits stay local until Apply." }
@@ -2231,6 +2249,28 @@ mod interaction_tests {
         assert_eq!(drag.update(8.,&[1,2,3,0],&rects,1.),vec![0,1,2,3]);
     }
     #[test]
+    fn apply_and_target_presets_preserve_click_height_in_dashboard_column() {
+        let mut snap=Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.device=Some(Default::default());
+        snap.live.updated_ms=now_ms();
+        for size in [(1180.,760.),(1440.,900.),(3440.,1440.)] {
+            let mut state=State::from_preview_snapshot(snap.clone());
+            state.page(0);
+            let mut rt=Runtime::new(state,view,size,rune::Env::new(true,1.));
+            rt.frame(0.);
+            let els=rt.elements();
+            let get=|key:&str| els.iter().find(|e| !e.exiting&&e.key.as_deref()==Some(key)).expect(key);
+            let apply=get("physical-target-apply");
+            let preset=get("physical-target-preset-450");
+            assert!(apply.rect[3]>=39., "{size:?}: Apply collapsed: {:?}",apply.rect);
+            assert!(preset.rect[3]>=31., "{size:?}: preset collapsed: {:?}",preset.rect);
+            assert!(apply.disabled && preset.disabled,"preview cannot apply or edit physical values");
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
+    }
+
+    #[test]
     fn ultrawide_controls_and_empty_trace_stay_compact_without_losing_keys() {
         let mut snap=Snapshot::default();
         snap.connection.status=ConnStatus::Connected;
@@ -2339,8 +2379,8 @@ mod interaction_tests {
             let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" ");
             assert!(text.contains(expected), "{text}");
             assert!(!text.contains("73%") && !text.contains("480°F") && !text.contains("Preset 1"));
-            assert!(!text.contains("CHAMBER"));
-            if connected { assert!(text.contains("ATOMIZER")); }
+            assert!(!text.contains("Chamber"));
+            if connected { assert!(text.contains("Atomizer")); }
             else {
                 assert!(rt.find("dashboard-open-device-picker").is_some());
                 assert!(rt.find("chamber-temperature-display").is_none());
@@ -2360,7 +2400,7 @@ mod interaction_tests {
         rt.frame(0.0);
         let text = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join(" ");
         assert!(text.contains("Unavailable"), "{text}");
-        assert!(text.contains("ATOMIZER") && text.contains("73%") && text.contains("Live status"), "{text}");
+        assert!(text.contains("Atomizer") && text.contains("73%") && text.contains("Live status"), "{text}");
         assert!(!text.contains("480°F") && !text.contains("NaN"));
     }
 

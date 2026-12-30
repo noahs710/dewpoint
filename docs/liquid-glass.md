@@ -1,5 +1,7 @@
 # Liquid glass surfaces (Dewpoint 1.2)
 
+> Historical 1.2 design record. Current design and material semantics are described in [Windows human-interface design system](design/human-interface-windows.md). The current Rune GPU compositor can sample already-rendered app pixels for functional glass, unlike the earlier approximation below; CPU and unsupported-GPU paths retain authored gradients. Passive content does not receive the repeated refraction pass.
+
 Reference: https://liquidglassdesign.com (six-part glass anatomy: translucent fill, restrained tint, edge rim, specular highlight, shadow, readable label; separate 1px edge ring and top specular inset; saturation keeps backdrop colours from going muddy; refraction/lensing strongest at the rim and flat in the middle; limited dispersion; motion restraint).
 
 ## Shared surfaces (`glass_surface_candidate.rs`)
