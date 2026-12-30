@@ -9694,7 +9694,7 @@ mod carta_snapshot_tests {
         let sample = live.carta.as_ref().unwrap().sample.as_ref().unwrap();
         assert_eq!(sample.current_temp_f, Some(93.0));
         assert_eq!(sample.reported_setting_f, 446.0);
-        assert_eq!(sample.battery_percent, 82);
+        assert_eq!(sample.battery_percent, Some(82));
         host.carta_state.as_mut().unwrap().received_at = Some(Instant::now() - Duration::from_secs(4));
         host.publish();
         let expired = rx.borrow().clone();
@@ -9712,8 +9712,23 @@ mod carta_snapshot_tests {
         let sample = unknown.carta.as_ref().unwrap().sample.as_ref().unwrap();
         assert_eq!(sample.current_temp_f, None);
         assert!(!sample.reported_setting_f.is_finite());
-        assert_eq!(sample.battery_percent, 82);
+        assert_eq!(sample.battery_percent, Some(82));
         assert!(sample.charging);
+        for (raw, expected) in [(0, Some(0)), (100, Some(100)), (101, None), (255, None)] {
+            let state = host.carta_state.as_mut().unwrap();
+            state.telemetry = Some(crate::carta_protocol::parse_status(&[
+                0x99,20,0x40,0x11,0x03,0,0,93,1,73,1,190,raw,88,180,60,1,32,239,0x99,
+            ]).unwrap());
+            state.received_at = Some(Instant::now());
+            host.publish();
+            let snap = rx.borrow().clone();
+            let sample = snap.carta.as_ref().unwrap().sample.as_ref().unwrap();
+            assert_eq!(sample.battery_percent, expected);
+            assert_eq!(sample.current_temp_f, Some(93.0));
+            assert!(sample.charging);
+            let value = serde_json::to_value(sample).unwrap();
+            assert_eq!(value["battery_percent"], serde_json::json!(expected));
+        }
         host.carta_state.as_mut().unwrap().connected = false;
         host.set_connection(ConnStatus::Error, "CARTA disconnected");
         host.connection.device_id = Some("fixture".into());

@@ -2408,7 +2408,7 @@ fn synthetic_fixture() -> dewpoint_core::snapshot::Snapshot {
         sample: Some(CartaStatusView {
             current_temp_f: Some(77.0),
             reported_setting_f: 480.,
-            battery_percent: 73,
+            battery_percent: Some(73),
             charging: false,
             atomizer_present: true,
             remaining_s: 0,

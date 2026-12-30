@@ -166,7 +166,7 @@ mod tests {
             sample: Some(CartaStatusView {
                 current_temp_f: Some(72.0),
                 reported_setting_f: 450.0,
-                battery_percent: 50,
+                battery_percent: Some(50),
                 charging: false,
                 atomizer_present: true,
                 remaining_s: 0,

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Begin 1.6 compatibility groundwork with honest CARTA battery readings (unavailable instead of fabricated 100%; valid zero/full preserved across API and UI), passive monitor freshness while health probes are pending, more precise name-only discovery, and explicit separation of advertised model hints from verified protocol family. CARTA remains monitor-only; no new hardware qualification or control commands.
+
 - Make Clear glass neutral and more transmissive without losing contrast or refractive edges; add keyboard-operable appearance sliders, including 25-250% workspace scale, discrete glass detents, and correct pointer-release opacity. Preserve existing appearance preferences and voice control bindings.
 - Improve idle connection reliability: reset Lorax transport failure streak only for exact matching device replies (including rejected optional commands), clear intentional sleep after verified explicit Wake, and mark unknown operating state stale instead of connected-ready. Preserve opt-in reacquisition and mandatory physical guards.
 - Fix remembered-device discovery and failed setup cleanup, Proxy curve terminal races and urgent Stop during setup, spoken-reply lifecycle and coherent wake status snapshots; restore complete synthetic updater package verification.
