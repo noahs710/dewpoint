@@ -2031,17 +2031,7 @@ impl Host {
                 evt = ev.recv() => {
                     match evt {
                         Some(Internal::CartaStatus(epoch, state)) => {
-                            if epoch == self.carta_generation && self.carta_monitor.is_some() {
-                                let connected = state.connected;
-                                self.carta_state = Some(state);
-                                if !connected {
-                                    self.carta_monitor.take();
-                                    let device_id = self.connection.device_id.take();
-                                    self.set_connection(ConnStatus::Error, "CARTA disconnected");
-                                    self.connection.device_id = device_id;
-                                }
-                                self.publish();
-                            }
+                            self.accept_carta_status(epoch, state);
                         }
                         Some(Internal::ScanUpdate(generation, devices)) => {
                             if self.accept_scan_update(generation, devices) {
@@ -3110,17 +3100,36 @@ impl Host {
                 let unit = t.unit;
                 Some(CartaStatusView {
                     current_temp_f: t.current.zip(unit).map(|(raw, unit)| unit.to_fahrenheit(raw)),
-                    reported_setting_f: unit.map_or(f32::NAN, |unit| unit.to_fahrenheit(t.concentrate_target)),
+                    reported_setting_f: unit.map(|unit| unit.to_fahrenheit(t.concentrate_target)),
                     battery_percent: t.battery_percent,
                     charging: t.charging,
                     atomizer_present: t.atomizer_present,
                     remaining_s: t.remaining_s,
                     preset: t.preset,
+                    selection: t.selection.into(),
                     age_ms: u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
                 })
             })
         } else { None };
         Some(CartaPreviewInfo { name: name.clone(), model_hint: model_hint.clone(), connected, stale, sample })
+    }
+
+    fn accept_carta_status(&mut self, epoch: u64, state: CartaMonitorState) {
+        if epoch != self.carta_generation || self.carta_monitor.is_none()
+            || self.carta_state.as_ref().is_some_and(|old| !old.connected) {
+            return;
+        }
+        let connected = state.connected;
+        self.carta_state = Some(state);
+        if !connected {
+            // The monitor publishes terminal status before its owned cleanup.
+            // Keep its task handle until close_carta joins it; dropping it here
+            // would let old unsubscribe/disconnect race a replacement connection.
+            let device_id = self.connection.device_id.take();
+            self.set_connection(ConnStatus::Error, "CARTA disconnected");
+            self.connection.device_id = device_id;
+        }
+        self.publish();
     }
 
     async fn disconnect_carta(&mut self) {
@@ -9693,7 +9702,8 @@ mod carta_snapshot_tests {
         assert!(live.connection.detail.contains("live"));
         let sample = live.carta.as_ref().unwrap().sample.as_ref().unwrap();
         assert_eq!(sample.current_temp_f, Some(93.0));
-        assert_eq!(sample.reported_setting_f, 446.0);
+        assert_eq!(sample.reported_setting_f, Some(446.0));
+        assert_eq!(sample.selection, crate::snapshot::CartaSelection::Standby);
         assert_eq!(sample.battery_percent, Some(82));
         host.carta_state.as_mut().unwrap().received_at = Some(Instant::now() - Duration::from_secs(4));
         host.publish();
@@ -9711,9 +9721,10 @@ mod carta_snapshot_tests {
         let unknown = rx.borrow().clone();
         let sample = unknown.carta.as_ref().unwrap().sample.as_ref().unwrap();
         assert_eq!(sample.current_temp_f, None);
-        assert!(!sample.reported_setting_f.is_finite());
+        assert_eq!(sample.reported_setting_f, None);
         assert_eq!(sample.battery_percent, Some(82));
-        assert!(sample.charging);
+        assert_eq!(sample.charging, Some(true));
+        assert_eq!(sample.selection, crate::snapshot::CartaSelection::Preset);
         for (raw, expected) in [(0, Some(0)), (100, Some(100)), (101, None), (255, None)] {
             let state = host.carta_state.as_mut().unwrap();
             state.telemetry = Some(crate::carta_protocol::parse_status(&[
@@ -9725,10 +9736,29 @@ mod carta_snapshot_tests {
             let sample = snap.carta.as_ref().unwrap().sample.as_ref().unwrap();
             assert_eq!(sample.battery_percent, expected);
             assert_eq!(sample.current_temp_f, Some(93.0));
-            assert!(sample.charging);
+            assert_eq!(sample.charging, Some(true));
             let value = serde_json::to_value(sample).unwrap();
             assert_eq!(value["battery_percent"], serde_json::json!(expected));
         }
+        // Unknown unit, charging code and selection must survive publication as
+        // unavailable fields without erasing the still-valid battery or freshness.
+        let state = host.carta_state.as_mut().unwrap();
+        state.telemetry = Some(crate::carta_protocol::parse_status(&[
+            0x99,20,0x40,0x33,0xff,0,0,25,0,165,0,230,82,88,180,60,255,32,239,0x99,
+        ]).unwrap());
+        state.received_at = Some(Instant::now());
+        host.publish();
+        let snap = rx.borrow().clone();
+        let sample = snap.carta.as_ref().unwrap().sample.as_ref().unwrap();
+        assert_eq!(sample.current_temp_f, None);
+        assert_eq!(sample.reported_setting_f, None);
+        assert_eq!(sample.battery_percent, Some(82));
+        assert_eq!(sample.charging, None);
+        assert_eq!(sample.selection, crate::snapshot::CartaSelection::Unknown);
+        assert_eq!(sample.preset, None);
+        let json = serde_json::to_value(sample).unwrap();
+        assert!(json["reported_setting_f"].is_null() && json["charging"].is_null());
+        assert_eq!(serde_json::from_value::<CartaStatusView>(json).unwrap(), *sample);
         host.carta_state.as_mut().unwrap().connected = false;
         host.set_connection(ConnStatus::Error, "CARTA disconnected");
         host.connection.device_id = Some("fixture".into());
@@ -9736,6 +9766,55 @@ mod carta_snapshot_tests {
         assert!(rx.borrow().carta.as_ref().is_some_and(|c| !c.connected && c.sample.is_none()));
         assert_eq!(rx.borrow().connection.status, ConnStatus::Error);
         assert_eq!(rx.borrow().connection.device_id.as_deref(), Some("fixture"));
+    }
+
+    #[tokio::test]
+    async fn terminal_carta_retains_cleanup_owner_until_close_and_cannot_revive() {
+        let (tx, rx) = watch::channel(Arc::new(Snapshot::default()));
+        let mut host = Host::new(Arc::new(StdMutex::new(Store::load_in_memory())), tx, mpsc::unbounded_channel().0);
+        let (release_cleanup, cleanup_released) = oneshot::channel();
+        let cleanup = tokio::spawn(async move { cleanup_released.await.unwrap(); });
+        let (monitor, mut stopped) = CartaMonitor::fixture_with_cleanup(cleanup);
+        let waiting = monitor.subscribe().borrow().clone();
+        host.carta_identity = Some((monitor.name.clone(), None));
+        host.carta_state = Some(waiting.clone());
+        host.carta_monitor = Some(monitor);
+        host.carta_generation = 7;
+        host.carta_started_at = Some(Instant::now());
+        host.set_connection(ConnStatus::Connected, "waiting");
+        host.connection.device_id = Some("fixture-id".into());
+        host.publish();
+        let terminal = CartaMonitorState { connected: false, telemetry: None, received_at: None };
+        host.accept_carta_status(6, terminal.clone());
+        assert_eq!(rx.borrow().connection.status, ConnStatus::Connected);
+        host.accept_carta_status(7, terminal);
+        assert!(host.carta_monitor.is_some(), "terminal monitor still owns unfinished cleanup");
+        assert!(matches!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert_eq!(rx.borrow().connection.status, ConnStatus::Error);
+        assert_eq!(rx.borrow().connection.device_id.as_deref(), Some("fixture-id"));
+        assert!(rx.borrow().carta.as_ref().is_some_and(|v| !v.connected && v.stale && v.sample.is_none()));
+        host.accept_carta_status(7, waiting); // same generation cannot revive terminal status
+        assert_eq!(rx.borrow().connection.status, ConnStatus::Error);
+        assert!(rx.borrow().carta.as_ref().is_some_and(|v| !v.connected));
+
+        // The real close path must signal the old owner, then await its task
+        // before returning to the serialized dispatcher for a new connection.
+        {
+            let close = host.disconnect_carta();
+            tokio::pin!(close);
+            tokio::select! {
+                biased;
+                _ = &mut close => panic!("close returned before the old cleanup task finished"),
+                signal = &mut stopped => signal.unwrap(),
+            }
+            release_cleanup.send(()).unwrap();
+            close.await;
+        }
+        host.publish();
+        assert!(host.carta_monitor.is_none() && host.carta_identity.is_none());
+        assert_eq!(host.carta_generation, 8);
+        assert!(rx.borrow().carta.is_none());
+        assert_eq!(rx.borrow().connection.status, ConnStatus::Disconnected);
     }
 
     #[tokio::test]

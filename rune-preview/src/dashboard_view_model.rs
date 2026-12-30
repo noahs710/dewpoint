@@ -165,12 +165,13 @@ mod tests {
             stale: true,
             sample: Some(CartaStatusView {
                 current_temp_f: Some(72.0),
-                reported_setting_f: 450.0,
+                reported_setting_f: Some(450.0),
                 battery_percent: Some(50),
-                charging: false,
+                charging: Some(false),
                 atomizer_present: true,
                 remaining_s: 0,
                 preset: None,
+                selection: dewpoint_core::snapshot::CartaSelection::Unknown,
                 age_ms: 5000,
             }),
         });

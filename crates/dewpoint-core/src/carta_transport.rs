@@ -87,6 +87,13 @@ impl CartaMonitor {
         (monitor, stopped)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_with_cleanup(task: JoinHandle<()>) -> (Self, oneshot::Receiver<()>) {
+        let (mut monitor, stopped) = Self::fixture();
+        monitor.task = Some(task);
+        (monitor, stopped)
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<CartaMonitorState> {
         self.state.clone()
     }
@@ -790,7 +797,7 @@ mod monitor_replay_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(rx.borrow().telemetry.as_ref().unwrap().charging);
+        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().charging, Some(true));
         let mut unplugged = notification();
         unplugged.value[16] = 0;
         feed.unbounded_send(unplugged).unwrap();
@@ -798,7 +805,7 @@ mod monitor_replay_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!rx.borrow().telemetry.as_ref().unwrap().charging);
+        assert_eq!(rx.borrow().telemetry.as_ref().unwrap().charging, Some(false));
         stop.send(()).unwrap();
         timeout(Duration::from_secs(1), task)
             .await

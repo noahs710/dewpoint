@@ -1541,20 +1541,21 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
         ("Live status", "Read only · Use your CARTA to change settings.")
     };
     let mut info = panel(p).w_full().padding(18.).gap(12.)
-        .child(label(title, 23., 650., TEXT))
+        .child(row().w_full().center_y().gap(8.).flex_wrap()
+            .child(label(title, 23., 650., TEXT).role("status"))
+            .child(pill("Monitor only", p.secondary).key("carta-monitor-mode")))
         .child(label(hint, 13., 450., MUTED).wrap());
     if let Some(v) = sample {
-        let preset = v.preset.map(|n| format!("Preset {n}")).unwrap_or_else(|| "Manual".into());
-        let setting = if v.reported_setting_f.is_finite() && v.reported_setting_f > 0.0 {
-            format!("{:.0}°F", v.reported_setting_f)
-        } else {
-            "Unavailable".into()
-        };
+        let preset = v.preset_label();
+        let setting = v.reported_setting_f().map(|f|format!("{f:.0}°F")).unwrap_or_else(||"Unavailable".into());
         let battery = v.battery_display();
         let time = format!("{}:{:02}", v.remaining_s / 60, v.remaining_s % 60);
         info = info.child(row().center_y().justify_between()
-                .child(label(if v.charging { "Charging" } else { "Battery" }, 14., 500., MUTED))
+                .child(label(v.battery_label(), 14., 500., MUTED))
                 .child(mono(battery, 22., if v.reported_battery_percent().is_some() { p.primary } else { MUTED })));
+        if v.charging.is_none() {
+            info=info.child(label(v.charging_label(),11.5,500.,MUTED).role("status"));
+        }
         // A missing reading has no level bar; empty is reserved for a reported 0%.
         if let Some(level) = v.reported_battery_percent() {
             info = info.child(progress(p, f64::from(level) / 100., p.primary).key("carta-battery-progress"));
@@ -1565,7 +1566,7 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
             .child(row().gap(8.)
                 .child(stat(p, "◷", "Remaining", &time))
                 .child(stat(p, "◎", "Atomizer", if v.atomizer_present { "Attached" } else { "Absent" })))
-            .child(label("Only the clock syncs on connection. Presets stay on your CARTA.", 11.5, 400., DIM).wrap());
+            .child(label("Clock sync is attempted on connection. Presets stay on your CARTA.", 11.5, 400., DIM).wrap());
     }
     let subtitle = match sample {
         Some(v) if !v.atomizer_present => "No atomizer",
@@ -2419,7 +2420,7 @@ mod interaction_tests {
             assert!(text.contains(expected), "{text}");
             assert!(!text.contains("73%") && !text.contains("480°F") && !text.contains("Preset 1"));
             assert!(!text.contains("Chamber"));
-            if connected { assert!(text.contains("Atomizer")); }
+            if connected { assert!(text.contains("Atomizer") && text.contains("Monitor only")); }
             else {
                 assert!(rt.find("dashboard-open-device-picker").is_some());
                 assert!(rt.find("chamber-temperature-display").is_none());
@@ -2452,7 +2453,7 @@ mod interaction_tests {
         let mut snap = crate::synthetic_fixture();
         let sample = snap.carta.as_mut().unwrap().sample.as_mut().unwrap();
         sample.current_temp_f = None;
-        sample.reported_setting_f = f32::NAN;
+        sample.reported_setting_f = None;
         let mut state = State::from_preview_snapshot(snap);
         state.page(0);
         let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
@@ -2463,6 +2464,26 @@ mod interaction_tests {
         assert!(!text.contains("480°F") && !text.contains("NaN"));
     }
 
+    #[test]
+    fn carta_read_only_dashboard_keeps_selection_and_unknown_charging_independent() {
+        use dewpoint_core::snapshot::CartaSelection;
+        for (selection,preset,selection_text) in [(CartaSelection::Manual,None,"Manual"),
+            (CartaSelection::Standby,None,"Standby"),(CartaSelection::Unknown,None,"Unknown"),
+            (CartaSelection::Preset,Some(2),"Preset 2"),(CartaSelection::Preset,Some(255),"Unknown")] {
+            let mut snap=crate::synthetic_fixture();
+            let v=snap.carta.as_mut().unwrap().sample.as_mut().unwrap();
+            v.selection=selection;v.preset=preset;v.charging=None;v.reported_setting_f=None;
+            let mut state=State::from_preview_snapshot(snap);state.page(0);
+            let mut rt=Runtime::new(state,view,(1180.,760.),rune::Env::new(true,1.));rt.frame(0.);
+            let text=rt.elements().into_iter().filter_map(|e|e.text).collect::<Vec<_>>();
+            for expected in [selection_text,"Charge status unavailable","Monitor only","Unavailable","73%"] {
+                assert!(text.iter().any(|t|t==expected),"missing {expected}: {text:?}");
+            }
+            assert!(!text.iter().any(|t|t=="Charging"||t=="Not charging"||t=="480°F"||t=="Preset 255"));
+            assert!(rt.find("physical-start").is_none());
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
+    }
     #[test]
     fn disconnected_landing_routes_only_to_picker_and_local_feature_page() {
         let snap = Snapshot::default();

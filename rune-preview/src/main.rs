@@ -1352,7 +1352,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     let live = s.live_launch && s.bridge.owned_mode() == Some(engine_session::SessionMode::CallerOwnedStore) && !s.bridge.is_closed();
     let connected = snap.carta.as_ref().map_or(snap.connection.status == ConnStatus::Connected, |c| c.connected);
     let device_action = if snap.carta.as_ref().is_some_and(|v| v.connected) {
-        "Manage CARTA"
+        "CARTA monitor"
     } else if connected && snap.device.is_some() {
         "Manage Puffco"
     } else {
@@ -1361,7 +1361,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     let family = snap.device_family();
     let (device_title, device_detail): (String, String) = if let Some(carta) = &snap.carta {
         ((if carta.name.is_empty() { "CARTA".to_string() } else { carta.name.clone() }),
-         String::from(if !live { "CARTA · Preview" } else if !carta.connected { "CARTA disconnected" } else if carta.stale { "CARTA data paused" } else if carta.sample.is_none() { "Waiting for CARTA data" } else { "Read-only BLE telemetry" }))
+         String::from(if !live { "CARTA monitor-only preview" } else if !carta.connected { "CARTA monitor disconnected" } else if carta.stale { "Monitor only; status paused" } else if carta.sample.is_none() { "Monitor only; waiting for data" } else { "Read-only BLE telemetry" }))
     } else if let Some(device) = &snap.device {
         ((if device.name.is_empty() { device.family.label().to_string() } else { device.name.clone() }),
          String::from(if simulator && device.is_demo && connected { "Connected simulator" } else if live && connected { "Connected via Bluetooth LE" } else if live && snap.connection.status == ConnStatus::Connecting { "Connecting via Bluetooth LE" } else if live { "Device disconnected" } else { "Read-only device snapshot" }))
@@ -2407,12 +2407,13 @@ fn synthetic_fixture() -> dewpoint_core::snapshot::Snapshot {
         stale: false,
         sample: Some(CartaStatusView {
             current_temp_f: Some(77.0),
-            reported_setting_f: 480.,
+            reported_setting_f: Some(480.),
             battery_percent: Some(73),
-            charging: false,
+            charging: Some(false),
             atomizer_present: true,
             remaining_s: 0,
             preset: Some(1),
+            selection: dewpoint_core::snapshot::CartaSelection::Preset,
             age_ms: 0,
         }),
     });

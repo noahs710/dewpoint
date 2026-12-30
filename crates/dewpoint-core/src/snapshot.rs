@@ -42,19 +42,48 @@ pub struct CartaPreviewInfo {
     pub sample: Option<CartaStatusView>,
 }
 
+/// Read-only selection evidence. Unknown is distinct from a reported manual slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CartaSelection {
+    Manual,
+    Preset,
+    Standby,
+    #[default]
+    Unknown,
+}
+impl From<crate::carta_protocol::Selection> for CartaSelection {
+    fn from(value: crate::carta_protocol::Selection) -> Self {
+        use crate::carta_protocol::Selection;
+        match value {
+            Selection::Manual => Self::Manual,
+            Selection::Preset => Self::Preset,
+            Selection::Standby => Self::Standby,
+            Selection::Unknown => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CartaStatusView {
     pub current_temp_f: Option<f32>,
     /// Reported concentrate setting, not a verified active-session target.
-    pub reported_setting_f: f32,
+    /// Unknown unit is null, not a non-finite sentinel in JSON.
+    #[serde(default)]
+    pub reported_setting_f: Option<f32>,
     /// Reported percent (0..=100), or unavailable when the device reports an invalid byte.
     /// Valid numbers retain their existing JSON shape; unavailable is represented by null.
     #[serde(default)]
     pub battery_percent: Option<u8>,
-    pub charging: bool,
+    /// Reported charging state; null when the status byte is not a known 0 or 1.
+    #[serde(default)]
+    pub charging: Option<bool>,
     pub atomizer_present: bool,
     pub remaining_s: u8,
+    /// Numeric preset retained for API clients, populated only on an observed preset.
     pub preset: Option<u8>,
+    #[serde(default)]
+    pub selection: CartaSelection,
     pub age_ms: u64,
 }
 
@@ -67,15 +96,66 @@ impl CartaStatusView {
         self.reported_battery_percent().map(|v| format!("{v}%"))
             .unwrap_or_else(|| "Unavailable".into())
     }
-    /// Selection wording for the reported preset nibble; 0/unknown is manual mode.
-    pub fn preset_label(&self) -> String {
-        self.preset
-            .map(|n| format!("Preset {n}"))
-            .unwrap_or_else(|| "Manual".into())
+    pub fn reported_setting_f(&self) -> Option<f32> {
+        self.reported_setting_f.filter(|v| v.is_finite() && *v > 0.0)
     }
-    /// Battery row heading for the CARTA status panel.
+    /// Wording for reported selection; missing/unknown never becomes Manual.
+    pub fn preset_label(&self) -> String {
+        match (self.selection, self.preset) {
+            (CartaSelection::Manual, None) => "Manual".into(),
+            (CartaSelection::Preset, Some(n @ 1..=5)) => format!("Preset {n}"),
+            (CartaSelection::Standby, None) => "Standby".into(),
+            _ => "Unknown".into(),
+        }
+    }
+    pub fn charging_label(&self) -> &'static str {
+        match self.charging {
+            Some(true) => "Charging",
+            Some(false) => "Not charging",
+            None => "Charge status unavailable",
+        }
+    }
+    /// Battery row heading for the CARTA status panel, independent from charge availability.
     pub fn battery_label(&self) -> &'static str {
-        if self.charging { "Charging" } else { "Battery" }
+        if self.charging == Some(true) { "Charging" } else { "Battery" }
+    }
+}
+
+
+#[cfg(test)]
+mod carta_status_tests {
+    use super::*;
+    #[test]
+    fn carta_status_roundtrips_known_and_unknown_json_fields() {
+        for (setting, charging, selection, preset, label, charge_label) in [
+            (Some(446.0), Some(true), CartaSelection::Preset, Some(3), "Preset 3", "Charging"),
+            (Some(480.0), Some(false), CartaSelection::Manual, None, "Manual", "Not charging"),
+            (None, None, CartaSelection::Standby, None, "Standby", "Charge status unavailable"),
+            (None, None, CartaSelection::Unknown, None, "Unknown", "Charge status unavailable"),
+        ] {
+            let sample = CartaStatusView { current_temp_f: Some(77.0), reported_setting_f: setting,
+                battery_percent: Some(82), charging, atomizer_present: true, remaining_s: 0,
+                preset, selection, age_ms: 4 };
+            let value = serde_json::to_value(&sample).unwrap();
+            assert_eq!(value["reported_setting_f"], serde_json::json!(setting));
+            assert_eq!(value["charging"], serde_json::json!(charging));
+            assert_eq!(value["preset"], serde_json::json!(preset));
+            assert_eq!(value["selection"], serde_json::json!(selection));
+            assert_eq!(serde_json::from_value::<CartaStatusView>(value).unwrap(), sample);
+            assert_eq!(sample.preset_label(), label);
+            assert_eq!(sample.charging_label(), charge_label);
+        }
+        let legacy = serde_json::json!({"current_temp_f": 77.0, "reported_setting_f": 446.0,
+            "battery_percent": 82, "charging": false, "atomizer_present": true,
+            "remaining_s": 0, "preset": null, "age_ms": 4});
+        let mut sample: CartaStatusView = serde_json::from_value(legacy).unwrap();
+        assert_eq!(sample.selection, CartaSelection::Unknown);
+        assert_eq!(sample.preset_label(), "Unknown");
+        sample.selection = CartaSelection::Preset;
+        sample.preset = Some(255);
+        assert_eq!(sample.preset_label(), "Unknown");
+        sample.reported_setting_f = Some(f32::NAN);
+        assert_eq!(sample.reported_setting_f(), None);
     }
 }
 

@@ -450,6 +450,9 @@ async fn extended_read_and_curve_tools() {
     let telemetry_help = spec["paths"]["/api/telemetry"]["get"]["description"].as_str().unwrap();
     assert!(telemetry_help.contains("carta.sample.battery_percent"));
     assert!(telemetry_help.contains("null for an unavailable value"));
+    assert!(telemetry_help.contains("carta.sample.reported_setting_f"));
+    assert!(telemetry_help.contains("carta.sample.charging"));
+    assert!(telemetry_help.contains("carta.sample.selection"));
 
     // Curve validation
     let good = json!({

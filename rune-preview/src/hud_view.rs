@@ -91,6 +91,7 @@ pub struct HudModel<'a> {
     pub target_f: Option<f64>,
     pub battery_pct: Option<f64>,
     pub charging: bool,
+    carta_charge_status: Option<bool>,
     pub hot: bool,
     state_pending: bool,
     pub curve: bool,
@@ -147,6 +148,7 @@ impl<'a> HudModel<'a> {
             target_f: None,
             battery_pct: None,
             charging: false,
+            carta_charge_status: None,
             hot: false,
             state_pending: false,
             curve: false,
@@ -183,7 +185,8 @@ impl<'a> HudModel<'a> {
                     d.temp_f = sample.current_temp_f.and_then(|x| valid(x as f64));
                     d.display_temp_f=d.temp_f; // CARTA read-only sample remains exact.
                     d.battery_pct = sample.reported_battery_percent().map(f64::from);
-                    d.charging = sample.charging;
+                    d.carta_charge_status=sample.charging;
+                    d.charging = sample.charging==Some(true);
                     // CARTA's reported setting and timer are not verified active session/target.
                 }
             }
@@ -346,10 +349,22 @@ impl<'a> HudModel<'a> {
     fn battery_label(&self) -> Option<String> {
         self.battery_pct
             .map(|v| {
+                if self.source==Source::CartaReadOnly && self.carta_charge_status.is_none() {
+                    // Keep a valid level visible without asserting the charge state.
+                    return format!("{v:.0}% · ?");
+                }
                 let status = if self.charging { "\u{26a1}" } else { "\u{25b1}" };
                 if v > 0. && v < 1. { format!("{status} <1%") }
                 else { format!("{status} {v:.0}%") }
             })
+    }
+    fn carta_short_status(&self)->&'static str {
+        match self.state {
+            "CARTA stale"=>"Stale",
+            "CARTA waiting"=>"Waiting",
+            "Offline"=>"Disconnected",
+            _=>"Live status",
+        }
     }
     fn status_label(&self) -> String {
         if self.state_pending {
@@ -376,6 +391,24 @@ fn capsule(txt: impl Into<String>, accent: u32, height: f32) -> El {
         .linear_gradient(2.35,[(0.,ca(0xffffff,0.08)),(1.,ca(0xffffff,0.0))])
         .border(1., ca(0xffffff, 0.18))
         .child(label(txt, 10.5, 550., accent))
+}
+fn battery_capsule(d:&HudModel<'_>,accent:u32)->Option<El> {
+    let value=d.battery_label()?;
+    let capsule=capsule(value,accent,20.);
+    if d.source==Source::CartaReadOnly {
+        let detail=match d.carta_charge_status {
+            Some(true)=>"Charging",
+            Some(false)=>"Not charging",
+            None=>"Charge status unavailable",
+        };
+        Some(capsule.key("hud-carta-battery").help(format!("Reported battery: {:.0}%. {detail}.",d.battery_pct.unwrap_or_default())))
+    } else { Some(capsule) }
+}
+fn carta_hud_status(d:&HudModel<'_>,p:Palette)->El {
+    col().grow(1.).min_w(0.).gap(1.)
+        .child(label("READ ONLY",11.,650.,p.secondary))
+        .child(label(d.carta_short_status(),10.5,550.,d.state_color)
+            .key("hud-carta-state").role("status").min_w(0.).wrap())
 }
 fn dot(d: &HudModel<'_>, radius: f32) -> El {
     let color = d.led.unwrap_or(d.state_color);
@@ -866,8 +899,8 @@ fn full(
     if d.hot {
         header = header.child(capsule(d.status_label(), TEXT, 20.));
     }
-    if let Some(b) = d.battery_label() {
-        header = header.child(capsule(b, if d.charging { p.primary } else { MUTED }, 20.));
+    if let Some(b)=battery_capsule(d,if d.charging {p.primary}else{MUTED}) {
+        header=header.child(b);
     }
     let option=|name:&str| prefs.map_or(0,|x|x.setting(name));
     let temperature=temperature(p,d,match option("temp"){1=>26.,2=>38.,_=>34.},14.);
@@ -923,11 +956,9 @@ fn compact(
         .child(dot(d, 4.))
         .child(temperature(p, d, 28., 12.5));
     if d.source == Source::CartaReadOnly {
-        band = band.child(label("READ ONLY", 11., 600., p.secondary));
+        band=band.child(carta_hud_status(d,p));
         if layout.compact_battery {
-            if let Some(b) = d.battery_label() {
-                band = band.child(capsule(b, MUTED, 20.));
-            }
+            if let Some(b)=battery_capsule(d,MUTED) {band=band.child(b);}
         }
         return row()
             .w_full()
@@ -1013,16 +1044,9 @@ fn tiny(
         .window_drag_only()
         .child(dot(d, 4.5))
         .child(temperature(p, d, 24., 11.));
-    let mut status = col().grow(1.).gap(2.).child(label(
-        if d.source == Source::CartaReadOnly {
-            "READ ONLY".into()
-        } else {
-            d.status_label().chars().take(17).collect::<String>()
-        },
-        12.5,
-        600.,
-        d.state_color,
-    ));
+    let mut status=if d.source==Source::CartaReadOnly {carta_hud_status(d,p)} else {
+        col().grow(1.).gap(2.).child(label(d.status_label().chars().take(17).collect::<String>(),12.5,600.,d.state_color))
+    };
     if d.source == Source::Simulator {
         status = status.child(label("SIM", 9., 600., p.secondary));
     } else if layout.tiny_sublabel && d.hot {
@@ -1073,7 +1097,9 @@ fn micro(p: Palette, d: &HudModel<'_>, width: f32, height: f32) -> El {
     // Prioritize the source marker before any numeric reading at very small widths.
     if let Some(tag) = d.source_label() {
         if avail < 100. {
-            return content.child(dot(d, r)).child(label(tag, 8., 600., DIM));
+            return content.child(dot(d, r)).child(if d.source==Source::CartaReadOnly {
+                label(tag,8.,600.,DIM).role("status").label(format!("CARTA monitor only: {}",d.carta_short_status()))
+            } else {label(tag,8.,600.,DIM)});
         }
     }
     let size = (h * 0.66).clamp(13., 28.).min(avail * 0.42).max(10.);
@@ -1082,7 +1108,9 @@ fn micro(p: Palette, d: &HudModel<'_>, width: f32, height: f32) -> El {
         .child(temperature(p, d, size, (size * 0.42).max(7.5)));
     // Never present a simulator or CARTA value as anonymous real data, even in Micro.
     if let Some(tag) = d.source_label() {
-        content = content.child(label(tag, 8., 500., DIM));
+        content = content.child(if d.source==Source::CartaReadOnly {
+            label(tag,8.,500.,DIM).role("status").label(format!("CARTA monitor only: {}",d.carta_short_status()))
+        } else {label(tag,8.,500.,DIM)});
     }
     content
 }
@@ -1610,12 +1638,13 @@ mod tests {
             stale: false,
             sample: Some(CartaStatusView {
                 current_temp_f: Some(88.),
-                reported_setting_f: 500.,
+                reported_setting_f: Some(500.),
                 battery_percent: Some(77),
-                charging: false,
+                charging: Some(false),
                 atomizer_present: true,
                 remaining_s: 30,
-                preset: Some(0),
+                preset: None,
+                selection: dewpoint_core::snapshot::CartaSelection::Manual,
                 age_ms: 0,
             }),
         });
@@ -1637,6 +1666,35 @@ mod tests {
         let d = HudModel::from_snapshot(THEMES[0], &s, &Default::default(), Instant::now());
         assert_eq!(d.temp_f, None);
         assert_eq!(d.battery_pct, None);
+    }
+    #[test]
+    fn compact_carta_hud_distinguishes_link_status_without_offering_controls() {
+        fn render(s:&Snapshot,cx:&mut rune::Cx<Snapshot>)->El {
+            view_with_hud_glass(THEMES[0],s,&Default::default(),cx.window_size(),Instant::now(),None,None,
+                crate::glass_surface_candidate::HudGlass::CLEAR,None,None)
+        }
+        for (connected,stale,has_sample,expected) in [(true,false,true,"Live status"),(true,false,false,"Waiting"),
+            (true,true,true,"Stale"),(false,true,true,"Disconnected")] {
+            let mut snap=crate::synthetic_fixture();
+            let carta=snap.carta.as_mut().unwrap();carta.connected=connected;carta.stale=stale;
+            if !has_sample {carta.sample=None;}
+            if let Some(v)=carta.sample.as_mut(){v.charging=None;}
+            for size in [(300.,72.),(390.,84.),(470.,88.)] {
+                let mut rt=rune::Runtime::new(snap.clone(),render,size,rune::Env::new(true,1.));rt.frame(0.);
+                let els=rt.elements();
+                let status=els.iter().find(|e|e.key.as_deref()==Some("hud-carta-state")).unwrap();
+                assert_eq!(status.text.as_deref(),Some(expected),"{size:?}");
+                assert_eq!(status.role,"status");
+                assert!(status.visible[2]+1.>=status.rect[2] && status.visible[3]+1.>=status.rect[3],"{size:?} {status:?}");
+                assert!(els.iter().any(|e|e.text.as_deref()==Some("READ ONLY")));
+                assert!(!els.iter().any(|e|e.key.as_deref().is_some_and(|k|matches!(k,"hud-live-start"|"hud-live-stop"|"hud-live-boost"))));
+                let model=HudModel::from_snapshot(THEMES[0],&snap,&Default::default(),Instant::now());
+                if connected&&!stale&&has_sample {
+                    assert_eq!(model.battery_pct,Some(73.));assert!(!model.charging);
+                    assert!(model.battery_label().unwrap().contains('?'));
+                } else {assert!(model.battery_pct.is_none()&&model.temp_f.is_none());}
+            }
+        }
     }
     #[test]
     fn idle_hides_stop_and_boost_buttons() {

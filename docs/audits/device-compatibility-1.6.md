@@ -68,3 +68,8 @@ Owner remains present and able to use the device's own controls. Do not use unce
 - Release version bump/tag only after owner's explicit approval. Do not claim a successful physical test from source review, external protocol facts, or passing CI. Preserve existing release and development test app until then.
 
 *Current decision: 1.5.1 remains stability/polish and qualification. 1.6 starts with truthful model capability reporting, monitor reliability and per-model evidence; defer any CARTA control expansion until separately authorized and independently qualified.*
+
+
+## Device-free implementation follow-up (1.6.0 candidate)
+
+The earlier matrix is historical evidence, not a current hardware certification. Initial milestone `6df5bfb8` corrected invalid battery values, separated advertised identity from verified family, and made probe receipt responsive. The subsequent 1.6 candidate retains terminal monitor ownership through cleanup, rejects stale-generation revival, rejects empty/control-bearing advertisement metadata without discarding exact service evidence, and represents charging/setting/selection unknowns explicitly through JSON and read-only UI. Actual hardware model and firmware qualification remains open; no new control support or wire operations have been introduced. See [1.6 checklist](../1.6-checklist.md) for exact checks.

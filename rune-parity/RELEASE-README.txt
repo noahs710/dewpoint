@@ -1,9 +1,11 @@
 DEWPOINT  /  Windows x64  /  Native Rune release
 
-VERSION 1.5.0  /  CONNECT
+VERSION 1.6.0  /  COMPATIBILITY
 The pairing screen cycles through Peak Pro, Proxy, CARTA 2 and CARTA Sport.
 Open Pairing help to see every model together. Device selection stays manual.
-CARTA monitoring is experimental. Its application command is UTC clock sync after BLE subscription.
+CARTA monitoring is experimental and read-only. Advertised model hints are not verified identity.
+Invalid battery, charge, and setting fields are unavailable; standby, manual and unknown are distinct.
+The existing UTC clock sync is attempted after BLE subscription, not independently confirmed.
 Status messages open at the top left. Hover to read or click to dismiss.
 
 Open Settings and search for a section. At narrow widths use the menu beside
@@ -17,12 +19,10 @@ device stability, care and supporting records. Ask history supports offline
 questions about counts, stored scores, stability and overshoot. No historical
 scores are recalculated.
 
-Unreleased development goal: a forgiving device-temperature tracking grade
-with a reachable S+ for sufficiently observed stable tracking. It is not a
-measure of personal skill, inhalation, or material extraction. Longer heating
-is not a reward; short or incomplete traces with insufficient trustworthy
-data remain ungraded. This is not a verified feature of the published 1.5.0
-build. Earlier scores, records and safety recovery data are preserved.
+The device-temperature tracking grade is a playful tracking-only measure.
+It does not measure personal skill, inhalation, or material extraction.
+Incomplete or unreliable telemetry remains ungraded. Earlier records and
+safety recovery data are preserved.
 
 INSTALL
 Option A - Setup (recommended):

@@ -1486,6 +1486,36 @@ mod tests {
     }
 
     #[test]
+    fn malformed_carta_model_metadata_is_not_advertisement_identity_evidence() {
+        let service = [crate::protocol::uuid(carta_protocol::SERVICE_UUID)];
+        for payload in [
+            b"{   |TEST123~\x32^\x08}".as_slice(),
+            b"{\tS3BL|TEST123~\x32^\x08}".as_slice(),
+            b"{S3BL\n|TEST123~\x32^\x08}".as_slice(),
+            b"{S3BL|   ~\x32^\x08}".as_slice(),
+            b"{S3BL|TEST\x00123~\x32^\x08}".as_slice(),
+        ] {
+            let m = HashMap::from([(carta_protocol::MANUFACTURER, payload.to_vec())]);
+            assert_eq!(classify("Renamed unit", &m, &[]), (false, "ble".into()),
+                "malformed advertisement must not identify a monitor candidate: {payload:?}");
+            assert_eq!(advertisement_model_label("carta", &m), None);
+            // A genuine service remains separate discovery evidence, but the
+            // malformed advertisement provides no model hint for that row.
+            let (_, hint) = classify("Renamed unit", &m, &service);
+            assert_eq!(hint, "carta");
+            assert_eq!(advertisement_model_label(&hint, &m), None);
+            assert!(carta_advertisement(&m).is_none());
+        }
+        let m = HashMap::from([(carta_protocol::MANUFACTURER, b"{ S3BL |TEST-12/A~\x32^\x08}".to_vec())]);
+        let (_, hint) = classify("Renamed unit", &m, &[]);
+        assert_eq!(hint, "carta");
+        assert_eq!(advertisement_model_label(&hint, &m), Some("CARTA Sport"));
+        let m = HashMap::from([(carta_protocol::MANUFACTURER, b"{S3XX|TEST-12/A~\x32^\x08}".to_vec())]);
+        assert_eq!(classify("Renamed unit", &m, &[]), (false, "carta".into()));
+        assert_eq!(advertisement_model_label("carta", &m), None, "unknown model is not a marketed label");
+    }
+
+    #[test]
     fn puffco_model_requires_versioned_vendor_product_code() {
         assert_eq!(puffco_product_label(&[1, 2, 21]), Some("Peak Pro V1"));
         assert_eq!(puffco_product_label(&[1, 1, 83]), Some("Peak Pro V2 · Plasma"));
@@ -1579,6 +1609,38 @@ mod tests {
         assert!(!legacy.candidate_support().can_attempt_connection());
         assert_eq!(fixture("ble", false).candidate_support(), DeviceCandidateSupport::Unrecognized);
         assert!(!fixture("lorax", false).candidate_support().can_attempt_connection());
+    }
+
+    #[test]
+    fn candidate_permission_is_invariant_under_model_label_changes() {
+        use DeviceCandidateSupport::*;
+        // Model strings are public display-only DTO metadata. A matching,
+        // conflicting, omitted, unknown, or blank marketed label must never
+        // change protocol evidence, visibility, or connection permission.
+        for (hint, is_puffco, expected, visible, may_connect) in [
+            ("lorax", true, LoraxCandidate, true, true),
+            ("proxy", true, PuffcoCandidate, true, true),
+            ("puffco", true, PuffcoCandidate, true, true),
+            ("legacy", true, LegacyFirmware, true, false),
+            ("carta", false, CartaMonitorCandidate, true, true),
+            ("ble", false, Unrecognized, false, false),
+            ("lorax", false, Unrecognized, false, false),
+            ("legacy", false, Unrecognized, false, false),
+        ] {
+            for model_label in [None, Some("Peak Pro V2 · Plasma"), Some("Proxy · Onyx"),
+                Some("CARTA Sport"), Some("Unmapped product"), Some("   ")] {
+                let row = ScannedDevice {
+                    id: "fixture".into(), name: "Configurable alias".into(), address: String::new(),
+                    rssi: None, is_puffco, hint: hint.into(), model_label: model_label.map(str::to_owned),
+                    services: Vec::new(),
+                };
+                let support = row.candidate_support();
+                assert_eq!(support, expected, "{hint}, label {model_label:?}");
+                assert_eq!(row.is_compatible_candidate(), visible, "{hint}, label {model_label:?}");
+                assert_eq!(support.can_attempt_connection(), may_connect, "{hint}, label {model_label:?}");
+                assert_eq!(support.is_puffco_candidate(), matches!(expected, LoraxCandidate | PuffcoCandidate));
+            }
+        }
     }
 
     #[test]

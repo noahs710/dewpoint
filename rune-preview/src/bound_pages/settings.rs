@@ -279,12 +279,8 @@ fn snapshot_device_rows(snap: &Snapshot) -> Vec<(&'static str, String)> {
         ];
         let fresh = c.connected && !c.stale;
         if let Some(v) = c.sample.as_ref().filter(|_| fresh) {
-            rows.push(("Battery", format!("{} · {}", v.battery_display(), if v.charging { "Charging" } else { "Not charging" })));
-            rows.push(("Reported setting", if v.reported_setting_f.is_finite() && v.reported_setting_f > 0.0 {
-                format!("{:.0} °F", v.reported_setting_f)
-            } else {
-                "Unavailable".into()
-            }));
+            rows.push(("Battery", format!("{} · {}", v.battery_display(), v.charging_label())));
+            rows.push(("Reported setting", v.reported_setting_f().map(|f|format!("{f:.0} °F")).unwrap_or_else(||"Unavailable".into())));
             rows.push(("Chamber temperature", v.current_temp_f.filter(|t| t.is_finite())
                 .map(|t| format!("{t:.0} °F")).unwrap_or_else(|| "Unavailable".into())));
             rows.push(("Selection", v.preset_label()));
@@ -928,6 +924,12 @@ mod interaction_tests {
             assert!(rows["Battery"].starts_with(expected));
             assert_eq!(rows["Selection"], "Preset 1");
         }
+        let v=snap.carta.as_mut().unwrap().sample.as_mut().unwrap();
+        v.charging=None;v.reported_setting_f=None;v.selection=dewpoint_core::snapshot::CartaSelection::Standby;v.preset=None;
+        let rows=super::snapshot_device_rows(&snap).into_iter().collect::<std::collections::BTreeMap<_,_>>();
+        assert!(rows["Battery"].contains("Charge status unavailable"));
+        assert_eq!(rows["Reported setting"],"Unavailable");
+        assert_eq!(rows["Selection"],"Standby");
         snap.carta = None;
         snap.connection.status = ConnStatus::Disconnected;
         let offline = super::snapshot_device_rows(&snap).into_iter().collect::<std::collections::BTreeMap<_, _>>();

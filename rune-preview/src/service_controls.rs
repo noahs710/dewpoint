@@ -975,7 +975,15 @@ fn status_speech(query: VoiceStatusQuery, snapshot: &dewpoint_core::snapshot::Sn
             Some(format!("{kind} number {} reports {:.0} degrees Fahrenheit for {:.0} seconds.", u16::from(slot)+1, profile.temp_f, profile.duration_s))
         }
         Profile | SavedSlot(_) if answer.starts_with("No active flash profile") || answer.starts_with("Active flash profile") => Some(answer.to_owned()),
-        Profile | SavedSlot(_) if snapshot.carta.is_some() && answer.starts_with("CARTA reports") => Some("CARTA reports a preset. Flash-profile details are unavailable.".into()),
+        Profile | SavedSlot(_) if snapshot.carta.is_some() && answer.starts_with("CARTA reports") => {
+            let carta=snapshot.carta.as_ref().filter(|c|c.connected&&!c.stale)?;
+            let label=carta.sample.as_ref()?.preset_label();
+            let selection=if label.starts_with("Preset "){"a preset"}
+                else if label=="Manual"{"manual mode"}
+                else if label=="Standby"{"standby"}
+                else{"an unknown selection"};
+            Some(format!("CARTA reports {selection}. Flash-profile details are unavailable."))
+        },
         _ => crate::experience::spoken(style, answer),
     }
 }
@@ -2700,6 +2708,22 @@ mod tests {
         assert!(voice_status_summary(VoiceStatusQuery::Battery, &snap, now).contains("stale"));
     }
 
+    #[test]
+    fn carta_voice_profile_preserves_reported_selection_provenance() {
+        use dewpoint_core::snapshot::CartaSelection;
+        let mut snap=crate::synthetic_fixture();
+        for (selection,preset,caption,spoken) in [(CartaSelection::Manual,None,"Manual","manual mode"),
+            (CartaSelection::Preset,Some(3),"Preset 3","a preset"),
+            (CartaSelection::Standby,None,"Standby","standby"),
+            (CartaSelection::Unknown,None,"Unknown","an unknown selection"),
+            (CartaSelection::Preset,Some(255),"Unknown","an unknown selection")] {
+            let v=snap.carta.as_mut().unwrap().sample.as_mut().unwrap();v.selection=selection;v.preset=preset;
+            let answer=voice_status_summary(VoiceStatusQuery::Profile,&snap,20_000);
+            assert!(answer.contains(caption),"{answer}");
+            assert_eq!(status_speech(VoiceStatusQuery::Profile,&snap,&answer,1),
+                Some(format!("CARTA reports {spoken}. Flash-profile details are unavailable.")));
+        }
+    }
     #[test]
     fn voice_settings_offer_optional_whisper_wake() {
         use rune::{Env,Runtime};

@@ -1297,14 +1297,13 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
     if c.connected && !c.stale {
         if let Some(v) = &c.sample {
             let battery = v.battery_display();
-            let setting = if v.reported_setting_f.is_finite() && v.reported_setting_f > 0.0 {
-                format!("{:.0}°F", v.reported_setting_f)
-            } else {
-                "Unavailable".into()
-            };
+            let setting=v.reported_setting_f().map(|f|format!("{f:.0}°F")).unwrap_or_else(||"Unavailable".into());
             let chamber = v.current_temp_f.filter(|t| t.is_finite())
                 .map(|t| format!("{t:.0}°F")).unwrap_or_else(|| "Unavailable".into());
             let remaining = format!("{}:{:02}", v.remaining_s / 60, v.remaining_s % 60);
+            if v.charging.is_none() {
+                card=card.child(label(v.charging_label(),11.5,500.,MUTED).role("status"));
+            }
             card = card
                 .child(row().gap(8.0).w_full()
                     .child(carta_chip(p, v.battery_label(), &battery))
@@ -1763,6 +1762,17 @@ mod family_tests {
             assert!(t.contains(expected) && t.contains("Preset 1"), "{level:?}: {t}");
             if expected == "Unavailable" { assert!(!t.contains("100%") && !t.contains("101%") && !t.contains("255%"), "{t}"); }
         }
+    }
+
+    #[test]
+    fn carta_profile_monitor_does_not_invent_manual_selection_or_charge_state() {
+        use dewpoint_core::snapshot::CartaSelection;
+        let mut snap=crate::synthetic_fixture();
+        let v=snap.carta.as_mut().unwrap().sample.as_mut().unwrap();
+        v.selection=CartaSelection::Standby;v.preset=None;v.charging=None;v.reported_setting_f=None;
+        let rt=render(snap,2,(1440.,1100.));let t=texts(&rt);
+        assert!(t.contains("Standby")&&t.contains("Charge status unavailable")&&t.contains("Unavailable"),"{t}");
+        assert!(!t.contains("Manual")&&!t.contains("480°F")&&rt.find("profile-focus-0").is_none(),"{t}");
     }
 
     #[test]
