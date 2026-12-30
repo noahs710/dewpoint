@@ -179,14 +179,23 @@ pub(crate) async fn powered_adapter() -> Result<Adapter, CoreError> {
 
 pub async fn bluetooth_enabled() -> bool { powered_adapter().await.is_ok() }
 
+/// A name is only weak discovery evidence. Match whole product/brand words,
+/// not substrings of unrelated device names (for example "speaker" contains
+/// "peak"). Preserve the existing service and manufacturer evidence priority.
+fn name_contains_product_word(name: &str, word: &str) -> bool {
+    name.match_indices(word).any(|(start, _)| {
+        let before = name[..start].chars().next_back();
+        let after = name[start + word.len()..].chars().next();
+        before.is_none_or(|ch| !ch.is_alphanumeric())
+            && after.is_none_or(|ch| !ch.is_alphanumeric())
+    })
+}
+
 pub fn classify(name: &str, manufacturer: &HashMap<u16, Vec<u8>>, services: &[Uuid]) -> (bool, String) {
     let has = |u: &str| services.iter().any(|s| *s == crate::protocol::uuid(u));
     let lower = name.to_ascii_lowercase();
-    let name_hit = lower.contains("puffco")
-        || lower.contains("peak")
-        || lower.contains("proxy")
-        || lower.contains("pivot")
-        || lower.contains("hot knife");
+    let name_hit = ["puffco", "peak", "peakpro", "proxy", "pivot", "hot knife"].iter()
+        .any(|word| name_contains_product_word(&lower, word));
     // A manufacturer hint is a candidate, not authenticated identity. The CARTA
     // transport must independently verify the service and characteristic after connecting.
     if has(carta_protocol::SERVICE_UUID) || carta_advertisement(manufacturer).is_some() {
@@ -1432,6 +1441,32 @@ mod tests {
     }
 
     #[test]
+    fn name_only_product_words_do_not_match_unrelated_speaker_aliases() {
+        let empty = HashMap::new();
+        for name in ["Bluetooth Speaker", "JBL SPEAKER", "Speakerphone", "Speakeasy",
+            "Sunpeak", "ReverseProxy", "PivotTable", "puffcoish", "NotHot Knife"] {
+            let (is_puffco, hint) = classify(name, &empty, &[]);
+            assert!(!is_puffco, "unrelated name {name:?}");
+            assert_eq!(hint, "ble", "unrelated name {name:?}");
+            assert_eq!(advertisement_model_label(&hint, &empty), None);
+        }
+        for name in ["PUFFCO", "Peak Pro", "PeakPro", "Peak?", "Proxy 02105", "Pivot", "Hot Knife",
+            "Puffco_Unit", "Puffco® Peak Pro"] {
+            let (is_puffco, hint) = classify(name, &empty, &[]);
+            assert!(is_puffco, "recognized candidate name {name:?}");
+            assert_eq!(hint, "puffco");
+            assert_eq!(advertisement_model_label(&hint, &empty), None, "name is not model evidence");
+        }
+        // Genuine independent evidence still identifies a renamed unit.
+        assert_eq!(classify("Bluetooth Speaker", &empty, &[crate::protocol::uuid(SVC_LORAX)]),
+            (true, "lorax".into()));
+        let m = HashMap::from([(COMPANY_PUFFCO, vec![1, 2, 83])]);
+        let (candidate, hint) = classify("Bluetooth Speaker", &m, &[]);
+        assert!(candidate);
+        assert_eq!(advertisement_model_label(&hint, &m), Some("Peak Pro V2 · Plasma"));
+    }
+
+    #[test]
     fn carta_candidates_require_service_or_valid_advertisement() {
         let mut m = HashMap::new();
         assert_eq!(classify("CARTA 2", &m, &[]), (false, "ble".into()));
@@ -1460,6 +1495,42 @@ mod tests {
             vec![1, 2, 99], vec![1, 2, 83, 0, 0, 0], vec![2, 2, 10]] {
             assert_eq!(puffco_product_label(&invalid), None, "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn product_label_matrix_keeps_unmapped_and_unversioned_codes_unknown() {
+        // The existing evidence-backed model map, not a guess from code range
+        // or marketed generation. Exercise every possible byte on both
+        // accepted versioned headers and every valid connectability flag.
+        let known = [
+            (21, "Peak Pro V1"), (22, "Peak Pro V1 · Opal"), (25, "Peak Pro V1 · Indiglow"),
+            (26, "Peak Pro V1 · Guardian"), (51, "Peak Pro"), (71, "Peak Pro V2 · Onyx"),
+            (79, "Peak Pro V2 · Onyx"), (72, "Peak Pro V2 · Pearl"), (80, "Peak Pro V2 · Pearl"),
+            (74, "Peak Pro V2 · Desert"), (75, "Peak Pro V2 · Flourish"),
+            (78, "Peak Pro V2 · Storm"), (81, "Peak Pro V2 · Daybreak"),
+            (83, "Peak Pro V2 · Plasma"), (84, "Peak Pro V2 · Glacier"),
+            (10, "Proxy · Onyx"), (11, "Proxy · Haze"), (14, "Proxy · Pine"),
+            (12, "Proxy · Onyx Core"), (13, "Proxy · Pine Core"), (17, "Proxy · Haze Core"),
+        ];
+        for product in 0u8..=u8::MAX {
+            let expected = known.iter().find(|(code, _)| *code == product).map(|(_, label)| *label);
+            for flag in 0..=3 {
+                assert_eq!(puffco_product_label(&[1, flag, product]), expected, "V1 product {product}, flag {flag}");
+                assert_eq!(puffco_product_label(&[2, flag, product, 0, 0, 0, 0, 0, 0, 0, 0]), expected,
+                    "V2 product {product}, flag {flag}");
+            }
+            assert_eq!(puffco_product_label(&[0, 2, product, 0, 0, 0]), None, "V0 carries no product code");
+            assert_eq!(puffco_product_label(&[1, 4, product]), None);
+            assert_eq!(puffco_product_label(&[2, 4, product, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+            assert_eq!(puffco_product_label(&[3, 2, product]), None);
+        }
+        for n in 0..11 {
+            let payload = [2, 2, 83, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(puffco_product_label(&payload[..n]), None, "truncated V2 header {n}");
+        }
+        // Product bytes under an unrelated company ID never identify Puffco.
+        let m = HashMap::from([(u16::MAX, vec![1, 2, 83])]);
+        assert_eq!(advertisement_model_label("puffco", &m), None);
     }
 
     #[test]

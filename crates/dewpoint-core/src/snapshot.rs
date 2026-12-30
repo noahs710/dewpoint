@@ -47,7 +47,10 @@ pub struct CartaStatusView {
     pub current_temp_f: Option<f32>,
     /// Reported concentrate setting, not a verified active-session target.
     pub reported_setting_f: f32,
-    pub battery_percent: u8,
+    /// Reported percent (0..=100), or unavailable when the device reports an invalid byte.
+    /// Valid numbers retain their existing JSON shape; unavailable is represented by null.
+    #[serde(default)]
+    pub battery_percent: Option<u8>,
     pub charging: bool,
     pub atomizer_present: bool,
     pub remaining_s: u8,
@@ -56,6 +59,14 @@ pub struct CartaStatusView {
 }
 
 impl CartaStatusView {
+    /// Keep externally constructed or deserialized invalid values out of presentation too.
+    pub fn reported_battery_percent(&self) -> Option<u8> {
+        self.battery_percent.filter(|v| *v <= 100)
+    }
+    pub fn battery_display(&self) -> String {
+        self.reported_battery_percent().map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "Unavailable".into())
+    }
     /// Selection wording for the reported preset nibble; 0/unknown is manual mode.
     pub fn preset_label(&self) -> String {
         self.preset

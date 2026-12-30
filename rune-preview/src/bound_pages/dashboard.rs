@@ -598,7 +598,7 @@ fn device_status(s: &Snapshot, m: &DeckView) -> (String, String, Option<f64>, Op
                     None
                 },
                 if *connected && s.carta.as_ref().is_some_and(|c| !c.stale) {
-                    sample.as_ref().map(|v| f64::from(v.battery_percent))
+                    sample.as_ref().and_then(|v| v.reported_battery_percent()).map(f64::from)
                 } else {
                     None
                 },
@@ -1550,13 +1550,16 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
         } else {
             "Unavailable".into()
         };
-        let battery = format!("{}%", v.battery_percent);
+        let battery = v.battery_display();
         let time = format!("{}:{:02}", v.remaining_s / 60, v.remaining_s % 60);
         info = info.child(row().center_y().justify_between()
                 .child(label(if v.charging { "Charging" } else { "Battery" }, 14., 500., MUTED))
-                .child(mono(battery, 22., p.primary)))
-            .child(progress(p, f64::from(v.battery_percent) / 100., p.primary))
-            .child(row().gap(8.)
+                .child(mono(battery, 22., if v.reported_battery_percent().is_some() { p.primary } else { MUTED })));
+        // A missing reading has no level bar; empty is reserved for a reported 0%.
+        if let Some(level) = v.reported_battery_percent() {
+            info = info.child(progress(p, f64::from(level) / 100., p.primary).key("carta-battery-progress"));
+        }
+        info = info.child(row().gap(8.)
                 .child(stat(p, "°", "Reported setting", &setting))
                 .child(stat(p, "#", "Selection", &preset)))
             .child(row().gap(8.)
@@ -2420,6 +2423,26 @@ mod interaction_tests {
             else {
                 assert!(rt.find("dashboard-open-device-picker").is_some());
                 assert!(rt.find("chamber-temperature-display").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn carta_battery_unavailable_is_not_full_or_empty_and_has_no_level_bar() {
+        for (level, expected) in [(Some(0), Some("0%")), (Some(100), Some("100%")), (None, None), (Some(101), None), (Some(255), None)] {
+            let mut snap = crate::synthetic_fixture();
+            snap.carta.as_mut().unwrap().sample.as_mut().unwrap().battery_percent = level;
+            let mut state = State::from_preview_snapshot(snap);
+            state.page(0);
+            let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.));
+            rt.frame(0.0);
+            let texts = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>();
+            assert!(texts.iter().any(|t| t == expected.unwrap_or("Unavailable")), "{level:?}: {texts:?}");
+            assert_eq!(rt.find("carta-battery-progress").is_some(), expected.is_some());
+            assert!(texts.iter().any(|t| t == "Live status"));
+            assert!(texts.iter().any(|t| t == "Preset 1"));
+            if expected.is_none() {
+                assert!(!texts.iter().any(|t| matches!(t.as_str(), "0%"|"100%"|"101%"|"255%")));
             }
         }
     }

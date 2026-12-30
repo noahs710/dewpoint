@@ -23,17 +23,44 @@ mod tests {
             model_label: Some("Peak Pro V2".into()), services: Vec::new(),
         };
         let mut s = Snapshot::default();
-        assert_eq!(picker_labels(&s, &scanned), ("Peak Pro V2".into(), "Lorax advertised; verify family on connect"));
+        assert_eq!(picker_labels(&s, &scanned), ("Peak Pro V2".into(), "Model advertised; verify family on connect"));
         s.connection.status = ConnStatus::Connected;
         s.connection.device_id = Some("B".into());
         s.device = Some(DeviceInfo { family: Family::Proxy, ..Default::default() });
         assert_eq!(picker_labels(&s, &scanned).0, "Peak Pro V2");
         s.connection.device_id = Some("A".into());
-        assert_eq!(picker_labels(&s, &scanned), ("Proxy (verified family)".into(), "Lorax family verified"));
+        assert_eq!(picker_labels(&s, &scanned), ("Proxy".into(), "Family verified (Lorax); conflicting model ad ignored"));
         s.device.as_mut().unwrap().family = Family::Peak;
-        assert_eq!(picker_labels(&s, &scanned), ("Peak Pro V2".into(), "Peak Pro family verified (Lorax)"));
+        assert_eq!(picker_labels(&s, &scanned), ("Peak Pro V2".into(), "Family verified (Lorax); variant advertised only"));
         s.connection.status = ConnStatus::Error;
         assert_eq!(picker_labels(&s, &scanned).0, "Peak Pro V2");
+    }
+
+    #[test]
+    fn marketed_model_and_carta_monitor_provenance_remain_distinct() {
+        use dewpoint_core::{fields::Family, snapshot::DeviceInfo};
+        let mut d=ScannedDevice{id:"selected".into(),name:"Alias says Peak Pro V2".into(),address:String::new(),
+            rssi:None,is_puffco:true,hint:"lorax".into(),model_label:None,services:vec![]};
+        let mut s=Snapshot::default();
+        s.connection.status=ConnStatus::Connected;
+        s.connection.device_id=Some(d.id.clone());
+        s.device=Some(DeviceInfo{family:Family::Peak,..Default::default()});
+        assert_eq!(picker_labels(&s,&d),("Peak Pro".into(),"Family verified (Lorax); exact model unknown"));
+        d.model_label=Some("Peak Pro".into());
+        assert_eq!(picker_labels(&s,&d).1,"Family verified (Lorax); exact model unknown");
+        s.device.as_mut().unwrap().is_demo=true;
+        assert_eq!(picker_labels(&s,&d).1,"Simulator; no physical identity verified");
+        let mut s=crate::synthetic_fixture();
+        s.device=None; s.connection.status=ConnStatus::Connected; s.connection.device_id=Some(d.id.clone());
+        s.carta.as_mut().unwrap().connected=true;
+        // Conflicting advertisement must not be presented as the linked CARTA model.
+        assert_eq!(picker_labels(&s,&d),("CARTA · model unknown".into(),"Monitor only; exact model unknown"));
+        d.hint="carta".into();d.is_puffco=false;d.model_label=Some("CARTA Sport".into());
+        assert_eq!(picker_labels(&s,&d),("CARTA Sport".into(),"Monitor only; model advertised, not verified"));
+        s.carta.as_mut().unwrap().connected=false;
+        assert_eq!(picker_labels(&s,&d).1,"Monitor unavailable; model not verified");
+        s.connection.device_id=Some("unrelated".into());
+        assert_eq!(picker_labels(&s,&d).1,"Model advertised; monitor only");
     }
 
     #[test]
@@ -204,36 +231,60 @@ fn cancel_auto_connect_action(p: Palette, s: &Snapshot, mode: Option<SessionMode
     e
 }
 
-/// A scan model is advertised, not verified. Replace it with the verified
-/// protocol family only for the still-connected matching peripheral; never
-/// inherit the connected name or capability onto another row.
+/// The picker distinguishes a marketed model advertised over Bluetooth from
+/// the protocol family verified by the active connection. Keep the name itself
+/// clean; the evidence line is the authority. Never inherit verification from
+/// another peripheral, a simulator, or a disconnected monitor.
 fn picker_labels(s: &Snapshot, d: &ScannedDevice) -> (String, &'static str) {
-    let connected = s.connection.status == ConnStatus::Connected
-        && s.connection.device_id.as_deref() == Some(d.id.as_str());
-    // Display the clean model name; the separate evidence line explains
-    // verification status and does not grant any device capabilities.
-    let advertised = || d.display_model().to_owned();
-    if connected {
-        if s.carta.is_some() {
-            return (advertised(), "Read-only monitor connected");
-        }
-        if let Some(device) = s.device.as_ref() {
-            let family = device.family.label();
-            // A matching advertisement can still describe the marketed variant,
-            // while the connected Lorax family (not that variant) is verified.
-            if d.model_label.as_deref().is_some_and(|model| {
-                model == family || model.strip_prefix(family).is_some_and(|tail| tail.starts_with(' '))
-            }) {
-                let evidence = match device.family {
-                    dewpoint_core::fields::Family::Peak => "Peak Pro family verified (Lorax)",
-                    dewpoint_core::fields::Family::Proxy => "Proxy family verified (Lorax)",
-                };
-                return (advertised(), evidence);
-            }
-            return (format!("{} (verified family)", family), "Lorax family verified");
-        }
+    let current = !d.id.is_empty() && s.connection.device_id.as_deref() == Some(d.id.as_str());
+    let connected = current && s.connection.status == ConnStatus::Connected;
+    let support = d.candidate_support();
+    let advertised = d.model_label.as_deref().filter(|model| !model.trim().is_empty());
+    let discovery_model = || advertised.unwrap_or_else(|| match d.hint.as_str() {
+        "carta" => "CARTA · model unknown",
+        "legacy" => "Puffco · legacy protocol",
+        _ if d.is_puffco => "Puffco · model unknown",
+        _ => "Bluetooth device",
+    }).to_owned();
+    if current && let Some(carta) = s.carta.as_ref() {
+        // A status-channel handshake is not marketed-model verification. A
+        // conflicting/new advertisement must not label CARTA as Puffco.
+        let model = if support == DeviceCandidateSupport::CartaMonitorCandidate {
+            discovery_model()
+        } else {
+            "CARTA · model unknown".into()
+        };
+        let evidence = match (connected && carta.connected, support == DeviceCandidateSupport::CartaMonitorCandidate && advertised.is_some()) {
+            (true, true) => "Monitor only; model advertised, not verified",
+            (true, false) => "Monitor only; exact model unknown",
+            (false, _) => "Monitor unavailable; model not verified",
+        };
+        return (model, evidence);
     }
-    (advertised(), d.candidate_support().description())
+    if connected && let Some(device) = s.device.as_ref() {
+        let family = device.family.label();
+        if device.is_demo { return (family.into(), "Simulator; no physical identity verified"); }
+        // Firmware API establishes Peak or Proxy, never colorway or generation.
+        // A matching model advertisement is useful but remains a hint.
+        if let Some(model) = advertised {
+            if model != family && model.strip_prefix(family).is_some_and(|tail| tail.starts_with(' ')) {
+                return (model.into(), "Family verified (Lorax); variant advertised only");
+            }
+            if model != family {
+                return (family.into(), "Family verified (Lorax); conflicting model ad ignored");
+            }
+        }
+        return (family.into(), "Family verified (Lorax); exact model unknown");
+    }
+    let evidence = match (support, advertised.is_some()) {
+        (DeviceCandidateSupport::LoraxCandidate, true) => "Model advertised; verify family on connect",
+        (DeviceCandidateSupport::PuffcoCandidate, true) => "Model advertised; verify protocol on connect",
+        (DeviceCandidateSupport::CartaMonitorCandidate, true) => "Model advertised; monitor only",
+        (DeviceCandidateSupport::CartaMonitorCandidate, false) => "Monitor only; verify status channel on connect",
+        (DeviceCandidateSupport::LegacyFirmware, true) => "Model advertised; official firmware update required",
+        _ => support.description(),
+    };
+    (discovery_model(), evidence)
 }
 
 pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
@@ -288,7 +339,11 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
             d.name.as_str()
         };
         let (model, evidence) = picker_labels(s, d);
-        let right = if connected {
+        let right = if connected && s.carta.as_ref().is_some_and(|c| !c.connected) {
+            pill("Unavailable", DIM)
+        } else if connected && s.carta.is_some() {
+            pill("Monitor only", p.primary)
+        } else if connected {
             pill("Connected", p.primary)
         } else if compatible {
             action(
@@ -326,7 +381,7 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
 
     }
     let mut card = col().w(530.).padding(20.).gap(12.)
-        .child(sheet_title("Connect a device", "Puffco control or CARTA 2 / Sport monitoring"))
+        .child(sheet_title("Connect a device", "Puffco control or CARTA 2 / Sport read-only monitoring"))
         .child(sheet_separator())
         .child(
             row()
@@ -387,7 +442,7 @@ pub fn view(p: Palette, s: &Snapshot, mode: Option<SessionMode>, pending: usize,
         }
         card = card.child(sheet_separator()).child(actions).child(label(
             if s.carta.is_some() {
-                "Read only. Close the picker to see the CARTA dashboard."
+                "Monitor only. No heater, profile or light controls are available for CARTA."
             } else {
                 "Remember this device to reconnect when Dewpoint starts."
             },

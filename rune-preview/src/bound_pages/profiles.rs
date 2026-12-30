@@ -1265,7 +1265,7 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
                 .child(label("CARTA monitor", 18.0, 650.0, TEXT).wrap())
                 .child(label("Profiles live on your CARTA. Dewpoint only shows the status CARTA reports.", 12.0, 400.0, MUTED).wrap()))
             .child(pill("Read Only", p.secondary)));
-    let read_only_note = "Dewpoint writes only the UTC clock sync handshake when a CARTA session starts; heat, profile, preset and LED settings are never written.";
+    let read_only_note = "Dewpoint attempts UTC clock sync when the monitor connects; heat, profile, preset and LED settings are never written.";
     let Some(c) = &snap.carta else {
         return page.child(header).child(
             col().key("profiles-carta").w_full().radius(16.0).padding(18.0).gap(10.0)
@@ -1289,12 +1289,14 @@ fn carta_profiles_page(p: Palette, snap: &Snapshot) -> El {
         .child(row().center_y().gap(10.0)
             .child(col().grow(1.0).min_w(0.0).gap(3.0)
                 .child(label(if c.name.is_empty() { "CARTA" } else { c.name.as_str() }, 21.0, 650.0, TEXT).wrap())
-                .child(label(c.model_hint.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or("Model not reported"), 12.0, 450.0, MUTED).wrap()))
+                .child(label(c.model_hint.as_deref().filter(|m| !m.trim().is_empty())
+                    .map(|m|format!("Advertised model hint: {m} (not verified)"))
+                    .unwrap_or_else(||"Exact model not identified".into()), 12.0, 450.0, MUTED).wrap()))
             .child(pill(status, p.secondary)))
         .child(label(hint, 13.0, 450.0, MUTED).wrap());
     if c.connected && !c.stale {
         if let Some(v) = &c.sample {
-            let battery = format!("{}%", v.battery_percent);
+            let battery = v.battery_display();
             let setting = if v.reported_setting_f.is_finite() && v.reported_setting_f > 0.0 {
                 format!("{:.0}°F", v.reported_setting_f)
             } else {
@@ -1740,6 +1742,7 @@ mod family_tests {
         let rt = render(snap, 2, (1440., 1100.));
         let t = texts(&rt);
         assert!(t.contains("CARTA monitor") && t.contains("Read Only"), "{t}");
+        assert!(t.contains("Advertised model hint: CARTA 2 (not verified)"), "{t}");
         assert!(t.contains("Reported setting") && t.contains("480°F"), "{t}");
         assert!(t.contains("Selection") && t.contains("Preset 1") && t.contains("Atomizer"), "{t}");
         assert!(rt.find("profiles-carta").is_some());
@@ -1748,6 +1751,18 @@ mod family_tests {
         let low = t.to_ascii_lowercase();
         assert!(!low.contains("puffco") && !low.contains("vapor") && !low.contains("boost"), "{t}");
         assert!(!low.contains("native mood") && !low.contains("flash slot"), "{t}");
+    }
+
+    #[test]
+    fn carta_profile_battery_uses_unavailable_not_clamped_percent() {
+        for (level, expected) in [(Some(0), "0%"), (Some(100), "100%"), (None, "Unavailable"), (Some(101), "Unavailable"), (Some(255), "Unavailable")] {
+            let mut snap = crate::synthetic_fixture();
+            snap.carta.as_mut().unwrap().sample.as_mut().unwrap().battery_percent = level;
+            let rt = render(snap, 2, (1440., 1100.));
+            let t = texts(&rt);
+            assert!(t.contains(expected) && t.contains("Preset 1"), "{level:?}: {t}");
+            if expected == "Unavailable" { assert!(!t.contains("100%") && !t.contains("101%") && !t.contains("255%"), "{t}"); }
+        }
     }
 
     #[test]

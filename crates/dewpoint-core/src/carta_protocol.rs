@@ -24,7 +24,8 @@ pub struct Telemetry {
     pub remaining_s: u8,
     pub current: Option<u16>,
     pub concentrate_target: u16,
-    pub battery_percent: u8,
+    /// None for an out-of-range reported byte; 0 and 100 are valid percentages.
+    pub battery_percent: Option<u8>,
     pub charging: bool,
     pub preset: Option<u8>,
 }
@@ -44,7 +45,7 @@ pub fn parse_status(frame: &[u8]) -> Result<Telemetry, DecodeError> {
         remaining_s: frame[5],
         current: attached.then(|| u16::from_be_bytes([frame[6], frame[7]])),
         concentrate_target: u16::from_be_bytes([frame[10], frame[11]]),
-        battery_percent: frame[12].min(100),
+        battery_percent: Some(frame[12]).filter(|v| *v <= 100),
         charging: frame[16] != 0,
         preset,
     })
@@ -86,7 +87,7 @@ mod tests {
         assert_eq!(t.unit, Some(TempUnit::Celsius));
         assert_eq!(t.current, Some(25)); assert_eq!(t.concentrate_target, 256);
         assert_eq!(t.preset, Some(3)); assert_eq!(t.remaining_s, 42);
-        assert_eq!(t.battery_percent, 84); assert!(t.charging); assert!(t.atomizer_present);
+        assert_eq!(t.battery_percent, Some(84)); assert!(t.charging); assert!(t.atomizer_present);
     }
     #[test] fn fahrenheit_conversion() {
         let mut p = packet(); p[3] = 0x11; p[6] = 0; p[7] = 77;
@@ -108,7 +109,7 @@ mod tests {
         assert_eq!(active.remaining_s, 45);
         assert_eq!(active.current, Some(231));
         assert_eq!(active.concentrate_target, 225);
-        assert_eq!(active.battery_percent, 82);
+        assert_eq!(active.battery_percent, Some(82));
         let standby = parse_status(&hex("99 14 00 11 11 00 005d 0149 01be 4e 02 b4 37 00 81 00 99")).unwrap();
         assert_eq!(standby.unit, Some(TempUnit::Fahrenheit));
         assert!(!standby.atomizer_present && !standby.charging);
@@ -116,25 +117,36 @@ mod tests {
         assert_eq!(standby.remaining_s, 0);
         assert_eq!(standby.current, None);
         assert_eq!(standby.concentrate_target, 446);
-        assert_eq!(standby.battery_percent, 78);
+        assert_eq!(standby.battery_percent, Some(78));
         let manual = parse_status(&hex("99 14 40 22 00 00 0011 00a5 00f0 4e 58 b4 37 00 80 00 99")).unwrap();
         assert_eq!(manual.preset, None);
         assert!(manual.atomizer_present && !manual.charging);
         assert_eq!(manual.current, Some(17));
         assert_eq!(manual.concentrate_target, 240);
-        assert_eq!(manual.battery_percent, 78);
+        assert_eq!(manual.battery_percent, Some(78));
     }
     #[test] fn unknown_field_values_are_tolerated_not_dropped() {
         let mut p = packet(); p[3] = 0x33; p[12] = 101; p[16] = 2;
         let t = parse_status(&p).unwrap();
         assert_eq!(t.unit, None);
-        assert_eq!(t.battery_percent, 100);
+        assert_eq!(t.battery_percent, None);
         assert!(t.charging);
         assert_eq!(t.current, Some(25));
         let mut q = packet(); q[12] = 0xff; q[16] = 0;
         let t = parse_status(&q).unwrap();
-        assert_eq!(t.battery_percent, 100);
+        assert_eq!(t.battery_percent, None);
         assert!(!t.charging);
+    }
+    #[test] fn battery_percent_boundary_preserves_other_telemetry() {
+        let baseline = parse_status(&packet()).unwrap();
+        for (raw, expected) in [(0, Some(0)), (100, Some(100)), (101, None), (255, None)] {
+            let mut p = packet();
+            p[12] = raw;
+            let observed = parse_status(&p).unwrap();
+            let mut want = baseline.clone();
+            want.battery_percent = expected;
+            assert_eq!(observed, want, "raw battery {raw}");
+        }
     }
     #[test] fn bad_length() { let p = packet(); for n in 0..20 { assert_eq!(parse_status(&p[..n]), Err(DecodeError::Length)); } }
     #[test] fn malformed_status() {

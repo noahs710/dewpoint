@@ -898,7 +898,7 @@ fn voice_status_summary(query:VoiceStatusQuery,s:&dewpoint_core::snapshot::Snaps
         if carta.stale {return stale;}
         let Some(v)=&carta.sample else {return unavailable;};
         return match query {
-            Battery if v.battery_percent<=100=>format!("Battery: {}%.",v.battery_percent),
+            Battery=>v.reported_battery_percent().map(|level|format!("Battery: {level}%.")).unwrap_or(unavailable),
             Temperature=>v.current_temp_f.filter(|f|f.is_finite()&&v.atomizer_present)
                 .map(|f|format!("Current temperature: {f:.0} F.")).unwrap_or(unavailable),
             Session=>format!("CARTA reports {} seconds remaining. Session activity is not independently verified.",v.remaining_s),
@@ -2686,6 +2686,20 @@ mod tests {
         let (_,note)=manual_voice_review(&dewpoint_voice::VoiceCommand::StartDabSpecified{temp_f:510.,duration_s:60});
         assert!(note.contains("510")&&note.contains("60 seconds")&&note.contains("Not executed"));
     }
+    #[test]
+    fn carta_voice_battery_reports_zero_full_or_unavailable_without_losing_telemetry() {
+        let mut snap = crate::synthetic_fixture();
+        snap.connection.status = dewpoint_core::snapshot::ConnStatus::Connected;
+        let now = 20_000;
+        for (level, expected) in [(Some(0), "Battery: 0%."), (Some(100), "Battery: 100%."), (None, "Current device readings are unavailable."), (Some(101), "Current device readings are unavailable."), (Some(255), "Current device readings are unavailable.")] {
+            snap.carta.as_mut().unwrap().sample.as_mut().unwrap().battery_percent = level;
+            assert_eq!(voice_status_summary(VoiceStatusQuery::Battery, &snap, now), expected);
+            assert!(voice_status_summary(VoiceStatusQuery::Temperature, &snap, now).starts_with("Current temperature:"));
+        }
+        snap.carta.as_mut().unwrap().stale = true;
+        assert!(voice_status_summary(VoiceStatusQuery::Battery, &snap, now).contains("stale"));
+    }
+
     #[test]
     fn voice_settings_offer_optional_whisper_wake() {
         use rune::{Env,Runtime};
