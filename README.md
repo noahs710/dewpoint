@@ -1,78 +1,73 @@
 # Dewpoint
 
-**Local-first desktop companion for Puffco Peak Pro, Puffco Proxy, CARTA 2 and CARTA Sport — rebuilt in native Rust on the [Rune](https://github.com/anomalyco/rune) UI framework.**
+Windows 10/11 x64 · Bluetooth LE · Local storage · No account
 
-No account, no cloud, no analytics upload. Recorded device telemetry, profiles, curves and preferences stay in local files on your PC.
+[Download installer](https://github.com/noahs710/dewpoint/releases/latest/download/Dewpoint-Setup.exe) · [Portable ZIP](https://github.com/noahs710/dewpoint/releases/latest) · [Hardware limits](#safety-and-hardware-status) · [Build](#build-from-source)
 
-```
-Windows x64   ·   Rust + Rune (no egui in the active app)   ·   MIT License   ·   v1.5.0 (Connect)
-```
-
-![Dewpoint Control Deck](docs/screenshots/rune/01_dashboard.png)
-
-> Screenshots are real Rune renders of the app in its device-free preview mode. Device telemetry shown in fixture captures (scores, profiles, themes) is synthetic.
-
-## Dewpoint 1.5 — Connect
-
-Connect 1.5.0 focuses on responsive connections, verified device capabilities, an adaptive HUD, local voice accuracy and connection diagnostics. All development happens on **main**. The signed stable download is published through the release workflow; check GitHub Releases for the currently available version. See [the Connect checklist](docs/1.5-connect-checklist.md) for scope and verified progress.
-
-Optional spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or the existing [Kokoro](docs/local-kokoro-tts.md) provider. Pocket is recommended for fresh users; existing verified Kokoro installations remain selectable. The public package uses CPU speech output on demand; resident Pocket streaming and the separately qualified Whisper Vulkan runtime remain optional development qualifications, not bundled public runtimes. The spoken model is independent of microphone recognition and must be explicitly installed. The local development [qualified Whisper Vulkan path](docs/local-whisper-vulkan.md) supports prewarmed Tiny/Base speech recognition with Auto/CPU/GPU preference, checked device placement and current memory reserve.
-
-## Session history, settings & reports
-
-**Settings** has searchable sections. The section menu stays beside the controls on wide windows and moves above them in a compact window. Use **General** for recording, startup and Bluetooth, **Hands-Free & AI** for speech, **Data & updates** for backups and recovery, or **Progress** for usage summaries and optional break reminders.
-
-In **Session History**, open **Library** to find recorded telemetry by profile, date or device. The calendar uses local dates. Select a session for replay or a privacy review before saving an animated SVG under `reports`. Choose **+ Compare** on up to four sessions and open **Compare** to scrub their temperatures together. Saved groups refer to original session IDs.
-
-**Reports** opens with a summary by default. Select **Show details** to inspect stability, battery, maintenance and supporting records. It compares local calendar weeks or months with the preceding 90 days. Select a daily bar to open its sessions. **Ask history** handles a limited set of offline questions such as “Most stable this month” or “Best score last week” and links to the supporting records. Missing chamber or battery history stays unavailable. Earlier scores keep their original algorithm and values.
-
-On the disconnected Control Deck, the model name changes every 2.5 seconds. The names describe supported models. Only the device picker selects a device. Pairing help or reduced motion shows all four names together. CARTA support is experimental, with telemetry-only app controls and a UTC clock-sync handshake after BLE subscription. Advertised variants are hints, not verified marketed models. In-app status messages appear at the upper left. Hover over one to keep it visible or dismiss it without changing the underlying action.
-
-## Download
-
-| | |
+| Device | Support |
 |---|---|
-| **[Dewpoint-Setup.exe](https://github.com/noahs710/dewpoint/releases/latest/download/Dewpoint-Setup.exe)** | Recommended. A small installer that downloads the latest signed release from GitHub Releases, verifies it and puts Dewpoint on your PC. |
-| **[Portable ZIP](https://github.com/noahs710/dewpoint/releases/latest)** | `Dewpoint-<version>-windows-x64.zip`. Extract the whole archive to a writable folder and run `Dewpoint.cmd`. Close any other Dewpoint build first. |
+| Puffco Peak Pro and Proxy with Lorax | Live readings, session controls, profiles, heat curves and lighting |
+| CARTA 2 and CARTA Sport | Experimental monitoring only. No heating or settings controls. |
 
-- Requires Windows 10/11 x64 and Bluetooth LE for device connections. If Windows reports a missing `VCRUNTIME140` DLL, install the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
-- The portable ZIP ships launchers for each mode: `Dewpoint.cmd` (normal app, real engine and your existing data), `Dewpoint-Isolated-Data.cmd` (normal app with a separate test Store and AI directory), `Device-Free-Preview.cmd` (read-only UI, no Store/Bluetooth/services) and `Simulator.cmd` (temporary in-memory virtual device).
-- Keep a backup of `%APPDATA%\Dewpoint\store.json` (or your `DEWPOINT_DATA_DIR` folder) before switching builds. Do not run two Dewpoint builds against the same data folder or device at the same time.
+**Supervise every session.** If readings look wrong, press Stop or power off the device.
 
-## What is Dewpoint?
+![Control Deck with sample replay](docs/screenshots/rune/01_dashboard.png)
 
-Dewpoint is an independent, local desktop control deck for Puffco devices. It talks to a Lorax-protocol **Peak Pro** or **Proxy** over Bluetooth LE, shows live chamber telemetry, and drives sessions, heat curves, flash profiles and the device's Mood Lights LED — plus recorded session telemetry, achievements and a local REST/WebSocket API.
+## Quick start
 
-Dewpoint uses the Rune-native desktop UI introduced in 1.0.0, with shared Rust core, API and voice crates. The superseded egui frontend and one-time migration source snapshots have been retired from the active checkout; they remain recoverable from Git history.
+The installer verifies the latest signed package. For the ZIP, extract the entire archive to a writable folder and choose a launcher.
 
-## Features
-
-- **Control Deck** — live chamber temperature, target, heater state, battery and charging; Start / Stop / Boost, fine temperature and time tuning; a four-slot flash profile grid, recent activity, daily challenge and session heat curve.
-- **Heat Curve Studio** — piecewise temperature-over-time curves (350–590 °F, 0–120 s, up to 24 keyframes, Linear / Smooth / Hold segments), five editable shape starters (Level, Rise, Fall, Arch, Valley), a custom-first draggable keyframe editor, one-click checksum-protected `DEW1-` share codes, and a Dynamic Thermal Governor that steps the device through a curve with readback checks, a 600 °F emergency cutoff and scratch-slot restore.
-- **Flash Profiles** — edit and save the four on-device profile slots (name, temperature, duration, vapor intensity, boost, LED colour and native mood where the device format supports it). Existing Peak XL values remain intact; new XL requires recognition of a compatible 3DXL chamber.
-- **Mood Lights** — 15 effects, 12 palettes, 24 scenes, 8 built-in shows, a custom show editor, local schedules, session glow, stealth mode and on-device lighting program upload where compatible firmware accepts it.
-- **Session History & Achievements** - new v3 records show observed thermal telemetry: valid temperature samples, coverage, target-band sample tracking, temperature spread, error, overshoot, recorded timer and power availability. These are device observations, not a user skill, draw-strength or material-extraction score. Earlier scores and earned rewards are preserved as legacy history; old heat/time-based challenges are retired. Missing or stale data is not a zero measurement.
-- **Upcoming thermal grade (unreleased)** - a forgiving, playful device-temperature tracking grade with a reachable S+ for sufficiently observed stable tracking, not a measure of personal skill, inhalation or material extraction. It will not reward staying heated longer or consuming more. Short or incomplete traces with too little trustworthy data remain ungraded; no missing reading is treated as zero. Earlier scores and records stay intact. This is a development goal, not a feature of the published 1.5.0 build or a verified physical-device result.
-- **Appearance** — 16 locally persisted themes, independent main-window and HUD opacity, adjustable glass tint and reflections.
-- **Device-aware settings** — Settings and profile rows adapt to the connected family: Peak Pro vs Proxy fields, and CARTA read-only telemetry rows with no write controls. The connected family and last-used preferences are remembered in the local store.
-- **Command palette & shortcuts** — `Ctrl+K` palette, `Ctrl+1`…`Ctrl+8` page jumps, `Ctrl+Alt+H` HUD toggle, `?` shortcut sheet, `Esc` to close.
-- **HUD overlay** — a frameless, always-on-top glass card with Full / Compact / Tiny / Micro layouts that reflow as you resize it.
-- **Voice control (optional)** — local Whisper speech recognition exclusively, with family-specific default wake words (Puffco for Puffco devices, Carta for CARTA), an optional custom phrase, and a configurable wake-only UI phrase window (1.5-10 s, default 4 s). Choose Enable voice in Settings to prepare the selected local speech tier (Base Balanced (~150 MiB including its runtime) for pristine Windows desktop setups; existing preferences stay unchanged and Tiny Fast remains selectable), verify the local runtime, use the saved exact microphone or Auto (the only available voice microphone, or uniquely active eligible input), and start capture on that single endpoint. Auto does not change the Windows default or switch inputs while listening; if the signal is ambiguous, choose a microphone manually. Nothing opens the microphone or downloads at app launch. Local Whisper accepts an exact wake followed by a natural UI command, including common polite fillers and a short UI-only wake window. Wake mode defaults to Required. Optional mode can admit direct commands through the same command checks. Routine Stop and idle profile selection use the existing scoped physical controls. Fresh installs default to Direct start: a bounded, clear wake + Start request (for example "Puffco, start a dab", "Puffco start", or "Puffco, heat it up") immediately requests the existing guarded active profile, with no countdown or second phrase. Confirm is available as an optional setting that requires a separate exact wake + confirm start phrase. After an admitted Start, an eight-second one-use stop-only grace permits a clear stop/cancel without another wake for the same start. Corrected, negated, quoted, partial, mixed Start/Stop or ambiguous Direct phrases never heat; mixed Stop takes priority. A spoken explicit temperature and duration is recognized as a separate request and shown for review rather than silently using the active profile; it is not automatically executed. Direct Start continues to use the active profile unchanged. Voice navigation, HUD placement and mute use the recognized app action. HUD feedback distinguishes heard text from the actual route result. Ask for battery, measured temperature, session, connected device, or active profile to receive a read-only status answer without foreground activation. In Required mode, a command without the active wake phrase is rejected unless its specific UI-only or Stop follow-up is armed. No Windows speech fallback or online dictation is available. Normal physical controls retain the same device and thermal admission checks. Off until started; `DEWPOINT_NO_VOICE=1` disables it.
-- **Voice Coach** — optional automatic HUD status cues based on current device readings, separate from voice commands. Captions can appear during Whisper listening when no user phrase or reply is active; spoken Coach output requires a confirmed stopped microphone. Configure under Settings → Coach & display. It does not measure breathing or control heat.
-- **Hands-Free navigation** — use the Settings guide for numbered pages, spoken settings search, Back, pause/resume, repeat and recovery. Ctrl+Shift+M opens setup or toggles mute. Voice recognition and audible response under real conditions remain owner-validation gates.
-- **Optional local services** - a loopback-only REST + WebSocket API on `127.0.0.1:8137` (OpenAPI 3.0 at `/api/openapi.json`). The API is off until explicitly started and read-only by default; a separate local **Start API with device controls** action admits writes for that listener only. Stop and explicitly restart to change modes. No voice or remote command can promote a read-only listener.
-- **Optional local AI** — off, speech only, or speech + vision. Whisper speech models can be installed and selected independently (Tiny Fast, Base Balanced, Small Accuracy); vision uses the separately installed SmolVLM runtime and explicit image input. Voice-only mode never requires the vision model. Turning on an AI mode is not a microphone start: use Enable voice for the default live local speech setup, or explicitly use Record (and Finish) or choose a WAV file for local transcription. Review the transcript and click Apply for a supported UI action. The vision tier requires speech mode and an explicitly selected image. Downloads use pinned upstream checksums; no automatic capture or download occurs. Components live under `%LOCALAPPDATA%\Dewpoint\ai` (override `DEWPOINT_AI_DIR`). `dewpoint-ai-cli` offers explicit feature and model operations.
-- **CARTA 2 / CARTA Sport monitor (experimental)** — read-only telemetry compatibility path. The only application command is a UTC clock-sync handshake after BLE subscription; subscription itself can change the CCCD state; no CARTA heat, profile, preset or LED settings are changed. First-try improvements: a UTC clock-sync handshake sent right after subscribe, tolerant advertisement and status parsing (invalid battery readings are unavailable, not 100%; API clients receive `carta.sample.battery_percent: null`, unknown charge/setting values are nullable, and explicit `selection` distinguishes manual, preset, standby and unknown), up to 3 read retries, a 6 s scan settle window, and per-run `CARTA-report.txt` log events (`HandshakeSent`, `HandshakeFailed`, `ReadFallback`, `ReadFailed`, `ReadNoStatus`, `FirstStatus`, `Streaming`, `StatusExpired`, `LinkLost`).
-
-### Screenshots
-
-| | |
+| Launcher | Mode |
 |---|---|
-| ![Appearance themes](docs/screenshots/rune/02_appearance.png) Appearance — 16 themes, glass and opacity | ![Mood Lights](docs/screenshots/rune/03_lantern.png) Mood Lights — scenes, effects and shows |
-| ![Flash Profiles](docs/screenshots/rune/04_profiles.png) Flash Profiles | ![Session result](docs/screenshots/rune/05_result.png) Session result card |
-| ![Heat Curve Studio](docs/screenshots/rune/06_curves.png) Heat Curve Studio | ![Control Deck live](docs/screenshots/09_dashboard_live.png) Legacy egui capture of a live Control Deck (reference only) |
+| `Device-Free-Preview.cmd` | Try the dashboard without Bluetooth, services or access to your data. |
+| `Simulator.cmd` | Virtual device. Changes disappear on close. |
+| `Dewpoint.cmd` | Live app with your saved data. |
+| `Dewpoint-Isolated-Data.cmd` | Live app with separate data and AI folders. |
 
-More captures and the parity notes live in [docs/](docs/) and [rune-parity/](rune-parity/).
+Back up `%APPDATA%\Dewpoint\store.json` or your `DEWPOINT_DATA_DIR` before switching builds. Close other builds using the same device or folder. For a missing `VCRUNTIME140` DLL, install the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
+| Search | Pages | HUD | Hands-Free / mute | Shortcuts | Close panel |
+|---|---|---|---|---|---|
+| `Ctrl+K` | `Ctrl+1–8` | `Ctrl+Alt+H` | `Ctrl+Shift+M` | `?` | `Esc` |
+
+## Dashboard
+
+Screenshots show the development build with synthetic data. The published version may differ.
+
+| Page | Actions |
+|---|---|
+| **Control Deck** | Use **Find devices** to select a device. Offline, play the sample at 4× or open a recent session. Drag the chart or use the arrow keys, Home and End. |
+| **Heat Curve Studio** | Choose a starter, drag keyframes and save a draft. Supports up to 24 points, linear, smooth or hold segments, and `DEW1-` share codes. |
+| **Flash Profiles** | Edit four slots. Available fields depend on the device. New XL settings require a compatible 3DXL chamber. |
+| **Mood Lights** | Preview effects, palettes and shows. Schedule lighting or send a program to supported firmware. |
+| **Session History** | Filter by device, date or profile. Replay a session, compare up to four traces or review an SVG before export. Select a bar in Reports to open that day's sessions. |
+| **Achievements** | Review progress and device care. Thermal grades describe device temperature tracking only. Incomplete traces stay ungraded. Legacy records retain their original scores. |
+| **Settings** | Search for recording, Bluetooth, voice, data recovery or updates. |
+| **Appearance** | Choose a theme and adjust blur, tint, reflections and window or HUD opacity. |
+
+| Heat Curve Studio | Mood Lights |
+|---|---|
+| ![Five starter shapes](docs/screenshots/rune/06_curves.png) | ![Lighting preview](docs/screenshots/rune/03_lantern.png) |
+| **Flash Profiles** | **Appearance** |
+| ![Profile editor](docs/screenshots/rune/04_profiles.png) | ![Glass controls](docs/screenshots/rune/02_appearance.png) |
+
+## Optional controls
+
+### Hands-Free
+
+Voice starts off. **Settings → Hands-Free & AI** configures local Whisper and microphone input. Auto uses one active input. Select a microphone if several are active. Dewpoint leaves the Windows default unchanged.
+
+- **Wake phrase** defaults to Required. Use Puffco, Carta or a custom phrase. With Required enabled, say the wake phrase and device command together. The separate follow-up window accepts app commands only.
+- **Start right away** is the default. A recognized Start can activate the current profile without a countdown or second phrase. **Ask me first** requires a separate confirmation. Spoken temperature and duration requests open for review. Device checks apply in both modes.
+- **Stop** takes priority. After an accepted voice start, one stop or cancel is available without a wake phrase for eight seconds.
+- **Voice Coach** shows optional HUD cues. Spoken coaching requires the microphone to be stopped. Check recognition and audible responses in your environment before relying on them.
+
+Spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or [Kokoro](docs/local-kokoro-tts.md). [Whisper Vulkan](docs/local-whisper-vulkan.md) is optional. Set `DEWPOINT_NO_VOICE=1` to disable voice.
+
+### Local AI and API
+
+- **Local AI** requires an explicit download. Record or select a WAV for transcription, then review before applying a command. Vision requires speech mode, SmolVLM and a selected image. Models use `%LOCALAPPDATA%\Dewpoint\ai` or `DEWPOINT_AI_DIR`.
+- **REST and WebSocket** use `127.0.0.1:8137` by default. The API starts off. Start it locally for read-only access, or choose **Start API with device controls** for writes. Stop and restart to change modes. The schema is at `/api/openapi.json`.
 
 ## Signed automatic updates
 
