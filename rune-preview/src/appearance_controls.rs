@@ -183,7 +183,7 @@ impl Tab {
 }
 
 pub(crate) fn tabs(s:&State,p:Palette)->El {
-    let mut bar=row().key("appearance-tabs").w_full().min_w(0.).gap(4.).padding(4.).radius(12.).fill(ca(p.base,0.32));
+    let mut bar=crate::settings_nav::tab_bar(p).key("appearance-tabs");
     for (tab,key,title) in [
         (Tab::Themes,"browse-theme-catalogue","Themes"),
         (Tab::Glass,"appearance-glass","Glass"),
@@ -191,10 +191,7 @@ pub(crate) fn tabs(s:&State,p:Palette)->El {
         (Tab::Hud,"browse-hud-appearance","HUD")
     ] {
         let active=s.experience.appearance_tab==tab;
-        let item=el().key(key).label(title).role("button").focusable(true).checked(active)
-            .h(34.).grow(1.).flex_basis(0.).min_w(0.).center().radius(8.)
-            .child(label(title,13.,if active {650.}else{500.},if active {TEXT}else{MUTED}));
-        bar=bar.child(crate::interactive_feedback(crate::settings_nav::selection_face(item,p,active),p.primary,true)
+        bar=bar.child(crate::settings_nav::tab(p,title,active).min_w(0.).key(key)
             .on_press(move |s:&mut State,tx:&mut Tx|{
                 s.experience.appearance_tab=tab;
                 tx.scroll_to_instant("appearance-page",0.,0.);

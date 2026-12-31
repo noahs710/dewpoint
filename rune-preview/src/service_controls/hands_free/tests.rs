@@ -184,7 +184,7 @@ fn voice_local_settings_and_progress_use_real_ui_routes_without_device_dispatch(
     assert!(rt.state.service_ui.voice_route_note.as_deref().unwrap().contains("100%"));
     say(&mut rt,"open progress");
     assert_eq!(rt.state.page,5);
-    assert!(rt.state.achievement_progress);
+    assert_eq!(rt.state.achievement_tab,crate::bound_pages::achievements::Tab::Progress);
     assert!(rt.find("progress-v2").is_some());
     say(&mut rt,"scroll down");
     say(&mut rt,"go back");

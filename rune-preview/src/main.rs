@@ -33,6 +33,7 @@ mod intelligence;
 mod monitor;
 mod studio;
 mod unlockables;
+mod challenges;
 mod layout_editor;
 mod flow;
 mod updater;
@@ -136,7 +137,7 @@ struct State {
     service_ui: service_controls::ServiceUi,
     history_filter: read_views::SessionFilter,
     achievement_filter: read_views::AchievementFilter,
-    achievement_progress: bool,
+    achievement_tab: bound_pages::achievements::Tab,
     selected_session: Option<String>,
     selected_session_detail: Option<dewpoint_core::session::SessionRecord>,
     history_actions: history_scoped_actions::ScopedHistoryActions,
@@ -155,7 +156,6 @@ struct State {
     timed_dab: Option<service_controls::TimedDab>,
     last_action: Option<core_bridge::ActionResult>,
     last_device_action: Option<(core_bridge::ActionId, core_bridge::PendingDevice, Option<u64>)>,
-    quiet_action: Option<core_bridge::ActionId>,
     pending_since: Option<f64>,
     action_tracker: action_receipts::ActionTracker,
     last_tracked: Option<action_receipts::Finished>,
@@ -166,8 +166,9 @@ struct State {
     result_overlay: result_overlay_model::ResultOverlay,
     result_dismiss_pending: Option<(core_bridge::ActionId, String)>,
     unlock_queue: Vec<unlockables::Unlock>,
+    unlocks_initialized: bool,
     hud_preview_owned: bool,
-    profile_name_edit: rune::TextEdit,
+    profile_draft: unlockables::ProfileDraft,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ErrorPopupKind {
@@ -292,7 +293,7 @@ impl State {
             service_ui: Default::default(),
             history_filter: Default::default(),
             achievement_filter: Default::default(),
-            achievement_progress: false,
+            achievement_tab: bound_pages::achievements::Tab::Badges,
             selected_session: None,
             selected_session_detail: None,
             history_actions: Default::default(),
@@ -306,7 +307,6 @@ impl State {
             timed_dab: None,
             last_action: None,
             last_device_action: None,
-            quiet_action: None,
             pending_since: None,
             action_tracker: Default::default(),
             last_tracked: None,
@@ -318,28 +318,13 @@ impl State {
             result_overlay: Default::default(),
             result_dismiss_pending: None,
             unlock_queue: Vec::new(),
+            unlocks_initialized: false,
             hud_preview_owned: false,
-            profile_name_edit: rune::TextEdit::new(""),
+            profile_draft: unlockables::ProfileDraft::read(&experience::Experience::default()),
         }
     }
 }
 impl State {
-    fn submit_daily_action(&mut self, op: dewpoint_core::engine::Op) {
-        if self.bridge.pending_count() != 0 {
-            return;
-        }
-        let quiet = matches!(&op, dewpoint_core::engine::Op::DismissDaily | dewpoint_core::engine::Op::ShowDaily);
-        match self.submit_preview_or_attached(op) {
-            Ok(id) if quiet => {
-                self.quiet_action = Some(id);
-                if !self.action_feedback.checking_session() {
-                    self.action_feedback.dismiss();
-                }
-            }
-            Ok(_) => {}
-            Err(e) => self.action_note = Some(format!("Couldn't update the daily challenge: {e}")),
-        }
-    }
     fn submit_preview_or_attached(
         &mut self,
         op: dewpoint_core::engine::Op,
@@ -681,10 +666,17 @@ impl State {
     }
     fn evaluate_popups(&mut self) -> bool {
         let snap = self.bridge.snapshot();
+        let previous_unlock_count = self.unlock_queue.len();
         let fresh = crate::unlockables::evaluate(self, &snap);
-        let mut opened = !fresh.is_empty();
-        self.unlock_queue.extend(fresh);
-        if self.navigation.overlay == navigation_model::Overlay::None {
+        if self.unlocks_initialized {
+            if snap.settings.notify_unlocks {self.unlock_queue.extend(fresh);}
+        } else {
+            self.unlocks_initialized = !snap.achievements.is_empty() || !fresh.is_empty();
+        }
+        let mut opened = self.navigation.overlay == navigation_model::Overlay::Unlock && self.unlock_queue.len() != previous_unlock_count;
+        if self.navigation.overlay == navigation_model::Overlay::None
+            && !self.action_feedback.checking_session() && self.experience.layout.is_none()
+            && self.error_popup.is_none() && self.result_overlay.visible(&snap).is_none() {
             if !self.unlock_queue.is_empty() {
                 self.navigation.open(navigation_model::Overlay::Unlock);
                 opened = true;
@@ -740,6 +732,7 @@ impl State {
         !self.physical_pending.is_empty()
             || self.service_ui.control_pending()
             || self.experience.backups.busy()
+            || self.experience.card_export.is_some()
             || self.ai_loading.is_some()
             || self.ai.as_ref().is_some_and(ai_controls::AiService::busy)
             || self.voice_auto_setup_pending()
@@ -968,17 +961,6 @@ impl State {
     }
 
     fn poll_action_feedback(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        if let Some(qid) = self.quiet_action {
-            if let Some(receipt) = self.last_action.as_ref().filter(|r| r.id == qid) {
-                let ok = receipt.outcome.is_ok();
-                self.quiet_action = None;
-                if ok {
-                    // Quiet daily actions must not clear an accepted Start/Stop
-                    // while we are still awaiting its real operating-state sample.
-                    self.last_action = None;
-                }
-            }
-        }
         let pending_live = self.bridge.pending_count() != 0 || self.service_ui.control_pending();
         if pending_live {
             self.pending_since.get_or_insert(now);
@@ -986,8 +968,7 @@ impl State {
             self.pending_since = None;
         }
         let device = self.bridge.pending_device();
-        let pending_visible = pending_live && (device.is_some() || (self.quiet_action.is_none()
-            && self.pending_since.is_some_and(|started| now - started >= 0.45)));
+        let pending_visible = pending_live && (device.is_some() || self.pending_since.is_some_and(|started| now - started >= 0.45));
         let pending = if pending_visible {
             self.bridge.pending_count().max(usize::from(self.service_ui.control_pending()))
         } else {
@@ -1022,7 +1003,7 @@ impl State {
         let (changed, wake) = self.action_feedback.observe(next, now);
         if let Some(delay) = wake { tx.wake_after(delay); }
         else if pending_live && !pending_visible { tx.wake_after(std::time::Duration::from_millis(150)); }
-        changed || self.evaluate_popups()
+        self.evaluate_popups() || changed
     }
     fn page(&mut self, i: usize) {
         self.experience.sample.pause();
@@ -1038,8 +1019,9 @@ impl State {
             self.remember_hands_free_location();
         }
         self.page = i;
+        if i==5{self.achievement_tab=bound_pages::achievements::Tab::Badges;}
         self.navigation.page = i;
-        self.navigation.open(navigation_model::Overlay::None);
+        self.overlay(navigation_model::Overlay::None);
         if i == 6 && self.live_launch && cfg!(windows) { self.refresh_windows_startup(); }
     }
     fn refresh_windows_startup(&mut self) {
@@ -1104,15 +1086,14 @@ impl State {
     }
     fn overlay(&mut self, overlay: navigation_model::Overlay) {
         if self.navigation.overlay == navigation_model::Overlay::Unlock && overlay == navigation_model::Overlay::None && !self.unlock_queue.is_empty() {
-            self.unlock_queue.remove(0);
+            self.unlock_queue.clear();
         }
         if self.navigation.overlay == navigation_model::Overlay::Cleaning && overlay == navigation_model::Overlay::None {
             let snap = self.bridge.snapshot();
             crate::flow::mark_cleaning_notified(&mut self.experience, &snap, self.live_launch);
         }
         if overlay == navigation_model::Overlay::Profile {
-            let name = crate::unlockables::profile_string(&self.experience, "profile_name");
-            self.profile_name_edit = rune::TextEdit::new(name);
+            self.profile_draft = unlockables::ProfileDraft::read(&self.experience);
         }
         if overlay != navigation_model::Overlay::CurveRunConfirm {
             self.curve_run_confirmation.dismiss();
@@ -1165,6 +1146,10 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         if matches!(&event.key, R::Escape) {
             s.dismiss_error_popup();
         }
+        return true;
+    }
+    if matches!(event.key,R::Escape) && matches!(s.navigation.overlay,Overlay::Unlock|Overlay::Cleaning|Overlay::Profile) {
+        s.overlay(Overlay::None);
         return true;
     }
     if s.navigation.overlay == Overlay::None && !tx.text_focused() {
@@ -1386,7 +1371,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         if i == 6 && !compact {
             nav = nav.child(el().w_full().h(1.).fill(ca(p.tint, 0.10)));
         }
-        let active = s.page == i;
+        let active = s.page == i && (i != 5 || s.achievement_tab != bound_pages::achievements::Tab::Challenges || s.experience.layout.is_some());
         let mut entry = row()
             .key(format!("nav-{id}"))
             .role("button")
@@ -1395,7 +1380,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
             .checked(active)
             .focusable(true)
             .w_full()
-            .h(if short { 34. } else if compact { 38. } else { 42. })
+            .h(if short { 30. } else if compact { 38. } else { 42. })
             .radius(if narrow { 10. } else { 9. })
             .px(if narrow { 0. } else { 13. })
             .gap(if narrow { 0. } else { 10. })
@@ -1438,7 +1423,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         .w(if narrow { 72.0 } else { 220.0 })
         .h_full()
         .padding(if narrow { 8.0 } else { 12.0 })
-        .gap(if compact { 8.0 } else { 12.0 })
+        .gap(if short { 4.0 } else if compact { 8.0 } else { 12.0 })
         .child(brand);
     if narrow {
         sidebar = sidebar.child(interactive_feedback(el().w_full().h(30.).radius(10.).center()
@@ -1476,64 +1461,21 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
     }
     let pairing_here = s.page == 0 && !connected;
     if !pairing_here { sidebar = sidebar.child(device_button); }
-    if !snap.daily.id.is_empty() {
-            let title = if snap.daily.title.trim().is_empty() { if snap.daily.retired { "Legacy challenge".into() } else { "Daily challenge".into() } } else { snap.daily.title.clone() };
-            let retired=snap.daily.retired;
-            let date = snap.daily.date.clone();
-            let id = snap.daily.id.clone();
-            let round = snap.daily.round;
-            let streak = snap.daily.streak;
-            let was_dismissed = snap.daily.dismissed;
-            let daily_completed = snap.daily.completed;
-            let mut tab = interactive_feedback(row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .px(if narrow { 0.0 } else { 10.0 })
-                .h(if compact { 32.0 } else { 38.0 })
-                .radius(12.0)
-                .fill(ca(p.secondary, 0.08))
-                .border(1.0, ca(p.secondary, 0.24))
-                .child(el().size(24.0, 24.0).radius(8.0).center()
-                    .fill(ca(p.secondary, 0.18))
-                    .child(label("+", 14.0, 700.0, p.secondary)))
-                .key("sidebar-daily-challenge")
-                .role("button")
-                .label(format!("{}: {title}, {streak} day streak",if retired {"Legacy challenge"} else {"Daily challenge"}))
-                .help(if retired {"Open the minimized historical challenge"} else {"Open the minimized daily challenge"})
-                .focusable(true), p.secondary, true)
-                .on_press(move |state: &mut State| {
-                    if !was_dismissed {
-                        state.page(0);
-                        return;
-                    }
-                    if state.bridge.pending_count() != 0 { return; }
-                    let latest_snap = state.bridge.snapshot();
-                    let latest = dashboard_view_model::DeckView::from_snapshot(
-                        &latest_snap,
-                        &state.bridge.temperature_display(),
-                        std::time::Instant::now(),
-                    );
-                    if latest.daily.date != date
-                        || latest.daily.id != id
-                        || latest.daily.round != round
-                        || !latest.daily.dismissed
-                    {
-                        return;
-                    }
-                    if let Some(op) = latest.daily_action(dashboard_view_model::DailyAction::Show) {
-                        state.page(0);
-                        state.submit_daily_action(op);
-                    }
-                });
-            if narrow {
-                tab = tab.w_full().justify_center();
-            } else {
-                tab = tab.child(label(title, 12.0, 600.0, TEXT).grow(1.0).min_w(0.0).truncate())
-                    .child(mono(if daily_completed { "Done".into() } else { format!("{streak}d") }, 10.5, p.secondary));
-            }
-            sidebar = sidebar.child(tab);
+    let challenge_active = s.page == 5 && s.achievement_tab == bound_pages::achievements::Tab::Challenges;
+    let mut challenges = row().key("sidebar-challenges").role("button").label("Challenges")
+        .checked(challenge_active).focusable(true).center_y().gap(9.).w_full().h(if compact {32.} else {38.}).radius(10.)
+        .child(icon("\u{E108}",17.,if challenge_active {p.primary} else {MUTED},challenge_active));
+    if challenge_active { challenges = glass_surface_candidate::lens(challenges, p); }
+    if narrow {
+        challenges = challenges.justify_center();
+    } else {
+        challenges = challenges.px(12.).child(label("Challenges",13.,if challenge_active {650.} else {500.},if challenge_active {TEXT}else{MUTED}));
     }
+    sidebar = sidebar.child(interactive_feedback(challenges,p.primary,true)
+        .on_press(|s:&mut State| {
+            s.page(5);
+            s.achievement_tab=bound_pages::achievements::Tab::Challenges;
+        }));
     if show_bottom {
         let profile_button = interactive_feedback(
             col().key("sidebar-profile").role("button").label("View profile")
@@ -1549,6 +1491,13 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
                 .child(label(format!("Dewpoint v{BUILD_VERSION}"), 10.5, 400.0, DIM)), p.primary, true)
             .on_press(|state: &mut State| state.overlay(navigation_model::Overlay::Profile));
         sidebar = sidebar.child(profile_button);
+    } else {
+        let mut profile = row().key("sidebar-profile").role("button").label("View profile")
+            .help("Edit profile and view your collection").focusable(true).w_full().h(32.).radius(9.).gap(8.).center_y()
+            .child(unlockables::avatar_view(p, s, 26.));
+        profile = if narrow {profile.justify_center()} else {profile.px(10.).child(label("Profile",13.,500.,MUTED))};
+        sidebar = sidebar.child(interactive_feedback(profile,p.primary,true)
+            .on_press(|state:&mut State|state.overlay(navigation_model::Overlay::Profile)));
     }
     sidebar
 }
@@ -1632,7 +1581,7 @@ fn voice_header(s: &State, _compact: bool) -> VoiceHeader {
 // explicit accessibility labels and a distinct selected state.
 pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'static str,
                  help: &'static str, color: u32, active: bool, enabled: bool) -> El {
-    interactive_feedback(row().key(key)
+    let mut button = row().key(key)
         .role("button")
         .label(help)
         .help(help)
@@ -1642,14 +1591,16 @@ pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'sta
         .no_window_drag()
         .h(34.0)
         .min_w(34.0)
-        .px(10.0)
-        .gap(6.0)
+        .px(if title.is_empty() {8.} else {10.})
+        .gap(if title.is_empty() {0.} else {6.})
         .center_y()
+        .justify_center()
         .radius(9.0)
         .fill(ca(if active {color} else {0xffffff}, if active {0.15} else {0.05}))
         .border(1.0, ca(if active {color} else {0xffffff}, if active {0.27} else {0.09}))
-        .child(icon(glyph, 15.0, color, false))
-        .child(label(title, 11.5, 550.0, color)), color, enabled)
+        .child(icon(glyph, 15.0, color, false));
+    if !title.is_empty() {button=button.child(label(title, 11.5, 550.0, color));}
+    interactive_feedback(button,color,enabled)
 }
 fn battery_indicator(p: Palette, snap: &dewpoint_core::snapshot::Snapshot, tight: bool) -> El {
     let pct = snap.live.battery_pct;
@@ -1696,8 +1647,11 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         s.hud_subtitle.current(std::time::Instant::now()).filter(|line| line.kind == crate::hud_native::HudSubtitleKind::VoiceResult)
     } else { None };
     let storage_warning = snap.activity.iter().any(|entry| entry.kind == "storage");
-    let tight = content_width(cx.window_size().0) < 780.;
-    let compact = content_width(cx.window_size().0) < 1100.0;
+    let available = if s.experience.layout.is_some(){(cx.window_size().0-262.).max(1.)}else{content_width(cx.window_size().0)};
+    let icon_only = available < 560.;
+    let tight = available < 780.;
+    let compact = available < 1100.;
+    let display_title=if icon_only && s.experience.layout.is_some(){match s.page{1=>"Heat Curves",2=>"Profiles",4=>"History",_=>title}}else{title};
     use navigation_model::Overlay;
     let action = |key: &str, title: &str, glyph: &str, help: &str, overlay: Overlay| {
         let active = s.navigation.overlay == overlay;
@@ -1710,17 +1664,21 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         if !title.is_empty() {b=b.child(label(title,12.,600.,tint));}
         interactive_feedback(b,p.primary,true).on_press(move |s: &mut State| s.overlay(overlay))
     };
-    let mut controls = row().no_window_drag().gap(if tight {5.}else{8.}).center_y()
-        .child(battery_indicator(p, &snap, tight))
-        .child(action("open-shortcuts", "?", "", "Keyboard shortcuts", Overlay::Shortcuts));
+    let mut controls = row().no_window_drag().gap(if tight {5.}else{8.}).center_y();
+    // Layout editing already previews the device cards. Reserve the narrow
+    // toolbar for its title and actionable controls instead of a duplicate battery.
+    if !(icon_only && s.experience.layout.is_some()) {
+        controls=controls.child(battery_indicator(p,&snap,tight));
+    }
+    controls=controls.child(action("open-shortcuts", "?", "", "Keyboard shortcuts", Overlay::Shortcuts));
     let hud_open = s.hud_lifecycle.wants_open();
     let hud = topbar_action(
-        "open-native-hud", "\u{E64C}", "HUD",
+        "open-native-hud", "\u{E64C}", if icon_only {""} else {"HUD"},
         if hud_open { "Close floating HUD overlay" } else { "Open floating HUD overlay" },
         if hud_open { p.secondary } else { MUTED }, hud_open, true,
     ).checked(hud_open).on_press(|s: &mut State, tx: &mut rune::Tx| s.toggle_hud(tx));
     let voice = voice_header(s, compact);
-    let voice_title = if tight && matches!(voice.action, VoiceHeaderAction::Setup | VoiceHeaderAction::Busy) { "Voice" } else { voice.title };
+    let voice_title = if icon_only {""} else if tight && matches!(voice.action, VoiceHeaderAction::Setup | VoiceHeaderAction::Busy) { "Voice" } else { voice.title };
     let voice_button = topbar_action(
         "header-voice-control", voice.glyph, voice_title, voice.help,
         voice.color, voice.active, voice.action != VoiceHeaderAction::Busy,
@@ -1771,7 +1729,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(3.0)
-                            .child(label(title, if tight {17.} else {23.}, 650., TEXT).key("workspace-title").truncate())
+                            .child(label(display_title, if icon_only {15.} else if tight {17.} else {23.}, 650., TEXT).key("workspace-title").truncate())
                             .child(if storage_warning {
                                 label("Storage warning - see Settings", 12.0, 550.0, 0xffbd71)
                                     .key("storage-warning-header")
@@ -2180,7 +2138,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     };
     if let Some(content) = content {
-        let close_label = if s.live_launch { "Done" } else { "Close dialog" };
+        let actions = match s.navigation.overlay {
+            Overlay::Profile => unlockables::profile_actions(p,s),
+            Overlay::Cleaning => flow::cleaning_actions(p,s,&snapshot),
+            overlay => {
+                let close_label=if s.live_launch || overlay==Overlay::Unlock {"Done"}else{"Close dialog"};
+                let mut actions=row().gap(8.).center_y().flex_wrap().justify_end()
+                    .child(overlays::sheet_action(p,"close-shell-modal",close_label,overlays::SheetAction::Secondary,true)
+                        .on_press(|s:&mut State|s.overlay(Overlay::None)));
+                if overlay==Overlay::Unlock {actions=actions.child(unlockables::popup_action(p,s));}
+                actions
+            }
+        };
         root = root.child(
             el().key("shell-modal")
                 .absolute(0.0, 0.0)
@@ -2199,10 +2168,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .modal(true, |s: &mut State| s.overlay(Overlay::None))
                         .child(content.max_w((cx.window_size().0 - 32.).max(1.)).max_h((cx.window_size().1 - 100.).max(1.)).scroll(rune::ScrollSpec::default()))
                         .child(overlays::sheet_separator())
-                        .child(row().key("shell-modal-footer").w_full().px(20.).py(10.).justify_end().child(
-                            overlays::sheet_action(p, "close-shell-modal", close_label, overlays::SheetAction::Secondary, true)
-                                .on_press(|s: &mut State| s.overlay(Overlay::None)),
-                        )),
+                        .child(actions.key("shell-modal-footer").w_full().px(20.).py(12.)),
                 ),
         );
     }
@@ -2361,6 +2327,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root
     }
 }
+fn care_fixture(s:&mut State,total:u32){
+                use dewpoint_core::{fields::Family, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
+                let mut snap = Snapshot::default();
+                snap.connection.status = ConnStatus::Connected;
+                snap.device = Some(DeviceInfo {
+                    name: "Synthetic Peak".into(),
+                    serial: "SYNTHETIC-CARE".into(),
+                    family: Family::Peak,
+                    is_demo: false,
+                    dabs_total: total,
+                    ..Default::default()
+                });
+                snap.live.updated_ms = 1;
+                snap.live.battery_pct = 64.0;
+                *s = State::from_preview_snapshot(snap);
+                s.experience.key = "device:SYNTHETIC-CARE".into();
+                s.experience.prefs["device:SYNTHETIC-CARE"]["service"] = serde_json::json!(10);
+                s.page(0);
+}
+
 /// Synthetic fixture explicitly named and never copied from user settings/history/hardware.
 fn synthetic_fixture() -> dewpoint_core::snapshot::Snapshot {
     use dewpoint_core::{
@@ -2760,18 +2746,25 @@ fn main() {
             }),
             #[cfg(feature = "devtools")]
             ("prefs-themes", |s| {
-                s.page(6);
-                s.experience.section = Some(2);
+                s.page(7);
             }),
             #[cfg(feature = "devtools")]
             ("prefs-cards", |s| {
+                let mut record=dewpoint_core::session::SessionRecord::new("test","2026-12-16T11:15:00Z","2026-12-16T11:16:00Z");
+                record.profile_name="Valley".into();
+                record.trace=(0..60).map(|i|dewpoint_core::scoring::TracePoint{t:i as f64,target_f:490.,actual_f:80.+(i as f64*28.).min(410.)+10.*(i as f64*0.5).sin()}).collect();
+                let mut snap=dewpoint_core::snapshot::Snapshot::default();
+                snap.sessions.push((&record).into());
+                *s=State::from_preview_snapshot(snap);
+                s.selected_session=Some(record.id.clone());
+                s.selected_session_detail=Some(record);
                 s.page(6);
                 s.experience.section = Some(1);
             }),
             #[cfg(feature = "devtools")]
             ("prefs-progress", |s| {
-                s.page(6);
-                s.experience.section = Some(3);
+                s.page(5);
+                s.achievement_tab=bound_pages::achievements::Tab::Progress;
             }),
             #[cfg(feature = "devtools")]
             ("prefs-care", |s| {
@@ -2824,16 +2817,40 @@ fn main() {
                 }
             }),
             ("fixture-spoken-replies", |s| { *s = State::default(); s.page(6); s.experience.section=Some(settings_nav::VOICE); s.experience.voice_panel=1; }),
-            ("fixture-progress", |s| { *s = State::from_preview_snapshot(synthetic_fixture()); s.page(5); s.achievement_progress=true; }),
-            ("fixture-progress-settings", |s| { *s = State::from_preview_snapshot(synthetic_fixture()); s.page(6); s.experience.section=Some(3); }),
+            ("fixture-progress", |s| { *s = State::from_preview_snapshot(synthetic_fixture()); s.page(5); s.achievement_tab=bound_pages::achievements::Tab::Progress; }),
+            ("fixture-challenges", |s| { *s = State::default(); s.page(5); s.achievement_tab = bound_pages::achievements::Tab::Challenges; }),
+            ("fixture-five-across", |s| {
+                let mut snap = synthetic_fixture();
+                snap.achievements=dewpoint_core::achievements::views(&Default::default(),&Default::default());
+                for badge in &mut snap.achievements {badge.unlocked=true;}
+                *s = State::from_preview_snapshot(snap);
+                s.page(5);
+                s.experience.key="default".into();
+                s.experience.begin_layout();
+                s.experience.preview_layout("award_layout",serde_json::json!(4));
+            }),
+            ("fixture-tiled", |s| { *s=State::default(); s.page(2); s.experience.key="default".into(); s.experience.set("profile_layout",serde_json::json!(2),false); }),
             ("fixture-profile", |s| {
                 *s = State::from_preview_snapshot(synthetic_fixture());
                 s.page(0);
-                s.profile_name_edit = rune::TextEdit::new(String::from("Alex"));
                 unlockables::set_default(s, "profile_name", serde_json::json!("Alex"));
                 unlockables::set_default(s, "unlocks", serde_json::json!(["frame-1", "theme-16"]));
                 unlockables::set_default(s, "avatar_frame", serde_json::json!(1));
-                s.navigation.open(navigation_model::Overlay::Profile);
+                s.overlay(navigation_model::Overlay::Profile);
+            }),
+            ("fixture-profile-violet", |s| {
+                *s=State::from_preview_snapshot(synthetic_fixture());
+                s.page(0);
+                s.theme=18;
+                unlockables::set_default(s,"profile_name",serde_json::json!("Alex"));
+                unlockables::set_default(s,"unlocks",serde_json::json!(["theme-18","frame-1"]));
+                s.overlay(navigation_model::Overlay::Profile);
+            }),
+            ("fixture-profile-icons", |s| {
+                *s=State::from_preview_snapshot(synthetic_fixture());
+                s.page(0);
+                unlockables::set_default(s,"unlocks",serde_json::json!(unlockables::CATALOGUE.iter().map(|item|item.id).collect::<Vec<_>>()));
+                s.overlay(navigation_model::Overlay::Profile);
             }),
             ("fixture-unlock", |s| {
                 *s = State::from_preview_snapshot(synthetic_fixture());
@@ -2841,51 +2858,13 @@ fn main() {
                 s.navigation.open(navigation_model::Overlay::Unlock);
             }),
             ("fixture-cleaning", |s| {
-                use dewpoint_core::{fields::Family, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
-                let mut snap = Snapshot::default();
-                snap.connection.status = ConnStatus::Connected;
-                snap.device = Some(DeviceInfo {
-                    name: "Synthetic Peak".into(),
-                    serial: "SYNTHETIC-CARE".into(),
-                    family: Family::Peak,
-                    is_demo: false,
-                    dabs_total: 90,
-                    ..Default::default()
-                });
-                *s = State::from_preview_snapshot(snap);
-                s.experience.key = "device:SYNTHETIC-CARE".into();
-                s.experience.prefs["device:SYNTHETIC-CARE"]["service"] = serde_json::json!(10);
-                s.page(0);
+                care_fixture(s,90);
                 s.navigation.open(navigation_model::Overlay::Cleaning);
             }),
-            ("fixture-progress-compact", |s| {
-                *s = State::from_preview_snapshot(synthetic_fixture());
-                s.page(5);
-                s.achievement_progress = true;
-                for scope in [s.experience.key.clone(), String::new(), "default".to_string()] {
-                    s.experience.prefs[&scope]["progress_compact"] = serde_json::json!(1);
-                }
-                let all: Vec<&str> = unlockables::CATALOGUE.iter().map(|u| u.id).collect();
-                unlockables::set_default(s, "unlocks", serde_json::json!(all));
-            }),
-            ("fixture-dashboard-care", |s| {
-                use dewpoint_core::{fields::Family, snapshot::{ConnStatus, DeviceInfo, Snapshot}};
-                let mut snap = Snapshot::default();
-                snap.connection.status = ConnStatus::Connected;
-                snap.device = Some(DeviceInfo {
-                    name: "Synthetic Peak".into(),
-                    serial: "SYNTHETIC-CARE".into(),
-                    family: Family::Peak,
-                    is_demo: false,
-                    dabs_total: 42,
-                    ..Default::default()
-                });
-                snap.live.updated_ms = 1;
-                snap.live.battery_pct = 64.0;
-                *s = State::from_preview_snapshot(snap);
-                s.experience.key = "device:SYNTHETIC-CARE".into();
-                s.experience.prefs["device:SYNTHETIC-CARE"]["service"] = serde_json::json!(10);
-                s.page(0);
+            ("fixture-dashboard-care", |s| care_fixture(s,42)),
+            ("fixture-dashboard-edit", |s| {
+                care_fixture(s,42);
+                s.experience.begin_layout();
             }),
             ("fixture-device-picker", |s| { *s = State::default(); s.page(0); s.navigation.open(navigation_model::Overlay::DevicePicker); }),
             ("fixture-settings", |s| {
@@ -3111,7 +3090,7 @@ mod tests {
         assert!(rt.state.action_feedback.visible().is_none());
     }
     #[test]
-    fn daily_sidebar_tab_opens_dashboard_without_toast() {
+    fn challenges_open_without_a_toast() {
         let mut snap = dewpoint_core::snapshot::Snapshot::default();
         snap.daily.id = "daily-toast".into();
         snap.daily.date = "2026-12-26".into();
@@ -3123,14 +3102,13 @@ mod tests {
         state.page(0);
         let mut rt = Runtime::new(state, view, (1180., 760.), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        let (x, y) = rt.find("sidebar-daily-challenge").expect("sidebar daily tab");
+        let (x, y) = rt.find("sidebar-challenges").expect("sidebar daily tab");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
         rt.update(|s, tx| { s.poll_action_feedback(0.1, tx); });
         rt.frame(0.1);
         assert!(rt.state.action_feedback.visible().is_none(), "dismiss must not toast");
-        assert!(rt.state.quiet_action.is_none());
     }
     #[test]
     fn error_popup_is_clear_fits_minimum_window_and_dismisses_without_action() {
@@ -3724,7 +3702,7 @@ mod tests {
             "{t:?}"
         );
         assert!(
-            t.iter().any(|v| v.contains("Synthetic daily fixture")),
+            t.iter().any(|v| v=="Challenges") && t.iter().all(|v|!v.contains("Synthetic daily fixture")),
             "{t:?}"
         );
         rt.update(|s, _| s.page(5));
@@ -4514,3 +4492,6 @@ mod glass_checks {
         }
     }
 }
+
+#[cfg(test)]
+mod refresh_tests;

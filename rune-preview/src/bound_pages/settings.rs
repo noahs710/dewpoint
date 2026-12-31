@@ -458,20 +458,15 @@ pub fn view(
     }
     let shell = |body| settings_nav::shell(p, state, width, page.child(body));
     match x.section {
-        Some(3) => return shell(col().w_full().min_w(0.).gap(12.)
-            .child(card(p, "Tracking and reminders").key("settings-tool-3")
-                .child(crate::intelligence::preferences(p, x)))
-            .child(col().w_full().min_w(0.).key("flow-progress-v2")
-                .child(crate::bound_pages::progress::view(p, state, snap, form_width, true)))),
-        Some(0..=2) | Some(4) => {
+        Some(0 | 1 | 4) => {
             let mut tools = panel(p).w_full().min_w(0.).padding(18.).gap(12.);
             if x.section == Some(0) {
-                tools = tools.child(choice(p, x, "coach", "Automatic prompts", &["Off", "On"]));
+                tools = tools.child(crate::intelligence::preferences(p,x)).child(choice(p, x, "coach", "Automatic prompts", &["Off", "On"]));
             }
             return shell(
                 tools
                     .key(format!("settings-tool-{}", x.section.unwrap_or_default()))
-                    .child(crate::flow::flow_panel(p, state)),
+                    .child(crate::flow::flow_panel(p, state, form_width)),
             );
         }
         _ => {}
@@ -743,7 +738,7 @@ pub fn view(
                     .child(clear)
             }));
         return shell(col().w_full().min_w(0.).gap(12.)
-            .child(crate::flow::flow_panel(p, state))
+            .child(crate::flow::flow_panel(p, state, form_width))
             .child(storage));
     }
     if x.section == Some(API) {

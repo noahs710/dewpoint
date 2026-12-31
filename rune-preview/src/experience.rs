@@ -14,16 +14,15 @@ pub struct Experience {
     pub(crate) inline_preference_drag: Option<(String, &'static str, Value)>,
     pub moving_card: Option<usize>,
     pub(crate) dashboard_drag: Option<crate::bound_pages::dashboard::ModuleDrag>,
-    pub(crate) dashboard_module_rects: [Option<[f32; 4]>;4],
+    pub(crate) dashboard_module_rects: [Option<[f32; 4]>;crate::layout_editor::MODULES.len()],
     pub section: Option<usize>,
     pub lab: crate::intelligence::Lab,
     pub(crate) break_reminder: Option<(String,Instant,bool)>,
     pub(crate) coach: crate::flow::Coach,
     pub(crate) last_coach: Option<(String, Instant)>,
-    pub(crate) collection_search: Option<TextEdit>,
     pub(crate) share_ready: Option<String>,
+    pub(crate) card_export: Option<std::sync::mpsc::Receiver<Result<String,String>>>,
     pub(crate) correction_preview: Option<crate::flow::CorrectionPreview>,
-    pub(crate) pending_recipe: Option<crate::flow::RecipePreview>,
     pub(crate) backups: crate::flow::backups::Backups,
     pub(crate) diagnostic_preview: Option<String>,
     pub(crate) conversation: Option<(String, Instant)>,
@@ -164,7 +163,6 @@ impl Experience {
             self.conversation=None;
             self.last_question=None;
             self.correction_preview=None;
-            self.pending_recipe=None;
             self.share_ready=None;
             self.key = serial.map_or_else(|| "default".into(), |id| format!("device:{id}"));
             self.accent = None;
@@ -383,27 +381,30 @@ pub fn choice(
         .child(options_row(p, x, field, title, options))
 }
 
+pub(crate) fn segments() -> El {
+    row().min_w(0.).center_y().flex_wrap().gap(3.)
+        .padding(3.).radius(11.).fill(ca(0x000000, 0.19))
+}
+
+pub(crate) fn segment(p: Palette, title: impl Into<String>, selected: bool) -> El {
+    let title=title.into();
+    let node = row().role("button").label(title.clone()).checked(selected)
+        .focusable(true).h(32.).center().px(11.).gap(5.).radius(8.)
+        .focus_ring(2., 1., c(p.secondary))
+        .child(label(title, 13., if selected { 650. } else { 500. }, if selected { p.primary } else { TEXT }));
+    let node = if selected {
+        node.fill(ca(p.primary, 0.13)).border(1., ca(p.primary, 0.48))
+    } else { node };
+    crate::interactive_feedback(node, p.primary, true)
+}
+
 fn options_row(p: Palette, x: &Experience, field: &'static str, title: &str, options: &'static [&str]) -> El {
     let current = x.setting(field) as usize % options.len();
-    let mut choices = row().min_w(0.).center_y().flex_wrap().gap(3.)
-        .padding(3.).radius(11.).fill(ca(0x000000, 0.19));
+    let mut choices = segments();
     for (index, &value) in options.iter().enumerate() {
-        let selected = current == index;
-        let option = row()
+        choices = choices.child(segment(p,value,current == index)
             .key(format!("experience-{field}-{index}"))
-            .role("button")
             .label(format!("{title}, {value}"))
-            .checked(selected)
-            .focusable(true)
-            .h(32.).center().px(11.).gap(5.).radius(8.)
-            .focus_ring(2., 1., c(p.secondary))
-            .child(label(value, 13., if selected { 650. } else { 500. }, if selected { p.primary } else { TEXT }));
-        let option = if selected {
-            option.fill(ca(p.primary, 0.13)).border(1., ca(p.primary, 0.48))
-        } else {
-            option
-        };
-        choices = choices.child(crate::interactive_feedback(option, p.primary, true)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 if matches!(field, "hud_order" | "hide" | "bars" | "mini" | "adaptive" | "look") {
                     s.hud_edit_preview(tx);
@@ -866,17 +867,15 @@ mod tests {
             let mut rt=rune::Runtime::new(state,crate::view,size,rune::Env::new(true,1.));
             rt.frame(0.);
             assert!(rt.find("flow-panel").is_none());
-            for (i,key) in ["flow-accessibility","flow-cloud-lab","flow-collections","flow-progress-v2","flow-device-care","flow-backup"].iter().enumerate(){
+            for (i,key) in [(0,"flow-accessibility"),(1,"flow-cloud-lab"),(4,"flow-device-care"),(5,"flow-backup")]{
                 let (x,y)=rt.find(&format!("tools-{i}")).unwrap();
                 rt.pointer_down(x,y);
                 rt.pointer_up(x,y);
                 rt.frame((i+1) as f64);
                 assert_eq!(rt.state.experience.section,Some(i));
-                assert!(rt.elements().iter().any(|e|!e.exiting && e.key.as_deref()==Some(*key)),"{key}");
-                if i == 3 {
-                    assert!(rt.find("flow-challenges").is_none());
-                    assert_eq!(rt.state.experience.prefs["challenge_rewards"], saved);
-                }
+                assert!(rt.elements().iter().any(|e|!e.exiting && e.key.as_deref()==Some(key)),"{key}");
+                assert!(rt.find("tools-2").is_none() && rt.find("tools-3").is_none());
+                assert_eq!(rt.state.experience.prefs["challenge_rewards"],saved);
                 assert_eq!(rt.state.bridge.pending_count(),0);
             }
         }

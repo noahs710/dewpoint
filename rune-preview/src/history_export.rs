@@ -81,6 +81,7 @@ mod tests {
 
 impl State {
     pub(crate) fn select_history_record(&mut self, id: &str) {
+        self.experience.share_ready=None;
         self.selected_session = Some(id.into());
         self.selected_session_detail = if self.can_curve_persist() {
             self.bridge.owned_session_detail(id)

@@ -288,7 +288,6 @@ pub struct AchievementGroup<'a> {
 }
 #[derive(Debug)]
 pub struct AchievementsView<'a> {
-    pub carta: bool,
     pub level: &'a LevelInfo,
     pub filter: AchievementFilter,
     pub total: usize,
@@ -325,7 +324,6 @@ pub fn achievements(snap: &Snapshot, filter: AchievementFilter) -> AchievementsV
         })
         .collect();
     AchievementsView {
-        carta: snap.carta.as_ref().is_some_and(|c| c.connected),
         level: &snap.level,
         filter,
         total,

@@ -285,6 +285,10 @@ pub const ACHIEVEMENTS: &[AchievementDef] = &[
     AchievementDef { id: "dual_wielder", name: "Dual Wielder", description: "Connect to 2 different Puffco devices.", icon: "PLUGS_CONNECTED", tier: Tier::Silver, category: Category::Collector, goal: 2.0 },
     AchievementDef { id: "daily_ritual", name: "Daily Ritual", description: "Complete a daily challenge.", icon: "SUN", tier: Tier::Silver, category: Category::Sessions, goal: 1.0 },
     AchievementDef { id: "seven_day_ritual", name: "Seven Day Ritual", description: "Complete 7 daily challenges.", icon: "CALENDAR", tier: Tier::Gold, category: Category::Sessions, goal: 7.0 },
+    AchievementDef { id: "library_builder", name: "Library Builder", description: "Collect 12 custom curves.", icon: "STACK", tier: Tier::Gold, category: Category::Curves, goal: 12.0 },
+    AchievementDef { id: "curator", name: "Curator", description: "Import 5 curves from share codes.", icon: "DOWNLOAD_SIMPLE", tier: Tier::Gold, category: Category::Curves, goal: 5.0 },
+    AchievementDef { id: "collaborator", name: "Collaborator", description: "Share 10 curves using share codes.", icon: "SHARE_NETWORK", tier: Tier::Gold, category: Category::Curves, goal: 10.0 },
+    AchievementDef { id: "craftsperson", name: "Craftsperson", description: "Save 12 profile edits.", icon: "WRENCH", tier: Tier::Gold, category: Category::Collector, goal: 12.0 },
 ];
 
 pub fn achievement(id: &str) -> Option<&'static AchievementDef> {
@@ -317,6 +321,10 @@ pub fn progress(id: &str, s: &Stats) -> f64 {
         "curve_curious" => s.curve_runs as f64,
         "governor" => s.curve_runs as f64,
         "curve_wizard" => s.curve_runs_90 as f64,
+        "library_builder" => s.custom_curves as f64,
+        "curator" => s.curves_imported as f64,
+        "collaborator" => s.curves_shared as f64,
+        "craftsperson" => s.profiles_saved as f64,
         "architect" => s.custom_curves as f64,
         "collector" => s.custom_curves as f64,
         "ambassador" => s.curves_shared as f64,
@@ -583,6 +591,10 @@ mod tests {
             "curve_curious" => s.curve_runs = n(1.0),
             "governor" => s.curve_runs = n(10.0),
             "curve_wizard" => s.curve_runs_90 = n(1.0),
+            "library_builder" => s.custom_curves = n(12.0),
+            "curator" => s.curves_imported = n(5.0),
+            "collaborator" => s.curves_shared = n(10.0),
+            "craftsperson" => s.profiles_saved = n(12.0),
             "architect" => s.custom_curves = n(1.0),
             "collector" => s.custom_curves = n(5.0),
             "ambassador" => s.curves_shared = n(1.0),
@@ -600,7 +612,7 @@ mod tests {
 
     #[test]
     fn all_achievement_defs_are_unique_and_well_formed() {
-        assert_eq!(ACHIEVEMENTS.len(), 33);
+        assert_eq!(ACHIEVEMENTS.len(), 37);
         for (i, a) in ACHIEVEMENTS.iter().enumerate() {
             assert!(!a.id.is_empty() && a.id.is_ascii(), "bad id {}", a.id);
             assert!(!a.name.is_empty() && a.name.is_ascii(), "bad name {}", a.name);

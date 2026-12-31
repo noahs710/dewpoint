@@ -38,11 +38,11 @@ Screenshots show the development build with synthetic data. The published versio
 |---|---|
 | **Control Deck** | Find devices, play a synthetic sample at 4× or open a recent saved session. Drag the sample chart or use the arrow keys, Home and End. |
 | **Heat Curve Studio** | Choose a starter, drag keyframes and save a draft. Supports up to 24 points, linear, smooth or hold segments, and `DEW1-` share codes. |
-| **Flash Profiles** | Edit four slots. Available fields depend on the device. New XL settings require a compatible 3DXL chamber. |
+| **Flash Profiles** | Choose one of four slots to edit a local draft. Selecting the active device slot and saving to flash are separate actions. Available fields depend on the device. New XL settings require a compatible 3DXL chamber. |
 | **Mood Lights** | Preview effects, palettes and shows. Schedule lighting or send a program to supported firmware. |
 | **Session History** | Filter by device, date or profile. Replay a session, compare up to four traces or review an SVG before export. Select a bar in Reports to open that day's sessions. |
-| **Achievements** | Review progress and device care. Thermal grades describe device temperature tracking only. Incomplete traces stay ungraded. Legacy records retain their original scores. |
-| **Settings** | Search for a control, choose options directly, and reveal advanced settings as needed. |
+| **Achievements** | Review cumulative badges, creative daily/weekly/monthly Challenges, and Progress. Click your profile to customize your avatar and view earned cosmetics. Thermal grades describe device temperature tracking only. Incomplete traces stay ungraded. Legacy records retain their original scores. |
+| **Settings** | Search for a control, choose options directly, create Session Cards from a reviewed record, manage device care and updates, and reveal advanced settings as needed. |
 | **Appearance** | Choose a theme and adjust blur, tint, reflections and window or HUD opacity. |
 
 | Heat Curve Studio | Mood Lights |

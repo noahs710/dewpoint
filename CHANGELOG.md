@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Bring Flash Profiles, Achievements, Settings and profile sheets back to the common glass controls and typography. Tiled profiles show all four slots with a single selected draft; Five across uses genuinely compact badge cards.
+- Add Device Care and Session Heat to dashboard layout editing, including offline layout previews; use one-step cleaning logs and optional reminders.
+- Replace the retired challenge tile with daily, weekly and monthly creative and customization goals; keep cumulative badges and earned cosmetics, with no new session-count unlock thresholds. Restore previously earned cosmetics silently on relaunch and celebrate only new grants.
+- Rebuild the profile dialog around a live avatar, local draft edits, collection and explicit Save/Cancel. Remove redundant Profiles & Recipes and Progress Settings pages; retain Progress under Achievements.
+- Make Session Cards reachable from history with a visual preview, direct export-size choices and explicit review before file export. Simplify the Updates status and action.
+
+## [1.6.2] - 2026-12-30
+
+- Introduced tiled Flash Profiles, expanded achievement layouts, two-column Settings, unlockable cosmetics, profile customization, device care reminders and live HUD appearance preview.
+
+## [1.6.1] - 2026-12-30
+
+- Added continuous glass material controls, narrow History inspector, Appearance navigation and local speech/voice refinements.
 - Add a device-free sample replay to the Control Deck and empty Session History, with playback, drag and keyboard seeking. Show recent saved sessions instead when available; the sample never writes history or sends device commands.
 - Polish the dashboard and editors with shorter labels and clearer empty states, a five-shape Curve Studio starter gallery, and more usable compact layouts.
 - Simplify Settings with grouped controls, directly selectable options, and search that reveals the matching control. Keep essential voice, HUD, device, data recovery and update controls accessible without changing saved preferences.

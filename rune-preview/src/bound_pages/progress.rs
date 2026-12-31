@@ -1,8 +1,4 @@
-//! Progress V2: useful device observations and creative/care navigation rather
-//! than rewards for heating, frequency, duration, or estimated consumption.
-//! Shared between Settings and the Achievements subtab; never writes a device.
 use crate::{MUTED, TEXT, Palette, State, ca, label, mono, panel};
-use crate::bound_pages::PageFeedback;
 use crate::experience::Experience;
 use dewpoint_core::{scoring::{MeasuredSessionQuality, ThermalGrade}, snapshot::{ConnStatus, SessionSummary, Snapshot}};
 use rune::{El, Tx, col, el, row};
@@ -10,8 +6,8 @@ use rune::{El, Tx, col, el, row};
 /// Only goals which can be achieved without heating belong in the active
 /// creative catalogue. Everything else remains an immutable earned-badge
 /// display, not a new goal or a reason to run another session.
-pub(super) fn creative_badge(id: &str) -> bool {
-    matches!(id, "architect" | "collector" | "ambassador" | "remix" | "tinkerer" | "light_show")
+pub(crate) fn creative_badge(id: &str) -> bool {
+    matches!(id, "architect" | "collector" | "ambassador" | "remix" | "tinkerer" | "light_show" | "library_builder" | "curator" | "collaborator" | "craftsperson")
 }
 
 fn latest_trace(snap: &Snapshot) -> Option<&SessionSummary> {
@@ -98,8 +94,7 @@ fn card(p: Palette, name: &str, key: &'static str) -> El {
         .child(heading(name,p))
 }
 fn action(p: Palette, name: &'static str, key: &'static str) -> El {
-    crate::experience::chip(p,name).key(key).label(name).role("button")
-        .focusable(true).with_feedback(p.primary, true).min_w(0.)
+    crate::experience::chip(p,name).key(key).min_w(0.)
 }
 fn settings(s: &mut State, section: usize, tx: &mut Tx) {
     s.page(6);
@@ -137,7 +132,7 @@ fn quality_card(p: Palette, snap: &Snapshot, width: f32) -> El {
     let mut body = col().w_full().min_w(0.).gap(12.)
         .child(heading("Device tracking",p)).child(summary);
     if let Some(m) = measurement {
-        body = body.child(metrics).child(text(format!("{} valid samples · Temperature only · No XP", m.valid_samples)));
+        body = body.child(metrics).child(text(format!("{} temperature samples", m.valid_samples)));
     }
     panel(p).key("progress-telemetry-card").w_full().min_w(0.).radius(12.).padding(18.)
         .child(body.child(row().w_full().flex_wrap().child(action(p,"Open history","progress-open-history").on_press(|s:&mut State|{
@@ -146,27 +141,30 @@ fn quality_card(p: Palette, snap: &Snapshot, width: f32) -> El {
         }))))
 }
 fn care_card(p: Palette, s: &State, snap: &Snapshot) -> El {
-    let (title,detail) = match care_status(snap,&s.experience) {
-        CareStatus::Disconnected => ("No connected Puffco".into(),"Connect to check maintenance."),
-        CareStatus::Carta => ("CARTA telemetry monitor".into(),"Care log unavailable for CARTA."),
-        CareStatus::AwaitingDeviceProfile => ("Waiting for device profile".into(),"Care is saved per device."),
-        CareStatus::NotRecorded => ("No inspection recorded".into(),"Let the device cool fully. Confirm completed work only."),
-        CareStatus::Confirmed(when) => (format!("Last confirmed \u{00B7} {when}"),"Manual inspection · Check only when fully cool."),
+    let mut body=col().w_full().min_w(0.).gap(10.);
+    let status=match care_status(snap,&s.experience) {
+        CareStatus::Carta => "Care tracking is unavailable for CARTA.".into(),
+        CareStatus::AwaitingDeviceProfile => "Waiting for your device profile.".into(),
+        state => {
+            if let CareStatus::Confirmed(when)=state{
+                body=body.child(text(format!("Last clean · {when}")));
+            }
+            crate::flow::care_summary(snap,&s.experience)
+        }
     };
-    let countdown = crate::flow::cleaning_status(snap,&s.experience).map(|st| if st.due { format!("Clean due now — {} dabs since the last clean (every {}).", st.since, st.interval) } else { format!("Next clean in about {} dabs (every {} on your {}).", st.remaining, st.interval, st.family_label) });
-    let mut body = col().w_full().min_w(0.).gap(10.)
-        .child(label(title,15.,650.,TEXT).w_full().min_w(0.).wrap_anywhere()).child(text(detail));
-    if let Some(c) = countdown { body = body.child(text(c)); }
-    card(p,"Device care","progress-care-card").child(body
-        .child(row().w_full().flex_wrap().child(action(p,"Open device care","progress-open-care")
-            .on_press(|s:&mut State,tx:&mut Tx|settings(s,4,tx)))))
+    let mut links=row().w_full().gap(8.).flex_wrap();
+    if !matches!(care_status(snap,&s.experience),CareStatus::Carta){
+        links=links.child(crate::flow::care_action(p,&s.experience,snap,"progress-log-clean"))
+            .child(action(p,"Details","progress-open-care").on_press(|s:&mut State,tx:&mut Tx|settings(s,4,tx)));
+    }
+    card(p,"Device care","progress-care-card").child(body.child(text(status)).child(links))
 }
 fn library_card(p: Palette, snap: &Snapshot) -> El {
     let slots = profile_slots(snap).map_or_else(|| "Unavailable".into(),|n|format!("{n}/4"));
     card(p,"Creative tools","progress-library-card").child(col().w_full().min_w(0.).gap(10.)
         .child(col().w_full().gap(6.)
             .child(metric("Local custom curves",custom_curves(snap).to_string(),p))
-            .child(metric("Reported profile slots",slots,p)))
+            .child(metric("Profile slots",slots,p)))
         .child(row().w_full().min_w(0.).gap(7.).flex_wrap()
             .child(action(p,"Curve studio","progress-open-curves").on_press(|s:&mut State|s.page(1)))
             .child(action(p,"Profiles","progress-open-profiles").on_press(|s:&mut State|s.page(2)))))
@@ -185,46 +183,12 @@ fn cosmetic_card(p: Palette, s: &State, snap: &Snapshot) -> El {
             .on_press(|s:&mut State,tx:&mut Tx|crate::settings_nav::show_appearance(s,"personalization",tx)))))
 }
 
-/// Uses the same snapshot-only view for both entry points. The containing page
-/// owns scrolling, so the Settings card does not introduce nested scroll areas.
-pub(crate) fn view(p: Palette, s: &State, snap: &Snapshot, width: f32, in_settings: bool) -> El {
+pub(crate) fn view(p: Palette, s: &State, snap: &Snapshot, width: f32) -> El {
     let actions = [care_card(p,s,snap),library_card(p,snap),cosmetic_card(p,s,snap)];
-    let body = if width < 960. || in_settings {
-        actions.into_iter().fold(col().w_full().min_w(0.).gap(10.),|r,card|r.child(card))
-    } else {
-        actions.into_iter().fold(row().w_full().min_w(0.).gap(10.),|r,card|r.child(card))
-    };
-    let cross_link = if in_settings {
-        action(p,"View in Achievements","progress-open-achievements")
-            .on_press(|s:&mut State|{s.achievement_progress=true;s.page(5)})
-    } else {
-        action(p,"Progress settings","progress-open-settings")
-            .on_press(|s:&mut State,tx:&mut Tx|settings(s,3,tx))
-    };
-    let compact = s.experience.setting("progress_compact") == 1;
-    let toggle = action(p, if compact { "Full view" } else { "Compact" }, "progress-compact-toggle")
-        .on_press(|state: &mut State, tx: &mut Tx| {
-            let next = if state.experience.setting("progress_compact") == 1 { 0 } else { 1 };
-            state.experience.set("progress_compact", serde_json::json!(next), state.live_launch);
-            tx.instant();
-        });
-    let content = if compact {
-        let clean = crate::flow::cleaning_status(snap, &s.experience)
-            .map(|st| if st.due { "Clean due now".to_string() } else { format!("Next clean in ~{} dabs", st.remaining) })
-            .unwrap_or_else(|| "No clean recorded".into());
-        let grade = admitted_grade(latest_trace(snap).and_then(admitted_measurement))
-            .map(|g| format!("Thermal {} · {:.1}/100", g.grade, g.total))
-            .unwrap_or_else(|| "No thermal grade yet".into());
-        panel(p).key("progress-compact").w_full().min_w(0.).radius(12.).padding(14.).gap(6.)
-            .child(label(format!("Level {} · {} XP · {} badges · {}", snap.level.level, snap.level.xp_total, snap.achievements.iter().filter(|a| a.unlocked).count(), clean), 13., 600., TEXT).w_full().wrap_anywhere())
-            .child(text(grade))
-    } else {
-        col().w_full().min_w(0.).gap(12.).child(quality_card(p,snap,width)).child(body)
-    };
+    let group = if width < 920. { col() } else { row() };
+    let body = actions.into_iter().fold(group.w_full().min_w(0.).gap(10.),|r,card|r.child(card));
     col().key("progress-v2").w_full().min_w(0.).gap(12.)
-        .child(row().key("progress-v2-title").w_full().min_w(0.).justify_between().center_y().flex_wrap()
-            .child(label("Overview",18.,650.,TEXT)).child(toggle).child(cross_link))
-        .child(content)
+        .child(quality_card(p,snap,width)).child(body)
 }
 
 #[cfg(test)]
@@ -281,7 +245,7 @@ mod tests {
         for id in ["architect","collector","ambassador","remix","tinkerer","light_show"] {assert!(creative_badge(id));}
     }
     #[test]
-    fn progress_subtab_and_settings_route_work_at_narrow_and_wide_sizes() {
+    fn progress_subtab_works_at_narrow_and_wide_sizes() {
         use rune::Runtime;
         for size in [(820.,720.),(1440.,900.)] {
             let mut state=State::from_preview_snapshot(Snapshot::default());
@@ -289,15 +253,9 @@ mod tests {
             let mut rt=Runtime::new(state,crate::view,size,rune::Env::new(true,1.));
             rt.frame(0.);
             rt.click("achievements-tab-progress"); rt.frame(0.);
-            assert!(rt.state.achievement_progress);
-            assert!(rt.find("progress-v2-title").is_some());
-            rt.click("progress-open-settings"); rt.frame(0.);
-            assert_eq!(rt.state.page,6);
-            assert_eq!(rt.state.experience.section,Some(3));
-            assert!(rt.find("progress-v2-title").is_some());
-            rt.click("progress-open-achievements"); rt.frame(0.);
-            assert_eq!(rt.state.page,5);
-            assert!(rt.state.achievement_progress);
+            assert!(rt.find("progress-telemetry-card").is_some());
+            assert!(rt.find("progress-compact-toggle").is_none());
+            assert!(rt.find("progress-open-settings").is_none());
             assert_eq!(rt.state.bridge.pending_count(),0);
         }
     }

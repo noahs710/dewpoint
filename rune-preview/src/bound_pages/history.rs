@@ -376,6 +376,12 @@ fn detail(p: Palette, model: &HistoryView<'_>, x: &crate::experience::Experience
         } => {
             d = d
                 .child(detail_header(p, summary).key("history-detail-title"))
+                .child(row().w_full().child(crate::experience::chip(p,"Make session card").key("history-make-card")
+                    .on_press(|s:&mut crate::State,tx:&mut rune::Tx|{
+                        s.page(6);
+                        s.experience.search=None;
+                        crate::settings_nav::open(s,Some(1),tx);
+                    })))
                 .child(crate::session_replay::view(p, x, record, grade_color(p, &crate::intelligence::session_grade(summary))));
             if let Some(score) = score {
                 d.child(score_details(p, score))

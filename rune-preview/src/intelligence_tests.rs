@@ -264,7 +264,7 @@ fn interactive_reports_calendar_and_settings_fit_and_preserve_the_selected_recor
         rt.frame(0.);
         assert_eq!(rt.state.experience.lab.tab, Tab::Library);
         assert_eq!(rt.state.experience.lab.date, Some(day));
-        for i in 0..15 {
+        for i in [0,1,4,5,6,7,8,9,10,11,12,13,14] {
             rt.update(move |s, _| {
                 if i < 10 {
                     s.page(if i == 8 { 7 } else { 6 });

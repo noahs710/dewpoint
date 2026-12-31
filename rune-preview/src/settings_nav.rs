@@ -22,6 +22,29 @@ pub(crate) fn selection_face(node: El, p: Palette, selected: bool) -> El {
     }
 }
 
+pub(crate) fn color_swatch(color:u32,selected:bool,enabled:bool)->El{
+    let mut inner=el().size(25.,25.).center().radius(13.).fill(ca(color,if enabled{1.}else{0.6}));
+    if selected {
+        inner=inner.child(crate::icon("\u{E182}",16.,crate::palette::accent_foreground(color),false));
+    }
+    interactive_feedback(el().size(34.,34.).center().radius(17.)
+        .border(1.5,ca(color,if selected{1.}else{0.})),color,enabled)
+        .role("button").checked(selected).aria_disabled(!enabled).disabled(!enabled).focusable(enabled)
+        .child(inner)
+}
+
+pub(crate) fn tab_bar(p:Palette)->El{
+    row().w_full().min_w(0.).gap(4.).padding(4.).radius(12.).fill(ca(p.base,0.32)).flex_wrap()
+}
+
+pub(crate) fn tab(p:Palette,title:impl Into<String>,active:bool)->El{
+    let title=title.into();
+    let item=el().label(title.clone()).role("button").focusable(true).checked(active)
+        .h(34.).grow(1.).flex_basis(0.).min_w(108.).center().radius(8.)
+        .child(label(title,13.,if active {650.}else{500.},if active {TEXT}else{MUTED}));
+    interactive_feedback(selection_face(item,p,active),p.primary,true)
+}
+
 /// A common desktop push-button treatment. Only the principal action is tinted.
 pub(crate) fn control_surface(node: El, p: Palette, prominent: bool, enabled: bool) -> El {
     let node=node.radius(8.);
@@ -93,7 +116,7 @@ const TOPICS: &[Topic] = &[
         key: "tools-0",
         section: Some(0),
         group: "",
-        terms: "voice coach automatic session prompts status warmup warming ready breathing pace frequency text size accessibility contrast motion reduced captions keyboard forecast spoken replies",
+        terms: "break breaks reminder reminders usage summary awareness voice coach automatic session prompts status warmup warming ready breathing pace frequency text size accessibility contrast motion reduced captions keyboard forecast spoken replies",
     },
     Topic {
         title: "Appearance",
@@ -103,25 +126,11 @@ const TOPICS: &[Topic] = &[
         terms: "customization personalization layout edit hud widget widgets accent hex color colors ambient overlay adaptive size order theme themes temperature score position tint gradient presets floating mini player",
     },
     Topic {
-        title: "Profiles & recipes",
-        key: "tools-2",
-        section: Some(2),
-        group: "",
-        terms: "recipes collections edit correction import export",
-    },
-    Topic {
         title: "Session cards",
         key: "tools-1",
         section: Some(1),
         group: "SESSIONS",
         terms: "session cards share export png svg cloud lab temperature thermal tracking historical score tags",
-    },
-    Topic {
-        title: "Progress",
-        key: "tools-3",
-        section: Some(3),
-        group: "",
-        terms: "device quality thermal grade telemetry progress achievements maintenance profiles curves collections cosmetics personal records awareness usage summary break breaks reminder reminders reports history",
     },
     Topic {
         title: "Device care",
@@ -272,7 +281,6 @@ const OPTIONS: &[Route] = &[
     (Some(APPEARANCE), None, "score", "widget-score", None, "Score size"),
     (Some(APPEARANCE), None, "order", "experience-hud_order", None, "Widget order"),
     (Some(APPEARANCE), None, "widget widgets temperature size", "widget-temp", None, "Temperature size"),
-    (Some(2), None, "recipe recipes", "flow-recipes", None, "Profile recipes"),
     (Some(0), None, "pace frequency", "coach-pace-slider", None, "Update frequency"),
     (Some(0), None, "text size", "experience-type_size", None, "Caption text size"),
     (Some(APPEARANCE), None, "adaptive", "experience-adaptive", None, "HUD layout"),
@@ -310,7 +318,6 @@ const OPTIONS: &[Route] = &[
     (Some(APPEARANCE), None, "hud tint", "hud-glass-tint-slider", None, "HUD tint"),
     (Some(APPEARANCE), None, "hud reflections", "hud-glass-reflection-slider", None, "HUD reflections"),
     (Some(APPEARANCE), None, "position coordinates move anchor placement", "hud-position-panel", None, "HUD position"),
-    (Some(APPEARANCE), None, "spacing gap", "appearance-spacing-slider", None, "Workspace spacing"),
     (Some(APPEARANCE), None, "scale zoom interface", "appearance-workspace-scale", None, "Interface scale"),
     (Some(APPEARANCE), None, "theme themes catalogue", "theme-catalogue-heading", None, "Theme catalogue"),
     (Some(APPEARANCE), None, "wallpaper background", "experience-gradient", None, "Background"),
@@ -325,13 +332,12 @@ const OPTIONS: &[Route] = &[
     (Some(0), None, "captions", "experience-a11y_captions", None, "Captions"),
     (Some(0), None, "large hud", "experience-a11y_large", None, "Large HUD"),
     (Some(0), None, "automatic prompts coach", "experience-coach", None, "Automatic prompts"),
-    (Some(3), None, "break breaks reminder reminders", "experience-breaks", None, "Break reminder"),
+    (Some(0), None, "break breaks reminder reminders", "experience-breaks", None, "Break reminder"),
     (None, None, "tray minimize close closed", "settings-toggle-MinimizeToTray", None, "Minimize to tray"),
     (None, None, "celebrate unlocks achievements notifications", "settings-toggle-NotifyUnlocks", None, "Celebrate unlocks"),
     (None, None, "auto record recording sessions", "settings-toggle-AutoRecord", None, "Auto-record sessions"),
     (None, None, "live scoring overlay", "settings-toggle-LiveScoring", None, "Live scoring overlay"),
-    (Some(1), None, "cloud lab", "flow-cloud-lab", None, "Cloud lab"),
-    (Some(2), None, "collections", "flow-collections", None, "Profile collections"),
+    (Some(1), None, "session card share export png svg", "flow-cloud-lab", None, "Session cards"),
     (Some(4), None, "maintenance health chamber", "flow-device-care", None, "Device care"),
 ];
 
@@ -400,6 +406,8 @@ pub(crate) fn poll_search(s:&mut State,tx:&mut Tx,now:std::time::Instant)->bool 
 }
 
 pub fn open(s: &mut State, section: Option<usize>, tx: &mut Tx) {
+    // Retired tabs must not be resurrected by stale navigation/history requests.
+    let section = if TOPICS.iter().any(|topic| topic.section == section) { section } else { None };
     if s.experience.section == Some(VOICE) && section != Some(VOICE) {
         if let Some(ai) = &mut s.ai {
             ai.cancel_recording();
@@ -655,7 +663,7 @@ mod tests {
         for size in [(720., 520.), (1280., 800.)] {
             let mut state = State::default();
             state.page(6);
-            state.experience.section = Some(3);
+            state.experience.section = Some(0);
             let mut rt = Runtime::new(state, crate::view, size, Env::new(true, 1.));
             rt.frame(0.);
             for (index, expected) in [(3, 3), (3, 3), (0, 0)] {
@@ -751,6 +759,10 @@ mod tests {
         assert_eq!(sections("session cards"), vec![Some(1)]);
         assert_eq!(sections("share cards"), vec![Some(1)]);
         assert!(sections("journal").is_empty());
+        assert!(sections("profile recipes").is_empty());
+        assert!(sections("progress").is_empty());
+        assert!(TOPICS.iter().all(|topic| !matches!(topic.section, Some(2 | 3))));
+        assert!(OPTIONS.iter().all(|route| !matches!(route.0, Some(2 | 3))));
         assert!(sections("session notes").is_empty());
         assert_eq!(voice_panel_for_query("practice shortcut"), 1);
         assert_eq!(voice_panel_for_query("windows voice"), 1);

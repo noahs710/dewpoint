@@ -182,19 +182,14 @@ fn earned_styles_and_saved_gradient() {
     x.set("length", json!(2), false);
     assert_eq!(x.reply("Opened settings.".into()), "Opened settings.");
     x.set("order", json!([2, 0, 3, 1]), false);
-    assert_eq!(order(&x), vec![2, 0, 3, 1]);
+    assert_eq!(order(&x), vec![2, 0, 3, 1, 4, 5]);
     x.set("order", json!([0, 0, 1, 2]), false);
-    assert_eq!(order(&x), vec![0, 1, 2, 3]);
+    assert_eq!(order(&x), vec![0, 1, 2, 3, 4, 5]);
 }
 pub fn order(x: &Experience) -> Vec<usize> {
-    x.layout_value("order")
-        .as_array()
-        .and_then(|a| {
-            let ids = a
-                .iter()
-                .filter_map(|v| v.as_u64().filter(|n| *n < 4).map(|n| n as usize))
-                .collect::<Vec<_>>();
-            (ids.len() == 4 && (0..4).all(|i| ids.contains(&i))).then_some(ids)
-        })
-        .unwrap_or_else(|| vec![0, 1, 2, 3])
+    let count=crate::layout_editor::MODULES.len();
+    let mut ids:Vec<_>=x.layout_value("order").as_array().into_iter().flatten()
+        .filter_map(|v|v.as_u64().and_then(|n|usize::try_from(n).ok())).collect();
+    if ids.len()==4 {ids.extend(4..count);}
+    if ids.len()==count && (0..count).all(|i|ids.contains(&i)){ids}else{(0..count).collect()}
 }

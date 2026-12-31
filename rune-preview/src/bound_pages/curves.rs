@@ -213,7 +213,10 @@ fn open_shape_draft(state:&mut State,shape:CurveShape) {
     // nothing is installed, persisted or sent to a device.
     if let Err(error)=state.curve_model.begin_starter_shape(&snap,shape){
         state.action_note=Some(format!("Cannot create shape draft: {error:?}"));
-    }else{state.action_note=None;}
+    }else{
+        state.action_note=None;
+        crate::challenges::record(state,crate::challenges::Activity::Curve);
+    }
     state.curve_text.sync(&state.curve_model);
 }
 fn starter_card(p: Palette, shape: CurveShape, enabled: bool, gallery: Option<f32>) -> El {

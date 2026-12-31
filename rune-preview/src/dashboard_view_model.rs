@@ -1,8 +1,6 @@
 //! Real snapshot-to-view adapter for Rune Control Deck. No hardware commands are dispatched here.
 use dewpoint_core::{
-    daily::DailyInfo,
     display_temp::DisplayTemperatureState,
-    engine::Op,
     fields::DeviceFamily,
     snapshot::{CartaStatusView, ConnStatus, Snapshot},
 };
@@ -30,13 +28,6 @@ pub enum DeviceView {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeckView {
     pub device: DeviceView,
-    pub daily: DailyInfo,
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DailyAction {
-    Reroll,
-    Dismiss,
-    Show,
 }
 impl DeckView {
     pub fn operating_state(&self, s: &Snapshot) -> dewpoint_core::fields::OpState {
@@ -50,6 +41,7 @@ impl DeckView {
     pub fn state_pending(&self, s: &Snapshot) -> bool {
         matches!(&self.device, DeviceView::Puffco { state, .. } if *state != s.live.state)
     }
+    #[cfg(test)]
     pub fn from_snapshot(s: &Snapshot, temp: &DisplayTemperatureState, now: Instant) -> Self {
         Self::from_snapshot_with_display(s,temp,now,None)
     }
@@ -103,7 +95,6 @@ impl DeckView {
         };
         Self {
             device,
-            daily: s.daily.clone(),
         }
     }
     /// Only the dial/readout may consume this presentation field. Raw device
@@ -112,19 +103,6 @@ impl DeckView {
         match &self.device {
             DeviceView::Puffco{temperature_f:Some(_),display_temperature_f,..}=>*display_temperature_f,
             _=>None,
-        }
-    }
-    pub fn daily_action(&self, a: DailyAction) -> Option<Op> {
-        if !self.daily.completed {
-            return None;
-        }
-        match a {
-            DailyAction::Reroll if self.daily.can_reroll && !self.daily.dismissed => {
-                Some(Op::RerollDaily)
-            }
-            DailyAction::Dismiss if !self.daily.dismissed => Some(Op::DismissDaily),
-            DailyAction::Show if self.daily.dismissed => Some(Op::ShowDaily),
-            _ => None,
         }
     }
 }
@@ -179,32 +157,6 @@ mod tests {
         assert!(matches!(
             v.device,
             DeviceView::CartaReadOnly { sample: None, .. }
-        ));
-    }
-    #[test]
-    fn daily_actions_follow_confirmed_state() {
-        let mut s = Snapshot::default();
-        let now = Instant::now();
-        let t = Default::default();
-        let view = DeckView::from_snapshot(&s, &t, now);
-        assert!(view.daily_action(DailyAction::Reroll).is_none());
-        s.daily.completed = true;
-        s.daily.can_reroll = true;
-        let view = DeckView::from_snapshot(&s, &t, now);
-        assert!(matches!(
-            view.daily_action(DailyAction::Reroll),
-            Some(Op::RerollDaily)
-        ));
-        assert!(matches!(
-            view.daily_action(DailyAction::Dismiss),
-            Some(Op::DismissDaily)
-        ));
-        s.daily.dismissed = true;
-        let view = DeckView::from_snapshot(&s, &t, now);
-        assert!(view.daily_action(DailyAction::Dismiss).is_none());
-        assert!(matches!(
-            view.daily_action(DailyAction::Show),
-            Some(Op::ShowDaily)
         ));
     }
 }

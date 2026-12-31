@@ -641,7 +641,7 @@ fn chart_height(viewport: (f32, f32), plot_width: f32, active: bool, plot: u64, 
     if !verified {
         // An absent/stale trace is a status, not a giant empty graph. Preserve
         // the user's height preference but keep this placeholder compact.
-        return match plot { 1 => 100., 2 => 180., 3 => 220., _ => 140. };
+        return match plot { 1 => 36., 2 => 64., 3 => 76., _ => 46. };
     }
     let height=(viewport.1 - if active {660.} else {610.})
         .max(plot_width/3.5).max(170.);
@@ -705,46 +705,31 @@ fn trace_chart(p: Palette, s: &Snapshot, m: &DeckView, size: (f32, f32)) -> El {
         el().key("dashboard-trace-plot").size(w,h).center().shape(grid.view_box(w,h))
     } else {
         el().key("dashboard-trace-plot").size(w,h).center()
-            .child(label("No verified trace available",13.,600.,TEXT))
+            .child(label("Recorded temperatures will appear here",13.,600.,TEXT))
     };
     inset(p).key("dashboard-trace-chart").w_full().h(h).min_h(h).center().child(plot)
 }
 fn device_care_card(p: Palette, x: &crate::experience::Experience, snap: &Snapshot) -> El {
     let status = crate::flow::cleaning_status(snap, x);
-    let (pill_text, headline, detail) = match &status {
-        Some(st) if st.due => (
-            "CLEAN DUE",
-            "Time for a chamber clean".to_string(),
-            format!("{} dabs since the last clean · due every {} on your {}.", st.since, st.interval, st.family_label),
-        ),
-        Some(st) => (
-            "ON TRACK",
-            "Device care".to_string(),
-            format!("Next clean in about {} dabs (every {} on your {}).", st.remaining, st.interval, st.family_label),
-        ),
-        None => (
-            "NOT STARTED",
-            "Device care".to_string(),
-            "Clean the chamber once, then tick the steps in Device care to start the countdown.".to_string(),
-        ),
-    };
-    panel(p).key("dashboard-device-care").w_full().min_w(0.).padding(14.).gap(9.).border(1., ca(p.secondary, 0.18))
-        .child(row().w_full().min_w(0.).gap(8.).center_y().flex_wrap()
-            .child(label("DEVICE CARE", 11., 700., MUTED).grow(1.).min_w(0.).wrap())
-            .child(pill(pill_text, p.secondary).key("dashboard-device-care-status")))
-        .child(label(headline, 16., 600., TEXT).w_full().min_w(0.).wrap())
-        .child(label(detail, 11., 400., MUTED).w_full().min_w(0.).wrap().key("dashboard-device-care-detail"))
-        .child(row().w_full().min_w(0.).justify_end()
-            .child(pill("Open Device care", p.primary)
-                .key("dashboard-device-care-open")
-                .role("button")
-                .label("Open Device care")
-                .focusable(true)
-                .with_feedback(p.primary, true)
-                .on_press(|state: &mut State, tx: &mut rune::Tx| {
+    let mut card=panel(p).key("dashboard-device-care").w_full().min_w(0.).padding(15.).gap(10.)
+        .child(label("Device care",16.,650.,TEXT).key("dashboard-device-care-status"))
+        .child(label(crate::flow::care_summary(snap,x),13.,450.,MUTED).w_full().min_w(0.).wrap().key("dashboard-device-care-detail"));
+    if let Some(st)=status{
+        card=card.child(progress(p,(st.since as f64/st.interval as f64).min(1.),if st.due {0xffd36e}else{p.secondary}));
+    }
+    // In layout mode the card itself is a drag surface, not a care action.
+    // Do not mount an empty trailing row or let a cleaning reminder alter
+    // the user's persisted device history during a layout preview.
+    if x.layout.is_none() {
+        card=card.child(row().w_full().min_w(0.).gap(8.).flex_wrap()
+            .child(crate::flow::care_action(p,x,snap,"dashboard-log-clean"))
+            .child(crate::experience::chip(p,"Details").key("dashboard-device-care-open").label("Device care details")
+                .on_press(|state:&mut State,tx:&mut rune::Tx|{
                     state.page(6);
-                    crate::settings_nav::open(state, Some(4), tx);
-                })))
+                    crate::settings_nav::open(state,Some(4),tx);
+                })));
+    }
+    card
 }
 fn session_action_visibility(s: &Snapshot, m: &DeckView, controls: Option<&DashboardControls>, heating: bool) -> (bool, bool) {
     use dewpoint_core::fields::OpState;
@@ -885,25 +870,25 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                     info
                 } else {label("Waiting for profile",12.,500.,MUTED).wrap()}))),
         );
-    left = left.child(device_care_card(p, x, s));
-    left.child(
-            panel(p)
-                .padding(15.0)
-                .gap(10.0)
-                .child(heading(
-                    p,
-                    "Session heat curve",
-                    if s.session.active && fresh_puffco(s, m) {
-                        "Live trace"
-                    } else {
-                        ""
-                    },
-                ))
-                .child(row().w_full().gap(14.).flex_wrap().center_y()
+    for id in crate::studio::order(x).into_iter().filter(|&id|id>=4){
+        let mode=x.setting(crate::layout_editor::MODULES[id].0);
+        if mode==3 {continue;}
+        let card=if id==4{
+            device_care_card(p,x,s)
+        }else{
+            let h=match mode {1=>chart_h*0.75,2=>chart_h*1.35,_=>chart_h};
+            let mut heat=panel(p).key("dashboard-session-heat").padding(15.).gap(10.)
+                .child(label("Session heat curve",16.,650.,TEXT));
+            if verified_trace(s,m){
+                heat=heat.child(row().w_full().gap(14.).flex_wrap().center_y()
                     .child(row().center_y().gap(5.).child(el().size(12.,2.).fill(c(p.primary))).child(label("Target",11.5,500.,MUTED)))
-                    .child(row().center_y().gap(5.).child(el().size(12.,2.).fill(c(p.secondary))).child(label("Measured",11.5,500.,MUTED))))
-                .child(trace_chart(p, s, m, (plot_w, chart_h))),
-        )
+                    .child(row().center_y().gap(5.).child(el().size(12.,2.).fill(c(p.secondary))).child(label("Measured",11.5,500.,MUTED))));
+            }
+            heat.child(trace_chart(p,s,m,(plot_w,h)))
+        };
+        left=left.child(module(p,x,id,mode,card));
+    }
+    left
 }
 fn profile_xl_suffix(s: &Snapshot, profile: &dewpoint_core::profile::Profile) -> &'static str {
     use dewpoint_core::fields::{Family, PEAK_XL_INTENSITY};
@@ -986,7 +971,7 @@ fn flash_profiles_grid(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<
     let tile_w = if two_columns { (inner - GAP) / 2.0 } else { inner };
     let mut grid = panel(p).key("dashboard-flash-profiles")
         .w_full().min_w(0.0).padding(PAD).gap(9.0)
-        .child(heading(p,"Flash profiles",if fresh_puffco(s,m) { "Reported slots" } else { "Unavailable" }));
+        .child(label("Flash profiles",16.,650.,TEXT));
     if two_columns {
         for first in [0,2] {
             grid = grid.child(row().w_full().min_w(0.0).gap(GAP)
@@ -1003,19 +988,19 @@ pub(crate) struct ModuleDrag {
     id:usize,
     original:Vec<usize>,
     group:Vec<usize>,
-    rects:[Option<[f32;4]>;4],
+    rects:[Option<[f32;4]>;crate::layout_editor::MODULES.len()],
     grab_y:f32,
     press_y:f32,
     scroll_delta:f32,
     offset_y:f32,
 }
 impl ModuleDrag {
-    fn new(id:usize,original:Vec<usize>,group:Vec<usize>,rects:[Option<[f32;4]>;4],pointer_y:f32)->Option<Self>{
+    fn new(id:usize,original:Vec<usize>,group:Vec<usize>,rects:[Option<[f32;4]>;crate::layout_editor::MODULES.len()],pointer_y:f32)->Option<Self>{
         if !pointer_y.is_finite() || !group.contains(&id) || group.iter().any(|&i|rects[i].is_none_or(|r| !r.iter().all(|v|v.is_finite()) || r[3]<=0.)){return None;}
         let grab_y=pointer_y-rects[id]?[1];
         Some(Self{id,original,group,rects,grab_y,press_y:pointer_y,scroll_delta:0.,offset_y:0.})
     }
-    fn update(&mut self,pointer_y:f32,current:&[usize],latest:&[Option<[f32;4]>;4],zoom:f32)->Vec<usize>{
+    fn update(&mut self,pointer_y:f32,current:&[usize],latest:&[Option<[f32;4]>;crate::layout_editor::MODULES.len()],zoom:f32)->Vec<usize>{
         if !pointer_y.is_finite(){return current.to_vec();}
         let base=self.rects[self.group[0]].unwrap();
         let own=self.rects[self.id].unwrap();
@@ -1047,7 +1032,7 @@ fn move_module_drag(s:&mut State,id:usize,hidden_only:bool,d:&mut Drag,tx:&mut T
     let x=&mut s.experience;
     if d.phase==Phase::Down {
         let order=crate::studio::order(x);
-        let group:Vec<_>=order.iter().copied().filter(|&i|(x.setting(crate::layout_editor::MODULES[i].0)==3)==hidden_only).collect();
+        let group:Vec<_>=order.iter().copied().filter(|&i|(hidden_only || (i<4)==(id<4)) && (x.setting(crate::layout_editor::MODULES[i].0)==3)==hidden_only).collect();
         // Entering edit mode may paint before its layout observers deliver.
         // On the first press ask Rune for the actual mounted keyed frames,
         // rather than rejecting that gesture or using an unmeasured estimate.
@@ -1062,7 +1047,7 @@ fn move_module_drag(s:&mut State,id:usize,hidden_only:bool,d:&mut Drag,tx:&mut T
                 return;
             }
         }
-        let measures=std::rc::Rc::new(std::cell::RefCell::new((group.len(),[None;4])));
+        let measures=std::rc::Rc::new(std::cell::RefCell::new((group.len(),[None;crate::layout_editor::MODULES.len()])));
         for &i in &group{
             let measures=measures.clone();let original=order.clone();let members=group.clone();
             tx.read_layout(if hidden_only{format!("hidden-card-{i}")}else{format!("dashboard-module-{i}")},move|s:&mut State,rect,_|{
@@ -1112,32 +1097,54 @@ fn draggable_module_surface(mut section:El,x:&crate::experience::Experience,id:u
             .frame_motion(rune::Curve::tween(0.18,rune::Easing::EASE_OUT))
     }
 }
+fn module_destination(x: &crate::experience::Experience, ids: &[usize], id: usize, dir: i32, hidden_only: bool) -> Option<(usize,usize)> {
+    let index=ids.iter().position(|v|*v==id)?;
+    let matches_tray=|candidate:usize|{
+        let hidden=x.setting(crate::layout_editor::MODULES[ids[candidate]].0)==3;
+        if hidden_only {hidden}else{!hidden && (ids[candidate]<4)==(id<4)}
+    };
+    let dest=if dir<0 {
+        (0..index).rev().find(|i|matches_tray(*i))
+    }else{
+        (index+1..ids.len()).find(|i|matches_tray(*i))
+    }?;
+    Some((index,dest))
+}
 fn reorder_module(s: &mut State, id: usize, dir: i32, hidden_only: bool) {
-    let ids = crate::studio::order(&s.experience);
-    let Some(index) = ids.iter().position(|v| *v == id) else { return };
-    let fields = ["profiles_size", "target_size", "battery_size", "lights_size"];
-    let matches_tray = |s: &State, candidate: usize| {
-        let hidden = s.experience.setting(fields[ids[candidate]]) == 3;
-        if hidden_only { hidden } else { !hidden }
-    };
-    let dest = if dir < 0 {
-        (0..index).rev().find(|i| matches_tray(s, *i))
-    } else {
-        (index + 1..ids.len()).find(|i| matches_tray(s, *i))
-    };
-    if let Some(to) = dest {
-        let mut ids = ids;
-        ids.swap(index, to);
+    let mut ids=crate::studio::order(&s.experience);
+    if let Some((index,to))=module_destination(&s.experience,&ids,id,dir,hidden_only){
+        ids.swap(index,to);
         if s.experience.layout.is_some() {
-            s.experience.preview_layout("order", serde_json::json!(ids));
+            s.experience.preview_layout("order",serde_json::json!(ids));
         } else {
-            s.experience.set("order", serde_json::json!(ids), s.live_launch);
+            s.experience.set("order",serde_json::json!(ids),s.live_launch);
         }
     }
 }
+fn reorder_chip(p:Palette,x:&crate::experience::Experience,id:usize,dir:i32,hidden:bool)->El {
+    let enabled=module_destination(x,&crate::studio::order(x),id,dir,hidden).is_some();
+    let direction=if dir<0{"up"}else{"down"};
+    let title=match (hidden,dir<0){(true,true)=>"Move up",(true,false)=>"Move down",(false,true)=>"↑",(false,false)=>"↓"};
+    let module=crate::layout_editor::MODULES[id].1;
+    let prefix=if hidden{"hidden"}else{"dashboard"};
+    let label_text=format!("Move {}{module} {direction}",if hidden{"hidden "}else{""});
+    crate::settings_nav::control_surface(
+        el().h(30.).px(10.).center().role("button").label(label_text)
+            .focusable(enabled).disabled(!enabled).aria_disabled(!enabled)
+            .child(label(title,12.,550.,if enabled{TEXT}else{MUTED})),
+        p,false,enabled,
+    ).key(format!("{prefix}-{direction}-{id}"))
+        .on_press(move|s:&mut State,tx:&mut Tx|{
+            reorder_module(s,id,dir,hidden);
+            if s.experience.layout.is_some(){
+                tx.animated();
+                tx.motion_curve(rune::Curve::tween(0.18,rune::Easing::EASE_OUT));
+            }
+        })
+}
 fn hidden_tray(p: Palette, x: &crate::experience::Experience) -> Option<El> {
-    let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
-    let modules = ["Profiles", "Target", "Battery", "Lights"];
+    let sizes = crate::layout_editor::MODULES.map(|m|m.0);
+    let modules = crate::layout_editor::MODULES.map(|m|m.1);
     let hidden: Vec<usize> = crate::studio::order(x).into_iter().filter(|id| x.setting(sizes[*id]) == 3).collect();
     if hidden.is_empty() { return None; }
     let mut tray = panel(p)
@@ -1163,10 +1170,8 @@ fn hidden_tray(p: Palette, x: &crate::experience::Experience) -> Option<El> {
                     }
                 }))
             .child(label(module, 12., 650., TEXT).grow(1.).min_w(70.))
-            .child(crate::experience::chip(p, "Move up").key(format!("hidden-up-{id}")).label(format!("Move hidden {module} up"))
-                .on_press(move |s: &mut State| reorder_module(s, id, -1, true)))
-            .child(crate::experience::chip(p, "Move down").key(format!("hidden-down-{id}")).label(format!("Move hidden {module} down"))
-                .on_press(move |s: &mut State| reorder_module(s, id, 1, true)))
+            .child(reorder_chip(p,x,id,-1,true))
+            .child(reorder_chip(p,x,id,1,true))
             .child(crate::experience::chip(p, "Show").key(format!("dashboard-show-{id}")).label(format!("Show {module} card"))
                 .on_press(move |s: &mut State| {
                     if s.experience.layout.is_some() {
@@ -1203,9 +1208,6 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
         .and_then(|g| g.draft.as_ref().map(SetpointDraft::value_f))
         .or_else(|| active.map(|v| v.temp_f));
     let title = "Target temperature";
-    let active_name = active
-        .map(|v| v.name.as_str())
-        .unwrap_or("No active profile");
     let light = if ready {
         if s.lantern.active {
             format!(
@@ -1218,13 +1220,13 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
     } else {
         "Unavailable".into()
     };
-    let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
+    let sizes = crate::layout_editor::MODULES.map(|m|m.0);
     let order = crate::studio::order(x);
     let mut stack = col().gap(12.);
     if let Some(pin) = crate::studio::pin(s, x) {
         stack = stack.child(label(pin, 12., 600., p.primary).wrap());
     }
-    for id in order {
+    for id in order.into_iter().filter(|&id|id<4) {
         let mode = x.setting(sizes[id]);
         if mode == 3 { continue; }
         let card = match id {
@@ -1232,7 +1234,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
             1 => panel(p)
                 .padding(15.0)
                 .gap(12.0)
-                .child(heading(p, title, active_name))
+                .child(label(title,16.,650.,TEXT))
                 .child(row().w_full().center().child(
                     col().key("dashboard-setpoint-cluster").w((right_w-32.).clamp(1.,560.)).min_w(0.).gap(12.)
                 .child(
@@ -1275,15 +1277,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
             2 => panel(p)
                 .padding(15.0)
                 .gap(10.0)
-                .child(heading(
-                    p,
-                    "Hardware and battery",
-                    if ready {
-                        "Device telemetry"
-                    } else {
-                        "Read-only / offline"
-                    },
-                ))
+                .child(label("Hardware and battery",16.,650.,TEXT))
                 .child(
                     row()
                         .gap(8.0)
@@ -1302,13 +1296,21 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                         .child(label("Battery level", 11.0, 500.0, MUTED))
                         .child(mono(number(battery, "%"), 11.0, DIM)),
                 )
-                .child(progress(p, battery.unwrap_or(0.0) / 100.0, p.secondary)),
+                .child(if let Some(level)=battery {
+                    progress(p,level/100.0,p.secondary).key("dashboard-battery-progress")
+                }else{el().h(0.)}),
             _ => panel(p)
                 .padding(15.0)
                 .gap(10.0)
-                .child(heading(p, "Mood lights", "Read only"))
+                .child(label("Mood lights",16.,650.,TEXT))
                 .child(label(&light, 14.0, 600.0, MUTED)),
         };
+        stack = stack.child(module(p,x,id,mode,card));
+    }
+    stack
+}
+
+fn module(p:Palette,x:&crate::experience::Experience,id:usize,mode:u64,card:El)->El {
         let sized = match mode {
             1 => card.py(9.).gap(6.),
             2 => card.py(24.).gap(16.),
@@ -1326,8 +1328,8 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
                     .child(col().gap(3.).child(el().size(11.,2.).fill(c(p.primary))).child(el().size(11.,2.).fill(c(p.primary))))
                     .child(label(module,11.,600.,TEXT))
                     .on_drag(move|s:&mut State,d:&mut rune::Drag,tx:&mut rune::Tx|move_module_drag(s,id,false,d,tx)))
-                .child(crate::experience::chip(p, "↑").key(format!("dashboard-up-{id}")).label(format!("Move {module} up")).on_press(move|s:&mut State|reorder_module(s,id,-1,false)))
-                .child(crate::experience::chip(p, "↓").key(format!("dashboard-down-{id}")).label(format!("Move {module} down")).on_press(move|s:&mut State|reorder_module(s,id,1,false)))
+                .child(reorder_chip(p,x,id,-1,false))
+                .child(reorder_chip(p,x,id,1,false))
                 .child(crate::experience::chip(p,size).key(format!("dashboard-resize-{id}")).label(format!("Resize {module}: {size}")).on_press(move|s:&mut State|{
                     s.experience.preview_layout(field,serde_json::json!((mode.min(2)+1)%3));
                 }))
@@ -1341,9 +1343,7 @@ fn right(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardCont
             section=section.child(col().key(format!("dashboard-card-body-{id}")).w_full().cursor(rune::Cursor::Grab)
                 .no_window_drag().on_drag(move|s:&mut State,d:&mut Drag,tx:&mut Tx|move_module_drag(s,id,false,d,tx)).child(sized));
         }else{section=section.child(sized);}
-        stack = stack.child(draggable_module_surface(section,x,id));
-    }
-    stack
+        draggable_module_surface(section,x,id)
 }
 // Reserve room for the static reflective glass rim. Retain the existing
 // width budget so responsive card geometry does not change with this style fix.
@@ -1413,7 +1413,7 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport:(f32,f
     }
     let mut content = col().w(width).gap(if small {10.} else {16.}).child(hero)
         .child(super::first_look::workspace(p, &snap.sessions, x, width, short));
-    if crate::flow::cleaning_status(&snap, x).is_some() {
+    if x.setting("care_size")!=3 && crate::flow::cleaning_status(&snap, x).is_some() {
         content = content.child(device_care_card(p, x, &snap));
     }
     col().key("dashboard-disconnected").w_full().grow(1.)
@@ -1421,7 +1421,7 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport:(f32,f
         .child(row().w_full().justify_center().child(content))
 }
 
-fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: f32, x: &crate::experience::Experience) -> El {
+fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: f32) -> El {
     let gutter=deck_hover_clearance(viewport_width);
     let width=deck_inner_width(viewport_width);
     let (status, _, temperature, _) = device_status(snap, model);
@@ -1473,10 +1473,8 @@ fn carta_monitor(p: Palette, snap: &Snapshot, model: &DeckView, viewport_width: 
         .child(gauge(p,temperature,temperature,subtitle,None,true,false,(if width<730. {width}else{(width-12.)*0.5},0.)));
     let layout = (if width < 730. { col() } else { row() }).gap(12.).w_full()
         .child(dial).child(col().key("carta-monitor-info").grow(1.).min_w(0.).child(info));
-    let mut monitor = col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.).px(gutter)
-        .child(layout);
-    monitor = monitor.child(device_care_card(p, x, snap));
-    monitor
+    col().key("carta-monitor").grow(1.).w_full().gap(12.).scroll(ScrollSpec::default()).py(4.).px(gutter)
+        .child(layout)
 }
 
 pub fn view(
@@ -1487,11 +1485,16 @@ pub fn view(
     viewport: (f32, f32),x:&crate::experience::Experience,reduced:bool,
 ) -> El {
     if matches!(model.device, DeviceView::CartaReadOnly { connected:true,.. }) {
-        return carta_monitor(p, snap, model, viewport.0, x);
+        return carta_monitor(p, snap, model, viewport.0);
     }
-    if matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_) | DeviceView::CartaReadOnly {connected:false,..}) {
+    let offline = matches!(model.device, DeviceView::Disconnected { .. } | DeviceView::Connecting | DeviceView::Error(_) | DeviceView::CartaReadOnly {connected:false,..});
+    if offline && x.layout.is_none() {
         return disconnected_landing(p, snap, model, viewport,x,reduced);
     }
+    // Layout customization must not depend on connecting a device. In the
+    // offline preview retain actual absence of telemetry and mount the same
+    // rearrangeable cards, without any physical command callbacks.
+    let controls = if offline {None}else{controls};
     // Fast paired telemetry may arrive while the full device snapshot is
     // still being assembled. Render it immediately but never mix it with
     // old control eligibility. All final dispatch guards remain unchanged.
@@ -1500,8 +1503,8 @@ pub fn view(
     let controls = gated_controls.as_ref().or(controls);
     let single_w = deck_inner_width(viewport.0);
     let available = (single_w - 12.0).max(2.0);
-    let sizes = ["profiles_size", "target_size", "battery_size", "lights_size"];
-    let has_right = crate::studio::order(x).into_iter().any(|id| x.setting(sizes[id]) != 3);
+    let sizes = crate::layout_editor::MODULES.map(|m|m.0);
+    let has_right = crate::studio::order(x).into_iter().any(|id| id<4 && x.setting(sizes[id]) != 3);
     let stacked = available < 720.0;
     let ratio = crate::layout_editor::split(x);
     let left_w = if stacked || !has_right {
@@ -1512,6 +1515,10 @@ pub fn view(
     let right_w = if stacked { single_w } else { available - left_w };
     let mut page = col().w_full().grow(1.0).scroll(ScrollSpec::default()).py(4.0).px(deck_hover_clearance(viewport.0)).gap(10.0);
     if x.layout.is_some(){page=page.scroll_drag_auto_scroll(rune::DragAutoScroll::new(42.,480.).on_pointer_drag(true));}
+    if offline {
+        page=page.child(label(if x.key=="default"{"Default layout preview · No device connected"}else{"Layout preview · No device connected"},13.,500.,MUTED)
+            .key("dashboard-offline-layout").role("status").min_w(0.).wrap());
+    }
     if let Some(tray) = hidden_tray(p, x) { page = page.child(tray); }
     if stacked || !has_right {
         let mut column = col().w_full().gap(12.0)
@@ -1553,7 +1560,7 @@ pub(crate) fn profile_hover_fixture(s: &mut State, hovered:bool) {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
-    use crate::{State, core_bridge::ActionOutcome, view};
+    use crate::{State, view};
     use rune::Runtime;
 
     #[test]
@@ -1736,8 +1743,8 @@ mod interaction_tests {
             rt.frame(0.);
             let elements=rt.elements();
             assert!(elements.iter().any(|e|e.key.as_deref()==Some("dashboard-device-care")), "device care card missing");
-            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("DEVICE CARE"))));
-            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("countdown"))), "countdown guidance missing");
+            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("Device care"))));
+            assert!(elements.iter().any(|e|e.text.as_deref().is_some_and(|t|t.contains("reminders"))), "countdown guidance missing");
             for key in ["dashboard-daily-progress-text","daily-Reroll","daily-Dismiss","dashboard-daily-streak","dashboard-daily-challenge"] {
                 assert!(!elements.iter().any(|e|e.key.as_deref()==Some(key)),"unexpected daily control {key}");
             }
@@ -2037,25 +2044,25 @@ mod interaction_tests {
             let rect = |key: &str| elements.iter().find(|e| !e.exiting && e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key} at {size:?}")).rect;
             assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some("dashboard-daily-challenge")).count(), 0, "minimized card must leave the dashboard at {size:?}");
             assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some("daily-Show")).count(), 0);
-            let tab = rect("sidebar-daily-challenge");
+            let tab = rect("sidebar-challenges");
             let manage = rect("open-device-picker");
             let sidebar = rect("sidebar");
             assert!(tab[1] >= manage[1] + manage[3] - 1., "daily tab sits under Manage Puffco at {size:?}: {tab:?} vs {manage:?}");
             assert!(tab[0] >= sidebar[0] - 1. && tab[0] + tab[2] <= sidebar[0] + sidebar[2] + 1., "daily tab inside sidebar at {size:?}: {tab:?} vs {sidebar:?}");
             if !narrow {
                 let text = elements.iter().filter_map(|e| e.text.clone()).collect::<Vec<_>>().join(" | ");
-                assert!(text.contains("Long Haul"), "{text}");
+                assert!(text.contains("Challenges"), "{text}");
                 assert!(!text.contains("DAILY CHALLENGE MINIMIZED"));
             }
             rt.update(|s, _| s.page(1));
             rt.frame(0.1);
-            let (x, y) = rt.find("sidebar-daily-challenge").expect("daily tab");
+            let (x, y) = rt.find("sidebar-challenges").expect("daily tab");
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.1);
-            assert_eq!(rt.state.page, 0, "daily tab opens Control Deck");
-            assert!(rt.state.last_action.is_some());
-            assert_eq!(rt.state.quiet_action, rt.state.last_action.as_ref().map(|r| r.id));
+            assert_eq!(rt.state.page, 5);
+            assert_eq!(rt.state.achievement_tab,crate::bound_pages::achievements::Tab::Challenges);
+            assert!(rt.state.last_action.is_none());
             assert_eq!(rt.state.bridge.pending_count(), 0);
         }
     }
@@ -2095,7 +2102,7 @@ mod interaction_tests {
         snap.device = Some(Default::default());
         let mut state = State::from_preview_snapshot(snap);
         state.page(0);
-        for field in ["profiles_size", "target_size", "battery_size", "lights_size"] {
+        for field in crate::layout_editor::MODULES.map(|m|m.0) {
             state.experience.set(field, serde_json::json!(3), false);
         }
         let mut rt = Runtime::new(state, crate::view, (1080., 700.), rune::Env::new(true, 1.));
@@ -2119,6 +2126,43 @@ mod interaction_tests {
         assert!(right[1] >= left[1] + left[3] - 1., "narrow dashboards stack: left {left:?} right {right:?}");
         assert!((left[2] - right[2]).abs() < 2., "stacked columns share the width");
     }
+    #[test]
+    fn offline_layout_edits_all_six_modules_without_connecting() {
+        let mut state=State::default();
+        state.page(0);
+        let mut rt=Runtime::new(state,crate::view,(1440.,1250.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        assert!(rt.find("dashboard-pairing-card").is_some());
+        let click=|rt:&mut Runtime<State>,key:&str|{
+            let (x,y)=rt.find(key).unwrap_or_else(||panic!("{key}"));
+            rt.pointer_down(x,y);
+            rt.pointer_up(x,y);
+            rt.frame(0.25);
+            rt.frame(0.25);
+        };
+        click(&mut rt,"edit-layout");
+        assert!(rt.find("dashboard-offline-layout").is_some());
+        for id in 0..crate::layout_editor::MODULES.len(){
+            let key=format!("dashboard-module-{id}");
+            assert!(rt.elements().iter().any(|e|!e.exiting && e.key.as_deref()==Some(key.as_str())));
+        }
+        assert!(rt.find("dashboard-log-clean").is_none());
+        assert!(rt.find("dashboard-battery-progress").is_none());
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("physical-stop") && e.disabled));
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("dashboard-up-4") && e.disabled));
+        assert!(rt.elements().iter().any(|e|e.key.as_deref()==Some("dashboard-down-5") && e.disabled));
+        click(&mut rt,"dashboard-up-5");
+        assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3,5,4]);
+        click(&mut rt,"dashboard-hide-4");
+        assert_eq!(rt.state.experience.setting("care_size"),3);
+        click(&mut rt,"show-care_size");
+        assert_eq!(rt.state.experience.setting("care_size"),0);
+        click(&mut rt,"layout-cancel");
+        assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3,4,5]);
+        assert!(rt.find("dashboard-pairing-card").is_some());
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+
     #[test]
     fn dashboard_drag_reorders_without_device_requests() {
         let mut snap=Snapshot::default();
@@ -2146,26 +2190,26 @@ mod interaction_tests {
         rt.pointer_move(x,y+dy);
         rt.frame(0.1);
         assert_eq!(rt.state.experience.moving_card,Some(0));
-        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3],"draft moves before release");
+        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3,4,5],"draft moves before release");
         rt.pointer_move(x,y+dy);
         rt.frame(0.1);
-        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3],"stationary pointer never repeats reorder");
+        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3,4,5],"stationary pointer never repeats reorder");
         rt.cancel_pointer();
         rt.frame(0.4);
-        assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3],"cancel restores original draft");
+        assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3,4,5],"cancel restores original draft");
         let (x,y)=rt.find("dashboard-drag-0").unwrap();
         rt.pointer_down(x,y);rt.pointer_move(x,y+dy);rt.frame(0.1);
         rt.pointer_up(x,y+dy);rt.frame(0.4);
-        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3]);
+        assert_eq!(crate::studio::order(&rt.state.experience),[1,0,2,3,4,5]);
         assert_eq!(rt.state.experience.prefs,original,"drag does not persist layout before Apply");
         let (bx,by)=rt.find("dashboard-up-0").unwrap();
         rt.pointer_down(bx,by);rt.pointer_up(bx,by);rt.frame(0.3);
-        assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3]);
+        assert_eq!(crate::studio::order(&rt.state.experience),[0,1,2,3,4,5]);
         assert_eq!(rt.state.bridge.pending_count(),0);
     }
     #[test]
     fn measured_module_drag_crosses_multiple_cards_and_reverses_without_repeats() {
-        let rects=[Some([0.,0.,100.,60.]),Some([0.,72.,100.,110.]),Some([0.,194.,100.,50.]),Some([0.,256.,100.,80.])];
+        let rects=[Some([0.,0.,100.,60.]),Some([0.,72.,100.,110.]),Some([0.,194.,100.,50.]),Some([0.,256.,100.,80.]),None,None];
         let mut drag=ModuleDrag::new(0,vec![0,1,2,3],vec![0,1,2,3],rects,8.).unwrap();
         assert_eq!(drag.update(130.,&[0,1,2,3],&rects,1.),vec![1,0,2,3]);
         assert_eq!(drag.update(276.,&[1,0,2,3],&rects,1.),vec![1,2,3,0]);
@@ -2211,10 +2255,10 @@ mod interaction_tests {
         }
         assert!(rect("dashboard-gauge-dial")[2]>=300.&&rect("dashboard-gauge-dial")[2]<=331.);
         assert!(rect("dashboard-trace-plot")[3]<=141.);
-        assert!(els.iter().any(|e|e.text.as_deref()==Some("No verified trace available")));
+        assert!(els.iter().any(|e|e.text.as_deref()==Some("Recorded temperatures will appear here")));
         assert_eq!(rt.state.bridge.pending_count(),0);
         assert!(gauge_diameter(280.)<gauge_diameter(900.));
-        assert_eq!(chart_height((1700.,1440.),1650.,false,3,false),220.);
+        assert_eq!(chart_height((1700.,1440.),1650.,false,3,false),76.);
         assert!(chart_height((1700.,1440.),1650.,false,0,true)>500.);
     }
 
@@ -2408,11 +2452,11 @@ mod interaction_tests {
         state.page(0);
         let mut rt = Runtime::new(state, view, (1440.0, 900.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        let (x, y) = rt.find("sidebar-daily-challenge").expect("sidebar daily tab visible");
+        let (x, y) = rt.find("sidebar-challenges").expect("sidebar daily tab visible");
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.page, 0);
+        assert_eq!(rt.state.page, 5);
         assert_eq!(rt.state.bridge.pending_count(), 0);
         assert!(rt.state.last_action.is_none());
         assert_eq!(rt.state.bridge.snapshot().daily, snap.daily);

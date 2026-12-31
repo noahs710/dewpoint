@@ -859,7 +859,7 @@ fn refine_161_appearance_sections_keep_independent_settings() {
         rt.frame(0.6);
         rt.click("experience-hud_order-1");
         rt.frame(0.7);
-        assert_eq!(studio::order(&rt.state.experience), vec![2, 1, 0, 3]);
+        assert_eq!(studio::order(&rt.state.experience), vec![2, 1, 0, 3, 4, 5]);
         assert_eq!(rt.state.experience.setting("hud_order"), 1);
         rt.click("appearance-workspace-tab");
         rt.frame(0.8);
@@ -869,7 +869,7 @@ fn refine_161_appearance_sections_keep_independent_settings() {
         rt.click("reset-theme");
         rt.frame(1.1);
         assert_eq!(rt.state.glass, glass_surface_candidate::Glass::DEFAULT);
-        assert_eq!(studio::order(&rt.state.experience), vec![2, 1, 0, 3]);
+        assert_eq!(studio::order(&rt.state.experience), vec![2, 1, 0, 3, 4, 5]);
         assert_eq!(rt.state.experience.setting("hud_order"), 1);
         assert_eq!(rt.state.bridge.pending_count(), 0);
     }

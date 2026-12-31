@@ -1372,7 +1372,8 @@ fn parse_app_actions(s: &[String]) -> Option<VoiceCommand> {
         "todays", "daily", "challenge", "progress", "status", "now", "on", "go", "to", "lets", "give",
         "me", "bring", "up",
     ];
-    if has("daily") && all_in(DAILY_ALLOWED) {
+    if (has("daily") && all_in(DAILY_ALLOWED))
+        || ((has("challenges") || has("challenge")) && all_in(&["open","show","view","my","the","challenge","challenges","weekly","monthly"])) {
         return Some(VoiceCommand::ShowDailyChallenge);
     }
 
@@ -4068,7 +4069,7 @@ mod tests {
         assert_parse(&["show shortcuts", "keyboard shortcuts", "what can i say", "help", "voice help", "list commands", "shortcut sheet", "what commands can i use"], ShowShortcuts);
         assert_parse(&["open the command palette", "command palette", "quick actions", "search commands", "show quick actions"], OpenCommandPalette);
         assert_parse(&["close dialog", "dismiss the popup", "close the modal", "dismiss this dialog"], CloseDialog);
-        assert_parse(&["show daily challenge", "open daily challenge", "daily challenge", "daily", "check daily progress"], ShowDailyChallenge);
+        assert_parse(&["show daily challenge", "open daily challenge", "daily challenge", "daily", "check daily progress", "open challenges", "show weekly challenge", "monthly challenges"], ShowDailyChallenge);
         assert_parse(&["replay last session", "open last session", "show latest session", "replay last dab", "last session replay", "open recent dab"], OpenLastSession);
         assert_parse(&["show profile sessions", "profile history", "show history for profiles", "filter history to profiles"], FilterHistory(F::Profiles));
         assert_parse(&["show curve sessions", "curve history", "show history for curves", "filter history to curves"], FilterHistory(F::Curves));

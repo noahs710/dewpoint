@@ -17,11 +17,13 @@ fn normalized_scale(value: &Value) -> u64 {
         .unwrap_or(WORKSPACE_SCALE_DEFAULT)
 }
 
-pub const MODULES: [(&str, &str); 4] = [
+pub const MODULES: [(&str, &str); 6] = [
     ("profiles_size", "Profiles"),
     ("target_size", "Target"),
     ("battery_size", "Battery"),
     ("lights_size", "Lights"),
+    ("care_size", "Device care"),
+    ("heat_size", "Session heat"),
 ];
 const ARRANGEMENTS: [(&str, &str, &[&str]); 8] = [
     (
@@ -76,35 +78,22 @@ pub fn split(x: &Experience) -> f32 {
 fn deck_preview(p: Palette, x: &Experience) -> El {
     let ratio = split(x);
     let mut cards = col().gap(3.).grow(1. - ratio).h_full();
+    let mut left=col().grow(ratio).h_full().gap(3.)
+        .child(el().grow(1.).w_full().min_h(16.).radius(5.).center().fill(ca(p.primary,0.15))
+            .child(label(format!("{:.0}%",ratio*100.),12.,600.,TEXT)));
     for id in crate::studio::order(x) {
-        let size = x.setting(MODULES[id].0);
-        if size == 3 {
-            continue;
+        let size=x.setting(MODULES[id].0);
+        if size==3 {continue;}
+        let weight=match size{1=>0.6,2=>1.6,_=>1.};
+        let shade=if x.moving_card==Some(id){0.92}else{0.42};
+        let item=el().radius(4.).w_full();
+        if id<4 {
+            cards=cards.child(item.grow(weight).fill(ca(p.secondary,shade)));
+        }else{
+            let height=if id==4 {6.}else{match x.setting("plot"){1=>6.,2=>11.,3=>14.,_=>9.}};
+            left=left.child(item.h(weight*height).fill(ca(if id==4{p.iris}else{p.primary},shade)));
         }
-        cards = cards.child(
-            el().radius(4.)
-                .w_full()
-                .grow(match size {
-                    1 => 0.6,
-                    2 => 1.6,
-                    _ => 1.,
-                })
-                .fill(ca(
-                    p.secondary,
-                    if x.moving_card == Some(id) {
-                        0.92
-                    } else {
-                        0.42
-                    },
-                )),
-        );
     }
-    let plot_height = match x.setting("plot") {
-        1 => 7.,
-        2 => 15.,
-        3 => 21.,
-        _ => 11.,
-    };
     row()
         .key("layout-divider")
         .role("slider")
@@ -126,26 +115,7 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
         .fill(ca(p.base, 0.35))
         .border(1., ca(0xffffff, 0.10))
         .no_window_drag()
-        .child(
-            col()
-                .grow(ratio)
-                .h_full()
-                .gap(3.)
-                .child(
-                    el().grow(1.)
-                        .w_full()
-                        .radius(5.)
-                        .center()
-                        .fill(ca(p.primary, 0.15))
-                        .child(label(format!("{:.0}%", ratio * 100.), 12., 600., TEXT)),
-                )
-                .child(
-                    el().w_full()
-                        .h(plot_height)
-                        .radius(4.)
-                        .fill(ca(p.primary, 0.38)),
-                ),
-        )
+        .child(left)
         .child(el().h_full().w(4.).radius(2.).fill(c(p.primary)))
         .child(cards)
         .on_drag(|s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| {
@@ -157,7 +127,7 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
             }
         })
 }
-const FIELDS: [&str; 9] = [
+const FIELDS: [&str; 11] = [
     "column_percent",
     "scale",
     "split",
@@ -167,6 +137,8 @@ const FIELDS: [&str; 9] = [
     "target_size",
     "battery_size",
     "lights_size",
+    "care_size",
+    "heat_size",
 ];
 
 impl Experience {
@@ -188,7 +160,7 @@ impl Experience {
     pub fn finish_layout(&mut self, save: bool, live: bool) {
         self.moving_card = None;
         self.dashboard_drag = None;
-        self.dashboard_module_rects = [None;4];
+        self.dashboard_module_rects = [None;MODULES.len()];
         self.inline_preference_drag = None;
         if let Some(Value::Object(values)) = self.layout.take()
             && save
@@ -339,7 +311,7 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                         s.experience.preview_layout(
                             field,
                             if field == "order" {
-                                json!([0, 1, 2, 3])
+                                json!([0, 1, 2, 3, 4, 5])
                             } else if field == "scale" {
                                 json!(100)
                             } else {
@@ -370,7 +342,12 @@ pub fn inspector(s: &State, p: Palette, nav: El) -> El {
                             .child(label("Save",12.,650.,crate::bound_pages::dashboard::button_ink(p.primary))),
                         p.primary, true)
                         .key("layout-save")
-                        .on_press(|s: &mut State| s.experience.finish_layout(true, s.live_launch)),
+                        .on_press(|s: &mut State| {
+                            let changed=s.experience.layout.as_ref().and_then(Value::as_object)
+                                .is_some_and(|edits|edits.iter().any(|(k,v)|s.experience.profile()[k]!=*v));
+                            s.experience.finish_layout(true,s.live_launch);
+                            if changed {crate::challenges::record(s,crate::challenges::Activity::Layout);}
+                        }),
                 )
                 .child(
                     chip(p, "Cancel")

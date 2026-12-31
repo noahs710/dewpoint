@@ -147,7 +147,7 @@ impl Updater {
         match &snapshot.state {
             Starting => "Starting update check".into(),
             Disabled => "Updates disabled for this installation".into(),
-            Idle => "Idle; check for updates".into(),
+            Idle => "Ready to check for updates".into(),
             Checking => "Checking for updates".into(),
             Downloading(_) => match self.source.resumed_bytes() {
                 0 => format!("Downloading and verifying: {progress}"),
@@ -384,8 +384,25 @@ fn download_progress_handles_unknown_size_and_verification() {
     assert_eq!(download_label(Some(Progress { step: StageStep::Verifying, ..make(100) })), "Verifying");
 }
 pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
+    button(p,s,false)
+}
+
+/// Bind clicks to the action the user actually saw, never the newest unrelated state.
+/// A check painted just before a download becomes ready cannot authorize an install.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ButtonIntent { Check, Install(String), Inert }
+fn button_intent(state: &rune_update::machine::View) -> ButtonIntent {
+    use rune_update::machine::View::*;
+    match state {
+        Ready(version) => ButtonIntent::Install(version.clone()),
+        Idle | UpToDate | DownloadRequired(_) | Error(_) => ButtonIntent::Check,
+        _ => ButtonIntent::Inert,
+    }
+}
+
+pub(crate) fn button(p: crate::palette::Palette, s: &State, settings:bool) -> El {
     let Some(updater) = &s.updater else {
-        return update_action(&UPDATE_REFRESH, "Preview", "Updates unavailable in preview builds", crate::MUTED, false, false, UpdateMotion::Still);
+        return update_action(&UPDATE_REFRESH, if settings {"Check for updates"}else{"Preview"}, "Updates unavailable in preview builds", crate::MUTED, false, false, UpdateMotion::Still);
     };
     if let Some(reason) = updater.blocked.lock().ok().and_then(|r| r.clone()) {
         let details = format!("{reason}. Use Setup to retain files, or restart from a clean extracted release.");
@@ -395,7 +412,8 @@ pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
     }
     let snapshot = updater.service.snapshot();
     let progress = download_label(snapshot.progress);
-    let (icon, title, help, color, active, enabled, motion) = match snapshot.state {
+    let intent=button_intent(&snapshot.state);
+    let (icon, title, help, color, active, enabled, motion) = match &snapshot.state {
         rune_update::machine::View::Ready(_) => (&UPDATE_DOWNLOAD, "Install & restart", "Install staged and verified update. Disconnect your idle device and stop the API first.".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
         rune_update::machine::View::DownloadRequired(_) => (&UPDATE_REFRESH, "Retry staging", "No verified in-app package yet. Check and retry staging; does not restart.".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
         rune_update::machine::View::Installing(_) => (&UPDATE_REFRESH, "Updating", "Applying update and restarting".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
@@ -403,18 +421,38 @@ pub(crate) fn topbar_button(p: crate::palette::Palette, s: &State) -> El {
         rune_update::machine::View::Downloading(_) => (&UPDATE_DOWNLOAD, progress.as_str(), "Preparing update".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
         rune_update::machine::View::Error(_) => (&UPDATE_REFRESH, "Retry", "Update check failed; try again".to_owned(), 0xffbd71, true, true, UpdateMotion::Pulse),
         rune_update::machine::View::Disabled => (&UPDATE_REFRESH, "Updates off", "The updater is unavailable for this installation".to_owned(), crate::MUTED, false, false, UpdateMotion::Still),
-        _ => (&UPDATE_REFRESH, "Updates", "Check for updates".to_owned(), crate::MUTED, false, true, UpdateMotion::Still),
+        rune_update::machine::View::Starting => (&UPDATE_REFRESH, "Checking", "Preparing the updater".to_owned(), crate::MUTED, false, false, UpdateMotion::Spin),
+        rune_update::machine::View::Installed(_) => (&UPDATE_REFRESH, "Restart pending", "The verified update is installed".to_owned(), p.secondary, false, false, UpdateMotion::Still),
+        _ => (&UPDATE_REFRESH, if settings {"Check for updates"}else{"Updates"}, "Check for updates".to_owned(), crate::MUTED, false, true, UpdateMotion::Still),
     };
     update_action(icon, title, &help, color, active, enabled, motion)
-        .on_press(|s: &mut State| {
+        .on_press(move |s: &mut State| {
             if let Some(updater) = &s.updater {
-                let snapshot = updater.service.snapshot();
-                match snapshot.state {
-                    rune_update::machine::View::Ready(_) => s.request_update_install(),
-                    _ => s.request_update_check(),
+                if updater.blocked_reason().is_some() {return;}
+                let current=button_intent(&updater.service.snapshot().state);
+                if current!=intent {
+                    s.action_note=Some("Update status changed. Review the current action.".into());
+                    return;
+                }
+                match intent {
+                    ButtonIntent::Install(_) => s.request_update_install(),
+                    ButtonIntent::Check => s.request_update_check(),
+                    ButtonIntent::Inert => {},
                 }
             }
         })
+}
+
+#[test]
+fn update_buttons_never_reinterpret_a_stale_click_as_install() {
+    use rune_update::machine::View::*;
+    let check=button_intent(&Idle);
+    assert_eq!(check,ButtonIntent::Check);
+    assert_ne!(check,button_intent(&Ready("1.6.3".into())));
+    assert_ne!(button_intent(&Ready("1.6.3".into())),button_intent(&Ready("1.6.4".into())));
+    for state in [Starting,Checking,Downloading("1.6.3".into()),Installing("1.6.3".into()),Installed("1.6.3".into()),Disabled] {
+        assert_eq!(button_intent(&state),ButtonIntent::Inert);
+    }
 }
 
 #[test]

@@ -1190,27 +1190,10 @@ impl State {
                 }
             }
             VoiceRoute::ShowDailyChallenge => {
-                let snap = self.bridge.snapshot();
-                if self.bridge.pending_count() != 0 {
-                    return Some("Wait for the current device action before changing the daily challenge.".into());
-                }
-                if !snap.daily.completed {
-                    "No completed daily challenge to show yet.".into()
-                } else if snap.daily.dismissed && !snap.daily.id.trim().is_empty() {
-                    let view = crate::dashboard_view_model::DeckView::from_snapshot(
-                        &snap, &self.bridge.temperature_display(), Instant::now(),
-                    );
-                    if let Some(op) = view.daily_action(crate::dashboard_view_model::DailyAction::Show) {
-                        self.page(0);
-                        self.submit_daily_action(op);
-                        "Daily challenge restored on Control Deck.".into()
-                    } else {
-                        "Daily challenge cannot be restored right now.".into()
-                    }
-                } else {
-                    self.page(0);
-                    "Daily challenge is on Control Deck.".into()
-                }
+                self.page(5);
+                self.achievement_tab=crate::bound_pages::achievements::Tab::Challenges;
+                self.voice_open_primary();
+                "Challenges. Daily, weekly and monthly goals.".into()
             }
             VoiceRoute::OpenLastSession => {
                 self.page(4);
@@ -2604,19 +2587,10 @@ mod tests {
         assert_eq!(state.navigation.overlay, Overlay::Shortcuts);
         assert_eq!(state.apply_voice_app_route(&VoiceRoute::OpenCommandPalette).as_deref(), Some("Command palette opened."));
         assert_eq!(state.navigation.overlay, Overlay::Palette);
-        assert_eq!(state.apply_voice_app_route(&VoiceRoute::ShowDailyChallenge).as_deref(), Some("No completed daily challenge to show yet."));
-        let mut daily = Snapshot::default();
-        daily.daily.completed = true; daily.daily.id = "daily-1".into();
-        let mut daily_state = State::from_preview_snapshot(daily);
-        assert_eq!(daily_state.apply_voice_app_route(&VoiceRoute::ShowDailyChallenge).as_deref(), Some("Daily challenge is on Control Deck."));
-        assert_eq!(daily_state.page, 0);
-        daily_state = State::from_preview_snapshot({
-            let mut snap = Snapshot::default();
-            snap.daily.completed = true; snap.daily.dismissed = true; snap.daily.id = "daily-1".into();
-            snap
-        });
-        let restored = daily_state.apply_voice_app_route(&VoiceRoute::ShowDailyChallenge).unwrap();
-        assert!(restored.contains("Daily challenge"), "{restored}");
+        assert_eq!(state.apply_voice_app_route(&VoiceRoute::ShowDailyChallenge).as_deref(),Some("Challenges. Daily, weekly and monthly goals."));
+        assert_eq!(state.page,5);
+        assert_eq!(state.achievement_tab,crate::bound_pages::achievements::Tab::Challenges);
+        assert_eq!(state.bridge.pending_count(),0);
         assert_eq!(state.apply_voice_app_route(&VoiceRoute::FilterHistory(SessionFilter::Profile)).as_deref(), Some("Showing profile sessions."));
         assert_eq!(state.page, 4);
         assert_eq!(state.history_filter, SessionFilter::Profile);

@@ -1,7 +1,9 @@
+pub(crate) mod backups;
+mod session_cards;
 use crate::{MUTED, Palette, State, TEXT, c, ca, label};
 use dewpoint_core::session::SessionRecord;
 use dewpoint_core::snapshot::{ConnStatus, SessionSummary, Snapshot};
-use rune::{El, TextEdit, TextStyle, col, row};
+use rune::{El, col, row};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -306,9 +308,9 @@ pub fn chamber_guidance(snap: &Snapshot, x: &crate::experience::Experience) -> V
         .as_u64()
         .and_then(|a| count.checked_sub(a as u32));
     match base {
-        Some(n) if n >= interval => out.push(format!("Time for a clean: {n} dabs since the last one. A {} is due a clean every {interval} dabs — clean it once fully cool, then tick the steps below.", family.label())),
-        Some(n) => out.push(format!("Next clean in about {} dabs (every {interval} on your {}).", interval.saturating_sub(n), family.label())),
-        None => out.push("No clean recorded yet. Clean the chamber, tick the three steps below and confirm — then we'll count down to the next one for you.".into()),
+        Some(n) if n>=interval=>out.push(format!("{n} sessions since your last clean. A reminder is due.")),
+        Some(n)=>out.push(format!("Next reminder in about {} sessions.",interval-n)),
+        None=>out.push(format!("Log a clean to get a reminder after {interval} sessions.")),
     }
     out.push(format!(
         "Lifetime so far: {count} dabs · {} lifetime heat cycles · chamber {}",
@@ -334,69 +336,75 @@ pub fn chamber_guidance(snap: &Snapshot, x: &crate::experience::Experience) -> V
     ));
     out
 }
-pub fn chamber_checklist(x: &crate::experience::Experience) -> [bool; 3] {
-    let list = x.profile()["chamber_checklist"].as_array();
-    let mut out = [false; 3];
-    for (i, v) in list.into_iter().flatten().take(3).enumerate() {
-        out[i] = v.as_bool().unwrap_or(false);
-    }
-    out
+fn care_device<'a>(snap:&'a Snapshot,x:&crate::experience::Experience)->Option<&'a dewpoint_core::snapshot::DeviceInfo>{
+    snap.device.as_ref().filter(|d|snap.connection.status==ConnStatus::Connected && !d.is_demo &&
+        !snap.carta.as_ref().is_some_and(|c|c.connected) && !d.serial.trim().is_empty() &&
+        x.key.strip_prefix("device:")==Some(d.serial.as_str()))
 }
-pub fn toggle_chamber_checklist(x: &mut crate::experience::Experience, index: usize, live: bool) {
-    let mut list = chamber_checklist(x);
-    if index < 3 {
-        list[index] = !list[index];
-    }
-    x.set(
-        "chamber_checklist",
-        json!([list[0], list[1], list[2]]),
-        live,
-    );
-}
-/// Owner-confirmed maintenance must be explicit, dated and scoped to the
-/// current device profile. Nothing is written for demo or missing devices.
-pub fn confirm_maintenance(
-    x: &mut crate::experience::Experience,
-    snap: &Snapshot,
-    live: bool,
-) -> Result<String, String> {
-    let d = snap
-        .device
-        .as_ref()
-        .filter(|d| !d.is_demo)
-        .ok_or("Connect a real device before confirming maintenance.")?;
-    let list = chamber_checklist(x);
-    if !list.iter().all(|v| *v) {
-        return Err(
-            "Complete the ISO, swab and dry checklist before confirming maintenance.".into(),
-        );
-    }
-    if d.serial.trim().is_empty() || x.key != format!("device:{}", d.serial) {
-        return Err("Maintenance is saved per device; wait for the device profile to load.".into());
-    }
-    let at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-    let entry = json!({"at": at, "dabs": d.dabs_total, "checklist": ["ISO wipe", "Swab chamber", "Dry fully"]});
+
+fn confirm_maintenance(x:&mut crate::experience::Experience,snap:&Snapshot,live:bool)->Result<String,String>{
+    let d=care_device(snap,x).ok_or("Reconnect your device before logging a clean.")?;
+    let at=chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let entry=json!({"at":at,"dabs":d.dabs_total});
+    let previous=x.profile().clone();
     let mut log = x.profile()["service_log"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    log.insert(0, entry);
+    if log.first()==Some(&entry){return Ok("Clean already logged.".into());}
+    log.insert(0,entry);
     log.truncate(12);
-    x.prefs[&x.key]["service_log"] = json!(log);
-    x.prefs[&x.key]["service"] = json!(d.dabs_total);
-    x.prefs[&x.key]["chamber_checklist"] = json!([false, false, false]);
-    x.save(live);
-    Ok(format!(
-        "Maintenance confirmed for {} on {at} at {} sessions.",
-        snap.device
-            .as_ref()
-            .map(|d| d.name.as_str())
-            .unwrap_or("device"),
-        d.dabs_total
-    ))
+    x.prefs[&x.key]["service_log"]=json!(log);
+    x.prefs[&x.key]["service"]=json!(d.dabs_total);
+    if let Some(profile)=x.prefs[&x.key].as_object_mut(){
+        profile.remove("chamber_checklist");
+        profile.remove("cleaning_notified");
+    }
+    if live && let Err(e)=x.persist(){
+        if previous.is_null(){
+            if let Some(root)=x.prefs.as_object_mut(){root.remove(&x.key);}
+        }else{x.prefs[&x.key]=previous;}
+        return Err(e);
+    }
+    Ok(format!("Clean logged at {at}."))
 }
 
-/// Dabs between chamber cleans: Proxy every 20, Peak Pro and CARTA every 40.
+pub(crate) fn care_action(p:Palette,x:&crate::experience::Experience,snap:&Snapshot,key:&'static str)->El{
+    if care_device(snap,x).is_none() || x.layout.is_some(){return rune::el();}
+    let expected=x.key.clone();
+    let logged=cleaning_status(snap,x).is_some_and(|st|st.since==0)
+        && x.profile()["service_log"][0]["at"].as_str().is_some_and(|at|at.starts_with(&chrono::Local::now().format("%Y-%m-%d").to_string()));
+    let title=if logged{"Logged today"}else{"I cleaned it"};
+    let button=if key=="cleaning-log"{
+        crate::overlays::sheet_action(p,key,title,crate::overlays::SheetAction::Primary,!logged)
+    }else{
+        crate::experience::chip(p,title).key(key).disabled(logged).aria_disabled(logged).focusable(!logged)
+    };
+    button
+        .on_press(move|s:&mut State|{
+            if s.experience.key!=expected || s.experience.layout.is_some(){return;}
+            let snap=s.bridge.snapshot();
+            match confirm_maintenance(&mut s.experience,&snap,s.live_launch){
+                Ok(note)=>{
+                    if s.navigation.overlay==crate::navigation_model::Overlay::Cleaning{
+                        s.navigation.open(crate::navigation_model::Overlay::None);
+                    }
+                    if s.page==6{s.experience.note=note;}
+                }
+                Err(error)=>s.action_note=Some(error)
+            }
+        })
+}
+
+pub fn care_summary(snap:&Snapshot,x:&crate::experience::Experience)->String{
+    if care_device(snap,x).is_none(){return "Connect your Puffco to track cleaning reminders.".into();}
+    match cleaning_status(snap,x){
+        Some(st) if st.due=>format!("{} sessions since your last clean. Let the chamber cool fully before cleaning.",st.since),
+        Some(st)=>format!("Next reminder in {} sessions.",st.remaining),
+        None=>format!("Already cleaned your chamber? Log it here for a reminder in {} sessions.",cleaning_interval(snap.device_family()))
+    }
+}
+
 pub fn cleaning_interval(family: dewpoint_core::fields::DeviceFamily) -> u32 {
     match family {
         dewpoint_core::fields::DeviceFamily::Proxy => 20,
@@ -409,23 +417,17 @@ pub struct CleaningStatus {
     pub interval: u32,
     pub remaining: u32,
     pub due: bool,
-    pub family_label: &'static str,
 }
 
 pub fn cleaning_status(snap: &Snapshot, x: &crate::experience::Experience) -> Option<CleaningStatus> {
     let family = snap.device_family();
     let interval = cleaning_interval(family);
-    let (total, baseline) = if let Some(d) = snap.device.as_ref().filter(|d| !d.is_demo) {
-        (d.dabs_total, x.profile()["service"].as_u64()? as u32)
-    } else if snap.carta.as_ref().is_some_and(|c| c.connected) {
-        (snap.sessions.len() as u32, x.profile()["service"].as_u64().unwrap_or(0) as u32)
-    } else {
-        return None;
-    };
-    let since = total.saturating_sub(baseline);
+    let d=care_device(snap,x)?;
+    let baseline=u32::try_from(x.profile()["service"].as_u64()?).ok()?;
+    let since=d.dabs_total.checked_sub(baseline)?;
     let due = since >= interval;
     let remaining = if due { 0 } else { interval - (since % interval) };
-    Some(CleaningStatus { since, interval, remaining, due, family_label: family.label() })
+    Some(CleaningStatus { since, interval, remaining, due })
 }
 
 fn cleaning_notify_key(snap: &Snapshot, x: &crate::experience::Experience) -> String {
@@ -450,32 +452,24 @@ pub fn mark_cleaning_notified(x: &mut crate::experience::Experience, snap: &Snap
     x.set("cleaning_notified", serde_json::json!(key), live);
 }
 
-pub fn cleaning_popup_view(p: crate::Palette, s: &State, snap: &Snapshot) -> rune::El {
-    use rune::{col, row};
-    let Some(status) = cleaning_status(snap, &s.experience) else {
-        return col();
-    };
-    col().key("cleaning-popup").w_full().min_w(0.).gap(10.).padding(4.)
-        .child(crate::label("\u{2726}  Time for a chamber clean", 20., 700., crate::TEXT).wrap_anywhere())
-        .child(crate::label(
-            format!(
-                "{} dabs since the last clean — a {} is due one every {} dabs. Clean it once fully cool, then tick the steps in Device care to restart the countdown.",
-                status.since, status.family_label, status.interval
-            ),
-            13., 400., crate::MUTED,
-        ).w_full().wrap_anywhere())
-        .child(row().w_full().gap(8.).flex_wrap()
-            .child(crate::experience::chip(p, "Open Device care").key("cleaning-open-care").role("button").label("Open Device care").focusable(true)
-                .on_press(|state: &mut State, tx: &mut rune::Tx| {
-                    let snap = state.bridge.snapshot();
-                    mark_cleaning_notified(&mut state.experience, &snap, state.live_launch);
-                    state.navigation.open(crate::navigation_model::Overlay::None);
-                    state.page(6);
-                    crate::settings_nav::open(state, Some(4), tx);
-                }))
-            .child(crate::experience::chip(p, "Remind me later").key("cleaning-later").role("button").label("Remind me later").focusable(true)
-                .on_press(|state: &mut State| state.overlay(crate::navigation_model::Overlay::None))))
+pub fn cleaning_popup_view(_p:Palette,s:&State,snap:&Snapshot)->El {
+    col().key("cleaning-popup").w(480.).min_w(0.).gap(12.).padding(20.)
+        .child(crate::overlays::sheet_title("Device care",&care_summary(snap,&s.experience)))
 }
+
+pub fn cleaning_actions(p:Palette,s:&State,snap:&Snapshot)->El {
+    use crate::overlays::{SheetAction,sheet_action};
+    row().gap(8.).flex_wrap().justify_end()
+        .child(sheet_action(p,"close-shell-modal","Later",SheetAction::Secondary,true)
+            .on_press(|s:&mut State|s.overlay(crate::navigation_model::Overlay::None)))
+        .child(sheet_action(p,"cleaning-open-care","Device care",SheetAction::Secondary,true)
+            .on_press(|s:&mut State,tx:&mut rune::Tx|{
+                s.page(6);
+                crate::settings_nav::open(s,Some(4),tx);
+            }))
+        .child(care_action(p,&s.experience,snap,"cleaning-log"))
+}
+
 pub fn battery_lab(x: &crate::experience::Experience, snap: &Snapshot) -> Vec<String> {
     let mut out = Vec::new();
     let runs = x.profile()["battery_runs"]
@@ -704,152 +698,6 @@ pub fn connection_doctor(snap: &Snapshot, x: &crate::experience::Experience) -> 
     out
 }
 
-pub fn export_recipes(snap: &Snapshot) -> Result<String, String> {
-    let profiles = snap
-        .profiles
-        .iter()
-        .map(|p| {
-            json!({
-                "name": p.name.chars().take(64).collect::<String>(),
-                "temp_f": p.temp_f,
-                "duration_s": p.duration_s,
-                "intensity": p.intensity,
-            })
-        })
-        .collect::<Vec<_>>();
-    let curves = serde_json::to_value(&snap.curves).map_err(|e| e.to_string())?;
-    let body = json!({
-        "schema": "dewpoint-recipes-v1",
-        "version": 1,
-        "source": {
-            "family": format!("{:?}", snap.device_family()),
-            "device": snap.device.as_ref().map(|d| d.name.clone()).unwrap_or_default(),
-            "firmware": snap.device.as_ref().map(|d| d.fw.clone()).unwrap_or_default(),
-            "chamber": snap.device.as_ref().map(|d| d.chamber.label().to_string()).unwrap_or_default(),
-        },
-        "profiles": profiles,
-        "curves": curves,
-    });
-    serde_json::to_string_pretty(&body).map_err(|e| e.to_string())
-}
-
-#[derive(Debug, Clone)]
-pub struct RecipePreview {
-    pub compatible: bool,
-    pub profiles: usize,
-    pub curves: usize,
-    pub source: String,
-    pub notes: Vec<String>,
-    pub raw: String,
-}
-pub fn validate_recipe(raw: &str, snap: &Snapshot) -> Result<RecipePreview, String> {
-    if raw.len() > 512 * 1024 {
-        return Err("Recipe file is too large.".into());
-    }
-    let v: Value =
-        serde_json::from_str(raw).map_err(|_| "Recipe file is not valid JSON.".to_string())?;
-    if v["schema"] != "dewpoint-recipes-v1" || v["version"] != 1 {
-        return Err("Unsupported recipe schema or version.".into());
-    }
-    let profiles = v["profiles"].as_array().ok_or("Missing profiles list.")?;
-    let curves = v["curves"].as_array().ok_or("Missing curves list.")?;
-    if profiles.len() > 4 || curves.len() > 64 {
-        return Err("Recipe contains too many items.".into());
-    }
-    for p in profiles {
-        let name = p["name"].as_str().ok_or("Profile name missing.")?;
-        if name.len() > 64 || name.chars().any(char::is_control) {
-            return Err("Unsafe profile name.".into());
-        }
-        let temp = p["temp_f"].as_f64().ok_or("Profile temperature missing.")?;
-        let dur = p["duration_s"]
-            .as_f64()
-            .ok_or("Profile duration missing.")?;
-        let intensity = p["intensity"]
-            .as_f64()
-            .ok_or("Profile intensity missing.")?;
-        if !temp.is_finite()
-            || !(400.0..=590.0).contains(&temp)
-            || !dur.is_finite()
-            || !(15.0..=120.0).contains(&dur)
-            || !intensity.is_finite()
-            || !(0.0..=2.0).contains(&intensity)
-        {
-            return Err("Recipe value is outside safe device ranges.".into());
-        }
-    }
-    for c in curves {
-        let curve: dewpoint_core::curve::Curve = serde_json::from_value(c.clone())
-            .map_err(|_| "Recipe contains an invalid curve.".to_string())?;
-        curve
-            .validate()
-            .map_err(|e| format!("Recipe curve failed validation: {e}"))?;
-    }
-    let source_family = v["source"]["family"].as_str().unwrap_or("");
-    let current_family = format!("{:?}", snap.device_family());
-    let source = v["source"]["device"]
-        .as_str()
-        .unwrap_or("unknown device")
-        .to_string();
-    let mut notes = Vec::new();
-    let mut compatible = snap.device.is_some() && source_family == current_family;
-    if snap.device.is_none() {
-        notes.push("No device connected; compatibility cannot be verified yet.".into());
-    } else if source_family != current_family {
-        notes.push(format!(
-            "Made for {source_family}, current device is {current_family}; values stay inert."
-        ));
-    }
-    if let Some(d) = &snap.device {
-        let fw = v["source"]["firmware"].as_str().unwrap_or("");
-        if fw.is_empty() || fw != d.fw {
-            compatible = false;
-            notes.push(format!(
-                "Firmware differs: recipe {fw}, current {}; values stay inert.",
-                d.fw
-            ));
-        }
-        let chamber = v["source"]["chamber"].as_str().unwrap_or("");
-        if chamber.is_empty()
-            || chamber != d.chamber.label()
-            || matches!(
-                d.chamber,
-                dewpoint_core::fields::ChamberType::None
-                    | dewpoint_core::fields::ChamberType::Unknown
-            )
-        {
-            compatible = false;
-            notes.push(format!(
-                "Chamber differs: recipe {chamber}, current {}; values stay inert.",
-                d.chamber.label()
-            ));
-        }
-        let source_device = v["source"]["device"].as_str().unwrap_or("");
-        if !source_device.is_empty() && !d.name.is_empty() && source_device != d.name {
-            notes.push(format!(
-                "Saved on {source_device}; current device is {}.",
-                d.name
-            ));
-        }
-    }
-    if compatible {
-        notes.push(
-            "Compatible with the connected device; review every value before clicking apply."
-                .into(),
-        );
-    }
-    Ok(RecipePreview {
-        compatible,
-        profiles: profiles.len(),
-        curves: curves.len(),
-        source,
-        notes,
-        raw: raw.to_string(),
-    })
-}
-
-pub(crate) mod backups;
-
 pub const BACKUP_FILES: [&str; 3] = ["store.json", "voice.json", "experience.json"];
 pub fn build_backup(dir: &std::path::Path) -> Result<String, String> {
     let mut files = serde_json::Map::new();
@@ -985,35 +833,6 @@ pub fn diagnostic_snapshot(
         "excludes": ["voice recordings", "transcripts", "private preferences", "API tokens", "signing keys", "device serial"],
     });
     serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".into())
-}
-
-pub fn update_steps(label: &str) -> Vec<String> {
-    let current = label.to_ascii_lowercase();
-    [
-        ("Check", "check"),
-        ("Download", "download"),
-        ("Verify signature and checksum", "verif"),
-        ("Stage safely", "stage"),
-        ("Ready / restart", "ready"),
-    ]
-    .iter()
-    .map(|(name, key)| {
-        format!(
-            "{} {}: {}",
-            if current.contains(key) || (current.contains("install") && *key == "ready") {
-                "▶"
-            } else {
-                "·"
-            },
-            name,
-            if current.contains(key) {
-                "in progress or complete"
-            } else {
-                "not reached"
-            }
-        )
-    })
-    .collect()
 }
 
 fn sparkline(values: &[f64]) -> String {
@@ -1244,125 +1063,6 @@ pub fn forecast_lines(snap: &Snapshot, x: &crate::experience::Experience) -> Vec
     ]
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CollectionItem {
-    pub slot: u8,
-    pub name: String,
-    pub temp_f: String,
-    pub duration_s: String,
-    pub pinned: bool,
-    pub folder: String,
-    pub tag: String,
-}
-pub const COLLECTION_FOLDERS: [&str; 4] = ["", "Daily", "Flavors", "Experiments"];
-pub const COLLECTION_TAGS: [&str; 4] = ["", "favorite", "morning", "evening"];
-pub fn profile_order(x: &crate::experience::Experience) -> Vec<u8> {
-    let ids = x.profile()["profile_order"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_u64().filter(|n| *n < 4).map(|n| n as u8))
-        .collect::<Vec<_>>();
-    if ids.len() == 4 && (0..4).all(|i| ids.contains(&i)) {
-        ids
-    } else {
-        vec![0, 1, 2, 3]
-    }
-}
-pub fn collection_items(
-    x: &crate::experience::Experience,
-    snap: &Snapshot,
-    query: &str,
-    folder: &str,
-) -> Vec<CollectionItem> {
-    let q = query.trim().to_ascii_lowercase();
-    let mut items = Vec::new();
-    for slot in profile_order(x) {
-        let Some(p) = snap.profiles.iter().find(|p| p.slot == slot) else {
-            continue;
-        };
-        let meta = &x.profile()["profile_collections"][slot.to_string()];
-        let item = CollectionItem {
-            slot,
-            name: if p.name.trim().is_empty() {
-                format!("Slot {}", slot + 1)
-            } else {
-                p.name.clone()
-            },
-            temp_f: format!("{:.0} F", p.temp_f),
-            duration_s: format!("{:.0} s", p.duration_s),
-            pinned: meta["pinned"].as_bool().unwrap_or(false),
-            folder: meta["folder"].as_str().unwrap_or("").to_string(),
-            tag: meta["tag"].as_str().unwrap_or("").to_string(),
-        };
-        if !folder.is_empty() && item.folder != folder {
-            continue;
-        }
-        if !q.is_empty()
-            && !format!("{} {} {} {}", item.name, item.folder, item.tag, item.temp_f)
-                .to_ascii_lowercase()
-                .contains(&q)
-        {
-            continue;
-        }
-        items.push(item);
-    }
-    items.sort_by_key(|i| {
-        (
-            !i.pinned,
-            profile_order(x)
-                .iter()
-                .position(|s| *s == i.slot)
-                .unwrap_or(9),
-        )
-    });
-    items
-}
-pub fn toggle_profile_pin(x: &mut crate::experience::Experience, slot: u8, live: bool) {
-    let cur = x.profile()["profile_collections"][slot.to_string()]["pinned"]
-        .as_bool()
-        .unwrap_or(false);
-    x.prefs[&x.key]["profile_collections"][slot.to_string()]["pinned"] = json!(!cur);
-    x.save(live);
-}
-pub fn cycle_profile_folder(x: &mut crate::experience::Experience, slot: u8, live: bool) {
-    let cur = x.profile()["profile_collections"][slot.to_string()]["folder"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let i = COLLECTION_FOLDERS
-        .iter()
-        .position(|v| *v == cur)
-        .unwrap_or(0);
-    x.prefs[&x.key]["profile_collections"][slot.to_string()]["folder"] =
-        json!(COLLECTION_FOLDERS[(i + 1) % COLLECTION_FOLDERS.len()]);
-    x.save(live);
-}
-pub fn cycle_profile_tag(x: &mut crate::experience::Experience, slot: u8, live: bool) {
-    let cur = x.profile()["profile_collections"][slot.to_string()]["tag"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let i = COLLECTION_TAGS.iter().position(|v| *v == cur).unwrap_or(0);
-    x.prefs[&x.key]["profile_collections"][slot.to_string()]["tag"] =
-        json!(COLLECTION_TAGS[(i + 1) % COLLECTION_TAGS.len()]);
-    x.save(live);
-}
-pub fn move_profile_order(
-    x: &mut crate::experience::Experience,
-    from: usize,
-    to: usize,
-    live: bool,
-) {
-    let mut order = profile_order(x);
-    if from >= order.len() || to >= order.len() || from == to {
-        return;
-    }
-    let item = order.remove(from);
-    order.insert(to, item);
-    x.set("profile_order", json!(order), live);
-}
-
 pub fn theme_presets_json(
     x: &crate::experience::Experience,
     theme_id: &str,
@@ -1550,7 +1250,7 @@ pub(crate) fn share_thermal_text(record: &SessionRecord) -> String {
 
 pub fn share_preview(record: &SessionRecord, opts: &ShareOptions) -> SharePreview {
     let (width, height) = opts.size.dims();
-    let mut lines = vec![
+    let lines = vec![
         format!("Size: {} ({} x {})", opts.size.label(), width, height),
         format!("Session: {} · {}", record.display_title(), share_thermal_text(record)),
         format!("Graph: {}", if opts.show_graph { format!("{} trace samples", record.trace.len()) } else { "off".into() }),
@@ -1566,9 +1266,6 @@ pub fn share_preview(record: &SessionRecord, opts: &ShareOptions) -> SharePrevie
         warnings.push(
             "A tag looks personal; turn tags off or review the preview before saving.".into(),
         );
-    }
-    if lines.len() > 5 {
-        lines.truncate(6);
     }
     SharePreview {
         width,
@@ -1611,6 +1308,17 @@ fn base64_encode(data: &[u8]) -> String {
     }
     out
 }
+/// Read only bounded local image data, including when the file grows after selection.
+fn read_card_background(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).map_err(|e| format!("Could not read background: {e}"))?
+        .take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| format!("Could not read background: {e}"))?;
+    if bytes.len() as u64 > LIMIT { return Err("Background image exceeds 8 MiB.".into()); }
+    Ok(bytes)
+}
+
 fn share_background_data(opts: &ShareOptions) -> Result<Option<(String, String)>, String> {
     let Some(path) = &opts.background else {
         return Ok(None);
@@ -1626,10 +1334,7 @@ fn share_background_data(opts: &ShareOptions) -> Result<Option<(String, String)>
         "bmp" => "image/bmp",
         _ => return Err("Choose a local PNG, JPEG or BMP background.".into()),
     };
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read background: {e}"))?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        return Err("Background image exceeds 8 MiB.".into());
-    }
+    let bytes = read_card_background(path)?;
     Ok(Some((
         mime.into(),
         format!("data:{mime};base64,{}", base64_encode(&bytes)),
@@ -1691,7 +1396,7 @@ pub fn share_svg(
         } else {
             (h - ty - 225).max(96)
         };
-        let end = record.trace.iter().map(|p| p.t).fold(1.0_f64, f64::max);
+        let end = record.trace.iter().map(|p| p.t).filter(|t|t.is_finite()).fold(1.0_f64, f64::max);
         let points = |target: bool| {
             record
                 .trace
@@ -1979,7 +1684,7 @@ pub fn share_png(
         }
     }
     if let Some(path) = &opts.background {
-        let bytes = std::fs::read(path).map_err(|e| format!("Could not read background: {e}"))?;
+        let bytes = read_card_background(path)?;
         let bmp = decode_bmp(&bytes)?;
         for y in 0..h as usize {
             let sy = y * bmp.h / h as usize;
@@ -2071,15 +1776,20 @@ pub fn share_png(
             (h as i32 - ty - 230).max(140)
         };
         fill_rect(&mut buf, w, h, tx, ty, gw, gh, [10, 21, 37, 220]);
-        let end = record.trace.iter().map(|p| p.t).fold(1.0_f64, f64::max);
-        let mut prev: Option<(i32, i32)> = None;
-        for pt in &record.trace {
-            let x = tx + ((pt.t / end).clamp(0., 1.) * gw as f64) as i32;
-            let y = ty + gh - ((pt.actual_f / 650.).clamp(0., 1.) * gh as f64) as i32;
-            if let Some((px, py)) = prev {
-                draw_line(&mut buf, w, h, px, py, x, y, accent);
+        let end = record.trace.iter().map(|p| p.t).filter(|t|t.is_finite()).fold(1.0_f64, f64::max);
+        // Match the preview and SVG: show the reported target underneath actual readings.
+        for (target, color) in [(true,secondary),(false,accent)] {
+            let mut prev: Option<(i32, i32)> = None;
+            for pt in &record.trace {
+                let temperature=if target{pt.target_f}else{pt.actual_f};
+                if !pt.t.is_finite() || !temperature.is_finite(){prev=None;continue;}
+                let x = tx + ((pt.t / end).clamp(0., 1.) * gw as f64) as i32;
+                let y = ty + gh - ((temperature / 650.).clamp(0., 1.) * gh as f64) as i32;
+                if let Some((px, py)) = prev {
+                    draw_line(&mut buf, w, h, px, py, x, y, color);
+                }
+                prev = Some((x, y));
             }
-            prev = Some((x, y));
         }
         ty += gh + 40;
     }
@@ -2300,7 +2010,8 @@ pub fn quick_correction_command(
         ),
     }
 }
-pub fn quick_correction(input: &str, snap: &Snapshot) -> Result<CorrectionPreview, String> {
+#[cfg(test)]
+fn quick_correction(input: &str, snap: &Snapshot) -> Result<CorrectionPreview, String> {
     let command =
         dewpoint_voice::parse_command(input).ok_or("No bounded correction phrase recognized.")?;
     let mut preview = quick_correction_command(&command, snap)?;
@@ -2480,17 +2191,31 @@ fn current_share_options(x: &crate::experience::Experience) -> ShareOptions {
         background: bg,
     }
 }
-fn share_signature(record: &SessionRecord, opts: &ShareOptions) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
-        record.id,
-        opts.size.index(),
-        opts.show_graph,
-        opts.show_tags,
-        opts.background
-            .as_ref()
-            .map_or(String::new(), |p| p.to_string_lossy().into_owned())
-    )
+fn share_signature(record: &SessionRecord, opts: &ShareOptions, p: Palette) -> String {
+    use std::hash::{Hash, Hasher};
+    // A review follows the exact exportable contents, selection and theme within this process.
+    // Ignore unrelated/private fields: their values can never be exported.
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    record.id.hash(&mut hash);
+    record.display_title().hash(&mut hash);
+    record.started_at.chars().take(10).collect::<String>().hash(&mut hash);
+    format!("{:?}", record.family).hash(&mut hash);
+    share_thermal_text(record).hash(&mut hash);
+    opts.size.index().hash(&mut hash);
+    opts.show_graph.hash(&mut hash);
+    opts.show_tags.hash(&mut hash);
+    opts.background.hash(&mut hash);
+    if opts.show_tags { record.tags().hash(&mut hash); }
+    if opts.show_graph {
+        record.trace.len().hash(&mut hash);
+        for pt in &record.trace {
+            pt.t.to_bits().hash(&mut hash);
+            pt.actual_f.to_bits().hash(&mut hash);
+            pt.target_f.to_bits().hash(&mut hash);
+        }
+    }
+    [p.primary,p.secondary,p.base,p.bottom,p.tint,p.pearl()].hash(&mut hash);
+    format!("{:016x}", hash.finish())
 }
 
 /// Explain the existing cue admission rules without changing any sampling,
@@ -2612,7 +2337,7 @@ pub fn theme_files(p: Palette, s:&State) -> El {
         }))
 }
 
-pub fn flow_panel(p: Palette, s: &State) -> El {
+pub fn flow_panel(p: Palette, s: &State, width:f32) -> El {
     let snap = s.bridge.snapshot();
     let monotonic = Instant::now();
     let x = &s.experience;
@@ -2681,475 +2406,30 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
             }));
     }
     if section == 1 {
-        card = card.child(head(p, "Session comparison", "flow-cloud-lab"));
-        if let Some(record) = s.selected_session_detail.as_ref() {
-            for l in cloud_lab_lines(record, &snap.sessions) {
-                card = card.child(line(l));
-            }
-        } else {
-            return card.child(line("Choose a scored session to compare traces or export a share card."))
-                .child(crate::experience::chip(p, "Open session history").key("settings-choose-session")
-                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                        s.page(4);
-                        crate::intelligence::route(s, crate::intelligence::Tab::Recent, tx);
-                    }));
-        }
-
-        card = card.child(head(
-            p,
-            "Share card",
-            "flow-share-cards",
-        ));
-        if let Some(record) = s.selected_session_detail.as_ref() {
-            let opts = current_share_options(x);
-            let sig = share_signature(record, &opts);
-            let bg_name = opts
-                .background
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .unwrap_or("theme");
-            card = card.child(
-                row()
-                    .gap(6.)
-                    .flex_wrap()
-                    .child(
-                        crate::experience::chip(p, format!("Size: {}", opts.size.label()))
-                            .key("share-size")
-                            .on_press(|s: &mut State| {
-                                let next = (s.experience.setting("share_size") + 1) % 3;
-                                s.experience.set("share_size", json!(next), s.live_launch);
-                                s.experience.share_ready = None;
-                            }),
-                    )
-                    .child(crate::experience::choice(
-                        p,
-                        x,
-                        "share_graph",
-                        "Session graph",
-                        &["On", "Off"],
-                    ))
-                    .child(crate::experience::choice(
-                        p,
-                        x,
-                        "share_tags",
-                        "Historical score tags",
-                        &["On", "Off"],
-                    ))
-                    .child(
-                        crate::experience::chip(p, format!("Background: {bg_name}"))
-                            .key("share-background")
-                            .on_press(|_: &mut State, tx: &mut rune::Tx| {
-                                let options = rune::FileDialogOptions {
-                                    title: "Choose a local share-card background".into(),
-                                    ..Default::default()
-                                }
-                                .filter("PNG/JPEG (SVG) or 24-bit BMP (PNG)", &["png", "jpg", "jpeg", "bmp"]);
-                                tx.open_file(options, |s: &mut State, result, _| match result {
-                                    Ok(Some(path)) => {
-                                        s.experience.set(
-                                            "share_background",
-                                            json!(path.to_string_lossy()),
-                                            s.live_launch,
-                                        );
-                                        s.experience.share_ready = None;
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        s.experience.note = format!("Background not selected: {e}")
-                                    }
-                                });
-                            }),
-                    )
-                    .child(
-                        crate::experience::chip(p, "Use theme background")
-                            .key("share-background-clear")
-                            .on_press(|s: &mut State| {
-                                s.experience
-                                    .set("share_background", Value::Null, s.live_launch);
-                                s.experience.share_ready = None;
-                            }),
-                    ),
-            );
-            card = card.child(
-                crate::experience::chip(p, "Preview privacy sheet")
-                    .key("share-preview")
-                    .on_press(move |s: &mut State| {
-                        let snap = s.bridge.snapshot();
-                        let Some(record) = s.selected_session_detail.as_ref() else {
-                            s.experience.note = "Select a session first.".into();
-                            return;
-                        };
-                        let opts = current_share_options(&s.experience);
-                        let preview = share_preview(record, &opts);
-                        s.experience.share_ready = Some(share_signature(record, &opts));
-                        s.experience.note = format!(
-                            "Share preview: {} x {} · {} graph samples · {} warning(s).",
-                            preview.width,
-                            preview.height,
-                            preview.graph_samples,
-                            preview.warnings.len()
-                        );
-                        drop(snap);
-                    }),
-            );
-            let preview = share_preview(record, &opts);
-            for l in &preview.lines {
-                card = card.child(line(format!("Will save: {l}")));
-            }
-            if preview.warnings.is_empty() {
-                card = card.child(line(
-                    "Privacy preview: no personal text pattern detected in the included fields.",
-                ));
-            }
-            for w in &preview.warnings {
-                card = card.child(line(format!("Warning: {w}")));
-            }
-            let ready = x.share_ready.as_deref() == Some(sig.as_str());
-
-            card = card.child(
-                row()
-                    .gap(6.)
-                    .flex_wrap()
-                    .child(
-                        crate::experience::chip(p, "Save SVG after preview")
-                            .key("share-save-svg")
-                            .disabled(!ready || !s.live_launch)
-                            .on_press(move |s: &mut State| {
-                                let Some(record) = s.selected_session_detail.as_ref() else {
-                                    return;
-                                };
-                                let opts = current_share_options(&s.experience);
-                                if !s.live_launch
-                                    || s.experience.share_ready.as_ref()
-                                        != Some(&share_signature(record, &opts))
-                                {
-                                    return;
-                                }
-                                let path = dewpoint_core::store::data_dir()
-                                    .join("share-cards")
-                                    .join(format!(
-                                        "dewpoint-card-{}-{}.svg",
-                                        chrono::Local::now().format("%Y%m%d-%H%M%S"),
-                                        record
-                                            .id
-                                            .chars()
-                                            .filter(|c| c.is_ascii_alphanumeric())
-                                            .take(8)
-                                            .collect::<String>()
-                                    ));
-                                let msg = save_share_card(&record, &opts, p, "svg", &path);
-                                s.experience.note =
-                                    msg.unwrap_or_else(|e| format!("Share SVG failed: {e}"));
-                            }),
-                    )
-                    .child(
-                        crate::experience::chip(p, "Save PNG after preview")
-                            .key("share-save-png")
-                            .disabled(!ready || !s.live_launch)
-                            .on_press(move |s: &mut State| {
-                                let Some(record) = s.selected_session_detail.as_ref() else {
-                                    return;
-                                };
-                                let opts = current_share_options(&s.experience);
-                                if !s.live_launch
-                                    || s.experience.share_ready.as_ref()
-                                        != Some(&share_signature(record, &opts))
-                                {
-                                    return;
-                                }
-                                let path = dewpoint_core::store::data_dir()
-                                    .join("share-cards")
-                                    .join(format!(
-                                        "dewpoint-card-{}-{}.png",
-                                        chrono::Local::now().format("%Y%m%d-%H%M%S"),
-                                        record
-                                            .id
-                                            .chars()
-                                            .filter(|c| c.is_ascii_alphanumeric())
-                                            .take(8)
-                                            .collect::<String>()
-                                    ));
-                                let msg = save_share_card(&record, &opts, p, "png", &path);
-                                s.experience.note =
-                                    msg.unwrap_or_else(|e| format!("Share PNG failed: {e}"));
-                            }),
-                    ),
-            );
-            card = card.child(line("Animated SVG or still PNG · 24-bit BMP backgrounds for PNG · Saved locally"));
-        }
-    }
-    if section == 2 {
-        card = card.child(head(p, "Preview a one-time adjustment", "flow-corrections"));
-        card = card.child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child(
-                    crate::experience::chip(p, "Preview cooler")
-                        .key("correction-cooler")
-                        .on_press(|s: &mut State| {
-                            let snap = s.bridge.snapshot();
-                            s.experience.correction_preview =
-                                quick_correction("cooler", &snap).ok();
-                        }),
-                )
-                .child(
-                    crate::experience::chip(p, "Preview shorter")
-                        .key("correction-shorter")
-                        .on_press(|s: &mut State| {
-                            let snap = s.bridge.snapshot();
-                            s.experience.correction_preview =
-                                quick_correction("shorter", &snap).ok();
-                        }),
-                )
-                .child(
-                    crate::experience::chip(p, "Preview second profile")
-                        .key("correction-profile")
-                        .on_press(|s: &mut State| {
-                            let snap = s.bridge.snapshot();
-                            s.experience.correction_preview =
-                                quick_correction("use the second profile", &snap).ok();
-                        }),
-                ),
-        );
-        if let Some(c) = &x.correction_preview {
-            card = card.child(line(format!(
-                "{} · {} -> {} · {}",
-                c.kind, c.before, c.after, c.message
-            )));
-        }
-        card = card.child(line("Review the one-time change before sending."));
-
-        card = card.child(head(p, "Saved profiles", "flow-collections"));
-        let search_local = TextEdit::new("");
-        let search = x.collection_search.as_ref().unwrap_or(&search_local);
-        let query = search.text.clone();
-        card = card.child(
-            crate::text_fields::single_line(search, TextStyle::new(12., 500.))
-                .key("collection-search")
-                .label("Search profile collections")
-                .max_len(40)
-                .w_full()
-                .h(32.)
-                .px(8.)
-                .radius(8.)
-                .fill(ca(p.base, 0.5))
-                .color(c(TEXT))
-                .placeholder("Search folders, tags or profile names...", c(MUTED))
-                .on_edit_opt(|s: &mut State| {
-                    Some(
-                        s.experience
-                            .collection_search
-                            .get_or_insert_with(|| TextEdit::new("")),
-                    )
-                }),
-        );
-        let folder_idx = (x.setting("collection_folder_idx") as usize) % COLLECTION_FOLDERS.len();
-        let folder = COLLECTION_FOLDERS[folder_idx];
-        card = card.child(
-            crate::experience::chip(
-                p,
-                format!(
-                    "Folder filter: {}",
-                    if folder.is_empty() { "All" } else { folder }
-                ),
-            )
-            .key("collection-folder-filter")
-            .on_press(|s: &mut State| {
-                let next = (s.experience.setting("collection_folder_idx") + 1)
-                    % COLLECTION_FOLDERS.len() as u64;
-                s.experience
-                    .set("collection_folder_idx", json!(next), s.live_launch);
-            }),
-        );
-        let items = collection_items(x, &snap, &query, folder);
-        if items.is_empty() {
-            card = card.child(line("No saved profiles match this search/folder."));
-        }
-        let order = profile_order(x);
-        for item in items {
-            let slot = item.slot;
-            let pos = order.iter().position(|s| *s == slot).unwrap_or(0);
-            let drag_key = format!("collection-drag-{slot}");
-            card = card.child(
-                row()
-                    .gap(5.)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        label(format!("☰ {}", item.name), 11.5, 600., TEXT)
-                            .w(120.)
-                            .h(28.)
-                            .key(&drag_key)
-                            .on_drag(move |s: &mut State, d: &mut rune::Drag, _: &mut rune::Tx| {
-                                if d.phase == rune::Phase::Up && !d.cancelled() {
-                                    let count = s.bridge.snapshot().profiles.len().max(1).min(4);
-                                    let to = (pos as i32 + (d.dy / 36.).round() as i32)
-                                        .clamp(0, count as i32 - 1)
-                                        as usize;
-                                    move_profile_order(&mut s.experience, pos, to, s.live_launch);
-                                }
-                            }),
-                    )
-                    .child(line(format!("{} · {}", item.temp_f, item.duration_s)))
-                    .child(
-                        crate::experience::chip(p, if item.pinned { "Pinned" } else { "Pin" })
-                            .key(format!("collection-pin-{slot}"))
-                            .on_press(move |s: &mut State| {
-                                toggle_profile_pin(&mut s.experience, slot, s.live_launch)
-                            }),
-                    )
-                    .child(
-                        crate::experience::chip(
-                            p,
-                            format!(
-                                "Folder: {}",
-                                if item.folder.is_empty() {
-                                    "None"
-                                } else {
-                                    &item.folder
-                                }
-                            ),
-                        )
-                        .key(format!("collection-folder-{slot}"))
-                        .on_press(move |s: &mut State| {
-                            cycle_profile_folder(&mut s.experience, slot, s.live_launch)
-                        }),
-                    )
-                    .child(
-                        crate::experience::chip(
-                            p,
-                            format!(
-                                "Tag: {}",
-                                if item.tag.is_empty() {
-                                    "None"
-                                } else {
-                                    &item.tag
-                                }
-                            ),
-                        )
-                        .key(format!("collection-tag-{slot}"))
-                        .on_press(move |s: &mut State| {
-                            cycle_profile_tag(&mut s.experience, slot, s.live_launch)
-                        }),
-                    ),
-            );
-        }
-
-    }
-    if section == 2 {
-        card = card.child(head(
-            p,
-            "Profile recipes",
-            "flow-recipes",
-        ));
-
-        card = card.child(
-            row()
-                .gap(6.)
-                .flex_wrap()
-                .child(
-                    crate::experience::chip(p, "Export recipes")
-                        .key("recipe-export")
-                        .disabled(!s.live_launch)
-                        .on_press(|s: &mut State| {
-                            let snap = s.bridge.snapshot();
-                            let path =
-                                dewpoint_core::store::data_dir().join("recipe-transfer.json");
-                            match export_recipes(&snap).and_then(|raw| {
-                                if let Some(d) = path.parent() {
-                                    std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-                                }
-                                std::fs::write(&path, raw).map_err(|e| e.to_string())
-                            }) {
-                                Ok(()) => {
-                                    s.experience.note =
-                                        format!("Recipes exported locally to {}.", path.display())
-                                }
-                                Err(e) => s.experience.note = format!("Recipe export failed: {e}"),
-                            }
-                        }),
-                )
-                .child(
-                    crate::experience::chip(p, "Preview import")
-                        .key("recipe-preview")
-                        .disabled(!s.live_launch)
-                        .on_press(move |s: &mut State| {
-                            match std::fs::read_to_string(
-                                dewpoint_core::store::data_dir().join("recipe-transfer.json"),
-                            )
-                            .map_err(|e| e.to_string())
-                            .and_then(|raw| validate_recipe(&raw, &s.bridge.snapshot()))
-                            {
-                                Ok(v) => s.experience.pending_recipe = Some(v),
-                                Err(e) => s.experience.note = format!("Recipe preview failed: {e}"),
-                            }
-                        }),
-                ),
-        );
-        if let Some(v) = &x.pending_recipe {
-            card = card.child(line(format!(
-                "Recipe from {} · {} profiles · {} curves · {}",
-                v.source,
-                v.profiles,
-                v.curves,
-                if v.compatible {
-                    "compatible"
-                } else {
-                    "not compatible with this device"
-                }
-            )));
-            for note in &v.notes {
-                card = card.child(line(format!("Note: {note}")));
-            }
-            let compatible = v.compatible;
-            card = card.child(crate::experience::chip(p, "Keep in library").key("recipe-apply").disabled(!compatible).on_press(|s:&mut State|{
-            let Some(v)=s.experience.pending_recipe.take() else{return};
-            if !v.compatible || !validate_recipe(&v.raw,&s.bridge.snapshot()).is_ok_and(|r|r.compatible) {s.experience.note="Incompatible recipe. Nothing applied.".into();return;}
-            s.experience.prefs["recipe_library"]=json!({"schema":"dewpoint-recipes-v1","source":v.source,"raw":v.raw});
-            s.experience.note="Added to library. Device unchanged.".into();
-            s.experience.save(s.live_launch);
-        }));
-        }
+        return session_cards::view(p,s,&snap,card,width);
     }
     if section == 4 {
-        card = card.child(head(p, "Chamber maintenance", "flow-device-care"));
-        for l in chamber_guidance(&snap, x) {
-            card = card.child(line(l));
-        }
-        card = card.child(line("Tick each step as you do it: wipe with isopropyl alcohol, swab out residue, then let it dry completely."));
-        let checklist = chamber_checklist(x);
-        let mut checks = row().gap(5.).flex_wrap();
-        for (i, name) in ["ISO wipe", "Swab chamber", "Dry fully"].iter().enumerate() {
-            checks = checks.child(
-                crate::experience::chip(
-                    p,
-                    format!("{}{name}", if checklist[i] { "✓ " } else { "○ " }),
-                )
-                .key(format!("chamber-step-{i}"))
-                .on_press(move |s: &mut State| {
-                    toggle_chamber_checklist(&mut s.experience, i, s.live_launch);
-                }),
-            );
-        }
-        card = card.child(checks).child(
-            crate::experience::chip(p, "Confirm completed maintenance")
-                .key("chamber-confirm")
-                .on_press(|s: &mut State| {
-                    let snap = s.bridge.snapshot();
-                    s.experience.note =
-                        match confirm_maintenance(&mut s.experience, &snap, s.live_launch) {
-                            Ok(m) => m,
-                            Err(e) => format!("Maintenance not confirmed: {e}"),
-                        };
-                }),
-        );
-        for l in battery_lab(x, &snap) {
-            card = card.child(line(l));
-        }
-        for l in thermal_insights(&snap, x) {
-            card = card.child(line(l));
+        card=card.child(row().w_full().min_w(0.).center_y().flex_wrap().gap(10.).justify_between()
+            .child(label("Chamber cleaning",16.,650.,TEXT).key("flow-device-care"))
+            .child(care_action(p,x,&snap,"chamber-confirm")))
+            .child(line(care_summary(&snap,x)));
+        if care_device(&snap,x).is_some(){
+            if !cleaning_status(&snap,x).is_some_and(|status|status.due){
+                card=card.child(line("Let the chamber cool fully and follow your device’s care instructions."));
+            }
+            if let Some(at)=x.profile()["service_log"][0]["at"].as_str(){
+                card=card.child(line(format!("Last clean  ·  {at}")));
+            }
+            card=card.child(crate::settings_nav::disclosure(p,s,"care-insights","Device details","Cleaning log, battery and temperature",||{
+                let mut body=col().w_full().min_w(0.).gap(8.);
+                for entry in x.profile()["service_log"].as_array().into_iter().flatten().take(12){
+                    if let Some(at)=entry["at"].as_str(){body=body.child(line(format!("{at}  ·  Chamber cleaned")));}
+                }
+                for l in chamber_guidance(&snap,x).into_iter().skip(1).chain(battery_lab(x,&snap)).chain(thermal_insights(&snap,x)){
+                    body=body.child(line(l));
+                }
+                body
+            }));
         }
 
         card = card.child(crate::settings_nav::disclosure(p, s, "device-history", "Device history",
@@ -3214,32 +2494,12 @@ pub fn flow_panel(p: Palette, s: &State) -> El {
     }
     if section == 5 {
         let mut card = crate::panel(p).key("flow-panel").padding(18.).gap(12.).min_w(0.).w_full();
-        card = card.child(label("Software updates", 16., 650., TEXT).key("flow-updates"));
-        if let Some(updater) = &s.updater {
-            let label = updater.history_label();
-            card = card.child(line(format!("Current stage: {label}")));
-            if let Some(reason) = updater.blocked_reason() {
-                card = card.child(line(format!("Updates blocked: {reason}")));
-            }
-            for step in update_steps(&label) {
-                card = card.child(line(step));
-            }
-            card = card.child(line("Updates require a verified signature and checksum."));
-        } else {
-            card = card.child(line("Update checks require the live app."));
-        }
-        card = card.child(
-            crate::experience::chip(p, "Check for updates")
-                .key("update-check-again").disabled(s.updater.is_none())
-                .on_press(|s: &mut State| s.request_update_check()),
-        );
-        let history = x.profile()["update_history"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for ev in history.iter().take(8).filter_map(Value::as_str) {
-            card = card.child(line(ev.to_owned()));
-        }
+        let status=s.updater.as_ref().map_or_else(||"Update checks are off in preview.".to_string(),|updater|updater.history_label());
+        card=card.child(row().key("flow-updates").w_full().min_w(0.).gap(14.).center_y().flex_wrap()
+            .child(col().grow(1.).min_w(165.).gap(5.)
+                .child(label(format!("Dewpoint {}",crate::BUILD_VERSION),18.,650.,TEXT))
+                .child(label(status,13.,500.,MUTED).w_full().wrap_anywhere().role("status")))
+            .child(crate::updater::button(p,s,true).key("update-check-again")));
         card = card.child(head(p, "Backup and restore", "flow-backup"));
         card = backups::panel(card, p, s);
 
@@ -3310,27 +2570,7 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     let now = Instant::now();
     let live = s.live_launch;
     let mut changed = live && backups::poll(&mut s.experience, tx, now);
-    if let Some(updater) = &s.updater {
-        let label = updater.history_label();
-        let x = &mut s.experience;
-        let label = if label.starts_with("Downloading") {
-            "Downloading".to_owned()
-        } else {
-            label
-        };
-        let mut history = x.profile()["update_history"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let last = history.first().and_then(|v| v.as_str()).unwrap_or("");
-        if last != label {
-            history.insert(0, json!(label));
-            history.truncate(20);
-            x.prefs[&x.key]["update_history"] = json!(history);
-            x.save(live);
-            changed = true;
-        }
-    }
+    changed |= session_cards::poll(s,tx);
     remember_conversation(&mut s.experience, s.selected_session.as_deref(), &snap, now);
     if live && !s.experience.routine_launch_done {
         s.experience.routine_launch_done = true;
@@ -3698,26 +2938,6 @@ mod tests {
     }
 
     #[test]
-    fn profile_collections_search_pin_folder_tag_and_reorder() {
-        let mut x = crate::experience::Experience::default();
-        x.key = "device:A".into();
-        let s = device_snapshot();
-        let items = collection_items(&x, &s, "", "");
-        assert_eq!(items.len(), 4);
-        toggle_profile_pin(&mut x, 2, false);
-        cycle_profile_folder(&mut x, 2, false);
-        cycle_profile_tag(&mut x, 2, false);
-        let pinned = collection_items(&x, &s, "", "");
-        assert_eq!(pinned[0].slot, 2);
-        assert!(pinned[0].pinned && pinned[0].folder == "Daily" && pinned[0].tag == "favorite");
-        assert_eq!(collection_items(&x, &s, "daily", "").len(), 1);
-        assert!(collection_items(&x, &s, "Daily", "Daily").len() == 1);
-        assert!(collection_items(&x, &s, "no-such-profile", "").is_empty());
-        move_profile_order(&mut x, 0, 3, false);
-        assert_eq!(profile_order(&x), vec![1, 2, 3, 0]);
-    }
-
-    #[test]
     fn theme_presets_validate_import_apply_and_export() {
         let mut x = crate::experience::Experience::default();
         x.key = "device:A".into();
@@ -3853,53 +3073,27 @@ mod tests {
     }
 
     #[test]
-    fn recipes_validate_device_chamber_firmware_and_curves_before_inert_apply() {
-        let s = device_snapshot();
-        let raw = export_recipes(&s).unwrap();
-        let p = validate_recipe(&raw, &s).unwrap();
-        assert!(p.compatible && p.profiles == 4);
-        let mut other = s.clone();
-        other.device.as_mut().unwrap().fw = "fw-2".into();
-        let p2 = validate_recipe(&raw, &other).unwrap();
-        assert!(!p2.compatible && p2.notes.iter().any(|n| n.contains("Firmware differs")));
-        let mut invasion = serde_json::from_str::<Value>(&raw).unwrap();
-        invasion["profiles"][0]["temp_f"] = json!(900.0);
-        assert!(validate_recipe(&invasion.to_string(), &s).is_err());
-        let mut badcurve = serde_json::from_str::<Value>(&raw).unwrap();
-        badcurve["curves"] = json!([{"id":"x","name":"bad","keyframes":[]}]);
-        assert!(validate_recipe(&badcurve.to_string(), &s).is_err());
-        assert!(validate_recipe("bad", &s).is_err());
-    }
-
-    #[test]
-    fn chamber_care_is_dated_per_device_owner_confirmed_and_checklist_gated() {
-        let s = device_snapshot();
-        let mut x = crate::experience::Experience::default();
-        x.key = "device:SERIAL-SECRET-123".into();
-        let lines = chamber_guidance(&s, &x);
-        assert!(lines.iter().any(|l| l.contains("No clean recorded yet")));
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("Lifetime so far: 50 dabs"))
-        );
-        assert!(confirm_maintenance(&mut x, &s, false).is_err());
-        for i in 0..3 {
-            toggle_chamber_checklist(&mut x, i, false);
-        }
-        let msg = confirm_maintenance(&mut x, &s, false).unwrap();
-        assert!(msg.contains("Maintenance confirmed") && msg.contains("50 sessions"));
+    fn care_is_dated_scoped_and_never_invents_checklist_entries(){
+        let mut s=device_snapshot();
+        let mut x=crate::experience::Experience::default();
+        assert!(confirm_maintenance(&mut x,&s,false).is_err());
+        x.key="device:SERIAL-SECRET-123".into();
+        s.connection.status=ConnStatus::Disconnected;
+        assert!(confirm_maintenance(&mut x,&s,false).is_err());
+        s.connection.status=ConnStatus::Connected;
+        assert!(confirm_maintenance(&mut x,&s,true).is_err());
+        assert!(x.profile()["service"].is_null());
+        confirm_maintenance(&mut x,&s,false).unwrap();
         let log = x.profile()["service_log"].as_array().unwrap();
         assert_eq!(log.len(), 1);
         assert!(log[0]["at"].as_str().unwrap().contains("-"));
         assert_eq!(x.profile()["service"], json!(50));
-        assert_eq!(chamber_checklist(&x), [false, false, false]);
-        let lines = chamber_guidance(&s, &x);
-        assert!(lines.iter().any(|l| l.contains("Next clean in about")));
+        assert!(log[0].get("checklist").is_none());
         let status = cleaning_status(&s, &x).unwrap();
         assert_eq!((status.since, status.interval, status.remaining, status.due), (0, 40, 40, false));
         assert!(!cleaning_popup_due(&s, &x));
-    }    #[test]
+    }
+    #[test]
     fn cleaning_countdown_uses_family_intervals_and_popup_once_per_threshold() {
         let mut s = device_snapshot(); // Peak Pro, 50 lifetime dabs
         let mut x = crate::experience::Experience::default();
@@ -4185,13 +3379,7 @@ mod tests {
     }
 
     #[test]
-    fn update_steps_and_backup_restore_validate_and_never_overwrite() {
-        let steps = update_steps("Downloading and verifying");
-        assert!(
-            steps.iter().any(|s| s.contains("Download"))
-                && steps.iter().any(|s| s.contains("signature"))
-        );
-        assert_eq!(steps.len(), 5);
+    fn backup_restore_validate_and_never_overwrite() {
         let dir = std::env::temp_dir().join(format!("dewpoint-backup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
