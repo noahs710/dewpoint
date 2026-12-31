@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.4] - 2026-12-31
+
 - Recover legacy null preference scopes without losing saved data; prevent invalid writes and show persistent save errors in Settings and the affected action.
 - Restore default local backups, explain what is included and reveal verified saved backups in Explorer.
 - Remove redundant telemetry disclaimers and explain each measured field directly.
