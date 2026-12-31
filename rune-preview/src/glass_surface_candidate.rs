@@ -94,7 +94,10 @@ pub fn panel(p: Palette) -> El {
     let clear = p.glass.is_clear_tint();
     let edge_tint = 0xffffff;
     let shade = 0x000000;
-    let surface = col().radius(14.)
+    // Mount the optical surface and its contents in the same commit. Rune's
+    // default insertion fade is 300ms and applies to a self-opacity effect,
+    // making its refraction appear late even after surrounding controls land.
+    let surface = col().radius(14.).mount_whole().transition(rune::Transition::none())
         .fill(ca(p.content_surface(), p.material_alpha(false)))
         .linear_gradient(2.35, [
             (0., ca(pearl, if clear { 0.002 + 0.002*light } else { 0.004 + 0.007*light })),
@@ -121,7 +124,7 @@ pub fn chrome(p: Palette) -> El {
     let clear = g.is_clear_tint();
     let edge_tint = 0xffffff;
     let shade = 0x000000;
-    let surface = col().radius(20.)
+    let surface = col().radius(20.).mount_whole().transition(rune::Transition::none())
         .fill(ca(p.chrome_surface(), p.material_alpha(true)))
         .linear_gradient(2.43, [
             (0., ca(pearl, if clear {0.002+0.002*light}else{0.006+0.006*light})),
@@ -154,6 +157,9 @@ fn refract(surface: El, p: Palette) -> El {
             .effect_bleed(crate::glass_optics::sample_bleed(data))
             .effect_applies_opacity(true)
             .effect_fallback(rune::Color::TRANSPARENT)
+            // When a CPU renderer cannot execute the lens, preserve an
+            // immediate neutral rim rather than introduce a tinted body.
+            .effect_fallback_border(1.,ca(0xffffff,0.04+0.10*g.light()))
     } else {
         surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.0).contrast(1.0))
     }
@@ -390,6 +396,54 @@ mod hover_paint_tests {
         rt.instances().iter().rposition(|instance| {
             instance.rect.iter().zip(rect).all(|(a, b)| (*a - b).abs() < 0.5)
         }).unwrap_or_else(|| panic!("missing paint for {key}: {rect:?}"))
+    }
+
+    #[test]
+    fn glass_material_and_contents_mount_on_first_input_frame() {
+        fn view(shown: &bool, _: &mut Cx<bool>) -> El {
+            let p = Palette { glass: Glass::DEFAULT, ..crate::palette::THEMES[0] };
+            let mut body = col().size(400., 280.).gap(8.)
+                .child(el().key("reveal").size(100., 30.).on_press(|shown: &mut bool| *shown = true));
+            if *shown {
+                body = body
+                    .child(panel(p).key("new-panel").size(240., 80.)
+                        .child(rune::text("New panel content").key("new-panel-text")))
+                    .child(chrome(p).key("new-chrome").size(240., 80.)
+                        .child(rune::text("New chrome content").key("new-chrome-text")))
+                    // Prior behavior control: a regular material effect slot
+                    // with Rune's default animated insertion.
+                    .child(refract(col().radius(14.), p).key("default-fade").size(240., 60.));
+            }
+            body
+        }
+        let mut rt = Runtime::new(false, view, (400., 280.), Env::new(true, 1.));
+        rt.frame(0.);
+        let (x, y) = rt.find("reveal").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(rt.state);
+        let opacity = |rt: &Runtime<bool>, key: &str| -> Option<f32> {
+            let rect = rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key)).unwrap().rect;
+            rt.effect_slots().find(|slot| crate::glass_optics::is_panel_mark(Some(slot.mark))
+                && slot.rect.iter().zip(rect).all(|(a,b)| (*a-b).abs()<0.5))
+                .map(|slot| slot.opacity)
+        };
+        for key in ["new-panel","new-chrome"] {
+            assert!(opacity(&rt,key).is_some_and(|a| a >= 0.999), "{key} must submit its full lens on the first input frame: {:?}", opacity(&rt,key));
+        }
+        for key in ["new-panel-text","new-chrome-text"] {
+            let node = rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key)).unwrap();
+            assert!(node.opacity >= 0.999, "{key} must land with its optical surface");
+        }
+        assert!(opacity(&rt,"default-fade").is_none_or(|a| a < 0.999),
+            "control must still reproduce Rune's default delayed material insertion");
+        // No deferred warmup, no repeated effect scheduling for the material;
+        // same slot and final opacity once other ordinary motion settles.
+        rt.frame(0.6);
+        for key in ["new-panel","new-chrome","default-fade"] {
+            assert!(opacity(&rt,key).is_some_and(|a| a >= 0.999), "{key} lost its lens");
+        }
     }
 
     #[test]

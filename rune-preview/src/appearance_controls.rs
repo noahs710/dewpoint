@@ -236,13 +236,50 @@ impl Experience {
         }
     }
 
+    pub(crate) fn island_options(&self) -> crate::action_feedback::ToastOptions {
+        use crate::action_feedback::ToastOptions;
+        // Existing installations used regular toast settings for the island.
+        // Preserve that look by reading the old values until the first owned
+        // island setting change freezes them into the independent scope.
+        let fallback=self.toast_options();
+        let prefs=&self.prefs["default"];
+        let integer=|key:&str,min:u8,max:u8,default:u8|prefs[key].as_u64()
+            .filter(|v|*v>=u64::from(min)&&*v<=u64::from(max)).map(|v|v as u8).unwrap_or(default);
+        ToastOptions {
+            style:prefs["island_style"].as_u64().filter(|v|*v<=2).unwrap_or(1),
+            advanced:prefs["island_advanced"].as_bool().unwrap_or(fallback.advanced),
+            opacity:integer("island_opacity",0,45,fallback.opacity),
+            blur:integer("island_blur",0,30,fallback.blur),
+            reflection:integer("island_reflection",0,100,fallback.reflection),
+            width:integer("island_width",0,100,fallback.width),
+            duration:integer("island_duration",2,15,fallback.duration),
+            accent:prefs["island_accent"].as_bool().unwrap_or(fallback.accent),
+            placement:fallback.placement,
+        }
+    }
+
+    pub(crate) fn active_toast_options(&self) -> crate::action_feedback::ToastOptions {
+        let regular=self.toast_options();
+        if regular.placement==crate::action_feedback::ToastPlacement::DynamicIsland {self.island_options()} else {regular}
+    }
+
+    fn write_island_options(&mut self, options:crate::action_feedback::ToastOptions) {
+        use serde_json::json;
+        for (key,value) in [
+            ("island_style",json!(options.style)),("island_advanced",json!(options.advanced)),
+            ("island_opacity",json!(options.opacity)),("island_blur",json!(options.blur)),
+            ("island_reflection",json!(options.reflection)),("island_width",json!(options.width)),
+            ("island_duration",json!(options.duration)),("island_accent",json!(options.accent)),
+        ] {self.prefs["default"][key]=value;}
+    }
+
     fn toast_preview_options(&self) -> crate::action_feedback::ToastOptions {
-        let mut opts=self.toast_options();
+        let mut opts=self.active_toast_options();
         if let Some((key,value))=self.toast_preference_drag {
             match key {
-                "toast_opacity"=>opts.opacity=value, "toast_blur"=>opts.blur=value,
-                "toast_reflection"=>opts.reflection=value, "toast_width"=>opts.width=value,
-                "toast_duration"=>opts.duration=value, _=>{},
+                "toast_opacity"|"island_opacity"=>opts.opacity=value, "toast_blur"|"island_blur"=>opts.blur=value,
+                "toast_reflection"|"island_reflection"=>opts.reflection=value, "toast_width"|"island_width"=>opts.width=value,
+                "toast_duration"|"island_duration"=>opts.duration=value, _=>{},
             }
         }
         opts
@@ -266,6 +303,13 @@ impl Experience {
     fn set_toast_pref(&mut self, key: &'static str, value: serde_json::Value, live: bool) {
         self.toast_preference_drag=None;
         if self.prefs["default"][key] != value {
+            // First island edit, entering, or leaving an older island session:
+            // capture all effective options before modifying the shared prefs.
+            if key.starts_with("island_") || (key=="toast_placement" &&
+                (value.as_u64()==Some(6) || self.toast_options().placement==crate::action_feedback::ToastPlacement::DynamicIsland)) {
+                let old=self.island_options();
+                self.write_island_options(old);
+            }
             self.prefs["default"][key] = value;
             self.save(live);
         }
@@ -273,13 +317,15 @@ impl Experience {
 
     fn reset_toasts(&mut self, live: bool) {
         self.toast_preference_drag=None;
-        if let Some(scope) = self.prefs.get_mut("default").and_then(serde_json::Value::as_object_mut) {
-            for key in ["toast_style", "toast_advanced", "toast_placement", "toast_opacity", "toast_blur", "toast_reflection",
-                "toast_width", "toast_duration", "toast_accent"] {
-                scope.remove(key);
-            }
-            self.save(live);
+        if self.toast_options().placement==crate::action_feedback::ToastPlacement::DynamicIsland {
+            self.write_island_options(crate::action_feedback::ToastOptions {
+                style:1,..crate::action_feedback::ToastOptions::DEFAULT
+            });
+        } else if let Some(scope) = self.prefs.get_mut("default").and_then(serde_json::Value::as_object_mut) {
+            for key in ["toast_style", "toast_advanced", "toast_opacity", "toast_blur", "toast_reflection",
+                "toast_width", "toast_duration", "toast_accent"] {scope.remove(key);}
         }
+        self.save(live);
     }
 }
 
@@ -306,6 +352,12 @@ impl ToastAxis {
 
 fn toast_option_slider(s: &State, p: Palette, axis: ToastAxis) -> El {
     let (key, title, min, max, unit) = axis.spec();
+    let island=s.experience.active_toast_options().placement==crate::action_feedback::ToastPlacement::DynamicIsland;
+    let pref=if island {match axis {
+        ToastAxis::Opacity=>"island_opacity",ToastAxis::Blur=>"island_blur",
+        ToastAxis::Reflection=>"island_reflection",ToastAxis::Width=>"island_width",
+        ToastAxis::Duration=>"island_duration",
+    }} else {key};
     let value = axis.value(s.experience.toast_preview_options());
     let (header, slider) = appearance_slider(p,&format!("{}-slider",key.replace('_',"-")),title,
         &format!("{value}{unit}"), f32::from(value-min)/f32::from(max-min),
@@ -313,25 +365,26 @@ fn toast_option_slider(s: &State, p: Palette, axis: ToastAxis) -> El {
     col().key(format!("toast-axis-{key}")).gap(2.).w_full()
         .child(header)
         .child(slider.on_key(move |s: &mut State,event: &KeyEvent,tx: &mut Tx| {
-            let current = u64::from(axis.value(s.experience.toast_options()));
+            let current = u64::from(axis.value(s.experience.active_toast_options()));
             let Some(next) = percent_key(event,current,u64::from(min),u64::from(max)) else { return false; };
-            s.experience.set_toast_pref(key,serde_json::json!(next),s.live_launch);
+            s.experience.set_toast_pref(pref,serde_json::json!(next),s.live_launch);
             tx.instant();
             true
         }).on_drag(move |s: &mut State,d: &mut Drag,tx: &mut Tx| {
             let value=drag_fraction(d).map(|f|min+(f*f32::from(max-min)).round() as u8);
-            s.experience.toast_preference_gesture(key,d.phase,d.cancelled(),value,s.live_launch);
+            s.experience.toast_preference_gesture(pref,d.phase,d.cancelled(),value,s.live_launch);
             tx.instant();
         }))
 }
 
 pub(crate) fn toast_style(s: &State, p: Palette) -> El {
-    let options = s.experience.toast_options();
+    let options = s.experience.active_toast_options();
     let selected = options.style;
     let island = options.placement == crate::action_feedback::ToastPlacement::DynamicIsland;
-    let mut preview = s.experience.toast_preview_options();
-    if island { preview.style=1; }
-    let changed = options != crate::action_feedback::ToastOptions::DEFAULT;
+    let preview = s.experience.toast_preview_options();
+    let changed = options != (crate::action_feedback::ToastOptions {
+        style:if island {1}else{0}, placement:options.placement,..crate::action_feedback::ToastOptions::DEFAULT
+    });
     let mut modes = row().w_full().min_w(0.).flex_wrap().gap(3.);
     for (advanced,title) in [(false,"Simple"),(true,"Advanced")] {
         let active = options.advanced == advanced;
@@ -340,7 +393,7 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
                 .role("button").label(format!("Notification mode: {title}"))
                 .checked(active).focusable(true).h(30.).px(12.).radius(7.).center()
                 .child(label(title,12.,if active {650.} else {500.},TEXT)),p,active),p.primary,true)
-            .on_press(move |s:&mut State| s.experience.set_toast_pref("toast_advanced",serde_json::json!(advanced),s.live_launch)));
+            .on_press(move |s:&mut State| s.experience.set_toast_pref(if island {"island_advanced"}else{"toast_advanced"},serde_json::json!(advanced),s.live_launch)));
     }
     let mut styles = row().w_full().min_w(0.).flex_wrap().gap(3.);
     for (style, title) in [(0, "Compact"), (1, "Clear glass"), (2, "Solid")] {
@@ -351,7 +404,7 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
                 .checked(active).focusable(true).h(30.).px(12.).radius(7.).center()
                 .child(label(title, 12., if active { 650. } else { 500. }, TEXT)),p,active),
             p.primary, true,
-        ).on_press(move |s: &mut State| s.experience.set_toast_style(style, s.live_launch)));
+        ).on_press(move |s: &mut State| if island {s.experience.set_toast_pref("island_style",serde_json::json!(style),s.live_launch)} else {s.experience.set_toast_style(style,s.live_launch)}));
     }
     let mut positions = row().key("toast-placement").w_full().min_w(0.).flex_wrap().gap(3.);
     for placement in crate::action_feedback::ToastPlacement::ALL {
@@ -365,7 +418,7 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
     }
     let mut card = panel(p).key("appearance-toast-style").w_full().padding(16.).gap(8.)
         .child(row().w_full().center_y().gap(6.)
-            .child(label("Toast style", 16., 600., TEXT))
+            .child(label(if island {"Dynamic Island style"}else{"Toast style"}, 16., 600., TEXT).wrap())
             .child(el().grow(1.).min_w(0.))
             .child(crate::interactive_feedback(
                 el().key("toast-style-reset").role("button").label("Reset notification appearance")
@@ -387,14 +440,14 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
         .child(label("Placement",13.,600.,TEXT))
         .child(positions)
         .child(label("Material preview",11.,550.,MUTED))
-        .child(crate::action_feedback::toast_sample(p,preview));
+        .child(if island {crate::dynamic_island::sample(p,preview)} else {crate::action_feedback::toast_sample(p,preview)});
     if island {
-        card=card.child(label("Dynamic Island uses clear glass at the top center and expands for notifications. The style buttons above apply to regular toasts.",11.,450.,MUTED)
+        card=card.child(label("Dynamic Island expands inside the top toolbar without adding height. Its appearance and notification mode are saved separately from regular toasts.",11.,450.,MUTED)
             .key("toast-island-note").wrap());
     }
     if options.advanced {
         for axis in [ToastAxis::Opacity,ToastAxis::Blur,ToastAxis::Reflection,ToastAxis::Width,ToastAxis::Duration] {
-            if selected == 2 && !island && matches!(axis,ToastAxis::Opacity | ToastAxis::Blur | ToastAxis::Reflection) { continue; }
+            if selected == 2 && matches!(axis,ToastAxis::Opacity | ToastAxis::Blur | ToastAxis::Reflection) { continue; }
             card = card.child(toast_option_slider(s,p,axis));
         }
         let active = options.accent;
@@ -405,7 +458,7 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
                 .child(label("Status marker",12.,550.,TEXT)).child(el().grow(1.))
                 .child(label(if active {"On"} else {"Off"},12.,550.,MUTED)),
                 p,active),p.primary,true)
-            .on_press(move |s:&mut State| s.experience.set_toast_pref("toast_accent",serde_json::json!(!active),s.live_launch)))
+            .on_press(move |s:&mut State| s.experience.set_toast_pref(if island {"island_accent"}else{"toast_accent"},serde_json::json!(!active),s.live_launch)))
             .child(label("Warnings stay visible for at least 7 seconds. Pending requests stay until resolved.",11.,450.,MUTED).key("toast-timing-note").wrap());
     }
     card
@@ -1103,39 +1156,93 @@ mod toast_style_tests {
         assert!(rt.find("toast-opacity-slider").is_none());
         rt.click("toast-placement-6");
         rt.frame(0.22);
-        assert!(rt.find("toast-opacity-slider").is_some(),"Dynamic Island remains clear even when regular style is solid");
+        assert!(rt.find("toast-opacity-slider").is_some(),"Island defaults to clear even when regular style is solid");
+        assert_eq!(rt.state.experience.island_options().style,1);
+        assert_eq!(rt.state.experience.toast_options().style,2);
         assert!(rt.find("toast-island-note").is_some());
-        rt.click("toast-style-1");
+        rt.click("toast-style-2");
         rt.frame(0.23);
+        assert_eq!(rt.state.experience.island_options().style,2);
+        assert!(rt.find("toast-opacity-slider").is_none());
+        rt.click("toast-style-1");
+        rt.frame(0.24);
         rt.click("toast-opacity-slider");
         rt.key(rune::KeyEvent { key: rune::Key::Home, mods: rune::Mods::NONE });
         rt.frame(0.3);
-        assert_eq!(rt.state.experience.toast_options().opacity, 0);
+        assert_eq!(rt.state.experience.island_options().opacity, 0);
         rt.click("toast-duration-slider");
         rt.key(rune::KeyEvent { key: rune::Key::End, mods: rune::Mods::NONE });
         rt.frame(0.4);
-        assert_eq!(rt.state.experience.toast_options().duration,15);
+        assert_eq!(rt.state.experience.island_options().duration,15);
         rt.click("toast-accent-toggle");
         rt.frame(0.5);
-        assert!(!rt.state.experience.toast_options().accent);
+        assert!(!rt.state.experience.island_options().accent);
         rt.click("toast-mode-simple");
         rt.frame(0.6);
-        assert!(!rt.state.experience.toast_options().advanced);
-        assert_eq!(rt.state.experience.toast_options().duration,15);
-        let old = rt.state.experience.toast_options();
+        assert!(!rt.state.experience.island_options().advanced);
+        assert_eq!(rt.state.experience.island_options().duration,15);
+        let old = rt.state.experience.island_options();
+        let old_regular = rt.state.experience.toast_options();
+        assert_eq!(old_regular.opacity,12);
+        assert_eq!(old_regular.duration,4);
+        assert!(old_regular.advanced && old_regular.accent);
         let bytes=serde_json::to_vec(&rt.state.experience.prefs).unwrap();
         rt.state.experience.prefs = serde_json::from_slice(&bytes).unwrap();
         rt.state.experience.key="device:fixture".into();
-        assert_eq!(rt.state.experience.toast_options(),old);
+        assert_eq!(rt.state.experience.island_options(),old);
         rt.state.experience.prefs["default"]["unrelated"]=serde_json::json!("retained");
         rt.click("toast-style-reset");
         rt.frame(0.7);
+        assert_eq!(rt.state.experience.island_options(),crate::action_feedback::ToastOptions {
+            style:1,placement:crate::action_feedback::ToastPlacement::DynamicIsland,..crate::action_feedback::ToastOptions::DEFAULT
+        });
+        assert_eq!(rt.state.experience.toast_options(),old_regular);
+        rt.click("toast-placement-0");
+        rt.frame(0.8);
+        rt.click("toast-style-reset");
+        rt.frame(0.9);
         assert_eq!(rt.state.experience.toast_options(),crate::action_feedback::ToastOptions::DEFAULT);
         assert_eq!(rt.state.experience.prefs["default"]["unrelated"],"retained");
         rt.state.experience.prefs["default"]["toast_opacity"]=serde_json::json!(999);
         rt.state.experience.prefs["default"]["toast_duration"]=serde_json::json!("long");
         assert_eq!(rt.state.experience.toast_options(),crate::action_feedback::ToastOptions::DEFAULT);
         assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+
+    #[test]
+    fn island_toast_fallback_freezes_shared_legacy_settings_and_stays_independent() {
+        use crate::action_feedback::{ToastOptions,ToastPlacement};
+        let mut x=State::default().experience;
+        x.prefs["default"]=serde_json::json!({"toast_placement":6,"toast_style":2,
+            "toast_advanced":true,"toast_opacity":25,"toast_width":75,"toast_duration":12,"toast_accent":false});
+        let migrated=x.island_options();
+        assert_eq!(x.active_toast_options(),migrated);
+        assert_eq!(migrated.style,1);
+        assert_eq!(migrated.opacity,25);
+        assert_eq!(migrated.width,75);
+        assert_eq!(migrated.duration,12);
+        assert!(migrated.advanced && !migrated.accent);
+        let before=x.prefs.clone();
+        x.toast_preference_gesture("island_width",Phase::Down,false,Some(33),false);
+        x.toast_preference_gesture("island_width",Phase::Move,false,Some(44),false);
+        assert_eq!(x.toast_preview_options().width,44);
+        assert_eq!(x.prefs,before);
+        x.toast_preference_gesture("island_width",Phase::Up,false,Some(50),false);
+        assert_eq!(x.island_options().width,50);
+        assert_eq!(x.toast_options().width,75);
+        assert_eq!(x.prefs["default"]["island_opacity"],25);
+        x.set_toast_pref("toast_placement",serde_json::json!(0),false);
+        x.set_toast_pref("toast_opacity",serde_json::json!(0),false);
+        x.set_toast_pref("toast_duration",serde_json::json!(4),false);
+        assert_eq!(x.active_toast_options().opacity,0);
+        assert_eq!(x.island_options().opacity,25);
+        assert_eq!(x.island_options().duration,12);
+        x.set_toast_pref("toast_placement",serde_json::json!(6),false);
+        x.reset_toasts(false);
+        assert_eq!(x.active_toast_options(),ToastOptions {style:1,placement:ToastPlacement::DynamicIsland,..ToastOptions::DEFAULT});
+        assert_eq!(x.toast_options().style,2);
+        assert_eq!(x.toast_options().opacity,0);
+        assert_eq!(x.toast_options().width,75);
     }
 
     #[test]

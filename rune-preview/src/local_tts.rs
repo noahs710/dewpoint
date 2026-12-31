@@ -3,7 +3,7 @@
 use std::{path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}}};
 use dewpoint_ai::pocket_tts;
 const SEQ:Ordering=Ordering::SeqCst;
-#[cfg(windows)]#[path="tts_pcm_stream.rs"]mod tts_pcm_stream;
+#[cfg(windows)]#[path="tts_pcm_stream.rs"]pub(crate) mod tts_pcm_stream;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Provider{Pocket}
 impl Provider{
     pub fn name(self)->&'static str{"Pocket TTS"}

@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod action_receipts;
 mod action_feedback;
+mod app_sound_events;
+mod sound_settings;
 mod ai_controls;
 mod appearance_controls;
 mod background;
@@ -162,6 +164,9 @@ struct State {
     last_tracked: Option<action_receipts::Finished>,
     last_tracked_id: Option<core_bridge::ActionId>,
     action_feedback: action_feedback::Feedback,
+    app_sound: dewpoint_rune_preview::app_sound::SoundEngine,
+    app_sound_seen: app_sound_events::NoticeSound,
+    native_sound_available: bool,
     action_note: Option<String>,
     error_popup: Option<ErrorPopup>,
     result_overlay: result_overlay_model::ResultOverlay,
@@ -314,6 +319,9 @@ impl State {
             last_tracked: None,
             last_tracked_id: None,
             action_feedback: Default::default(),
+            app_sound: Default::default(),
+            app_sound_seen: Default::default(),
+            native_sound_available: false,
             action_note: None,
             error_popup: None,
             experience: Default::default(),
@@ -328,6 +336,28 @@ impl State {
     }
 }
 impl State {
+    pub(crate) fn sound_preview_available(&self)->bool { self.native_sound_available }
+    // Only explicitly interactive native launch paths admit audio, never a
+    // headless fixture or scripted preview. Preview may explicitly audition,
+    // but automatic cues belong to the live app.
+    pub(crate) fn preview_sound(&mut self,cue:dewpoint_rune_preview::app_sound::Cue) {
+        let prefs=self.experience.sound_prefs();
+        if self.native_sound_available {
+            self.app_sound.play(cue,prefs.enabled,prefs.volume);
+        }
+    }
+    pub(crate) fn reconfigure_sound(&mut self) { self.app_sound.cancel(); }
+    fn play_app_sound(&mut self,cue:dewpoint_rune_preview::app_sound::Cue) {
+        use dewpoint_rune_preview::app_sound::Cue;
+        if !self.live_launch || !self.native_sound_available || self.bridge.is_closed() { return; }
+        let prefs=self.experience.sound_prefs();
+        let allowed=match cue {
+            Cue::Saved=>prefs.success,
+            Cue::Connected|Cue::Disconnected=>prefs.connection,
+            Cue::Warning=>prefs.warnings,
+        };
+        if allowed {self.app_sound.play(cue,prefs.enabled,prefs.volume);}
+    }
     fn submit_preview_or_attached(
         &mut self,
         op: dewpoint_core::engine::Op,
@@ -346,7 +376,11 @@ impl State {
         }
         self.action_feedback.dismiss();
         let guidance = error_guidance(kind, message);
-        self.error_popup = Some(ErrorPopup { kind, message: message.to_owned(), guidance });
+        let popup=ErrorPopup { kind, message: message.to_owned(), guidance };
+        if self.error_popup.as_ref()!=Some(&popup) {
+            self.play_app_sound(dewpoint_rune_preview::app_sound::Cue::Warning);
+        }
+        self.error_popup = Some(popup);
     }
     fn show_device_error(&mut self, message: impl Into<String>) {
         let mut message=message.into();
@@ -959,6 +993,9 @@ impl State {
             {
                 self.navigation.open(navigation_model::Overlay::None);
             }
+            if let Some(cue)=app_sound_events::connection(&self.last_snapshot,&next) {
+                self.play_app_sound(cue);
+            }
             self.last_snapshot = next;
             changed = true;
         }
@@ -1005,7 +1042,10 @@ impl State {
             }
         }
         self.action_feedback.session_progress(&mut next, &self.last_snapshot, &self.bridge.temperature_display(), now, tx);
-        let (changed, wake) = self.action_feedback.observe_with_duration(next, now, self.experience.toast_options().duration);
+        if let Some(cue)=self.app_sound_seen.observe(next.as_ref()) {
+            if self.error_popup.is_none(){self.play_app_sound(cue);}
+        }
+        let (changed, wake) = self.action_feedback.observe_with_duration(next, now, self.experience.active_toast_options().duration);
         if let Some(delay) = wake { tx.wake_after(delay); }
         else if pending_live && !pending_visible { tx.wake_after(std::time::Duration::from_millis(150)); }
         self.evaluate_popups() || changed
@@ -1650,7 +1690,7 @@ fn battery_indicator(p: Palette, snap: &dewpoint_core::snapshot::Snapshot, tight
     }
     bar
 }
-fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
+fn header(s: &State, p: Palette, cx: &mut Cx<State>, island:Option<&dynamic_island::Island>, toast_options:action_feedback::ToastOptions, canvas_width:f32, header_width:f32, viewport_width:f32) -> (El,bool) {
     let snap = s.bridge.snapshot();
     let (_, title, glyph) = NAV[s.page];
     let monitor_only = snap.device_family() == dewpoint_core::fields::DeviceFamily::Carta
@@ -1679,10 +1719,14 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         if !title.is_empty() {b=b.child(label(title,12.,600.,tint));}
         interactive_feedback(b,p.primary,true).on_press(move |s: &mut State| s.overlay(overlay))
     };
-    let mut controls = row().no_window_drag().gap(if tight {5.}else{8.}).center_y();
+    // The controls retain their measured intrinsic width. The island is part
+    // of the title lane, never painted across voice/HUD/update/window controls.
+    let island = island.filter(|_|s.experience.layout.is_none() && header_width >= 510.);
+    let hide_battery = island.is_some_and(|i|i.shows_battery()) && header_width<950.;
+    let mut controls = row().key("topbar-controls").no_window_drag().gap(if tight {5.}else{8.}).center_y();
     // Layout editing already previews the device cards. Reserve the narrow
     // toolbar for its title and actionable controls instead of a duplicate battery.
-    if !(icon_only && s.experience.layout.is_some()) {
+    if !(icon_only && s.experience.layout.is_some()) && !hide_battery {
         controls=controls.child(battery_indicator(p,&snap,tight));
     }
     controls=controls.child(action("open-shortcuts", "?", "", "Keyboard shortcuts", Overlay::Shortcuts));
@@ -1723,43 +1767,59 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
             cx.is_maximized(),
             cx.is_full_screen(),
         ));
-    main_window_spec::caption_band(
+    let padding=if tight {8.}else{11.};
+    let title_group = |fixed:Option<f32>| { let group=row().min_w(0.).center_y().gap(if tight {0.}else{12.}); let group=if let Some(w)=fixed {group.w(w).min_w(w).clip_rounded(0.)}else{group.grow(1.)}; group
+        .child(if tight {el().w(0.)}else{icon(glyph,23.,MUTED,false)})
+        .child(col().grow(1.).min_w(0.).gap(3.)
+            .child(label(display_title,if icon_only {15.}else if tight {17.}else{23.},650.,TEXT).key("workspace-title").truncate())
+            .child(if storage_warning {
+                label("Storage warning - see Settings",12.,550.,0xffbd71).key("storage-warning-header").role("status").truncate()
+            } else if let Some(line)=voice_result.clone() {
+                label(line.text.clone(),12.,550.,p.secondary).key("workspace-voice-result").label(line.text).role("status").truncate()
+            } else if !tight && monitor_only {label("CARTA \u{b7} Monitor only",12.,500.,MUTED)} else {el().h(0.)})) };
+    let inner_width=(header_width-2.*padding).max(1.);
+    // The first frame uses a conservative estimate. Thereafter observe only
+    // the control group's size, not its position; this is a one-shot layout
+    // dependency and does not wake an otherwise idle window.
+    let fallback_controls=if icon_only {365.}else if tight {455.}else{610.};
+    let controls_width=if island.is_some(){cx.layout_size("topbar-controls").map_or(fallback_controls,|size|size[0])}else{fallback_controls};
+    let lane=(inner_width-controls_width-12.).max(0.);
+    let mut used=false;
+    let mut body=row().w_full().center_y().gap(12.);
+    if let Some(island)=island.filter(|_|lane>=80.) {
+        let desired=island.preferred_width(toast_options);
+        let header_left=canvas_width-header_width-12.;
+        let wanted_center=viewport_width*0.5-header_left-padding;
+        // At large widths place the capsule at the actual window centre,
+        // with explicit title space and a flexible remainder before controls.
+        // With less room, assign the island a legal flex slot instead.
+        let exact_width=desired.min(2.*(wanted_center-172.).min(lane-wanted_center));
+        let centered_width=if exact_width>=180. {exact_width}else{desired.min(lane-172.)};
+        let center=if centered_width>=160. {
+            wanted_center.clamp(172.+centered_width*0.5,lane-centered_width*0.5)
+        } else {wanted_center};
+        if centered_width>=160. && !storage_warning {
+            let left=center-centered_width*0.5-12.;
+            let (capsule,handled)=island.render_inline(s,p,centered_width,centered_width<200.,toast_options);
+            body=body.child(title_group(Some(left))).child(capsule).child(el().grow(1.).min_w(0.));
+            used=handled;
+        } else if lane>=250. || storage_warning {
+            let width=desired.min((lane-if storage_warning {150.}else{100.}).max(80.));
+            let (capsule,handled)=island.render_inline(s,p,width,width<200.,toast_options);
+            body=body.child(title_group(None).shrink()).child(capsule);
+            used=handled;
+        } else {
+            // Compact: use the title lane itself. Page identity remains in the
+            // selected sidebar and the capsule's accessible page navigation.
+            let (capsule,handled)=island.render_inline(s,p,lane,true,toast_options);
+            body=body.child(col().grow(1.).min_w(0.).child(capsule.w_full()));
+            used=handled;
+        }
+    } else {body=body.child(title_group(None));}
+    body=body.child(controls);
+    (main_window_spec::caption_band(
         glass_surface_candidate::chrome(p).key("topbar")
-            .radius(17.).h(72.0).w_full().padding(if tight { 8. } else { 11. })
-            .justify_center()
-            .child(row()
-            .w_full()
-            .center_y()
-            .justify_between()
-            .gap(12.0)
-            .child(
-                row()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .center_y()
-                    .gap(if tight {0.}else{12.})
-                    .child(if tight { el().w(0.) } else {icon(glyph, 23., MUTED, false)})
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(3.0)
-                            .child(label(display_title, if icon_only {15.} else if tight {17.} else {23.}, 650., TEXT).key("workspace-title").truncate())
-                            .child(if storage_warning {
-                                label("Storage warning - see Settings", 12.0, 550.0, 0xffbd71)
-                                    .key("storage-warning-header")
-                                    .role("status")
-                                    .truncate()
-                            } else if let Some(line) = voice_result {
-                                label(line.text.clone(), 12.0, 550.0, p.secondary)
-                                    .key("workspace-voice-result").label(line.text).role("status").truncate()
-                            } else {
-                                if !tight && monitor_only { label("CARTA · Monitor only", 12., 500., MUTED) } else { el().h(0.) }
-                            }),
-                    ),
-            )
-            .child(controls)),
-    )
+            .radius(17.).h(72.).w_full().padding(padding).justify_center().child(body)),used)
 }
 fn arc_shape(t: Palette) -> Shape {
     let arc = |part: f32| -> Vec<[f32; 2]> {
@@ -1906,7 +1966,7 @@ fn appearance(s: &State, p: Palette, width: f32) -> El {
         .child(appearance_controls::tabs(s,p).max_w(width))
         .child(col().key("appearance-page").grow(1.).min_h(0.).w_full().max_w(width)
             .scroll(ScrollSpec::default()).py(4.)
-            .child(body.key(format!("appearance-{:?}",s.experience.appearance_tab)).mount_whole()))
+            .child(body.key(format!("appearance-{:?}",s.experience.appearance_tab)).mount_whole().transition(rune::Transition::none())))
 }
 fn unported(s: &State, p: Palette) -> El {
     panel(p)
@@ -1932,22 +1992,21 @@ fn content_width(window_width: f32) -> f32 {
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let viewport = cx.window_size();
-    let toast_options = s.experience.toast_options();
+    let toast_options = s.experience.active_toast_options();
     let snapshot = s.bridge.snapshot();
     let island = (toast_options.placement == action_feedback::ToastPlacement::DynamicIsland)
         .then(|| dynamic_island::Island::from_state(s,&snapshot,toast_options));
-    let island_reserve = island.as_ref().map_or(0.,|island|island.reserve(viewport,toast_options));
-    let workspace_viewport = (viewport.0, (viewport.1-island_reserve).max(1.));
+
     let zoom = s.experience.zoom();
     // Browser-style zoom reduces the logical viewport. Keep a usable minimum
     // canvas above 100%, with overflow reachable by scrolling; never squeeze
     // the entire shell into an unreadable sliver at 250% on a small desktop.
     let canvas = if zoom > 1.0 {
-        (workspace_viewport.0.max(720.0), workspace_viewport.1.max(520.0))
+        (viewport.0.max(720.0), viewport.1.max(520.0))
     } else {
-        workspace_viewport
+        viewport
     };
-    let scroll_workspace = canvas != workspace_viewport;
+    let scroll_workspace = canvas != viewport;
     let window_width = canvas.0;
     let narrow = is_narrow_window(window_width);
     let default_gap = if narrow { 10.0 } else { 18.0 };
@@ -1983,11 +2042,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let workspace = if scroll_workspace {
         row().w(canvas.0).h(canvas.1).min_w(canvas.0).min_h(canvas.1)
-    } else if island.is_some() {
-        row().w_full().h(canvas.1)
+
     } else {
         row().w_full().h_full()
     };
+    let island_for_header=island.as_ref().filter(|_| s.navigation.overlay==navigation_model::Overlay::None
+        && s.error_popup.is_none() && s.remember_device_prompt.is_none() && s.result_overlay.visible(&snapshot).is_none());
+    let (topbar,island_used)=header(s,p,cx,island_for_header,toast_options,window_width,width,viewport.0);
     let workspace = workspace
                 .padding(12.0)
                 .pr(12.0)
@@ -2000,7 +2061,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .min_w(0.0)
                         .h_full()
                         .gap(12.0)
-                        .child(header(s, p, cx))
+                        .child(topbar)
                         .child(if s.page == 7 {
                             appearance(s, p, width)
                         } else if s.page == 0 {
@@ -2105,15 +2166,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }.mount_whole().transition(rune::Transition::none())),
                 );
     let workspace = if scroll_workspace {
-        let shell=col().key("workspace-scroll").w_full().min_h(0.).min_w(0.);
-        let shell=if island.is_some(){shell.h(workspace_viewport.1)}else{shell.h_full()};
-        shell.scroll_xy().child(workspace)
+        col().key("workspace-scroll").w_full().h_full().min_h(0.).min_w(0.)
+            .scroll_xy().child(workspace)
     } else {
         workspace
     };
-    let mut root = base_root.child(experience::ambient(p,s,&snapshot));
-    if island.is_some() { root=root.child(el().key("dynamic-island-reserve").w_full().h(island_reserve).a11y_hidden()); }
-    let mut root=root.child(workspace);
+    let mut root = base_root.child(experience::ambient(p,s,&snapshot)).child(workspace);
     use navigation_model::Overlay;
     let result_visible =
         s.navigation.overlay == Overlay::None && s.result_overlay.visible(&snapshot).is_some();
@@ -2327,15 +2385,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
-    if s.error_popup.is_none() {
-        if let Some(island)=island {
-            // Reserve the top band outside all app header/resize targets. A notification
-            // may paint above a modal, but idle navigation is inaccessible behind it.
-            if (s.navigation.overlay==Overlay::None && !result_visible && s.remember_device_prompt.is_none())
-                || s.action_feedback.visible().is_some() {
-                root=root.child(island.render(s,p,viewport,toast_options));
-            }
-        } else if let Some(toast)=action_feedback::toast(p,&s.action_feedback,viewport.0,viewport.1,toast_options,s.page) {
+    if s.error_popup.is_none() && !island_used {
+        // A modal, layout edit or genuinely tiny title lane cannot safely host
+        // an interactive island. Preserve the notice in a regular bottom-centre
+        // toast instead of occluding caption buttons or changing grid height.
+        let mut options=toast_options;
+        if options.placement==action_feedback::ToastPlacement::DynamicIsland {
+            options.placement=action_feedback::ToastPlacement::BottomCenter;
+        }
+        if let Some(toast)=action_feedback::toast(p,&s.action_feedback,viewport.0,viewport.1,options,s.page) {
             root=root.child(toast);
         }
     }
@@ -2798,9 +2856,15 @@ fn main() {
             ("fixture-island-notification",|s|{
                 idle_glass_fixture(s);
                 s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
-                s.experience.prefs["default"]["toast_advanced"]=serde_json::json!(true);
+                s.experience.prefs["default"]["island_advanced"]=serde_json::json!(true);
                 s.last_action=Some(core_bridge::ActionResult{id:core_bridge::ActionId(42),outcome:Err("Connection changed. Reconnect your device and try again.".into())});
                 s.action_feedback.observe(action_feedback::candidate(0,false,s.last_action.as_ref(),None,None),0.);
+            }),
+            ("fixture-island-controls",|s|{
+                s.page(7);
+                s.experience.appearance_tab=appearance_controls::Tab::Workspace;
+                s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
+                s.experience.prefs["default"]["island_advanced"]=serde_json::json!(true);
             }),
             ("fixture-idle",idle_glass_fixture),
             ("fixture-idle-hover",|s|{
@@ -2905,6 +2969,8 @@ fn main() {
             }),
             ("fixture-recent", |s| intelligence::fixture(s,intelligence::Tab::Recent)),
             ("fixture-voice", |s| {s.page(6);s.experience.section=Some(settings_nav::VOICE);}),
+            ("fixture-sounds", |s| {s.page(6);s.experience.section=Some(settings_nav::SOUNDS);}),
+            ("fixture-sounds-enabled", |s| {s.page(6);s.experience.section=Some(settings_nav::SOUNDS);s.experience.prefs["default"]["sounds_enabled"]=serde_json::json!(true);}),
             ("fixture-appearance", |s| { *s = State::default(); s.page(7); }),
             ("fixture-glass", |s| { *s=State::default(); s.experience.appearance_tab=appearance_controls::Tab::Glass; s.page(7); }),
             ("fixture-workspace", |s| { *s=State::default(); s.experience.appearance_tab=appearance_controls::Tab::Workspace; s.page(7); }),
@@ -3037,6 +3103,7 @@ fn main() {
             let preview = if args.as_slice() == ["--preview"] {
                 let mut state = State::default();
                 state.page(0);
+                state.native_sound_available=app_sound_events::native_preview_available();
                 spec.with_state(state)
             } else {
                 rune::App::new(spec)
@@ -3114,6 +3181,7 @@ fn main() {
             }
             let (mut state, owner) = State::from_owned_session(session);
             state.live_launch = mode == LaunchMode::CallerOwnedLive;
+            state.native_sound_available=state.live_launch && app_sound_events::native_preview_available();
             if state.live_launch {
                 let path = dewpoint_core::store::data_dir().join("glass.json");
                 state.glass = glass_surface_candidate::Glass::load(&path);

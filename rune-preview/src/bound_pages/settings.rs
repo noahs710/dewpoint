@@ -457,6 +457,9 @@ pub fn view(
         page = page.child(prose(&x.note, 12., 500., p.secondary).role("status"));
     }
     let shell = |body| settings_nav::shell(p, state, width, page.child(body));
+    if x.section==Some(settings_nav::SOUNDS) {
+        return shell(crate::sound_settings::view(p,state));
+    }
     match x.section {
         Some(0 | 1 | 4) => {
             let mut tools = panel(p).w_full().min_w(0.).padding(18.).gap(12.);

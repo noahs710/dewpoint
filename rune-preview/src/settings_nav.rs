@@ -7,6 +7,7 @@ pub const VOICE: usize = 6;
 pub const API: usize = 7;
 const APPEARANCE: usize = 8;
 pub const DIAGNOSTICS: usize = 9;
+pub const SOUNDS: usize = 10;
 /// Quiet rules group settings without competing with translucent navigation.
 pub(crate) fn separator() -> El { el().h(1.).w_full().fill(ca(0xffffff, 0.10)) }
 
@@ -117,6 +118,13 @@ const TOPICS: &[Topic] = &[
         section: Some(0),
         group: "",
         terms: "break breaks reminder reminders usage summary awareness voice coach automatic session prompts status warmup warming ready breathing pace frequency text size accessibility contrast motion reduced captions keyboard forecast spoken replies",
+    },
+    Topic {
+        title: "Sounds",
+        key: "nav-sounds",
+        section: Some(SOUNDS),
+        group: "",
+        terms: "sound sounds app notification chime chimes tone tones effects audible muted mute volume",
     },
     Topic {
         title: "Appearance",
@@ -329,6 +337,9 @@ const OPTIONS: &[Route] = &[
     (Some(APPEARANCE), None, "look looks save preset presets", "experience-preset", None, "Saved looks"),
     (Some(APPEARANCE), None, "export import themes presets", "flow-theme-studio", None, "Import or export looks"),
     (Some(APPEARANCE), None, "reset aurora", "reset-theme", None, "Reset theme and glass"),
+    (Some(SOUNDS), None, "sound sounds app notification chime chimes tones effects muted mute", "sounds_enabled", None, "Sounds"),
+    (Some(SOUNDS), None, "sound sounds volume", "settings-sound-volume", None, "Sound volume"),
+    (Some(SOUNDS), None, "sound preview", "settings-sounds-preview", None, "Preview sound"),
     (Some(0), None, "motion reduced", "experience-a11y_motion", None, "Reduced motion"),
     (Some(0), None, "contrast high", "experience-a11y_contrast", None, "High contrast"),
     (Some(0), None, "captions", "experience-a11y_captions", None, "Captions"),
@@ -605,10 +616,7 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
                     .child(label(current.title, 22., 650., TEXT).wrap().min_w(0.)))
                 .child(body)
                 .mount_whole()
-                .transition(rune::Transition::asymmetric(
-                    rune::Transition::opacity(),
-                    rune::Transition::none(),
-                )),
+                .transition(rune::Transition::none()),
         );
     if compact {
         let mut header = crate::glass_surface_candidate::chrome(p).key("settings-navigation-chrome").w_full().padding(10.).gap(8.).child(head);
@@ -659,6 +667,30 @@ pub fn shell(p: Palette, s: &State, width: f32, body: El) -> El {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn sounds_section_search_opens_muted_without_writes() {
+        for size in [(720.,520.),(1280.,800.)] {
+            let mut state=State::default();
+            state.page(6);
+            let before=state.experience.prefs.clone();
+            let mut rt=Runtime::new(state,crate::view,size,Env::new(true,1.));
+            rt.frame(0.);
+            rt.click("settings-search");
+            rt.ime(rune::Ime::Commit("Sounds".into()));
+            rt.frame(0.05);
+            let now=std::time::Instant::now();
+            rt.update(|s,tx|{poll_search(s,tx,now);});
+            rt.frame(0.1);
+            rt.update(|s,tx|{poll_search(s,tx,now+std::time::Duration::from_millis(500));});
+            rt.frame(0.7);
+            assert_eq!(rt.state.experience.section,Some(SOUNDS));
+            assert!(rt.find("sounds_enabled-toggle").is_some());
+            assert_eq!(rt.state.experience.prefs,before);
+            assert!(!rt.state.experience.sound_prefs().enabled);
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
+    }
 
     #[test]
     fn preference_rows_select_a_specific_value_and_keep_it_selected() {

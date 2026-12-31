@@ -114,66 +114,84 @@ impl Island {
         let listening = crate::voice_header(s,true).active;
         Self::capture(snapshot,crate::physical_control_render::now_ms(),temp,voice.as_ref(),listening,s.action_feedback.visible(),options)
     }
-    pub(crate) fn width(&self, viewport: f32, options: ToastOptions) -> f32 {
-        let width = if self.expanded { 420. + f32::from(options.width)*1.25 } else { 308. };
-        width.min((viewport-24.).max(1.))
+    pub(crate) fn preferred_width(&self, options: ToastOptions) -> f32 {
+        (if self.expanded {330.}else{252.}) + f32::from(options.width)*1.25
     }
-    pub(crate) fn height(&self, viewport: (f32,f32), options: ToastOptions) -> f32 {
-        let width=self.width(viewport.0,options);
-        let title_lines=if self.notice { ((self.title.chars().count() as f32 * 7.) / (width-75.).max(1.)).ceil().max(1.) } else { 1. };
-        let detail_lines=if self.detail.is_empty() {0.} else if self.expanded { ((self.detail.chars().count() as f32 * 6.5)/(width-75.).max(1.)).ceil().max(1.) } else {1.};
-        let height = (22. + title_lines*17. + detail_lines*15.).max(38.);
-        height.min((viewport.1 * 0.37).clamp(38.,126.))
+    pub(crate) fn shows_battery(&self) -> bool { self.detail.contains("% battery") }
+    /// The width is assigned by the topbar's flex lane, never by an absolute
+    /// overlay. Height stays inside the existing 72pt caption band.
+    pub(crate) fn needs_full_toast(&self,width:f32,compact:bool,options:ToastOptions)->bool {
+        if !self.notice {return false;}
+        // Keep two complete visible text lines, never scroll away part of an
+        // urgent warning. Conservative width bound also leaves room for close.
+        let content=(width-if compact {48.}else{72.}-if options.accent {14.}else{0.}).max(1.);
+        self.title.chars().count() as f32*7.5>content || self.detail.chars().count() as f32*6.5>content
     }
-    pub(crate) fn reserve(&self, viewport:(f32,f32), options:ToastOptions) -> f32 {
-        self.height(viewport,options)+14.
-    }
-    pub(crate) fn render(&self, s:&State, p:Palette, viewport:(f32,f32), options:ToastOptions) -> El {
-        let width=self.width(viewport.0,options);
-        let height=self.height(viewport,options);
-        let mut material=options;
-        // The island is clear glass. Other placements retain their chosen solid/compact presets.
-        material.style=1;
-        // Rune scroll containers need an explicit height in the horizontal flex
-        // row. An auto-height scroll viewport collapses to zero, leaving the
-        // status dot visible while clipping every text glyph.
-        let content_height=(height-12.).max(1.);
-        let mut contents=col().gap(2.).w_full().min_w(0.)
-            .min_h(content_height).justify_center();
-        let title=label(&self.title,12.5,650.,TEXT).key("dynamic-island-title").min_w(0.);
-        contents=contents.child(if self.notice {title.wrap_anywhere()}else{title.truncate()});
-        if !self.detail.is_empty() {
-            let detail=label(&self.detail,11.,500.,MUTED).key("dynamic-island-detail").min_w(0.);
-            contents=contents.child(if self.expanded {detail.wrap_anywhere()} else {detail.truncate()});
-        }
-        let contents=col().key("dynamic-island-text-scroll").grow(1.).min_w(0.).h(content_height).scroll(rune::ScrollSpec::default()).child(contents);
-        let mut body=row().w_full().min_w(0.).h(content_height).gap(9.).center_y();
-        if options.accent {body=body.child(el().size(7.,7.).radius(3.5).fill(c(self.accent)).a11y_hidden());}
-        body=body.child(contents);
+    /// Returns whether the notification has been presented completely in the
+    /// island; when it cannot fit, the shell also presents the full toast.
+    pub(crate) fn render_inline(&self, s:&State, p:Palette, width:f32, compact:bool, options:ToastOptions) -> (El,bool) {
         let token=s.action_feedback.generation();
-        if self.notice {
-            let close=crate::interactive_feedback(el().key("dynamic-island-dismiss").role("button").label("Dismiss notification")
-                .focusable(true).no_window_drag().size(30.,30.).radius(9.).center().child(label("\u{d7}",18.,500.,MUTED)),MUTED,true)
-                .on_press(move|s:&mut State|s.action_feedback.dismiss_if_generation(token));
-            body=body.child(close);
-        }
         let full=parts([Some(self.title.clone()),(!self.detail.is_empty()).then_some(self.detail.clone())]);
-        let node=col().key("dynamic-island").absolute((viewport.0-width)/2.,7.).w(width).h(height)
-            .px(14.).py(6.).justify_center().no_window_drag().raise().paint_order(i16::MAX)
-            .child(body);
-        let node=action_feedback::toast_surface(node,p,material).radius((height*0.5).min(25.));
+        if self.needs_full_toast(width,compact,options) {
+            let summary=Self{title:if self.accent==BAD {"Alert".into()}else{"Notification".into()},detail:"See toast below".into(),notice:false,expanded:false,..self.clone()};
+            return (summary.surface(p,width,compact,options,Some(token)).role("status").label(full.clone()).help(full),false);
+        }
+        let node=self.surface(p,width,compact,options,Some(token));
+        let node=
         if self.notice {
-            node.role("status").label(full).on_hover_change(|s:&mut State,over,tx:&mut rune::Tx| {
+            node.role("status").label(full.clone()).help(full).on_hover_change(|s:&mut State,over,tx:&mut rune::Tx| {
                 s.action_feedback.reading(over);
                 if !over {tx.wake_after(std::time::Duration::from_millis(10));}
             }).on_press(move|s:&mut State|s.action_feedback.dismiss_if_generation(token))
         } else {
             let page=self.page;
-            node.role("button").label(format!("{full}. Open {}",crate::NAV[page].1))
+            node.role("button").label(format!("{full}. Open {}",crate::NAV[page].1)).help(full)
                 .focusable(true).cursor(rune::Cursor::Pointer).hover(ca(0xffffff,0.035))
                 .focus_ring(1.,1.,ca(0xffffff,0.75)).on_press(move|s:&mut State|s.page(page))
-        }
+        };
+        (node,true)
     }
+    // The live capsule and the settings sample have identical material,
+    // dimensions and content layout. The sample has no operational handlers.
+    fn surface(&self,p:Palette,width:f32,compact:bool,options:ToastOptions,token:Option<u64>)->El {
+        let height=50.;
+        let preview=token.is_none();
+        // Rune scroll containers need an explicit height in the horizontal flex
+        // row. An auto-height scroll viewport collapses to zero, leaving the
+        // status dot visible while clipping every text glyph.
+        let content_height=height-10.;
+        let mut contents=col().gap(2.).w_full().min_w(0.)
+            .min_h(content_height).justify_center();
+        let title=label(&self.title,if compact {11.5}else{12.5},650.,TEXT).key(if preview {"dynamic-island-sample-title"}else{"dynamic-island-title"}).min_w(0.);
+        contents=contents.child(title.truncate());
+        if !self.detail.is_empty() {
+            let detail=label(&self.detail,if compact {10.5}else{11.},500.,MUTED).key(if preview {"dynamic-island-sample-detail"}else{"dynamic-island-detail"}).min_w(0.);
+            contents=contents.child(detail.truncate());
+        }
+        let contents=col().key(if preview {"dynamic-island-sample-scroll"}else{"dynamic-island-text-scroll"}).grow(1.).min_w(0.).h(content_height).scroll(rune::ScrollSpec::default()).child(contents);
+        let mut body=row().w_full().min_w(0.).h(content_height).gap(if compact {4.}else{9.}).center_y();
+        if options.accent {body=body.child(el().size(7.,7.).radius(3.5).fill(c(self.accent)).a11y_hidden());}
+        body=body.child(contents);
+        if self.notice {
+            let close=el().key(if preview {"dynamic-island-sample-dismiss"}else{"dynamic-island-dismiss"})
+                .no_window_drag().size(if compact {24.}else{30.},30.).radius(9.).center().child(label("\u{d7}",18.,500.,MUTED));
+            let close=if let Some(token)=token {
+                crate::interactive_feedback(close.role("button").label("Dismiss notification").focusable(true),MUTED,true)
+                    .on_press(move|s:&mut State|s.action_feedback.dismiss_if_generation(token))
+            }else{close.a11y_hidden()};
+            body=body.child(close);
+        }
+        let node=col().key(if preview {"dynamic-island-sample"}else{"dynamic-island"}).w(width).min_w(0.).shrink().h(height)
+            .px(if compact {8.}else{12.}).py(5.).justify_center().no_window_drag().child(body);
+        action_feedback::toast_surface(node,p,options).radius((height*0.5).min(25.))
+    }
+}
+/// Appearance preview uses example-only content and the actual capsule surface.
+pub(crate) fn sample(p:Palette,options:ToastOptions)->El {
+    let model=Island{title:"Example notification".into(),detail:if options.advanced {"Preview \u{b7} Example receipt #42".into()}else{"Appearance preview".into()},
+        accent:GOOD,page:0,expanded:true,notice:true};
+    let width=model.preferred_width(options);
+    row().w_full().justify_center().child(model.surface(p,width,false,options,None).role("img").label("Dynamic Island appearance example"))
 }
 fn battery_label(x:u8)->Option<String>{battery(f64::from(x))}
 
@@ -212,48 +230,70 @@ mod tests {
         assert!(simple.notice && simple.expanded && simple.title.contains("Blocked") && !simple.detail.contains("42"));
         let advanced=Island::capture(&snap,0,None,None,false,Some(&n),ToastOptions{advanced:true,..ToastOptions::DEFAULT});
         assert!(advanced.detail.contains("Receipt #42"));
-        for viewport in [(360.,240.),(720.,520.),(3440.,1440.)] {
-            assert!(advanced.width(viewport.0,ToastOptions::DEFAULT) <= viewport.0 - 24.);
-            assert!(advanced.reserve(viewport,ToastOptions::DEFAULT) < viewport.1 * 0.5);
-        }
+        assert!(advanced.preferred_width(ToastOptions::DEFAULT) > 250.);
     }
     #[test]
-    fn selected_island_reserves_top_band_in_real_app_and_dismisses_feedback() {
+    fn selected_island_stays_inside_unchanged_topbar_and_dismisses_feedback() {
         use rune::Runtime;
-        for viewport in [(720.,520.),(1180.,780.),(3440.,1440.)] {
-            let mut s=State::default();
-            s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
-            let mut rt=Runtime::new(s,crate::view,viewport,rune::Env::new(true,1.));
+        for viewport in [(720.,520.),(1080.,700.),(1440.,900.),(3440.,1440.)] {
+            let mut rt=Runtime::new(State::default(),crate::view,viewport,rune::Env::new(true,1.));
             rt.frame(0.);
             let get=|rt:&Runtime<State>,key:&str|rt.elements().into_iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).unwrap();
-            let island=get(&rt,"dynamic-island");
-            let header=get(&rt,"topbar");
-            assert!((island.rect[0]+island.rect[2]*0.5-viewport.0*0.5).abs()<2.,"{island:?}");
-            assert!(header.rect[1]>=island.rect[1]+island.rect[3],"overlaps header: {island:?}, {header:?}");
-            assert!(rt.find("action-feedback-toast").is_none());
-            let assert_readable=|rt:&Runtime<State>| {
+            let baseline_header=get(&rt,"topbar").rect;
+            let baseline_sidebar=get(&rt,"sidebar").rect;
+            rt.update(|s,_|s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6));
+            rt.frame(0.1);rt.frame(1.0);
+            let assert_lanes=|rt:&Runtime<State>| {
                 let island=get(rt,"dynamic-island");
-                let scroll=get(rt,"dynamic-island-text-scroll");
-                assert!(scroll.rect[3] > 25., "collapsed text viewport: {scroll:?}");
-                for key in ["dynamic-island-title","dynamic-island-detail"] {
-                    let item=get(rt,key);
-                    assert!(item.rect[1]>=island.rect[1] && item.rect[1]+item.rect[3]<=island.rect[1]+island.rect[3]+0.5,"text outside island: {item:?}");
-                    assert!(item.visible[2]>25. && item.visible[3]>=item.rect[3]-0.5,"clipped island text: {item:?}");
+                let header=get(rt,"topbar");
+                let controls=get(rt,"topbar-controls");
+                assert_eq!(header.rect,baseline_header,"header must not move or grow");
+                assert_eq!(get(rt,"sidebar").rect,baseline_sidebar,"sidebar must not move or grow");
+                assert!(island.rect[1]>=header.rect[1] && island.rect[1]+island.rect[3]<=header.rect[1]+header.rect[3]+0.5,"outside header: {island:?}, {header:?}");
+                assert!((island.rect[1]+island.rect[3]*0.5-header.rect[1]-header.rect[3]*0.5).abs()<1.5,"not vertically centred: {island:?}");
+                assert!(island.rect[0]+island.rect[2] <= controls.rect[0]+0.5,"overlaps toolbar controls: {island:?}, {controls:?}");
+                assert!(island.visible[2]>=island.rect[2]-0.5 && island.visible[3]>=island.rect[3]-0.5,"island clipped: {island:?}");
+                if viewport.0>3000. {assert!((island.rect[0]+island.rect[2]*0.5-viewport.0*0.5).abs()<2.,"wide island not centered: {island:?}");}
+                assert!(rt.find("open-native-hud").is_some() && rt.find("header-voice-control").is_some());
+                if let Some(title)=rt.elements().into_iter().find(|e|!e.exiting && e.key.as_deref()==Some("workspace-title")) {
+                    assert!(title.rect[0]+title.rect[2]<=island.rect[0]+0.5,"tool title overlap: {title:?}");
                 }
+                assert!(rt.find("dynamic-island-reserve").is_none());
+
+                let scroll=get(rt,"dynamic-island-text-scroll");
+                assert!(scroll.rect[3]>25. && scroll.rect[2]>25.,"collapsed text viewport: {scroll:?}");
+                let title=get(rt,"dynamic-island-title");
+                assert!(title.visible[2]>25. && title.visible[3]>10.,"clipped title: {title:?}");
+                let detail=get(rt,"dynamic-island-detail");
+                assert!(detail.visible[3]>5. || scroll.scroll_axes[1],"unreachable detail: {detail:?}");
             };
-            assert_readable(&rt);
-            rt.update(|s,_| {s.experience.prefs["default"]["toast_advanced"]=serde_json::json!(true);s.action_feedback.observe(Some(Notice{kind:Kind::Confirmed,message:"Profile saved.".into(),receipt:None}),0.);});
-            rt.frame(0.1);
-            assert!(rt.find("dynamic-island-dismiss").is_some());
-            assert_readable(&rt);
-            let (x,y)=rt.find("dynamic-island-dismiss").unwrap();
-            rt.pointer_down(x,y);rt.pointer_up(x,y);rt.frame(0.2);
+            assert_lanes(&rt);
+            assert!(rt.find("action-feedback-toast").is_none());
+            rt.update(|s,_| {
+                s.experience.prefs["default"]["island_advanced"]=serde_json::json!(true);
+                s.action_feedback.observe(Some(Notice{kind:Kind::Confirmed,message:"Profile saved.".into(),receipt:None}),0.);
+            });
+            rt.frame(1.1);rt.frame(2.0);
+            assert_lanes(&rt);
+            let (x,y)=rt.find("dynamic-island-dismiss").or_else(||rt.find("dismiss-action-feedback")).unwrap();
+            rt.pointer_down(x,y);rt.pointer_up(x,y);rt.frame(2.1);
             assert!(rt.state.action_feedback.visible().is_none() && rt.state.bridge.pending_count()==0);
             assert!(rt.find("dynamic-island").is_some());
+            let warning="Connection changed. Reconnect your device and try again.";
+            rt.update(|s,_|{s.action_feedback.observe(Some(Notice{kind:Kind::Denied,message:warning.into(),receipt:Some(crate::core_bridge::ActionId(42))}),2.1);});
+            rt.frame(2.2);rt.frame(3.0);
+            assert_lanes(&rt);
+            // Long alert cannot silently clip to a partial line in the toolbar.
+            assert!(rt.find("action-feedback-toast").is_some());
+            let summary=get(&rt,"dynamic-island-title");
+            assert_eq!(summary.text.as_deref(),Some("Alert"));
+            let copy=get(&rt,"action-feedback-copy");
+            assert!(copy.text.as_deref().is_some_and(|t|t.contains(warning)),"full warning absent: {copy:?}");
+            assert!(rt.find("dismiss-action-feedback").is_some());
         }
     }
     #[test]
-    fn island_survives_workspace_zoom_and_keeps_scroll_recovery_reachable() {
+    fn layout_edit_and_small_window_fallback_keep_notifications_and_zoom_recovery() {
         use rune::{App,Env};
         for size in [(720.,520.),(1440.,900.)] {
             let mut rt=App::new(crate::AppSpec{on_key:Some(crate::on_key),..crate::AppSpec::new("Island zoom",size,State::default,crate::view)})
@@ -263,27 +303,25 @@ mod tests {
                 s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
                 s.experience.begin_layout();
                 s.experience.preview_layout("scale",serde_json::json!(250));
+                s.action_feedback.observe(Some(Notice{kind:Kind::Denied,message:"Fixture warning".into(),receipt:None}),0.);
             });
             rt.frame(0.2);rt.frame(0.4);
             assert_eq!(rt.zoom(),2.5);
-            let assert_center=|rt:&rune::Runtime<State>,zoom:f32| {
-                let elements=rt.elements();
-                let get=|key:&str|elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).unwrap();
-                let island=get("dynamic-island");
-                let header=get("topbar");
-                assert!((island.rect[0]+island.rect[2]*0.5-size.0/(2.*zoom)).abs()<2.,"{size:?}, zoom {zoom}: {island:?}");
-                assert!(island.visible[2] >= island.rect[2]-1. && island.visible[3]>=island.rect[3]-1., "clipped island: {island:?}");
-                assert!(header.rect[1] >= island.rect[1]+island.rect[3]);
-                let save=get("layout-save");
-                assert!(save.visible[2]>0. && save.visible[3]>0., "layout save not reachable: {save:?}");
-            };
-            assert_center(&rt,2.5);
+            assert!(rt.find("dynamic-island").is_none() && rt.find("action-feedback-toast").is_some());
+            let save=rt.elements().into_iter().find(|e|!e.exiting && e.key.as_deref()==Some("layout-save")).unwrap();
+            assert!(save.visible[2]>0. && save.visible[3]>0., "layout save not reachable: {save:?}");
             assert_eq!(rt.elements().iter().find(|e|e.key.as_deref()==Some("workspace-scroll")).unwrap().scroll_axes,[true,true]);
             rt.update(|s,_|s.experience.preview_layout("scale",serde_json::json!(25)));
             rt.frame(0.6);rt.frame(0.8);
             assert_eq!(rt.zoom(),0.25);
-            assert_center(&rt,0.25);
             assert!(rt.find("workspace-scroll").is_none());
+            rt.update(|s,_|s.experience.finish_layout(true,false));
+            rt.frame(1.);rt.frame(2.0);
+            let els=rt.elements();
+            let island=els.iter().find(|e|!e.exiting && e.key.as_deref()==Some("dynamic-island")).unwrap();
+            let header=els.iter().find(|e|!e.exiting && e.key.as_deref()==Some("topbar")).unwrap();
+            assert!(island.rect[1]>=header.rect[1] && island.rect[1]+island.rect[3]<=header.rect[1]+header.rect[3]);
+            assert!((island.rect[0]+island.rect[2]*0.5-size.0/(2.*0.25)).abs()<2.,"zoomed island not centered: {island:?}");
         }
     }
 }
