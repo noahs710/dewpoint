@@ -765,7 +765,7 @@ pub fn view(
         return shell(api.key("section-api"));
     }
     debug_assert_eq!(x.section, Some(VOICE));
-    let mut tabs=row().gap(2.).flex_wrap().w_full().min_w(0.).padding(3.).radius(10.).fill(ca(0x000000,0.22));
+    let mut tabs=row().gap(2.).flex_wrap().w_full().min_w(0.).padding(3.).radius(10.).fill(p.inset_surface());
     for (i,key,title) in [(0,"input","Hands-Free"),(3,"guide","Guide"),(1,"replies","Spoken replies"),(2,"ai","Local AI")]{
         let active=x.voice_panel==i;
         tabs=tabs.child(chip(p,title).key(format!("voice-tab-{key}")).checked(active)

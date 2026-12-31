@@ -218,6 +218,74 @@ fn glass_notices_stay_in_the_top_left_and_dismiss_without_click_through() {
 }
 
 #[test]
+fn toast_advanced_mode_reports_real_receipt_and_stays_in_view() {
+    use action_feedback::{Kind, Notice};
+    for size in [(360.,240.),(720.,520.),(1180.,760.)] {
+        let mut state = State::default();
+        state.page(6);
+        state.experience.prefs["default"]["toast_advanced"] = serde_json::json!(true);
+        state.experience.prefs["default"]["toast_width"] = serde_json::json!(100);
+        state.experience.prefs["default"]["toast_accent"] = serde_json::json!(false);
+        let mut rt = Runtime::new(state,view,size,Env::new(true,1.));
+        rt.frame(0.);
+        rt.update(|s,_| {
+            s.action_feedback.observe(Some(Notice {
+                kind:Kind::Accepted,
+                message:"Select slot 3 — unverified".into(),
+                receipt:Some(core_bridge::ActionId(42)),
+            }),0.);
+        });
+        rt.frame(0.3);
+        let els=rt.elements();
+        let toast=els.iter().find(|e| e.key.as_deref()==Some("action-feedback-toast")).unwrap();
+        let [x,y,w,h]=toast.rect;
+        assert!(x>=0. && y>=0. && x+w<=size.0+1. && y+h<=size.1+1.,
+            "advanced toast out of view at {size:?}: {:?}",toast.rect);
+        let details=els.iter().find(|e| e.key.as_deref()==Some("action-feedback-diagnostics")).unwrap();
+        assert_eq!(details.text.as_deref(),Some("Acknowledged · unverified · Receipt #42"));
+        let copy=els.iter().find(|e| e.key.as_deref()==Some("action-feedback-copy")).unwrap();
+        assert_eq!(copy.text.as_deref(),Some("Select slot 3 — unverified"));
+        rt.update(|s,_| { s.experience.prefs["default"]["toast_advanced"]=serde_json::json!(false); });
+        rt.frame(0.4);
+        assert!(rt.find("action-feedback-diagnostics").is_none());
+        assert!(rt.find("action-feedback-copy").is_some());
+        rt.click("dismiss-action-feedback");
+        assert!(rt.state.action_feedback.visible().is_none());
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+}
+
+#[test]
+fn six_toast_placements_anchor_to_window_edges_without_clipping() {
+    use action_feedback::{Kind, Notice};
+    for size in [(360.,240.),(720.,520.),(1180.,760.)] {
+        let mut state=State::default();
+        state.page(6);
+        let mut rt=Runtime::new(state,view,size,Env::new(true,1.));
+        rt.frame(0.);
+        for i in 0..6 {
+            rt.update(|s,_| {
+                s.experience.prefs["default"]["toast_placement"]=serde_json::json!(i);
+                s.action_feedback.observe(Some(Notice {kind:Kind::Confirmed,
+                    message:format!("Settings saved {i}"),receipt:None}),0.);
+            });
+            rt.frame(0.3+f64::from(i)*0.3);
+            let els=rt.elements();
+            let toast=els.iter().find(|e| e.key.as_deref()==Some("action-feedback-toast") && !e.exiting).unwrap();
+            let [x,y,w,h]=toast.rect;
+            let dx= match i%3 {0=>(x-12.).abs(),1=>(x+w/2.-size.0/2.).abs(),_=>(x+w-(size.0-12.)).abs()};
+            let dy=if i<3 {(y-12.).abs()} else {(y+h-(size.1-12.)).abs()};
+            assert!(dx<=5. && dy<=5.,
+                "placement {i} on {size:?}: {dx}/{dy} => {:?}, visible {:?}",toast.rect,toast.visible);
+            assert!((toast.visible[2]-w).abs()<1. && (toast.visible[3]-h).abs()<1.);
+            rt.click("dismiss-action-feedback");
+            assert!(rt.state.action_feedback.visible().is_none());
+        }
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+}
+
+#[test]
 fn toast_paints_above_static_sidebar_and_hovered_active_navigation() {
     use action_feedback::{Kind, Notice};
     for size in [(720., 520.), (1180., 760.)] {

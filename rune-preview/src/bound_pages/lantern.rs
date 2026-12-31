@@ -201,7 +201,7 @@ fn show_action(
     .px(10.0)
     .radius(9.0)
     .center()
-    .fill(ca(p.secondary, 0.14))
+    .fill(p.inset_surface())
     .border(1.0, ca(p.secondary, 0.42))
     .role("button")
     .label(title)
@@ -363,7 +363,7 @@ fn palette_picker(p: Palette, snapshot: &Snapshot, m: &LanternViewModel) -> El {
                     .px(5.0)
                     .radius(7.0)
                     .center()
-                    .fill(ca(p.primary, if selected { 0.17 } else { 0.03 }))
+                    .fill(ca(0xffffff, if selected { 0.11 } else { 0.035 }))
                     .border(1.0, ca(p.primary, if selected { 0.68 } else { 0.11 }))
                     .role("button")
                     .label(format!("Preview palette {name}"))
@@ -550,7 +550,7 @@ fn effects(p: Palette, m: &LanternViewModel, width: f32) -> El {
                     .grow(1.).min_w(0.)
                     .min_h(46.)
                     .gap(8.).px(9.).center_y().radius(9.)
-                    .fill(ca(if selected { p.primary } else { TEXT }, if selected { 0.16 } else { 0.035 }))
+                    .fill(ca(0xffffff, if selected { 0.11 } else { 0.035 }))
                     .border(1., ca(if selected { p.primary } else { TEXT }, if selected { 0.48 } else { 0.08 }))
                     .key(format!("lantern-effect-{}", kind.id()))
                     .role("button")
@@ -761,7 +761,7 @@ fn tuning(
             el().h(30.0)
                 .radius(8.0)
                 .center()
-                .fill(ca(p.tint, 0.05))
+                .fill(p.inset_surface())
                 .role("button")
                 .label("Revert local effect and tuning")
                 .focusable(true)
@@ -867,7 +867,7 @@ fn studio_button(
 fn toggle_state(button: El, p: Palette, selected: bool) -> El {
     button
         .checked(selected)
-        .fill(ca(p.secondary, if selected { 0.20 } else { 0.04 }))
+        .fill(ca(0xffffff, if selected { 0.13 } else { 0.035 }))
         .border(1.0, ca(p.secondary, if selected { 0.76 } else { 0.20 }))
 }
 fn change_step(
@@ -909,7 +909,7 @@ fn local_text(p: Palette, editor: &StudioEditor, field: Field) -> El {
         .h(30.0)
         .px(8.0)
         .radius(7.0)
-        .fill(ca(p.base, 0.42))
+        .fill(p.inset_surface())
         .color(crate::c(TEXT))
         .disabled(editor.locked())
         .on_edit_opt(move |s: &mut State| s.lantern_text_access(generation, field))

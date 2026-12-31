@@ -201,9 +201,7 @@ pub(crate) fn tabs(s:&State,p:Palette)->El {
     bar
 }
 
-// Notification appearance is an app preference, not a device profile.
-// Store it in the default preference scope so reconnecting a device does not
-// silently change the user's chosen notification treatment.
+// Notification appearance is a global app preference, not a device profile.
 impl Experience {
     pub(crate) fn toast_style(&self) -> u64 {
         self.prefs["default"]["toast_style"].as_u64().filter(|style| *style <= 2).unwrap_or(0)
@@ -211,15 +209,140 @@ impl Experience {
 
     fn set_toast_style(&mut self, style: u64, live: bool) {
         if style <= 2 {
+            self.toast_preference_drag=None;
             self.prefs["default"]["toast_style"] = serde_json::json!(style);
+            self.save(live);
+        }
+    }
+
+    pub(crate) fn toast_options(&self) -> crate::action_feedback::ToastOptions {
+        use crate::action_feedback::ToastOptions;
+        let prefs = &self.prefs["default"];
+        let defaults = ToastOptions::DEFAULT;
+        let integer = |key: &str, min: u8, max: u8, default: u8| {
+            prefs[key].as_u64().filter(|v| *v >= u64::from(min) && *v <= u64::from(max))
+                .map(|v| v as u8).unwrap_or(default)
+        };
+        ToastOptions {
+            style: self.toast_style(),
+            advanced: prefs["toast_advanced"].as_bool().unwrap_or(defaults.advanced),
+            placement: crate::action_feedback::ToastPlacement::from_pref(prefs["toast_placement"].as_u64().unwrap_or(0)),
+            opacity: integer("toast_opacity",0,45,defaults.opacity),
+            blur: integer("toast_blur",0,30,defaults.blur),
+            reflection: integer("toast_reflection",0,100,defaults.reflection),
+            width: integer("toast_width",0,100,defaults.width),
+            duration: integer("toast_duration",2,15,defaults.duration),
+            accent: prefs["toast_accent"].as_bool().unwrap_or(defaults.accent),
+        }
+    }
+
+    fn toast_preview_options(&self) -> crate::action_feedback::ToastOptions {
+        let mut opts=self.toast_options();
+        if let Some((key,value))=self.toast_preference_drag {
+            match key {
+                "toast_opacity"=>opts.opacity=value, "toast_blur"=>opts.blur=value,
+                "toast_reflection"=>opts.reflection=value, "toast_width"=>opts.width=value,
+                "toast_duration"=>opts.duration=value, _=>{},
+            }
+        }
+        opts
+    }
+
+    fn toast_preference_gesture(&mut self, key: &'static str, phase: Phase, cancelled: bool, next: Option<u8>, live: bool) {
+        if cancelled { self.toast_preference_drag=None; return; }
+        match phase {
+            Phase::Down => self.toast_preference_drag=next.map(|v|(key,v)),
+            Phase::Move if self.toast_preference_drag.is_some_and(|(k,_)|k==key) => {
+                if let Some(v)=next {self.toast_preference_drag=Some((key,v));}
+            }
+            Phase::Up if self.toast_preference_drag.is_some_and(|(k,_)|k==key) => {
+                self.toast_preference_drag=None;
+                if let Some(v)=next {self.set_toast_pref(key,serde_json::json!(v),live);}
+            }
+            _=>{},
+        }
+    }
+
+    fn set_toast_pref(&mut self, key: &'static str, value: serde_json::Value, live: bool) {
+        self.toast_preference_drag=None;
+        if self.prefs["default"][key] != value {
+            self.prefs["default"][key] = value;
+            self.save(live);
+        }
+    }
+
+    fn reset_toasts(&mut self, live: bool) {
+        self.toast_preference_drag=None;
+        if let Some(scope) = self.prefs.get_mut("default").and_then(serde_json::Value::as_object_mut) {
+            for key in ["toast_style", "toast_advanced", "toast_placement", "toast_opacity", "toast_blur", "toast_reflection",
+                "toast_width", "toast_duration", "toast_accent"] {
+                scope.remove(key);
+            }
             self.save(live);
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum ToastAxis { Opacity, Blur, Reflection, Width, Duration }
+impl ToastAxis {
+    fn spec(self) -> (&'static str, &'static str, u8, u8, &'static str) {
+        match self {
+            Self::Opacity => ("toast_opacity","Surface opacity",0,45,"%"),
+            Self::Blur => ("toast_blur","Backdrop blur",0,30," px"),
+            Self::Reflection => ("toast_reflection","Edge reflections",0,100,"%"),
+            Self::Width => ("toast_width","Extra width",0,100,"%"),
+            Self::Duration => ("toast_duration","Display time",2,15," s"),
+        }
+    }
+    fn value(self, options: crate::action_feedback::ToastOptions) -> u8 {
+        match self {
+            Self::Opacity => options.opacity, Self::Blur => options.blur,
+            Self::Reflection => options.reflection, Self::Width => options.width,
+            Self::Duration => options.duration,
+        }
+    }
+}
+
+fn toast_option_slider(s: &State, p: Palette, axis: ToastAxis) -> El {
+    let (key, title, min, max, unit) = axis.spec();
+    let value = axis.value(s.experience.toast_preview_options());
+    let (header, slider) = appearance_slider(p,&format!("{}-slider",key.replace('_',"-")),title,
+        &format!("{value}{unit}"), f32::from(value-min)/f32::from(max-min),
+        "Drag to adjust; arrow keys adjust by one. Home and End select the bounds.");
+    col().key(format!("toast-axis-{key}")).gap(2.).w_full()
+        .child(header)
+        .child(slider.on_key(move |s: &mut State,event: &KeyEvent,tx: &mut Tx| {
+            let current = u64::from(axis.value(s.experience.toast_options()));
+            let Some(next) = percent_key(event,current,u64::from(min),u64::from(max)) else { return false; };
+            s.experience.set_toast_pref(key,serde_json::json!(next),s.live_launch);
+            tx.instant();
+            true
+        }).on_drag(move |s: &mut State,d: &mut Drag,tx: &mut Tx| {
+            let value=drag_fraction(d).map(|f|min+(f*f32::from(max-min)).round() as u8);
+            s.experience.toast_preference_gesture(key,d.phase,d.cancelled(),value,s.live_launch);
+            tx.instant();
+        }))
+}
+
 pub(crate) fn toast_style(s: &State, p: Palette) -> El {
-    let selected = s.experience.toast_style();
-    let mut styles = row().w_full().min_w(0.).flex_wrap().gap(3.).padding(3.).radius(9.).fill(ca(0x000000,0.18));
+    let options = s.experience.toast_options();
+    let selected = options.style;
+    let island = options.placement == crate::action_feedback::ToastPlacement::DynamicIsland;
+    let mut preview = s.experience.toast_preview_options();
+    if island { preview.style=1; }
+    let changed = options != crate::action_feedback::ToastOptions::DEFAULT;
+    let mut modes = row().w_full().min_w(0.).flex_wrap().gap(3.);
+    for (advanced,title) in [(false,"Simple"),(true,"Advanced")] {
+        let active = options.advanced == advanced;
+        modes = modes.child(crate::interactive_feedback(
+            crate::settings_nav::selection_face(el().key(if advanced {"toast-mode-advanced"} else {"toast-mode-simple"})
+                .role("button").label(format!("Notification mode: {title}"))
+                .checked(active).focusable(true).h(30.).px(12.).radius(7.).center()
+                .child(label(title,12.,if active {650.} else {500.},TEXT)),p,active),p.primary,true)
+            .on_press(move |s:&mut State| s.experience.set_toast_pref("toast_advanced",serde_json::json!(advanced),s.live_launch)));
+    }
+    let mut styles = row().w_full().min_w(0.).flex_wrap().gap(3.);
     for (style, title) in [(0, "Compact"), (1, "Clear glass"), (2, "Solid")] {
         let active = selected == style;
         styles = styles.child(crate::interactive_feedback(
@@ -230,18 +353,62 @@ pub(crate) fn toast_style(s: &State, p: Palette) -> El {
             p.primary, true,
         ).on_press(move |s: &mut State| s.experience.set_toast_style(style, s.live_launch)));
     }
-    panel(p).key("appearance-toast-style").w_full().padding(16.).gap(8.)
+    let mut positions = row().key("toast-placement").w_full().min_w(0.).flex_wrap().gap(3.);
+    for placement in crate::action_feedback::ToastPlacement::ALL {
+        let active = options.placement == placement;
+        positions = positions.child(crate::interactive_feedback(
+            crate::settings_nav::selection_face(el().key(format!("toast-placement-{}",placement as u8))
+                .role("button").label(format!("Notification placement: {}",placement.title()))
+                .checked(active).focusable(true).h(30.).px(12.).radius(7.).center()
+                .child(label(placement.title(),12.,if active {650.} else {500.},TEXT)),p,active),p.primary,true)
+            .on_press(move |s:&mut State| s.experience.set_toast_pref("toast_placement",serde_json::json!(placement as u8),s.live_launch)));
+    }
+    let mut card = panel(p).key("appearance-toast-style").w_full().padding(16.).gap(8.)
         .child(row().w_full().center_y().gap(6.)
             .child(label("Toast style", 16., 600., TEXT))
             .child(el().grow(1.).min_w(0.))
             .child(crate::interactive_feedback(
-                el().key("toast-style-reset").role("button").label("Reset toast style")
-                    .focusable(selected != 0).aria_disabled(selected == 0).disabled(selected == 0)
-                    .h(30.).px(10.).radius(10.).center().fill(ca(p.tint, 0.08))
-                    .child(label("Reset", 11.5, 550., if selected == 0 { DIM } else { p.secondary })),
-                p.secondary, selected != 0,
-            ).on_press(|s: &mut State| s.experience.set_toast_style(0, s.live_launch))))
+                el().key("toast-style-reset").role("button").label("Reset notification appearance")
+                    .focusable(changed).aria_disabled(!changed).disabled(!changed)
+                    .h(30.).px(10.).radius(10.).center().fill(ca(0xffffff, 0.06))
+                    .child(label("Reset", 11.5, 550., if !changed { DIM } else { p.secondary })),
+                p.secondary, changed,
+            ).on_press(|s: &mut State| s.experience.reset_toasts(s.live_launch))))
+        // Keep the material choices near the top for existing compact windows
+        // and the Settings search destination.
         .child(styles)
+        .child(label("Notification mode",13.,600.,TEXT))
+        .child(modes)
+        .child(label(if options.advanced {
+            "Detailed state and receipt number when available. Customize the appearance below."
+        } else {
+            "Short, everyday messages. Unconfirmed requests and errors remain visible."
+        },11.,450.,MUTED).wrap())
+        .child(label("Placement",13.,600.,TEXT))
+        .child(positions)
+        .child(label("Material preview",11.,550.,MUTED))
+        .child(crate::action_feedback::toast_sample(p,preview));
+    if island {
+        card=card.child(label("Dynamic Island uses clear glass at the top center and expands for notifications. The style buttons above apply to regular toasts.",11.,450.,MUTED)
+            .key("toast-island-note").wrap());
+    }
+    if options.advanced {
+        for axis in [ToastAxis::Opacity,ToastAxis::Blur,ToastAxis::Reflection,ToastAxis::Width,ToastAxis::Duration] {
+            if selected == 2 && !island && matches!(axis,ToastAxis::Opacity | ToastAxis::Blur | ToastAxis::Reflection) { continue; }
+            card = card.child(toast_option_slider(s,p,axis));
+        }
+        let active = options.accent;
+        card = card.child(crate::interactive_feedback(
+            crate::settings_nav::selection_face(row().key("toast-accent-toggle").role("button")
+                .label("Notification status marker").checked(active).focusable(true)
+                .h(30.).px(10.).radius(7.).center_y().gap(5.)
+                .child(label("Status marker",12.,550.,TEXT)).child(el().grow(1.))
+                .child(label(if active {"On"} else {"Off"},12.,550.,MUTED)),
+                p,active),p.primary,true)
+            .on_press(move |s:&mut State| s.experience.set_toast_pref("toast_accent",serde_json::json!(!active),s.live_launch)))
+            .child(label("Warnings stay visible for at least 7 seconds. Pending requests stay until resolved.",11.,450.,MUTED).key("toast-timing-note").wrap());
+    }
+    card
 }
 
 /// A real slider hit target with a growing fill and independently sized thumb.
@@ -340,7 +507,7 @@ pub fn material(s: &State, p: Palette) -> El {
                             .px(10.)
                             .h(25.)
                             .center()
-                            .fill(ca(p.tint, 0.08)),
+                            .fill(p.inset_surface()),
                         p.secondary,
                         true,
                     )
@@ -480,7 +647,7 @@ pub(crate) fn workspace(s:&State,p:Palette)->El {
         .child(row().w_full().center_y().gap(6.).flex_wrap()
             .child(label("Workspace",16.,650.,TEXT)).child(el().grow(1.).min_w(0.))
             .child(crate::interactive_feedback(el().key("appearance-scale-reset").role("button").label("Reset interface scale")
-                .h(26.).radius(8.).px(8.).center().focusable(true).fill(ca(p.tint,0.08)),p.secondary,true)
+                .h(26.).radius(8.).px(8.).center().focusable(true).fill(p.inset_surface()),p.secondary,true)
                 .on_press(|s:&mut State|s.experience.reset_workspace_scale(s.live_launch))
                 .child(label("Reset scale",11.,600.,p.secondary))))
         .child(PreferenceRange::SCALE.slider(p,x,"appearance-workspace-scale","Interface scale","%"))
@@ -576,8 +743,8 @@ pub fn hud_material(s: &State, p: Palette, width: f32) -> El {
             el().key("hud-native-blur-toggle").role("button").label("Desktop blur (experimental)")
                 .checked(requested).disabled(!native_available).focusable(native_available)
                 .radius(12.).size(100.,32.).center()
-                .fill(ca(p.secondary,if requested {0.25} else {0.07}))
-                .border(1.,ca(p.secondary,if requested {0.75} else {0.12})),
+                .fill(ca(0xffffff,if requested {0.14} else {0.035}))
+                .border(1.,ca(0xffffff,if requested {0.42} else {0.12})),
             p.secondary,native_available)
             .on_press(move |s:&mut State| {
                 if native_available {
@@ -906,7 +1073,7 @@ mod glass_sample_tests {
         assert!(sample_label(&rt).contains("23 pixel blur"));
         rt.click("glass-reset");rt.frame(0.8);
         assert_eq!(rt.state.glass,crate::glass_surface_candidate::Glass::DEFAULT);
-        assert!(sample_label(&rt).contains("Smoked"));
+        assert!(sample_label(&rt).contains("Clear"));
         assert_eq!(rt.state.bridge.pending_count(),0);
     }
 }
@@ -915,6 +1082,79 @@ mod glass_sample_tests {
 mod toast_style_tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn advanced_toasts_options_are_global_bounded_and_reset_without_clobbering_other_preferences() {
+        let mut rt = Runtime::new(State::default(),
+            |s: &State, _: &mut rune::Cx<State>| toast_style(s, crate::palette::THEMES[0]),
+            (480., 1040.), Env::new(true,1.));
+        rt.frame(0.);
+        assert!(rt.find("toast-preview").is_some());
+        assert!(rt.find("toast-opacity-slider").is_none());
+        rt.click("toast-placement-5");
+        rt.frame(0.1);
+        assert_eq!(rt.state.experience.toast_options().placement,crate::action_feedback::ToastPlacement::BottomRight);
+        rt.click("toast-mode-advanced");
+        rt.frame(0.2);
+        assert!(rt.state.experience.toast_options().advanced);
+        assert!(rt.find("toast-opacity-slider").is_some());
+        rt.click("toast-style-2");
+        rt.frame(0.21);
+        assert!(rt.find("toast-opacity-slider").is_none());
+        rt.click("toast-placement-6");
+        rt.frame(0.22);
+        assert!(rt.find("toast-opacity-slider").is_some(),"Dynamic Island remains clear even when regular style is solid");
+        assert!(rt.find("toast-island-note").is_some());
+        rt.click("toast-style-1");
+        rt.frame(0.23);
+        rt.click("toast-opacity-slider");
+        rt.key(rune::KeyEvent { key: rune::Key::Home, mods: rune::Mods::NONE });
+        rt.frame(0.3);
+        assert_eq!(rt.state.experience.toast_options().opacity, 0);
+        rt.click("toast-duration-slider");
+        rt.key(rune::KeyEvent { key: rune::Key::End, mods: rune::Mods::NONE });
+        rt.frame(0.4);
+        assert_eq!(rt.state.experience.toast_options().duration,15);
+        rt.click("toast-accent-toggle");
+        rt.frame(0.5);
+        assert!(!rt.state.experience.toast_options().accent);
+        rt.click("toast-mode-simple");
+        rt.frame(0.6);
+        assert!(!rt.state.experience.toast_options().advanced);
+        assert_eq!(rt.state.experience.toast_options().duration,15);
+        let old = rt.state.experience.toast_options();
+        let bytes=serde_json::to_vec(&rt.state.experience.prefs).unwrap();
+        rt.state.experience.prefs = serde_json::from_slice(&bytes).unwrap();
+        rt.state.experience.key="device:fixture".into();
+        assert_eq!(rt.state.experience.toast_options(),old);
+        rt.state.experience.prefs["default"]["unrelated"]=serde_json::json!("retained");
+        rt.click("toast-style-reset");
+        rt.frame(0.7);
+        assert_eq!(rt.state.experience.toast_options(),crate::action_feedback::ToastOptions::DEFAULT);
+        assert_eq!(rt.state.experience.prefs["default"]["unrelated"],"retained");
+        rt.state.experience.prefs["default"]["toast_opacity"]=serde_json::json!(999);
+        rt.state.experience.prefs["default"]["toast_duration"]=serde_json::json!("long");
+        assert_eq!(rt.state.experience.toast_options(),crate::action_feedback::ToastOptions::DEFAULT);
+        assert_eq!(rt.state.bridge.pending_count(),0);
+    }
+
+    #[test]
+    fn toast_drag_preview_is_live_and_never_persists_before_release() {
+        let mut x=State::default().experience;
+        let saved=x.prefs.clone();
+        x.toast_preference_gesture("toast_opacity",Phase::Down,false,Some(30),false);
+        x.toast_preference_gesture("toast_opacity",Phase::Move,false,Some(35),false);
+        assert_eq!(x.toast_preview_options().opacity,35);
+        assert_eq!(x.toast_options().opacity,12);
+        assert_eq!(x.prefs,saved);
+        x.toast_preference_gesture("toast_opacity",Phase::Up,true,Some(40),false);
+        assert_eq!(x.toast_preview_options().opacity,12);
+        assert_eq!(x.prefs,saved);
+        x.toast_preference_gesture("toast_opacity",Phase::Down,false,Some(30),false);
+        x.toast_preference_gesture("toast_opacity",Phase::Up,false,Some(40),false);
+        assert_eq!(x.toast_options().opacity,40);
+        assert_eq!(x.toast_preview_options().opacity,40);
+    }
 
     #[test]
     fn toast_style_select_reset_roundtrip_is_global_and_local_only() {

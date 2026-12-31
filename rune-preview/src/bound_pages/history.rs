@@ -419,7 +419,7 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
     if model.counts.all == 0 {
         let w = width.min(940.);
         let deck = el().key("history-open-deck").role("button").label("Go to Control Deck")
-            .focusable(true).h(36.).px(16.).radius(18.).center().fill(ca(p.primary,0.12))
+            .focusable(true).h(36.).px(16.).radius(18.).center().fill(p.inset_surface())
             .with_feedback(p.primary, true).on_press(|state: &mut crate::State| state.page(0))
             .child(label("Control Deck",13.,600.,p.primary));
         return col().key("history-page").grow(1.).w_full().scroll(ScrollSpec::default()).py(4.)
@@ -491,8 +491,8 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                                 .px(12.)
                                 .center()
                                 .radius(9.)
-                                .fill(ca(p.tint, 0.16))
-                                .border(1.0, ca(p.tint, 0.12))
+                                .fill(p.inset_surface())
+                                .border(1.0, ca(p.pearl(), 0.12))
                                 .role("button")
                                 .disabled(!owned_storage)
                                 .focusable(owned_storage)
@@ -508,8 +508,8 @@ pub fn view(p: Palette, model: &HistoryView<'_>, rows:&[dewpoint_core::snapshot:
                                 .px(12.)
                                 .center()
                                 .radius(9.)
-                                .fill(ca(p.tint, 0.16))
-                                .border(1.0, ca(p.tint, 0.12))
+                                .fill(p.inset_surface())
+                                .border(1.0, ca(p.pearl(), 0.12))
                                 .role("button")
                                 .disabled(!delete_selected)
                                 .focusable(delete_selected)

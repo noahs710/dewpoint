@@ -16,6 +16,7 @@ mod curve_text_input_candidate;
 mod curve_transfer;
 mod curve_view_model;
 mod dashboard_view_model;
+mod dynamic_island;
 mod device_picker_model;
 mod display_observer;
 mod engine_session;
@@ -1004,7 +1005,7 @@ impl State {
             }
         }
         self.action_feedback.session_progress(&mut next, &self.last_snapshot, &self.bridge.temperature_display(), now, tx);
-        let (changed, wake) = self.action_feedback.observe(next, now);
+        let (changed, wake) = self.action_feedback.observe_with_duration(next, now, self.experience.toast_options().duration);
         if let Some(delay) = wake { tx.wake_after(delay); }
         else if pending_live && !pending_visible { tx.wake_after(std::time::Duration::from_millis(150)); }
         self.evaluate_popups() || changed
@@ -1293,23 +1294,27 @@ fn pill(txt: impl Into<String>, color: u32) -> El {
         .radius(7.0)
         .px(9.0)
         .center()
-        .fill(ca(color, 0.10))
+        .fill(ca(0xffffff, 0.045)).border(1.,ca(0xffffff,0.12))
         .child(label(txt, 11.0, 550.0, color))
 }
 /// Paint-only interaction affordances for real enabled controls. Keep the caller's
 /// rest/selected fill, border width, radius, layout and handlers intact. A disabled
 /// control must look and behave disabled; don't add an interactive cursor or highlights.
-pub(crate) fn interactive_feedback(node: El, accent: u32, enabled: bool) -> El {
+pub(crate) fn interactive_feedback(node: El, _accent: u32, enabled: bool) -> El {
     if !enabled {
         return node;
     }
-    let highlight = mix(accent, 0xffffff, 0.20);
+    // Neutral illumination only. Keep opaque action fills (including their
+    // authored semantic accent) when keyboard focus is acquired.
+    let highlight = 0xffffff;
+    let neutral_body = 0x808080;
+    let focus = if node.vis.fill.a >= 0.90 {node.vis.fill} else {ca(neutral_body, 0.12)};
     node.cursor(rune::Cursor::Pointer)
-        .hover(ca(highlight, 0.14))
-        .press(ca(highlight, 0.29))
+        .hover(ca(neutral_body, 0.14))
+        .press(ca(neutral_body, 0.29))
         .hover_border(ca(highlight, 0.35))
         .press_border(ca(highlight, 0.57))
-        .focus_fill(ca(highlight, 0.12))
+        .focus_fill(focus)
         .focus_ring(2.0, 1.0, ca(highlight, 0.95))
 }
 fn icon(glyph: &str, size: f32, color: u32, filled: bool) -> El {
@@ -1325,7 +1330,7 @@ fn tile(glyph: &str, color: u32, size: f32) -> El {
     el().size(size, size)
         .radius(11.0)
         .center()
-        .fill(ca(color, 0.15))
+        .fill(ca(0xffffff, 0.055)).border(1.,ca(0xffffff,0.12))
         .child(
             if glyph
                 .chars()
@@ -1446,7 +1451,7 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
         .center_y().w_full().gap(8.)
         .px(if narrow { 0. } else { 10. })
         .h(if show_bottom { 62. } else { 36. })
-        .radius(11.).fill(ca(if open {p.primary} else {p.tint}, if open {0.17} else {0.055}))
+        .radius(11.).fill(ca(if open {0x808080} else {0xffffff}, if open {0.17} else {0.035}))
         .border(1.,ca(p.tint,0.11))
         .child(icon("\u{E0DA}", 20., if connected {p.primary} else {MUTED}, false))
         .key("open-device-picker").role("button").label(device_action)
@@ -1481,20 +1486,26 @@ fn side(s: &State, p: Palette, height: f32, window_width: f32) -> El {
             s.achievement_tab=bound_pages::achievements::Tab::Challenges;
         }));
     if show_bottom {
-        let profile_button = interactive_feedback(
-            col().key("sidebar-profile").role("button").label("View profile")
+        // The footer is part of the sidebar's glass, not a second painted slab.
+        // Only the profile controls are interactive; the build label is static.
+        let profile_button = col().key("sidebar-profile").role("button").label("View profile")
                 .help("View your profile, unlocks and pinned achievement")
-                .focusable(true).gap(8.0).px(1.0).py(5.0)
+                .focusable(true).radius(9.).gap(8.0).px(1.0).py(5.0)
+                .cursor(rune::Cursor::Pointer)
+                .hover(ca(0xffffff, 0.025)).press(ca(0xffffff, 0.06))
+                .focus_ring(2., 1., ca(0xffffff, 0.75))
                 .child(row().center_y().gap(8.0)
                     .child(unlockables::avatar_view(p, s, 30.))
                     .child(col().grow(1.).min_w(0.).gap(1.)
                         .child(label(format!("Level {} - {}", snap.level.level, snap.level.title), 11.0, 600.0, TEXT))
                         .child(mono(format!("{} XP", snap.level.xp_total), 10.0, DIM))))
-                .child(el().w_full().h(6.0).radius(3.0).fill(ca(p.tint, 0.10)).border(1.0, ca(p.tint, 0.14))
+                .child(el().w_full().h(6.0).radius(3.0).fill(ca(0xffffff, 0.08)).border(1.0, ca(0xffffff, 0.14))
                     .child(el().w(192.0 * xp_fraction).h(6.0).radius(3.0).fill(c(p.primary))))
-                .child(label(format!("Dewpoint v{BUILD_VERSION}"), 10.5, 400.0, DIM)), p.primary, true)
             .on_press(|state: &mut State| state.overlay(navigation_model::Overlay::Profile));
-        sidebar = sidebar.child(profile_button);
+        sidebar = sidebar.child(col().gap(3.)
+            .child(profile_button)
+            .child(label(format!("Dewpoint v{BUILD_VERSION}"), 10.5, 400.0, DIM)
+                .key("sidebar-build-version").pl(1.)));
     } else {
         let mut profile = row().key("sidebar-profile").role("button").label("View profile")
             .help("Edit profile and view your collection").focusable(true).w_full().h(32.).radius(9.).gap(8.).center_y()
@@ -1600,7 +1611,7 @@ pub(crate) fn topbar_action(key: &'static str, glyph: &'static str, title: &'sta
         .center_y()
         .justify_center()
         .radius(9.0)
-        .fill(ca(if active {color} else {0xffffff}, if active {0.15} else {0.05}))
+        .fill(ca(if active {0x808080} else {0xffffff}, if active {0.15} else {0.035}))
         .border(1.0, ca(if active {color} else {0xffffff}, if active {0.27} else {0.09}))
         .child(icon(glyph, 15.0, color, false));
     if !title.is_empty() {button=button.child(label(title, 11.5, 550.0, color));}
@@ -1662,7 +1673,7 @@ fn header(s: &State, p: Palette, cx: &mut Cx<State>) -> El {
         let tint = if active { p.primary } else { MUTED };
         let mut b = row().key(key.to_owned()).role("button").label(help).help(help).checked(active)
             .focusable(true).no_window_drag().h(34.).min_w(34.).radius(9.).px(9.).gap(6.).center()
-            .fill(ca(if active {p.primary} else {0xffffff}, if active {0.18} else {0.05}))
+            .fill(ca(if active {0x808080} else {0xffffff}, if active {0.18} else {0.035}))
             .border(1.,ca(p.tint,0.10));
         if !glyph.is_empty() {b=b.child(icon(glyph,16.,tint,false));}
         if !title.is_empty() {b=b.child(label(title,12.,600.,tint));}
@@ -1830,9 +1841,9 @@ fn theme_tile(i: usize, current: usize, p: Palette, width: f32) -> El {
         .padding(10.0)
         .gap(4.0)
         .fill(if selected {
-            ca(mix(p.content_surface(), t.primary, 0.11), 1.)
+            ca(0xffffff, 0.055)
         } else {
-            ca(p.content_surface(), 1.)
+            p.inset_surface()
         })
         .border(
             if selected { 1.8 } else { 1.0 },
@@ -1921,16 +1932,22 @@ fn content_width(window_width: f32) -> f32 {
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let viewport = cx.window_size();
+    let toast_options = s.experience.toast_options();
+    let snapshot = s.bridge.snapshot();
+    let island = (toast_options.placement == action_feedback::ToastPlacement::DynamicIsland)
+        .then(|| dynamic_island::Island::from_state(s,&snapshot,toast_options));
+    let island_reserve = island.as_ref().map_or(0.,|island|island.reserve(viewport,toast_options));
+    let workspace_viewport = (viewport.0, (viewport.1-island_reserve).max(1.));
     let zoom = s.experience.zoom();
     // Browser-style zoom reduces the logical viewport. Keep a usable minimum
     // canvas above 100%, with overflow reachable by scrolling; never squeeze
     // the entire shell into an unreadable sliver at 250% on a small desktop.
     let canvas = if zoom > 1.0 {
-        (viewport.0.max(720.0), viewport.1.max(520.0))
+        (workspace_viewport.0.max(720.0), workspace_viewport.1.max(520.0))
     } else {
-        viewport
+        workspace_viewport
     };
-    let scroll_workspace = canvas != viewport;
+    let scroll_workspace = canvas != workspace_viewport;
     let window_width = canvas.0;
     let narrow = is_narrow_window(window_width);
     let default_gap = if narrow { 10.0 } else { 18.0 };
@@ -1958,7 +1975,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Shell: 12pt top/bottom inset, 72pt header and 12pt inter-row gap.
     // Supply the actual logical viewport, not the physical monitor size.
     let page_size = (width, (canvas.1 - 108.0).max(1.0));
-    let snapshot = s.bridge.snapshot();
     let base_root = col().w_full().h_full();
     let base_root = if s.native_alpha_preview {
         base_root.fill(rune::Color::TRANSPARENT)
@@ -1967,6 +1983,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let workspace = if scroll_workspace {
         row().w(canvas.0).h(canvas.1).min_w(canvas.0).min_h(canvas.1)
+    } else if island.is_some() {
+        row().w_full().h(canvas.1)
     } else {
         row().w_full().h_full()
     };
@@ -2087,12 +2105,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }.mount_whole().transition(rune::Transition::none())),
                 );
     let workspace = if scroll_workspace {
-        col().key("workspace-scroll").w_full().h_full().min_h(0.).min_w(0.)
-            .scroll_xy().child(workspace)
+        let shell=col().key("workspace-scroll").w_full().min_h(0.).min_w(0.);
+        let shell=if island.is_some(){shell.h(workspace_viewport.1)}else{shell.h_full()};
+        shell.scroll_xy().child(workspace)
     } else {
         workspace
     };
-    let mut root = base_root.child(experience::ambient(p,s,&snapshot)).child(workspace);
+    let mut root = base_root.child(experience::ambient(p,s,&snapshot));
+    if island.is_some() { root=root.child(el().key("dynamic-island-reserve").w_full().h(island_reserve).a11y_hidden()); }
+    let mut root=root.child(workspace);
     use navigation_model::Overlay;
     let result_visible =
         s.navigation.overlay == Overlay::None && s.result_overlay.visible(&snapshot).is_some();
@@ -2258,8 +2279,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .padding(20.0)
                                 .gap(12.0)
                                 .radius(16.0)
-                                .fill(ca(p.content_surface(), 1.))
-                                .border(1.0, ca(p.tint, 0.18))
+                                .border(1.0, ca(p.pearl(), 0.18))
                                 .shadow(18.0, 32.0, ca(0, 0.45))
                                 .child(
                                     row()
@@ -2308,7 +2328,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if s.error_popup.is_none() {
-        if let Some(toast)=action_feedback::toast(p,&s.action_feedback,window_width,s.experience.toast_style(),s.page) {root=root.child(toast);}
+        if let Some(island)=island {
+            // Reserve the top band outside all app header/resize targets. A notification
+            // may paint above a modal, but idle navigation is inaccessible behind it.
+            if (s.navigation.overlay==Overlay::None && !result_visible && s.remember_device_prompt.is_none())
+                || s.action_feedback.visible().is_some() {
+                root=root.child(island.render(s,p,viewport,toast_options));
+            }
+        } else if let Some(toast)=action_feedback::toast(p,&s.action_feedback,viewport.0,viewport.1,toast_options,s.page) {
+            root=root.child(toast);
+        }
     }
     if s.native_alpha_preview {
         if s.bridge.owned_mode().is_none() {
@@ -2317,7 +2346,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .absolute(320., 22.)
                 .px(8.)
                 .py(4.)
-                .fill(ca(p.bottom, 0.9))
+                .fill(p.inset_surface())
                 .child(label(
                     "Native transparency requested / unverified",
                     11.,
@@ -2349,6 +2378,22 @@ fn care_fixture(s:&mut State,total:u32){
                 s.experience.key = "device:SYNTHETIC-CARE".into();
                 s.experience.prefs["device:SYNTHETIC-CARE"]["service"] = serde_json::json!(10);
                 s.page(0);
+}
+
+fn idle_glass_fixture(s: &mut State) {
+    let mut snap=synthetic_fixture();
+    snap.carta=None;
+    snap.device=Some(dewpoint_core::snapshot::DeviceInfo{name:"Peak Pro".into(),..Default::default()});
+    snap.live.updated_ms=physical_control_render::now_ms();
+    snap.live.state=dewpoint_core::fields::OpState::Idle;
+    snap.live.heating=false;
+    snap.live.stale=false;
+    snap.active_slot=Some(3);
+    snap.live.temp_f=73.;
+    snap.live.temp_display_epoch=Some(1);
+    *s=State::from_preview_snapshot(snap);
+    s.glass=glass_surface_candidate::Glass::DEFAULT.with_value(1,0);
+    s.page(0);
 }
 
 /// Synthetic fixture explicitly named and never copied from user settings/history/hardware.
@@ -2578,6 +2623,11 @@ fn main() {
                 *s = State::from_preview_snapshot(synthetic_fixture());
                 s.page(0);
             }),
+            ("fixture-dashboard-frost", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.glass = s.glass.with_value(0, 12);
+                s.page(0);
+            }),
             #[cfg(feature = "devtools")]
             ("fixture-profile-rest", |s| bound_pages::dashboard::profile_hover_fixture(s, false)),
             #[cfg(feature = "devtools")]
@@ -2701,25 +2751,65 @@ fn main() {
                 let n=action_feedback::candidate(0,false,s.last_action.as_ref(),s.last_tracked.as_ref(),None);
                 s.action_feedback.observe(n,0.);
             }),
+            ("fixture-toast-advanced",|s|{
+                s.page(6);
+                s.experience.prefs["default"]["toast_advanced"]=serde_json::json!(true);
+                s.experience.prefs["default"]["toast_style"]=serde_json::json!(1);
+                s.experience.prefs["default"]["toast_width"]=serde_json::json!(65);
+                s.last_action=Some(core_bridge::ActionResult{id:core_bridge::ActionId(42),outcome:Err("The connection changed. Reconnect your device and try again.".into())});
+                let n=action_feedback::candidate(0,false,s.last_action.as_ref(),None,None);
+                s.action_feedback.observe(n,0.);
+            }),
+            ("fixture-toast-controls",|s|{
+                s.page(7);
+                s.experience.appearance_tab=appearance_controls::Tab::Workspace;
+                s.experience.prefs["default"]["toast_advanced"]=serde_json::json!(true);
+                s.experience.prefs["default"]["toast_style"]=serde_json::json!(1);
+            }),
             ("fixture-warning",|s|{
                 s.page(0);
                 s.last_action=Some(core_bridge::ActionResult{id:core_bridge::ActionId(41),outcome:Err("The connection changed. Reconnect your device and try again.".into())});
                 let n=action_feedback::candidate(0,false,s.last_action.as_ref(),None,None);
                 s.action_feedback.observe(n,0.);
             }),
-            ("fixture-idle",|s|{
+            ("fixture-island-idle",|s|{
+                idle_glass_fixture(s);
+                s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
+            }),
+            ("fixture-island-heating",|s|{
+                use dewpoint_core::{fields::OpState,snapshot::{ConnStatus,DeviceInfo}};
                 let mut snap=synthetic_fixture();
                 snap.carta=None;
-                snap.device=Some(dewpoint_core::snapshot::DeviceInfo{name:"Peak Pro".into(),..Default::default()});
+                snap.device=Some(DeviceInfo{name:"Peak Pro".into(),..Default::default()});
+                snap.connection.status=ConnStatus::Connected;
                 snap.live.updated_ms=physical_control_render::now_ms();
-                snap.live.state=dewpoint_core::fields::OpState::Idle;
-                snap.live.heating=false;
+                snap.live.state=OpState::Active;
+                snap.live.heating=true;
                 snap.live.stale=false;
-                snap.active_slot=Some(3);
-                snap.live.temp_f=73.;
-                snap.live.temp_display_epoch=Some(1);
+                snap.live.battery_pct=76.;
+                snap.live.session_target_f=530.;
+                snap.live.temp_f=510.;
+                snap.session.active=true;
+                snap.session.remaining_s=42.;
                 *s=State::from_preview_snapshot(snap);
+                s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
                 s.page(0);
+            }),
+            ("fixture-island-notification",|s|{
+                idle_glass_fixture(s);
+                s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
+                s.experience.prefs["default"]["toast_advanced"]=serde_json::json!(true);
+                s.last_action=Some(core_bridge::ActionResult{id:core_bridge::ActionId(42),outcome:Err("Connection changed. Reconnect your device and try again.".into())});
+                s.action_feedback.observe(action_feedback::candidate(0,false,s.last_action.as_ref(),None,None),0.);
+            }),
+            ("fixture-idle",idle_glass_fixture),
+            ("fixture-idle-hover",|s|{
+                idle_glass_fixture(s);
+                rune::scene_hover("sidebar-profile");
+            }),
+            ("fixture-idle-focused",|s|{
+                idle_glass_fixture(s);
+                rune::scene_focus("sidebar-profile",true);
             }),
             ("fixture-peak",|s|{
                 let mut snap=synthetic_fixture();

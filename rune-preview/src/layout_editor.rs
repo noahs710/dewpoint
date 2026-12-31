@@ -112,7 +112,7 @@ fn deck_preview(p: Palette, x: &Experience) -> El {
         .gap(4.)
         .padding(5.)
         .radius(10.)
-        .fill(ca(p.base, 0.35))
+        .fill(p.inset_surface())
         .border(1., ca(0xffffff, 0.10))
         .no_window_drag()
         .child(left)

@@ -181,7 +181,7 @@ fn curve_card(p: Palette, c: &Curve, selected: bool, enabled: bool) -> El {
         .radius(15.0)
         .px(10.0)
         .py(8.0)
-        .fill(ca(if selected { p.primary } else { 0xffffff }, if selected { 0.16 } else { 0.05 }))
+        .fill(ca(0xffffff, if selected { 0.11 } else { 0.035 }))
         .border(1., ca(if selected { p.primary } else { 0xffffff }, if selected { 0.40 } else { 0.09 }))
         .child(el().w(3.).h(32.).radius(1.5).fill(ca(accent, if selected { 0.9 } else { 0.24 })))
         .child(col().grow(1.).gap(2.).min_w(0.)
@@ -249,7 +249,7 @@ fn starter_card(p: Palette, shape: CurveShape, enabled: bool, gallery: Option<f3
     if gallery.is_some() {
         for i in 0..=4 {
             let x = 6. + (w - 12.) * i as f32 / 4.;
-            art = art.stroke(vec![[x, 0.], [x, h]], 1., ca(p.tint, 0.12));
+            art = art.stroke(vec![[x, 0.], [x, h]], 1., ca(p.pearl(), 0.12));
         }
         let mut area = path.clone();
         area.extend([[w - 6., h], [6., h]]);
@@ -390,16 +390,16 @@ fn plotting_shape(p: Palette, s: &Snapshot, m: &CurveViewModel, size: (f32, f32)
     // Neutral plotting field preserves contrast for the data traces.
     grid = grid.fill_path(
         &Path::new().polygon(vec![[inset, inset], [inset + plot_w, inset], [inset + plot_w, inset + plot_h], [inset, inset + plot_h]]),
-        ca(mix(p.base, 0x090c12, 0.50), 0.9),
+        p.inset_surface(),
     );
     for i in 0..=6 {
         let t = duration * i as f64 / 6.0;
         let major = i == 0 || i == 6;
-        grid = grid.stroke(vec![[x(t), inset], [x(t), inset + plot_h]], if major { 1.0 } else { 0.8 }, ca(p.tint, if major { 0.18 } else { 0.10 }));
+        grid = grid.stroke(vec![[x(t), inset], [x(t), inset + plot_h]], if major { 1.0 } else { 0.8 }, ca(p.pearl(), if major { 0.18 } else { 0.10 }));
     }
     for v in [350.0, 400.0, 450.0, 500.0, 550.0, 600.0] {
         let major = v == 600.0 || v == 350.0;
-        grid = grid.stroke(vec![[inset, y(v)], [inset + plot_w, y(v)]], if major { 1.0 } else { 0.8 }, ca(p.tint, if major { 0.20 } else { 0.11 }));
+        grid = grid.stroke(vec![[inset, y(v)], [inset + plot_w, y(v)]], if major { 1.0 } else { 0.8 }, ca(p.pearl(), if major { 0.20 } else { 0.11 }));
     }
     if let Ok(samples) = m.preview_samples(s, 192) {
         let path = samples
@@ -850,7 +850,7 @@ fn stage(
                     .radius(12.0)
                     .px(9.0)
                     .py(6.0)
-                    .fill(ca(if active { p.primary } else { TEXT }, if active { 0.15 } else { 0.025 }))
+                    .fill(ca(0xffffff, if active { 0.10 } else { 0.025 }))
                     .border(1., ca(if active { p.primary } else { TEXT }, if active { 0.42 } else { 0.08 }))
                     .child(el().size(6., 6.).radius(3.).fill(ca(if active { p.primary } else { DIM }, if active { 0.95 } else { 0.55 })))
                     .child(mono(format!("#{}", n + 1), 9.5, if active { mix(TEXT, p.primary, 0.25) } else { DIM }))

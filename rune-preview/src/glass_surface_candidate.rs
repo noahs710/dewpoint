@@ -6,7 +6,8 @@ use std::path::Path;
 pub struct Glass([u8; 4]);
 
 impl Glass {
-    pub const DEFAULT: Self = Self([12, 20, 100, 60]);
+    pub const DEFAULT: Self = Self([0, 0, 100, 60]);
+    const LEGACY_DEFAULT: Self = Self([12, 20, 100, 60]);
     pub const MAX: [u8; 4] = [26, 100, 100, 100];
     const PRESETS: [[u8; 3]; 3] = [[0, 12, 26], [0, 20, 51], [0, 58, 100]];
 
@@ -33,13 +34,18 @@ impl Glass {
         let raw: serde_json::Value = serde_json::from_str(json).ok()?;
         if raw.is_array() {
             let levels: [u8;3] = serde_json::from_value(raw).ok()?;
-            return levels.iter().all(|v| *v <= 2).then(|| Self::from_levels(levels));
+            return levels.iter().all(|v| *v <= 2).then(|| {
+                let glass = Self::from_levels(levels);
+                if glass == Self::LEGACY_DEFAULT { Self::DEFAULT } else { glass }
+            });
         }
         let read = |key: &str, i: usize| {
             u8::try_from(raw[key].as_u64()?).ok().filter(|v| *v <= Self::MAX[i])
         };
-        Some(Self([read("blur_px",0)?, read("tint_percent",1)?, read("reflection_percent",2)?,
-            if raw.get("refraction_percent").is_some() {read("refraction_percent",3)?} else {Self::DEFAULT.0[3]}]))
+        let glass = Self([read("blur_px",0)?, read("tint_percent",1)?, read("reflection_percent",2)?,
+            if raw.get("refraction_percent").is_some() {read("refraction_percent",3)?} else {Self::DEFAULT.0[3]}]);
+        // Migrate exact legacy defaults; new explicit choices retain values.
+        Some(if raw.get("material_version").is_none() && glass == Self::LEGACY_DEFAULT { Self::DEFAULT } else { glass })
     }
 
     pub fn load(path: &Path) -> Self {
@@ -55,10 +61,7 @@ impl Glass {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        let body = match [0, 1, 2].map(|i| self.level(i)) {
-            [Some(a), Some(b), Some(c)] if self.0[3]==Self::DEFAULT.0[3] => serde_json::json!([a,b,c]),
-            _ => serde_json::json!({"blur_px":self.0[0],"tint_percent":self.0[1],"reflection_percent":self.0[2],"refraction_percent":self.0[3]}),
-        };
+        let body = serde_json::json!({"material_version":2,"blur_px":self.0[0],"tint_percent":self.0[1],"reflection_percent":self.0[2],"refraction_percent":self.0[3]});
         std::fs::write(&tmp, serde_json::to_vec(&body)?)?;
         std::fs::rename(tmp, path)
     }
@@ -89,8 +92,8 @@ pub fn panel(p: Palette) -> El {
     let light = if p.high_contrast {0.}else{p.glass.light()};
     let pearl = p.pearl();
     let clear = p.glass.is_clear_tint();
-    let edge_tint = if clear { 0xffffff } else { p.tint };
-    let shade = if clear { 0x000000 } else { p.base };
+    let edge_tint = 0xffffff;
+    let shade = 0x000000;
     let surface = col().radius(14.)
         .fill(ca(p.content_surface(), p.material_alpha(false)))
         .linear_gradient(2.35, [
@@ -100,13 +103,13 @@ pub fn panel(p: Palette) -> El {
             (1., ca(shade, 0.06*p.glass.tint())),
         ])
         .border_linear_gradient(1., 2.32, [
-            (0., ca(pearl, 0.03 + 0.09*light)),
-            (0.12, ca(pearl, 0.025 + 0.05*light)),
+            (0., ca(pearl, 0.03 + 0.22*light)),
+            (0.12, ca(pearl, 0.025 + 0.10*light)),
             (0.42, ca(edge_tint, 0.05)),
             (0.76, ca(edge_tint, 0.025)),
-            (1., ca(pearl, 0.025 + 0.055*light)),
+            (1., ca(pearl, 0.025 + 0.13*light)),
         ])
-        .box_shadow(inset_shadow(0., 1.0, 1.4,ca(pearl,0.035*light)))
+        .box_shadow(inset_shadow(0., 1.0, 1.4,ca(pearl,0.05*light)))
         .box_shadow(inset_shadow(0., -1.1, 3.,ca(shade,0.10*light)));
     refract(surface,p)
 }
@@ -116,8 +119,8 @@ pub fn chrome(p: Palette) -> El {
     let light = if p.high_contrast {0.}else{g.light()};
     let pearl = p.pearl();
     let clear = g.is_clear_tint();
-    let edge_tint = if clear {0xffffff}else{p.tint};
-    let shade = if clear {0x000000}else{p.base};
+    let edge_tint = 0xffffff;
+    let shade = 0x000000;
     let surface = col().radius(20.)
         .fill(ca(p.chrome_surface(), p.material_alpha(true)))
         .linear_gradient(2.43, [
@@ -128,13 +131,13 @@ pub fn chrome(p: Palette) -> El {
             (1., ca(shade, 0.08*g.tint())),
         ])
         .border_linear_gradient(1., 2.20, [
-            (0., ca(pearl, 0.04 + 0.10*light)),
-            (0.15, ca(pearl, 0.025 + 0.065*light)),
+            (0., ca(pearl, 0.04 + 0.23*light)),
+            (0.15, ca(pearl, 0.025 + 0.12*light)),
             (0.40, ca(edge_tint, 0.05)),
             (0.74, ca(edge_tint, 0.035)),
-            (1., ca(pearl, 0.02 + 0.06*light)),
+            (1., ca(pearl, 0.02 + 0.14*light)),
         ])
-        .box_shadow(inset_shadow(0.,1.1,1.7,ca(pearl,0.045*light)))
+        .box_shadow(inset_shadow(0.,1.1,1.7,ca(pearl,0.065*light)))
         .box_shadow(inset_shadow(0.,-1.5,3.5,ca(shade,0.14*light)));
     refract(surface,p)
 }
@@ -152,7 +155,7 @@ fn refract(surface: El, p: Palette) -> El {
             .effect_applies_opacity(true)
             .effect_fallback(rune::Color::TRANSPARENT)
     } else {
-        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.04).contrast(1.0))
+        surface.backdrop_blur(BackdropBlur::new(g.sigma()).saturate(1.0).contrast(1.0))
     }
 }
 
@@ -161,13 +164,13 @@ fn refract(surface: El, p: Palette) -> El {
 pub fn lens(node: El, p: Palette) -> El {
     let light = if p.high_contrast {0.}else{p.glass.light()};
     let pearl = p.pearl();
-    node.fill(ca(p.primary, 0.16))
+    node.fill(ca(0x808080, 0.14))
         .linear_gradient(2.4, [
             (0., ca(pearl, 0.01 + 0.018 * light)),
-            (0.65, ca(p.primary, 0.025)),
-            (1., ca(p.base, 0.10)),
+            (0.65, ca(0xffffff, 0.0)),
+            (1., ca(0x000000, 0.0)),
         ])
-        .border_linear_gradient(1., 2.2,[(0.,ca(pearl,0.25+0.27*light)),(0.5,ca(p.primary,0.18)),(1.,ca(pearl,0.16+0.14*light))])
+        .border_linear_gradient(1., 2.2,[(0.,ca(pearl,0.25+0.27*light)),(0.5,ca(pearl,0.18)),(1.,ca(pearl,0.16+0.14*light))])
         .box_shadow(inset_shadow(0., 0.8, 1.6, ca(pearl, 0.08+0.15*light)))
 }
 
@@ -180,7 +183,7 @@ pub struct HudGlass {
     pub native_blur_requested: bool,
 }
 impl HudGlass {
-    pub const CLEAR: Self = Self { tint: 14, reflection: 70, native_blur_requested:false };
+    pub const CLEAR: Self = Self { tint: 0, reflection: 70, native_blur_requested:false };
     pub const MICA: Self = Self { tint: 64, reflection: 20, native_blur_requested:false };
     pub const ACRYLIC: Self = Self { tint: 36, reflection: 48, native_blur_requested:false };
     pub const DEFAULT: Self = Self::CLEAR;
@@ -192,12 +195,16 @@ impl HudGlass {
     pub fn decode(json: &str) -> Option<Self> {
         // Read the original two-value 1.0.1 preference unchanged; new data
         // adds one strictly validated request bit rather than a runtime claim.
-        let (tint,reflection,native)=if let Ok([tint,reflection])=serde_json::from_str::<[u8;2]>(json) {
-            (tint,reflection,0)
+        let (tint,reflection,native,legacy)=if let Ok([tint,reflection])=serde_json::from_str::<[u8;2]>(json) {
+            (tint,reflection,0,true)
+        } else if let Ok([tint,reflection,native])=serde_json::from_str::<[u8;3]>(json) {
+            (tint,reflection,native,true)
         } else {
-            let [tint,reflection,native]=serde_json::from_str::<[u8;3]>(json).ok()?;
-            (tint,reflection,native)
+            let [tint,reflection,native,version]=serde_json::from_str::<[u8;4]>(json).ok()?;
+            if version != 2 { return None; }
+            (tint,reflection,native,false)
         };
+        let tint=if legacy && tint==14 && reflection==70 && native==0 {0}else{tint};
         (tint<=100 && reflection<=100 && native<=1).then_some(Self {
             tint,reflection,native_blur_requested:native==1,
         })
@@ -209,7 +216,7 @@ impl HudGlass {
     pub fn save(self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&[self.tint,self.reflection,u8::from(self.native_blur_requested)])?)?;
+        std::fs::write(&tmp, serde_json::to_vec(&[self.tint,self.reflection,u8::from(self.native_blur_requested),2])?)?;
         std::fs::rename(tmp, path)
     }
     pub const fn native_feature() -> bool { cfg!(all(target_os="windows",feature="native-hud-material")) }
@@ -255,10 +262,59 @@ mod hud_glass_tests {
         assert_eq!(p.base, crate::palette::THEMES[0].base);
     }
     #[test]
+    fn default_and_legacy_glass_are_clear_but_new_explicit_density_is_preserved() {
+        assert_eq!(Glass::DEFAULT.tint(), 0.);
+        assert_eq!(Glass::DEFAULT.sigma(), 0.);
+        assert_eq!(Glass::decode("[1,0,2]").unwrap().sigma(),12.);
+        assert_eq!(Glass::decode("[1,1,2]"), Some(Glass::DEFAULT));
+        assert_eq!(Glass::decode(r#"{"blur_px":12,"tint_percent":20,"reflection_percent":100,"refraction_percent":60}"#), Some(Glass::DEFAULT));
+        assert_eq!(Glass::decode(r#"{"material_version":2,"blur_px":12,"tint_percent":20,"reflection_percent":100,"refraction_percent":60}"#), Some(Glass::LEGACY_DEFAULT));
+        assert_eq!(Glass::decode("[1,2,2]"), Some(Glass::from_levels([1,2,2])));
+        let root = std::env::temp_dir().join(format!("dewpoint-clear-glass-test-{}", std::process::id()));
+        let path = root.join("glass.json");
+        Glass::LEGACY_DEFAULT.save(&path).unwrap();
+        assert_eq!(Glass::load(&path),Glass::LEGACY_DEFAULT);
+        let hud = HudGlass { tint:14, ..HudGlass::CLEAR };
+        let hud_path=root.join("hud-glass.json");
+        hud.save(&hud_path).unwrap();
+        assert_eq!(HudGlass::load(&hud_path),hud);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(hud_path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn neutral_material_paint_survives_palette_changes_and_respects_high_contrast() {
+        use rune::{Cx,Env,Runtime,el};
+        fn view(p:&Palette,_:&mut Cx<Palette>)->El {
+            col().size(250.,200.).gap(6.)
+                .child(panel(*p).key("panel").size(200.,60.))
+                .child(chrome(*p).key("chrome").size(200.,60.))
+                .child(lens(el(),*p).key("selected").size(200.,28.))
+                .child(el().key("inset").size(200.,28.).fill(p.inset_surface()))
+        }
+        for theme in [crate::palette::THEMES[0],crate::palette::THEMES[12]] {
+            let mut rt=Runtime::new(theme,view,(250.,200.),Env::new(true,1.));
+            rt.frame(0.);
+            for key in ["panel","chrome","selected","inset"] {
+                let e=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key)).unwrap();
+                assert_eq!(e.fill.r,e.fill.g,"{key} adds chroma");
+                assert_eq!(e.fill.g,e.fill.b,"{key} adds chroma");
+                if matches!(key,"panel"|"chrome"){assert_eq!(e.fill.a,0.,"clear backing is transparent");}
+            }
+            rt.update(|p,tx|{p.high_contrast=true;tx.instant();});rt.frame(0.3);rt.frame(0.6);
+            for key in ["panel","chrome"] {
+                let e=rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key)).unwrap();
+                assert_eq!(e.fill.a,1.,"high contrast {key} keeps an opaque base");
+            }
+        }
+    }
+    #[test]
     fn hud_glass_presets_are_distinct_and_clear_is_transparent() {
         assert!(HudGlass::CLEAR.alpha() < HudGlass::ACRYLIC.alpha());
         assert!(HudGlass::ACRYLIC.alpha() < HudGlass::MICA.alpha());
-        assert_eq!(HudGlass::CLEAR.alpha(), 0.14);
+        assert_eq!(HudGlass::CLEAR.alpha(), 0.);
+        assert_eq!(HudGlass::decode("[14,70,0]"), Some(HudGlass::CLEAR));
+        assert_eq!(HudGlass::decode("[14,70,0,2]").unwrap().tint, 14);
         assert_eq!(HudGlass::MICA.light(), 0.2);
         assert_eq!(HudGlass::decode("[14,70]"), Some(HudGlass::CLEAR));
         assert_eq!(HudGlass::decode("[101,70]"), None);
@@ -281,7 +337,9 @@ mod hud_glass_tests {
         let new=HudGlass::decode("[14,70,1]").unwrap();
         assert!(new.native_blur_requested);
         assert_eq!(new.native_leaf_requested(),HudGlass::native_feature());
-        assert!(new.same_style(old));
+        assert!(!new.same_style(old));
+        assert_eq!(old.tint,0);
+        assert_eq!(new.tint,14);
         assert!(new.with_style(HudGlass::MICA).native_blur_requested);
         assert!(new.with_drag(false,50.,100.).native_blur_requested);
         assert!(!new.with_drag(true,0.,100.).native_leaf_requested());
@@ -293,7 +351,7 @@ mod hud_glass_tests {
     #[test]
     fn native_leaf_headless_fallback_is_scoped_and_exact() {
         use rune::{Cx,Env,Runtime,el};
-        let requested=HudGlass {native_blur_requested:true,..HudGlass::CLEAR};
+        let requested=HudGlass {tint:14,native_blur_requested:true,..HudGlass::CLEAR};
         fn view(glass:&HudGlass,_:&mut Cx<HudGlass>)->El {
             let card=el().absolute(6.,6.).size(458.,76.).radius(22.);
             let card=if let Some(leaf)=native_hud_leaf(*glass,0x0b0a16,(458.,76.),22.,0.35) {

@@ -42,15 +42,19 @@ macro_rules! palette {
     };
 }
 impl Palette {
-    /// A small theme-colored backing, not a gray plate. Limit luminance in
-    /// linear light so a translucent card remains legible over the wallpaper.
+    /// Neutral optical backing: only the wallpaper contributes hue.
+    /// Explicitly selected tint is a neutral density adjustment.
     pub fn content_surface(&self) -> u32 {
-        if self.glass.is_clear_tint() { return 0x020202; }
-        limit_luminance(mix(self.base, self.blooms[0], 0.24), 0.012)
+        0x020202
     }
     pub fn chrome_surface(&self) -> u32 {
-        if self.glass.is_clear_tint() { return 0x020202; }
-        limit_luminance(mix(self.base, self.blooms[0], 0.30), 0.017)
+        0x020202
+    }
+    /// Quiet neutral inset for fields, grouped controls and metric tiles.
+    /// Do not attach a second dark/tinted backing over clear glass.
+    pub(crate) fn inset_surface(&self) -> rune::Color {
+        if self.high_contrast { crate::ca(0x000000, 0.65) }
+        else { crate::ca(0xffffff, 0.035) }
     }
     /// Maximum authored wallpaper luminance under ordinary glass. Below
     /// 100% atmosphere the wallpaper blends its dark base with colorful light;
@@ -93,7 +97,7 @@ impl Palette {
     }
     /// Shared pearl specular highlight for glass rims and top sheen.
     pub fn pearl(&self) -> u32 {
-        if self.glass.is_clear_tint() { 0xffffff } else { mix(self.tint, 0xffffff, 0.82) }
+        0xffffff
     }
 }
 /// WCAG relative luminance calculated from sRGB, not from byte averages.

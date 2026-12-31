@@ -35,6 +35,45 @@ class PrivateSmokeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             smoke.sample_summary(list(reversed(samples)), 2, 8)
 
+    def test_gpu_opt_in_and_exact_pid_filter(self):
+        args = smoke.parse_args(["dewpoint.exe", "new"])
+        self.assertFalse(args.gpu_counters)
+        self.assertTrue(smoke.parse_args(["dewpoint.exe", "new", "--gpu-counters"]).gpu_counters)
+        a = "pid_41_luid_0x0_0x1_phys_0_eng_0_engtype_3D"
+        b = "pid_41_luid_0x0_0x1_phys_0_eng_1_engtype_Copy"
+        other = "pid_410_luid_0x0_0x1_phys_0_eng_0_engtype_3D"
+        sample = smoke.owned_gpu_sample(41, [(a, 0, 6.5), (b, 1, 1.0), (other, 0, 99.)])
+        self.assertEqual(sample["status"], "ok")
+        self.assertEqual([e["name"] for e in sample["engines"]], [a, b])
+        self.assertEqual(sample["max_engine_percent"], 6.5)
+        self.assertEqual(sample["sum_3d_engine_percent"], 6.5)
+        unavailable = smoke.owned_gpu_sample(41, [(other, 0, 99.)])
+        self.assertEqual(unavailable["status"], "unavailable")
+        self.assertIsNone(unavailable["max_engine_percent"])
+
+    def test_gpu_status_and_aggregation_do_not_turn_missing_into_zero(self):
+        a = "pid_41_luid_0x0_0x1_phys_0_eng_0_engtype_3D"
+        b = "pid_41_luid_0x0_0x1_phys_0_eng_1_engtype_3D"
+        partial = smoke.owned_gpu_sample(41, [(a, 0, 2.), (b, 2, 0.)])
+        self.assertEqual(partial["status"], "partial")
+        for value in [float("nan"), float("inf"), -1, 101]:
+            self.assertEqual(smoke.owned_gpu_sample(41, [(a, 0, value)])["status"], "unavailable")
+        self.assertEqual(smoke.owned_gpu_sample(41, [(a, 0, 3.), (a, 0, 3.)])["status"], "unavailable")
+        self.assertEqual(smoke.gpu_sample_summary([])["status"], "unavailable")
+        zero = smoke.owned_gpu_sample(41, [(a, 0, 0.)])
+        self.assertEqual(zero["status"], "ok")
+        self.assertEqual(zero["max_engine_percent"], 0)
+        active = smoke.owned_gpu_sample(41, [(a, 0, 60.), (b, 0, 70.)])
+        self.assertEqual(active["max_engine_percent"], 70.)
+        self.assertEqual(active["sum_3d_engine_percent"], 130.)
+        summary = smoke.gpu_sample_summary([partial, zero, active, {"status": "unavailable"}])
+        self.assertEqual(summary["status"], "partial")
+        self.assertEqual(summary["sample_count"], 4)
+        self.assertEqual(summary["valid_sample_count"], 2)
+        self.assertEqual(summary["max_engine_percent_mean"], 35.)
+        self.assertEqual(summary["sum_3d_engine_percent_mean"], 65.)
+        self.assertIsNone(smoke.gpu_sample_summary([partial])["max_engine_percent_mean"])
+
     def test_paths_reject_existing_output_and_wrong_digest(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)

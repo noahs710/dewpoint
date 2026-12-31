@@ -7,19 +7,19 @@ use dewpoint_core::snapshot::Snapshot;
 use rune::{El, Tx, col, row};
 use serde_json::json;
 
-/// (name, primary, secondary, base, glass tint, glass reflection, atmosphere);
-/// 255 means "leave unchanged" for tint/reflection/atmosphere.
-const LOOKS: [(&str, u32, u32, u32, u8, u8, u8); 10] = [
-    ("Standard", 0, 0, 0, 255, 255, 255),
-    ("Cyberpunk", 0xff4cb8, 0x35f7ff, 0x170c27, 60, 40, 110),
-    ("Minimal", 0xf2f4fa, 0xb3bac4, 0x141517, 20, 15, 90),
-    ("Hologram", 0x6bfff2, 0xc999ff, 0x062638, 45, 70, 125),
-    ("Retro", 0xffc670, 0xf77654, 0x321826, 55, 25, 100),
-    ("Vaporwave", 0xff71ce, 0x01cdfe, 0x1a0533, 65, 45, 120),
-    ("Forest", 0x7ee787, 0x2f9e6e, 0x0a1f14, 35, 60, 95),
-    ("Sunset", 0xffb347, 0xff5e62, 0x2d0a1e, 50, 30, 115),
-    ("Glacier", 0xa5f3fc, 0x818cf8, 0x0b1026, 25, 75, 105),
-    ("Royal", 0xffd700, 0xc9bfff, 0x1c1033, 45, 85, 110),
+/// (name, primary, secondary, base, glass reflection, atmosphere);
+/// 255 means "leave unchanged" for reflection/atmosphere. Transparency is independent.
+const LOOKS: [(&str, u32, u32, u32, u8, u8); 10] = [
+    ("Standard", 0, 0, 0, 255, 255),
+    ("Cyberpunk", 0xff4cb8, 0x35f7ff, 0x170c27, 40, 110),
+    ("Minimal", 0xf2f4fa, 0xb3bac4, 0x141517, 15, 90),
+    ("Hologram", 0x6bfff2, 0xc999ff, 0x062638, 70, 125),
+    ("Retro", 0xffc670, 0xf77654, 0x321826, 25, 100),
+    ("Vaporwave", 0xff71ce, 0x01cdfe, 0x1a0533, 45, 120),
+    ("Forest", 0x7ee787, 0x2f9e6e, 0x0a1f14, 60, 95),
+    ("Sunset", 0xffb347, 0xff5e62, 0x2d0a1e, 30, 115),
+    ("Glacier", 0xa5f3fc, 0x818cf8, 0x0b1026, 75, 105),
+    ("Royal", 0xffd700, 0xc9bfff, 0x1c1033, 85, 110),
 ];
 pub fn rank(n: usize) -> usize {
     [1, 3, 6, 10].into_iter().filter(|v| n >= *v).count()
@@ -29,15 +29,16 @@ pub fn hud(mut p: Palette, s: &Snapshot, x: Option<&Experience>) -> Palette {
     let allowed = i > 0 && i < LOOKS.len() && (i <= rank(s.achievements.iter().filter(|a| a.unlocked).count())
         || x.is_some_and(|v| crate::unlockables::is_unlocked(v, &format!("look-{i}"))));
     if allowed {
-        let (_, fg, alt, bg, tint, refl, atm) = LOOKS[i];
+        let (_, fg, alt, bg, refl, atm) = LOOKS[i];
         p.primary = fg;
         p.secondary = alt;
         p.tint = fg;
         p.base = bg;
         p.bottom = bg;
         p.blooms = [alt, fg, alt];
-        if tint != 255 {
-            p.glass = p.glass.with_value(1, tint).with_value(2, refl);
+        if refl != 255 {
+            // A cosmetic look cannot silently reintroduce density into clear glass.
+            p.glass = p.glass.with_value(2, refl);
         }
         if atm != 255 {
             p.atmosphere = atm;
@@ -52,9 +53,9 @@ pub fn hud_looks(p: Palette, x: &Experience, s: &Snapshot) -> El {
         .count();
     let out = col().w_full().min_w(0.).gap(10.)
         .child(label(format!("HUD looks · {} of {} unlocked", level + 1 + extra_unlocked, LOOKS.len()), 13., 600., MUTED))
-        .child(label("A look recolours the HUD and resets its glass and glow. The HUD opens while you try looks.", 11.5, 400., MUTED).wrap_anywhere());
+        .child(label("A look changes HUD accent colours and glow while keeping your glass transparency. The HUD opens while you try looks.", 11.5, 400., MUTED).wrap_anywhere());
     let mut looks = row().gap(5.).flex_wrap();
-    for (i, (name, _, _, _, _, _, _)) in LOOKS.iter().enumerate() {
+    for (i, (name, _, _, _, _, _)) in LOOKS.iter().enumerate() {
         let is_new = i >= 5;
         if is_new && !crate::unlockables::is_unlocked(x, &format!("look-{i}")) {
             continue;
@@ -173,6 +174,15 @@ fn earned_styles_and_saved_gradient() {
     assert_eq!([0, 1, 3, 6, 10].map(rank), [0, 1, 2, 3, 4]);
     x.set("look", json!(1), false);
     assert_eq!(hud(p, &Default::default(), Some(&x)).primary, p.primary);
+    // Unlocked cosmetic looks may change accents and glow, never the
+    // user's clear or custom neutral transparency.
+    x.prefs["default"]["unlocks"] = json!(["look-1"]);
+    for tint in [0, 15, 60] {
+        let source = Palette { glass: p.glass.with_value(1, tint), ..p };
+        let themed = hud(source, &Default::default(), Some(&x));
+        assert_ne!(themed.primary, source.primary);
+        assert_eq!(themed.glass.value(1), tint);
+    }
     x.set("humor", json!(1), false);
     x.set("length", json!(1), false);
     assert_eq!(

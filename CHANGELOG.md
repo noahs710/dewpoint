@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Make Clear glass genuinely neutral by default, preserve explicit material choices, and remove the opaque sidebar profile hover rectangle and idle-state badge.
+- Add Simple and Advanced toasts, flexible positioning, material and timing controls, and an optional top-center Dynamic Island for current app status and notifications.
+- Reduce redundant rendering work by settling decorative animations and avoiding unnecessary optical processing.
+
 ## [1.6.4] - 2026-12-31
 
 - Recover legacy null preference scopes without losing saved data; prevent invalid writes and show persistent save errors in Settings and the affected action.

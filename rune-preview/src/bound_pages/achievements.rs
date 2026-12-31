@@ -94,7 +94,7 @@ fn card(d: &AchievementCard<'_>, p: Palette, pinned: bool, cell_width: f32) -> E
     let t = tier_color(a.tier);
     let size=if cell_width<105.{25.}else if dense {30.}else{38.};
     let mut head = row().w_full().min_w(0.).gap(6.).center_y().justify_between()
-        .child(el().size(size,size).radius(9.).fill(ca(t,if a.unlocked{0.13}else{0.045})).center()
+        .child(el().size(size,size).radius(9.).fill(p.inset_surface()).center()
             .child(crate::icon(glyph(&a.icon),size*0.55,if a.unlocked {t}else{MUTED},true)));
     let title=||label(&a.name,if dense{13.}else{15.},650.,TEXT).min_w(0.).wrap_anywhere();
     if !narrow{head=head.child(title().grow(1.));}

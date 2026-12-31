@@ -236,7 +236,7 @@ fn target_slider_surface<S: 'static>(
         .fill(c(if enabled { TEXT } else { DIM }))
         .border(1.0, ca(color, 0.65)));
     if f < 1.0 {
-        track = track.child(el().h(5.0).radius(3.0).grow(1.0 - f).fill(ca(p.tint, 0.20)));
+        track = track.child(el().h(5.0).radius(3.0).grow(1.0 - f).fill(ca(p.pearl(), 0.20)));
     }
     let slider = el().key("physical-target-slider")
         .role("slider")
@@ -322,12 +322,8 @@ fn disabled_button(p: Palette, text: &str, accent: bool) -> El {
         .min_h(40.0)
         .radius(11.0)
         .center()
-        .fill(if accent {
-            ca(p.primary, 0.045)
-        } else {
-            ca(p.tint, 0.06)
-        })
-        .border(1.0, ca(p.tint, 0.13))
+        .fill(ca(0xffffff, if accent { 0.035 } else { 0.05 }))
+        .border(1.0, ca(p.pearl(), 0.13))
         .child(label(text, 13.0, 600.0, DIM))
 }
 fn pending_button(p: Palette, text: &str) -> El {
@@ -335,7 +331,7 @@ fn pending_button(p: Palette, text: &str) -> El {
         .label(format!("{text} requested; awaiting response"))
         .aria_disabled(true).disabled(true)
         .grow(1.0).h(40.0).min_h(40.0).radius(11.0).center()
-        .fill(ca(p.secondary, 0.10))
+        .fill(p.inset_surface())
         .border(1.0, ca(p.secondary, 0.40))
         .child(label(format!("{text}…"), 13.0, 650.0, p.secondary))
 }
@@ -461,14 +457,14 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
         .gap(6.0)
         .radius(10.0)
         .fill(if highlight {
-            ca(p.primary, 0.09)
+            ca(0xffffff, 0.09)
         } else {
-            ca(p.base, 0.35)
+            p.inset_surface()
         })
         .border(
             1.0,
             ca(
-                if highlight { p.primary } else { p.tint },
+                if highlight { p.primary } else { p.pearl() },
                 if highlight { 0.64 } else { 0.10 },
             ),
         )
@@ -488,7 +484,7 @@ fn profile(p: Palette, slot: u32, title: &str, range: &str, accent: u32, highlig
             .key(format!("dashboard-slot-detail-{slot}")).w_full().min_w(0.0).wrap_anywhere())
 }
 fn stat(p: Palette, icon: &str, key: &str, val: &str) -> El {
-    col().grow(1.0).min_w(0.).radius(8.).fill(ca(p.base, 0.24)).padding(10.).child(
+    col().grow(1.0).min_w(0.).radius(8.).fill(p.inset_surface()).padding(10.).child(
         row().w_full().min_w(0.)
             .gap(8.0)
             .center_y()
@@ -619,7 +615,7 @@ fn progress(p: Palette, fraction: f64, color: u32) -> El {
     } else {
         0.0
     };
-    let mut r = row().w_full().h(5.0).radius(3.0).fill(ca(p.tint, 0.12));
+    let mut r = row().w_full().h(5.0).radius(3.0).fill(ca(p.pearl(), 0.12));
     if f > 0.0 {
         r = r.child(el().grow(f).h_full().radius(3.0).fill(c(color)));
     }
@@ -788,7 +784,10 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                             .child(label(name, 13., 500., MUTED).min_w(0.0).wrap_anywhere()))
                         .child(row().key("dashboard-session-state").role("status")
                             .gap(6.).center_y().min_h(26.).px(9.).radius(10.)
-                            .fill(ca(p.chrome_surface(),0.78)).border(1.,ca(p.pearl(),0.14))
+                            // Keep status semantics in the dot and label; the capsule
+                            // itself is transparent neutral glass, not a dark badge.
+                            .fill(if p.high_contrast { ca(p.chrome_surface(),1.) } else { ca(0xffffff,0.025) })
+                            .border(1.,ca(0xffffff,0.16))
                             .child(el().size(7.,7.).radius(3.5).fill(c(session_status_color(s,m,heating,starting))))
                             .child(label(status,11.5,650.,session_status_color(s,m,heating,starting)))),
                 )
@@ -859,7 +858,7 @@ fn left(p: Palette, s: &Snapshot, m: &DeckView, controls: Option<&DashboardContr
                 .child(if let Some(a)=active_profile(s,m) {
                     let color=(u32::from(a.color.r)<<16)|(u32::from(a.color.g)<<8)|u32::from(a.color.b);
                     let mut info=row().key("current-profile").w_full().center_y().gap(8.).flex_wrap()
-                        .padding(10.).radius(9.).fill(ca(p.base,0.28)).border(1.,ca(0xffffff,0.055))
+                        .padding(10.).radius(9.).fill(p.inset_surface()).border(1.,ca(0xffffff,0.055))
                         .child(el().size(12.,12.).radius(6.).fill(c(color)).border(1.,ca(TEXT,0.6)))
                         .child(col().grow(1.).min_w(96.).gap(3.)
                             .child(label(format!("Current profile  \u{00b7}  Slot {}",a.slot+1),12.,500.,MUTED))
@@ -1323,7 +1322,7 @@ fn module(p:Palette,x:&crate::experience::Experience,id:usize,mode:u64,card:El)-
             let dragging = x.moving_card == Some(id);
             let handle = row().key(format!("module-controls-{id}")).w_full().gap(4.).center_y().flex_wrap().no_window_drag()
                 .child(row().grow(1.).min_w(82.).h(32.).center_y().px(6.).gap(5.).radius(9.).no_window_drag()
-                    .fill(ca(p.primary,if dragging{0.28}else{0.10})).hover_brightness(1.14)
+                    .fill(ca(0xffffff,if dragging{0.16}else{0.06})).hover_brightness(1.14)
                     .key(format!("dashboard-drag-{id}")).cursor(rune::Cursor::Grab).help("Drag to reorder")
                     .child(col().gap(3.).child(el().size(11.,2.).fill(c(p.primary))).child(el().size(11.,2.).fill(c(p.primary))))
                     .child(label(module,11.,600.,TEXT))
@@ -1361,7 +1360,9 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport:(f32,f
     let small=width<810. || short;
     let expanded=x.pairing_help;
     let mut details=col().grow(1.).min_w(0.).gap(if small {8.} else {14.})
-        .child(crate::optics::pairing_title(p,small,reduced || expanded || busy))
+        // A static list is immediately readable, and does not wake the entire
+        // glass renderer at display refresh while no device is attached.
+        .child(crate::optics::pairing_title(p,small))
         .child(label(if snap.carta.as_ref().is_some_and(|c|!c.connected) {
             "CARTA DISCONNECTED · Monitor only"
         } else {
@@ -1399,12 +1400,12 @@ fn disconnected_landing(p:Palette,snap:&Snapshot,model:&DeckView,viewport:(f32,f
         col().w_full().gap(14.).child(details)
     } else {
         row().w_full().center_y().gap(if small{12.}else{28.}).child(details)
-            .child(crate::optics::signal(p,if small{126.}else{196.},busy && !reduced,!reduced && x.setting("ambient")==1))
+            .child(crate::optics::signal(p,if small{126.}else{196.},busy && !reduced))
     };
     let mut hero=panel(p).key("dashboard-pairing-card").w_full().padding(if small{14.}else{24.}).gap(12.)
         .child(hero_content);
     if expanded {
-        let mut steps=col().key("pairing-steps").w_full().gap(10.).padding(16.).radius(16.).fill(ca(p.base,0.35));
+        let mut steps=col().key("pairing-steps").w_full().gap(10.).padding(16.).radius(16.).fill(p.inset_surface());
         for (i,step) in ["Wake CARTA or put Puffco in pairing mode.","Close other device apps. Select Find devices, then Scan.","Choose Connect for Puffco or Monitor for CARTA."].into_iter().enumerate(){
             steps=steps.child(row().center_y().gap(12.).child(mono(format!("0{}",i+1),11.,p.secondary))
                 .child(label(step,13.,500.,TEXT).grow(1.).wrap()));
@@ -1584,6 +1585,28 @@ mod interaction_tests {
         assert!(text.iter().any(|t|t=="Slot 1 \u{00b7} Active"));
         assert!(text.iter().any(|t|t=="Slot 2"));
         assert!(!text.iter().any(|t|t=="Slot 2 \u{00b7} Active"));
+    }
+
+    #[test]
+    fn flash_profile_glass_bodies_are_clear_and_neutral_across_themes() {
+        fn render(p: &Palette, _: &mut rune::Cx<Palette>) -> El {
+            col().gap(8.).child(profile(*p,1,"Alpha","525F / 80s",0xdd4488,true,160.))
+                .child(profile(*p,2,"Beta","510F / 60s",0x44aacc,false,160.))
+        }
+        for theme in [0,9,12] {
+            let p=crate::palette::THEMES[theme];
+            let mut rt=Runtime::new(p,render,(220.,300.),rune::Env::new(true,1.));
+            rt.frame(0.);
+            let elements=rt.elements();
+            for (key, alpha) in [("dashboard-slot-1",0.09),("dashboard-slot-2",0.035)] {
+                let rect=elements.iter().find(|e|e.key.as_deref()==Some(key)).expect(key).rect;
+                assert!(rt.instances().iter().any(|i| i.rect==rect &&
+                    (i.fill[3]-alpha).abs()<0.001 &&
+                    (i.fill[0]-i.fill[1]).abs()<0.001 &&
+                    (i.fill[1]-i.fill[2]).abs()<0.001),
+                    "{key} must transmit the background without accent tint in theme {theme}");
+            }
+        }
     }
 
     #[test]
@@ -2479,20 +2502,18 @@ mod family_language_tests {
             state.page(0);
             let mut rt=Runtime::new(state,crate::view,(720.,520.),rune::Env::new(true,1.));
             rt.frame(0.);
-            for (i,name) in ["Peak Pro","Proxy","CARTA 2","CARTA Sport","Peak Pro"].into_iter().enumerate(){
-                rt.frame(if i==0 {0.5} else {2.5});
-                let els=rt.elements();
-                let viewport=els.iter().find(|e|e.key.as_deref()==Some("model-window")).unwrap();
-                let mut shown=els.iter().filter(|e|e.key.as_deref().is_some_and(|k|k.starts_with("model-name-")) && e.visible[3]>4.);
-                let active=shown.next().expect("one model in view");
-                assert_eq!(active.text.as_deref(),Some(name),"{family:?} {i}");
-                assert!(shown.next().is_none());
-                assert!(active.visible[2]+1.>=active.rect[2] && active.visible[3]>=viewport.rect[3]-10.);
-                assert!(rt.find("dashboard-open-device-picker").is_some());
-                assert!(rt.find("physical-start").is_none());
-                assert_eq!(rt.state.bridge.snapshot().device_family(),family);
-                assert_eq!(rt.state.bridge.pending_count(),0);
-            }
+            rt.frame(0.5);
+            let els=rt.elements();
+            assert!(els.iter().any(|e|e.text.as_deref().is_some_and(|text|
+                ["Peak Pro","Proxy","CARTA 2","CARTA Sport"].iter().all(|name|text.contains(name)))));
+            assert!(rt.find("model-window").is_none());
+            // No perpetual branding orbit or model carousel invalidating glass.
+            assert!(!els.iter().any(|e|e.loop_phase.is_some()));
+            for _ in 0..20 {assert!(!rt.step_headless(0.05),"idle landing continues to change for {family:?}");}
+            assert!(rt.find("dashboard-open-device-picker").is_some());
+            assert!(rt.find("physical-start").is_none());
+            assert_eq!(rt.state.bridge.snapshot().device_family(),family);
+            assert_eq!(rt.state.bridge.pending_count(),0);
         }
     }
     #[test]

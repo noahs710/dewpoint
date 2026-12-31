@@ -116,7 +116,7 @@ fn quality_card(p: Palette, snap: &Snapshot, width: f32) -> El {
     });
     let mut summary = row().w_full().min_w(0.).gap(12.).center_y();
     if let Some(g) = grade {
-        summary = summary.child(el().size(56.,56.).radius(11.).center().fill(ca(p.primary,0.10))
+        summary = summary.child(el().size(56.,56.).radius(11.).center().fill(p.inset_surface())
             .child(mono(g.grade.to_string(),24.,p.primary)));
     }
     summary = summary.child(col().grow(1.).min_w(0.).gap(5.)

@@ -212,6 +212,86 @@ fn profile_and_challenges_remain_reachable_on_compact_shells() {
 }
 
 #[test]
+fn sidebar_footer_and_idle_badge_use_neutral_transparent_surfaces() {
+    use dewpoint_core::{fields::{Family, OpState}, snapshot::{ConnStatus, DeviceInfo}};
+    let fixture = || {
+        let mut snap=Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.connection.device_id=Some("glass-fixture".into());
+        snap.device=Some(DeviceInfo{name:"Synthetic Peak".into(),serial:"glass-fixture".into(),family:Family::Peak,..Default::default()});
+        snap.live.state=OpState::Idle;
+        snap.live.updated_ms=physical_control_render::now_ms();
+        snap.live.temp_display_epoch=Some(1);
+        snap.level=achievements::level_for(1604);
+        let mut s=State::from_preview_snapshot(snap);
+        s.glass=glass_surface_candidate::Glass::DEFAULT.with_value(1,0);
+        s.page(0);
+        s
+    };
+    let read=|rt: &Runtime<State>,key:&str|rt.elements().into_iter().find(|e|e.key.as_deref()==Some(key)).unwrap();
+    let neutral=|fill:Color|(fill.r-fill.g).abs()<0.005&&(fill.g-fill.b).abs()<0.005;
+    let mut rt=preview(fixture(),(1180.,780.));
+    let rest=read(&rt,"sidebar-profile");
+    let version=read(&rt,"sidebar-build-version");
+    assert!(rest.radius>=8. && rest.focusable && rest.fill.a<0.001,"{rest:?}");
+    assert!(!version.focusable && version.fill.a<0.001 && version.rect[1]>=rest.rect[1]+rest.rect[3]-0.1,"{version:?}");
+    let badge=read(&rt,"dashboard-session-state");
+    assert!(badge.fill.a<0.04 && neutral(badge.fill),"{badge:?}");
+    let idle=rt.elements().into_iter().find(|e|e.text.as_deref()==Some("IDLE")).unwrap();
+    assert_eq!(idle.text_color,Some(c(0x76d7a3)));
+    let (x,y)=rt.find("sidebar-profile").unwrap();
+    rt.pointer_move(x,y);
+    rt.frame(0.5);
+    let hovered=read(&rt,"sidebar-profile");
+    assert!(hovered.hover>0.8 && hovered.effective_fill.is_some_and(|f|neutral(f)&&f.a>0.005&&f.a<0.04),"{hovered:?}");
+    click(&mut rt,"sidebar-build-version");
+    assert_eq!(rt.state.navigation.overlay,navigation_model::Overlay::None);
+    click(&mut rt,"sidebar-profile");
+    assert_eq!(rt.state.navigation.overlay,navigation_model::Overlay::Profile);
+    let mut keyboard=preview(fixture(),(1180.,780.));
+    for _ in 1..=30 {
+        keyboard.key(rune::KeyEvent{key:rune::Key::Tab,mods:Default::default()});
+        keyboard.frame(0.2);
+        if read(&keyboard,"sidebar-profile").focused {break;}
+    }
+    let focused=read(&keyboard,"sidebar-profile");
+    assert!(focused.focused && focused.focus_visible && focused.effective_fill.map_or(true,|f|f.a<0.04),"{focused:?}");
+}
+
+#[test]
+fn ambient_glass_does_not_schedule_frames_while_idle_or_stale() {
+    use dewpoint_core::{fields::{Family,OpState},snapshot::{ConnStatus,DeviceInfo}};
+    let fixture=|status,stale,motion|{
+        let mut snap=Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.connection.device_id=Some("ambient-fixture".into());
+        snap.device=Some(DeviceInfo{name:"Synthetic Peak".into(),serial:"ambient-fixture".into(),family:Family::Peak,..Default::default()});
+        snap.live.state=status;
+        snap.live.stale=stale;
+        snap.live.updated_ms=physical_control_render::now_ms();
+        snap.live.temp_display_epoch=Some(1);
+        let mut s=State::from_preview_snapshot(snap);
+        s.experience.set("ambient",serde_json::json!(1),false);
+        s.experience.set("a11y_motion",serde_json::json!(motion),false);
+        s.page(0);
+        s
+    };
+    for (state,stale) in [(OpState::Idle,false),(OpState::Preheat,true)] {
+        let mut rt=preview(fixture(state,stale,0),(1180.,780.));
+        rt.frame(0.5);
+        let wash=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("ambient-wash")).unwrap();
+        assert!(wash.loop_phase.is_none(),"{wash:?}");
+        for _ in 0..20 {assert!(!rt.step_headless(0.05),"ambient-on idle or stale dashboard should be resting");}
+    }
+    let mut hot=preview(fixture(OpState::Preheat,false,0),(1180.,780.));
+    assert!(hot.frame(0.25),"explicit ambient effect should animate during a fresh simulated active state");
+    assert!(hot.elements().iter().any(|e|e.key.as_deref()==Some("ambient-wash")&&e.loop_phase.is_some()));
+    let mut reduced=preview(fixture(OpState::Preheat,false,1),(1180.,780.));
+    reduced.frame(0.5);
+    assert!(reduced.find("ambient-wash").is_none(),"reduced motion suppresses the decorative wash");
+}
+
+#[test]
 fn pending_session_card_export_blocks_update_restart() {
     let mut s=State::default();
     assert!(!s.update_local_work_pending());

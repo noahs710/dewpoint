@@ -29,6 +29,19 @@ fn service_poll_interval(
     }
 }
 
+/// A live microphone's continuously changing meter is rendered only in
+/// Settings. Keep the newest raw status for subsequent views and voice logic,
+/// but do not repaint the entire idle Control Deck for hidden meter activity.
+fn host_status_paint_changed(old: Option<&HostStatus>, new: &HostStatus, show_meter: bool) -> bool {
+    let Some(old) = old else { return true; };
+    if show_meter { return old != new; }
+    let mut comparable=old.clone();
+    if let (Some(prior),Some(next))=(comparable.voice_status.as_mut(),new.voice_status.as_ref()) {
+        prior.input_level=next.input_level;
+    }
+    comparable != *new
+}
+
 /// A resident voice-output model belongs only to an accepted live listening
 /// state and an enabled spoken-reply preference. An in-flight mute/stop wins
 /// over the previous listening snapshot, so stale status cannot rewarm it.
@@ -500,8 +513,17 @@ impl State {
             return false;
         };
         let action = self.service_ui.pending_control.take();
+        // Explicit controls and Settings admission affordances must reflect
+        // completion even if the service state itself did not change. Other
+        // pages should sleep after indistinguishable background polls.
+        let mut changed = action.is_some() || self.page==6;
         match result {
             Ok(mut reply) => {
+                changed |= host_status_paint_changed(self.service_ui.status.as_ref(), &reply.status, self.page==6)
+                    || reply.result.is_err() || reply.inputs.is_some() || !reply.routes.is_empty()
+                    || !reply.api_publication_errors.is_empty();
+                let previous_note=self.service_ui.note.clone();
+                let previous_voice_held=self.service_ui.local_voice_held;
                 if let Some(action) = &action {
                     if let Some(lane) = action_lane(action) {
                         self.service_ui
@@ -553,9 +575,11 @@ impl State {
                 } else {
                     self.service_ui.note = None;
                 }
+                changed |= previous_note != self.service_ui.note || previous_voice_held != self.service_ui.local_voice_held;
                 self.service_ui.routes.extend(reply.routes);
             }
             Err(e) => {
+                changed = true;
                 if matches!(&action,Some(HostRequest::VoicePrefs(_))) {
                     if let Some(editor)=&mut self.service_ui.wake_editor { editor.pending=None; }
                 }
@@ -572,7 +596,7 @@ impl State {
                 self.service_ui.note = Some(format!("Service worker unavailable: {e:?}"));
             }
         }
-        true
+        changed
     }
     pub(crate) fn poll_service_runtime(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.poll_default_voice_setup();
@@ -1978,7 +2002,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         let (editor_hint, editor_hint_color) = wake_editor_status(&editor.edit.text, valid, editor.pending.is_some());
         body = body.child(crate::text_fields::single_line(&editor.edit, TextStyle::new(12., 500.))
             .key("service-voice-wake-input").label("Your wake phrase").max_len(40).w_full().h(37.).px(10.).radius(8.)
-            .fill(ca(p.base, 0.5)).border(1., ca(p.tint, 0.3)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
+            .fill(p.inset_surface()).border(1., ca(p.tint, 0.3)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
             .align(rune::Align::Center).align_y(rune::Align::Center)
             .placeholder("Type a new wake phrase",crate::c(DIM))
             .invalid(!editor.edit.text.trim().is_empty()&&!valid).disabled(!edit_ready)
@@ -2006,7 +2030,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let phrase=alias.text.trim().to_ascii_lowercase();
     let valid=VoicePrefs::valid_alias(&phrase,target)&&prefs.aliases.len()<12;
     advanced=advanced.child(label("Status shortcuts only · No heating controls",11.,500.,MUTED).w_full().wrap())
-        .child(crate::text_fields::single_line(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").max_len(40).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
+        .child(crate::text_fields::single_line(alias,TextStyle::new(13.,500.)).key("alias-input").label("Shortcut phrase").max_len(40).w_full().h(32.).px(8.).radius(8.).fill(p.inset_surface()).color(crate::c(TEXT)).placeholder("Example: power report",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.alias.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).child(button(p,"alias-target",target,true).on_press(|s:&mut State|s.service_ui.alias_target=(s.service_ui.alias_target+1)%10))
         .child(button(p,"alias-add","Save shortcut",prefs_eligible&&valid).on_press(move|s:&mut State|{
             let mut next=current_voice_prefs(s);
@@ -2025,7 +2049,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
     let vocab=s.service_ui.vocab.as_ref().unwrap_or(&empty);
     let words=VoicePrefs::vocabulary_words(&vocab.text);
     advanced=advanced.child(label("Recognition hints only · No commands",11.,500.,MUTED).w_full().wrap())
-        .child(crate::text_fields::single_line(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").max_len(96).w_full().h(32.).px(8.).radius(8.).fill(ca(p.base,0.5)).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
+        .child(crate::text_fields::single_line(vocab,TextStyle::new(13.,500.)).key("vocab-input").label("Recognition words").max_len(96).w_full().h(32.).px(8.).radius(8.).fill(p.inset_surface()).color(crate::c(TEXT)).placeholder("Example: citrus, jesse james, rig",crate::c(DIM)).on_edit_opt(|s:&mut State|Some(s.service_ui.vocab.get_or_insert_with(||TextEdit::new("")))))
         .child(row().gap(6.).center_y()
             .child(label(if prefs.vocabulary.is_empty(){"No saved words.".into()}else{prefs.vocabulary.join(" · ")},11.,500.,MUTED).grow(1.).wrap())
             .child(button(p,"vocab-save","Save words",prefs_eligible).on_press(move|s:&mut State|{
@@ -2743,6 +2767,48 @@ mod tests {
         assert_eq!(service_poll_interval(true, false, Some(Listening), false), slow);
         assert_eq!(service_poll_interval(false, false, Some(Listening), false), None);
         assert_eq!(service_poll_interval(true, true, Some(Listening), true), None);
+    }
+
+    #[test]
+    fn idle_service_poll_is_paint_quiet_but_preserves_meter_and_semantic_changes() {
+        use crate::engine_session::{EngineSession, ServiceShutdown};
+        let (session,observed)=EngineSession::fake_service_fixture().unwrap();
+        let (mut s,owner)=State::from_owned_session(session);
+        s.page(0);
+        let poll=|s:&mut State|{
+            s.bridge.request_service(HostRequest::Poll).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(2);
+            loop {
+                let repaint=s.poll_service_receipt();
+                if !s.bridge.service_pending(){break repaint;}
+                assert!(Instant::now()<deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        assert!(poll(&mut s),"initial status must paint");
+        let old=s.service_ui.status.as_ref().unwrap().clone();
+        for _ in 0..10 {assert!(!poll(&mut s),"identical background Poll forced a repaint");}
+        assert_eq!(s.service_ui.status.as_ref(),Some(&old));
+        s.page(6);
+        assert!(poll(&mut s),"Settings must reflect pending-control release");
+        s.page(0);
+        s.service_ui.pending_control=Some(HostRequest::Poll);
+        assert!(poll(&mut s),"explicit control completion must paint");
+        let mut status=old;
+        status.voice_status=Some(dewpoint_voice::VoiceStatus{
+            state:VoiceState::Listening,detail:String::new(),last_phrase:None,last_phrase_seq:0,last_command:None,last_command_at:None,input_level:0.,engine:"fixture".into(),partial_phrase:None,wake_enabled:true,wake_word:"fixture".into(),phrase_window_ms:3000,wake_armed:false,wake_armed_remaining_ms:0,
+        });
+        let mut next=status.clone();
+        next.voice_status.as_mut().unwrap().input_level=0.3;
+        assert!(!host_status_paint_changed(Some(&status),&next,false));
+        assert!(host_status_paint_changed(Some(&status),&next,true));
+        next.voice_status.as_mut().unwrap().partial_phrase=Some("fixture caption".into());
+        assert!(host_status_paint_changed(Some(&status),&next,false));
+        next.voice_status.as_mut().unwrap().state=VoiceState::Muted;
+        assert!(host_status_paint_changed(Some(&status),&next,false));
+        assert!(observed().is_empty());
+        drop(s);
+        assert_eq!(owner.shutdown(Duration::from_secs(2)).unwrap().services,ServiceShutdown::Verified);
     }
 
     #[test]

@@ -256,7 +256,7 @@ fn timeline(p: Palette, rows: &[&Entry], first: NaiveDate, last: NaiveDate) -> E
             .radius(7.)
             .padding(2.)
             .center()
-            .fill(ca(p.base, 0.32))
+            .fill(p.inset_surface())
             .child(el().grow(1.));
         if n > 0 {
             let top = crate::mix(hue, 0xffffff, 0.24);

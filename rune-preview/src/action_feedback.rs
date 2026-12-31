@@ -311,6 +311,11 @@ impl Feedback {
         *next = Some(Notice { kind, message: text.into(), receipt: Some(session.id) });
     }
 
+    pub(crate) fn generation(&self) -> u64 { self.generation }
+    pub(crate) fn dismiss_if_generation(&mut self, generation: u64) {
+        if self.generation == generation { self.dismiss(); }
+    }
+    pub(crate) fn reading(&mut self, reading: bool) { self.reading = reading; }
     pub fn visible(&self) -> Option<&Notice> {
         self.visible.then_some(self.observed.as_ref()).flatten()
     }
@@ -326,6 +331,10 @@ impl Feedback {
     }
     /// The Rune frame clock is monotonic. An unchanged acknowledged receipt cannot restart its timer.
     pub fn observe(&mut self, next: Option<Notice>, now: f64) -> (bool, Option<Duration>) {
+        self.observe_with_duration(next, now, ToastOptions::DEFAULT.duration)
+    }
+
+    pub fn observe_with_duration(&mut self, next: Option<Notice>, now: f64, duration: u8) -> (bool, Option<Duration>) {
         if !now.is_finite() {
             return (false, None);
         }
@@ -339,7 +348,10 @@ impl Feedback {
             }
             self.expires = next
                 .as_ref()
-                .and_then(|n| n.kind.duration())
+                .and_then(|n| n.kind.duration().map(|minimum| {
+                    let seconds = f64::from(duration.clamp(2, 15));
+                    if matches!(n.kind, Kind::Denied | Kind::Notice) { seconds.max(minimum) } else { seconds }
+                }))
                 .map(|seconds| now + seconds);
             self.visible = next.is_some() && (!continuing || self.visible || next.as_ref().is_some_and(|n| matches!(n.kind, Kind::Denied | Kind::Notice)));
             if !self.visible { self.expires = None; }
@@ -358,12 +370,12 @@ impl Feedback {
         }
         let wake = self
             .expires
-            .map(|end| Duration::from_secs_f64((end - now).clamp(0.001, 7.0)));
+            .map(|end| Duration::from_secs_f64((end - now).clamp(0.001, 15.0)));
         (changed, wake)
     }
 }
 
-fn notice_copy(n: &Notice) -> String {
+pub(crate) fn notice_copy(n: &Notice) -> String {
     let mut message = n.message.split_whitespace().collect::<Vec<_>>().join(" ");
     if n.kind == Kind::Denied && !message.starts_with("Blocked:") {
         message = format!("Blocked: {message}");
@@ -373,7 +385,7 @@ fn notice_copy(n: &Notice) -> String {
     message
 }
 
-fn toast_copy(n: &Notice) -> String {
+pub(crate) fn toast_copy(n: &Notice) -> String {
     let mut message = notice_copy(n);
     if let Some((i, _)) = message.char_indices().nth(190) {
         message.truncate(i);
@@ -383,25 +395,144 @@ fn toast_copy(n: &Notice) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum ToastPlacement { TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, BottomRight, DynamicIsland }
+impl ToastPlacement {
+    pub const ALL: [Self;7] = [Self::TopLeft,Self::TopCenter,Self::TopRight,Self::BottomLeft,Self::BottomCenter,Self::BottomRight,Self::DynamicIsland];
+    pub fn from_pref(value: u64) -> Self {
+        usize::try_from(value).ok().and_then(|index| Self::ALL.get(index)).copied().unwrap_or(Self::TopLeft)
+    }
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top left", Self::TopCenter => "Top center", Self::TopRight => "Top right",
+            Self::BottomLeft => "Bottom left", Self::BottomCenter => "Bottom center", Self::BottomRight => "Bottom right",
+            Self::DynamicIsland => "Dynamic Island",
+        }
+    }
+    fn anchor(self, width: f32, height: f32) -> ([f32;4],rune::Side,rune::Align) {
+        use rune::{Side, Align};
+        let x = match self {
+            Self::TopLeft | Self::BottomLeft => 12.,
+            Self::TopCenter | Self::BottomCenter | Self::DynamicIsland => width/2.,
+            Self::TopRight | Self::BottomRight => width-12.,
+        };
+        let align = match self {
+            Self::TopLeft | Self::BottomLeft => Align::Start,
+            Self::TopCenter | Self::BottomCenter | Self::DynamicIsland => Align::Center,
+            Self::TopRight | Self::BottomRight => Align::End,
+        };
+        let bottom = matches!(self, Self::BottomLeft | Self::BottomCenter | Self::BottomRight);
+        ([x, if bottom {height-12.} else {12.},0.,0.],if bottom {Side::Top} else {Side::Bottom},align)
+    }
+}
+
+/// App-wide settings, separately from device action admission. Legacy style
+/// values remain valid, and missing customization fields get safe defaults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ToastOptions {
+    pub style: u64,
+    pub advanced: bool,
+    pub placement: ToastPlacement,
+    pub opacity: u8,
+    pub blur: u8,
+    pub reflection: u8,
+    pub width: u8,
+    pub duration: u8,
+    pub accent: bool,
+}
+impl ToastOptions {
+    pub const DEFAULT: Self = Self {
+        style: 0, advanced: false, placement: ToastPlacement::TopLeft, opacity: 12, blur: 12, reflection: 65,
+        width: 0, duration: 4, accent: true,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ToastStyle { Compact, ClearGlass, Solid }
 impl ToastStyle {
     fn from_pref(value: u64) -> Self {
         match value { 1 => Self::ClearGlass, 2 => Self::Solid, _ => Self::Compact }
     }
-    fn material(self, sigma: f32, high_contrast: bool) -> (f32, f32, f32) {
-        if high_contrast { return (1., 0., 0.36); }
+    fn material(self, options: ToastOptions, high_contrast: bool) -> (f32, f32, f32) {
+        if high_contrast { return (1., 0., 0.46); }
+        let alpha = f32::from(options.opacity.clamp(0, 45)) / 100.;
+        let blur = f32::from(options.blur.min(30));
+        let rim = 0.14 + f32::from(options.reflection.min(100)) / 500.;
         match self {
-            Self::Compact => (0.91, sigma.min(12.), 0.18),
-            Self::ClearGlass => (0.82, if sigma == 0. { 0. } else { sigma.clamp(10., 18.) }, 0.24),
-            Self::Solid => (1., 0., 0.12),
+            Self::Compact => (alpha, blur, rim),
+            Self::ClearGlass => (alpha * 0.55, blur * 1.33, rim),
+            Self::Solid => (1., 0., 0.18),
         }
     }
 }
 
-pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64, page: usize) -> Option<rune::El> {
-    use crate::{MUTED, State, TEXT, c, ca, label, mix};
-    use rune::{Align, BackdropBlur, LoopSpec, Shape, Side, col, el, row};
+pub(crate) fn diagnostic_copy(n: &Notice) -> String {
+    let status = match n.kind {
+        Kind::Pending => "Pending", Kind::Confirmed => "Verified",
+        Kind::Accepted => "Acknowledged · unverified", Kind::Preview => "Preview only",
+        Kind::Denied => "Blocked", Kind::Notice => "Notice",
+    };
+    match n.receipt {
+        Some(id) => format!("{status} · Receipt #{}", id.0),
+        None => format!("{status} · No action receipt"),
+    }
+}
+
+pub(crate) fn toast_surface(mut lens: rune::El, p: crate::Palette, options: ToastOptions) -> rune::El {
+    use crate::ca;
+    let style = ToastStyle::from_pref(options.style);
+    let (opacity, blur, rim) = style.material(options, p.high_contrast);
+    let optical = f32::from(options.reflection.min(100)) / 100.;
+    // Neutral glass, no theme, status or accent-colored fill. Only the
+    // backdrop provides color. The solid accessibility choice remains neutral.
+    lens = lens.radius(14.)
+        .fill(ca(if opacity == 1. { 0x202020 } else { 0x000000 }, opacity))
+        .border(1., ca(0xffffff, rim))
+        .shadow(4., 14., ca(0x000000, 0.27));
+    if blur > 0. {
+        lens = lens.backdrop_blur(rune::BackdropBlur::new(blur).saturate(1.));
+    }
+    if style != ToastStyle::Solid && !p.high_contrast {
+        lens = lens.linear_gradient(2.34, [
+                (0., ca(0xffffff, 0.045 * optical)),
+                (0.38, ca(0xffffff, 0.009 * optical)),
+                (1., ca(0xffffff, 0.016 * optical)),
+            ])
+            .border_linear_gradient(1., 2.20, [
+                (0., ca(0xffffff, rim + 0.24 * optical)),
+                (0.42, ca(0xffffff, rim * 0.50)),
+                (0.72, ca(0xffffff, rim * 0.40)),
+                (1., ca(0xffffff, rim + 0.11 * optical)),
+            ])
+            .box_shadow(crate::glass_surface_candidate::inset_shadow(
+                0., 0.8, 1.2, ca(0xffffff, 0.12 * optical)));
+    }
+    lens
+}
+
+/// Settings preview uses the very same rendering material as the live
+/// toast. It never inserts a fake device receipt or displaces real feedback.
+pub(crate) fn toast_sample(p: crate::Palette, options: ToastOptions) -> rune::El {
+    use crate::{TEXT, MUTED, ca, label};
+    use rune::{col, el, row};
+    let notice = Notice { kind: Kind::Confirmed, message: "Settings saved.".into(), receipt: None };
+    let mut contents = col().gap(3.).grow(1.).min_w(0.)
+        .child(label(notice.message.clone(),12.5,550.,TEXT));
+    if options.advanced {
+        contents = contents.child(label("Preview · Example notification", 10.5, 500., MUTED).wrap());
+    }
+    let mut body = row().center_y().gap(6.).w_full().min_w(0.);
+    if options.accent { body = body.child(el().size(2.,15.).radius(1.).fill(ca(0x81f4bc,0.76)).a11y_hidden()); }
+    toast_surface(col().key("toast-preview").role("img")
+        .label("Notification appearance sample").w_full().max_w(216. + f32::from(options.width.min(100)) * 1.2).min_w(0.).padding(8.)
+        .child(body.child(contents)), p, options)
+}
+
+pub(crate) fn toast(p: crate::Palette, feedback: &Feedback, width: f32, height: f32, options: ToastOptions, page: usize) -> Option<rune::El> {
+    use crate::{MUTED, State, TEXT, c, ca, label};
+    use rune::{LoopSpec, Shape, col, el, row};
     let n = feedback.visible()?;
+    let (rect, side, align) = options.placement.anchor(width,height);
     let token = feedback.generation;
     let accent = match n.kind {
         Kind::Confirmed => 0x81f4bc,
@@ -412,15 +543,22 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
         Kind::Preview => p.primary,
     };
     let compact = crate::is_narrow_window(width);
-    let card_width = if compact { 228. } else { 216. };
-    let style = ToastStyle::from_pref(style_pref);
-    let (opacity, blur, border) = style.material(p.glass.sigma(), p.high_contrast);
+    let standard_width: f32 = if compact { 228. } else { 216. };
+    let card_width = (standard_width + f32::from(options.width.min(100)) * 1.2)
+        .min((width - 24.).max(150.));
     // The active navigation lens may itself lift above the sidebar when hovered.
     // Scope the anchored layer to that lens: its paint-pass dependency covers
     // the parent sidebar and the independently lifted navigation child without
     // changing the toast position beside an anchor.
     let scope = crate::NAV.get(page).map(|nav| format!("nav-{}", nav.0)).unwrap_or_else(|| "sidebar".into());
-    let message = toast_copy(n);
+    let message = if options.advanced {
+        let mut message = notice_copy(n);
+        if let Some((i, _)) = message.char_indices().nth(260) {
+            message.truncate(i);
+            message.push('…');
+        }
+        message
+    } else { toast_copy(n) };
     let full_status = notice_copy(n);
     // One line of actual feedback, without a decorative badge or separate
     // generic heading; long errors wrap without moving the dismissal target
@@ -457,7 +595,7 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
         .role("status")
         .label(full_status)
         .no_window_drag()
-        .anchored_rect([12., 12., 0., 0.], Side::Bottom, Align::Start, 0.)
+        .anchored_rect(rect, side, align, 0.)
         .anchored_scope(scope)
         .raise()
         .paint_order(i16::MAX)
@@ -466,11 +604,7 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
         .px(7.)
         .py(4.)
         .gap(3.)
-        .radius(14.)
-        // Restrained near-neutral surface, not a saturated blue/teal card.
-        .fill(ca(mix(p.chrome_surface(), 0x171a20, 0.70), opacity))
-        .border(1., ca(0xffffff, border))
-        .shadow(4., 14., ca(0x010413, 0.38))
+
         .on_hover_change(|s: &mut State, over: bool, tx: &mut rune::Tx| {
             s.action_feedback.reading = over;
             if !over {
@@ -482,11 +616,16 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
             if s.action_feedback.generation == token {
                 s.action_feedback.dismiss();
             }
-        })
-        .child(row().center_y().gap(5.).w_full()
-            .child(el().size(2., 15.).radius(1.).fill(ca(accent, 0.76)).a11y_hidden())
-            .child(copy)
-            .child(close));
+        });
+    let mut body = row().center_y().gap(5.).w_full();
+    if options.accent {
+        body = body.child(el().size(2., 15.).radius(1.).fill(ca(accent, 0.76)).a11y_hidden());
+    }
+    lens = lens.child(body.child(copy).child(close));
+    if options.advanced {
+        lens = lens.child(label(diagnostic_copy(n), 10.5, 500., MUTED)
+            .key("action-feedback-diagnostics").w_full().wrap());
+    }
     if n.kind == Kind::Pending {
         // Low-profile activity track, not a spinning badge or an inferred
         // numerical progress percentage. The existing reduced-motion path
@@ -494,35 +633,11 @@ pub fn toast(p: crate::Palette, feedback: &Feedback, width: f32, style_pref: u64
         let track = card_width - 14.;
         let shine = el().w(track * 0.33).h(2.).radius(1.)
             .fill(ca(accent, 0.75))
-            .looping(LoopSpec::slide(1.18, [-0.82, 0.], [3., 0.]).easing(rune::Easing::LINEAR));
+            .looping(LoopSpec::slide(1.18, [-0.82, 0.], [3., 0.]).easing(rune::Easing::LINEAR).fps(24.));
         lens = lens.child(el().key("action-progress").w_full().h(2.).radius(1.)
             .fill(ca(accent, 0.13)).clip_rounded(1.).a11y_hidden().child(shine));
     }
-    if blur > 0. {
-        lens = lens.backdrop_blur(BackdropBlur::new(blur).saturate(1.06));
-    }
-    if style != ToastStyle::Solid && !p.high_contrast {
-        // Real backdrop blur with an asymmetric optical rim and gentle inset
-        // highlights. The clear variant transmits more of the background, while
-        // compact remains regular glass. No-frost keeps the rim, whereas
-        // Solid and high contrast remain visually simple.
-        let pearl = p.pearl();
-        let glass_light = p.glass.light();
-        let optical = if style == ToastStyle::ClearGlass { 1. } else { 0.62 };
-        lens = lens.linear_gradient(2.34, [
-                (0., ca(pearl, (0.045 + 0.06 * glass_light) * optical)),
-                (0.38, ca(pearl, 0.012)),
-                (1., ca(p.base, 0.055)),
-            ])
-            .border_linear_gradient(1., 2.20, [
-                (0., ca(pearl, border + 0.14 * glass_light * optical)),
-                (0.42, ca(pearl, 0.10)),
-                (0.72, ca(p.secondary, 0.075 * optical)),
-                (1., ca(pearl, border + 0.08 * glass_light * optical)),
-            ])
-            .box_shadow(crate::glass_surface_candidate::inset_shadow(
-                0., 0.8, 1.2, ca(pearl, 0.10 * glass_light * optical)));
-    }
+    lens = toast_surface(lens, p, options);
     Some(lens.mount_whole().transition(rune::Transition::asymmetric(
         rune::Transition::offset(0., -4.),
         rune::Transition::none(),
@@ -542,25 +657,47 @@ mod tests {
     fn toast_styles_are_distinct_and_unknown_preference_uses_compact() {
         assert_eq!(ToastStyle::from_pref(0), ToastStyle::Compact);
         assert_eq!(ToastStyle::from_pref(99), ToastStyle::Compact);
-        let compact = ToastStyle::from_pref(0).material(8., false);
-        let clear = ToastStyle::from_pref(1).material(8., false);
-        let solid = ToastStyle::from_pref(2).material(8., false);
+        let compact = ToastStyle::from_pref(0).material(ToastOptions::DEFAULT, false);
+        let clear = ToastStyle::from_pref(1).material(ToastOptions::DEFAULT, false);
+        let solid = ToastStyle::from_pref(2).material(ToastOptions::DEFAULT, false);
         assert!(clear.0 < compact.0 && compact.0 < solid.0);
-        assert!(clear.0 >= 0.80 && clear.0 <= 0.84);
-        assert!(compact.0 >= 0.90);
+        assert!(clear.0 < 0.08);
+        assert!(compact.0 <= 0.12);
         assert!(clear.1 > compact.1 && compact.1 > solid.1);
         assert_eq!(solid.0, 1.);
         assert_eq!(solid.1, 0.);
         // No frost is distinct from explicit high contrast/opaque material.
-        let no_frost = ToastStyle::from_pref(1).material(0., false);
+        let no_frost = ToastStyle::from_pref(1).material(ToastOptions { blur: 0, ..ToastOptions::DEFAULT }, false);
         assert_eq!(no_frost.0, clear.0);
         assert_eq!(no_frost.1, 0.);
         for pref in 0..=2 {
-            let material = ToastStyle::from_pref(pref).material(8., true);
+            let material = ToastStyle::from_pref(pref).material(ToastOptions::DEFAULT, true);
             assert_eq!(material.0, 1.);
             assert_eq!(material.1, 0.);
             assert!(material.2 >= 0.30);
         }
+    }
+
+    #[test]
+    fn advanced_toast_diagnostic_status_is_precise_and_timing_respects_warnings() {
+        let n = Notice { kind: Kind::Accepted, message: "Select slot 3 — unverified".into(), receipt: Some(ActionId(42)) };
+        assert_eq!(diagnostic_copy(&n), "Acknowledged · unverified · Receipt #42");
+        assert!(toast_copy(&n).contains("unverified"));
+        let mut feedback = Feedback::default();
+        feedback.observe_with_duration(Some(n), 0., 15);
+        assert!(feedback.visible().is_some());
+        feedback.observe_with_duration(feedback.observed.clone(), 14., 2);
+        assert!(feedback.visible().is_some(), "existing deadline does not restart or shorten");
+        feedback.observe_with_duration(feedback.observed.clone(), 15., 2);
+        assert!(feedback.visible().is_none());
+        let warning = Notice { kind: Kind::Denied, message: "Link lost".into(), receipt: None };
+        feedback.observe_with_duration(Some(warning.clone()), 20., 2);
+        feedback.observe_with_duration(Some(warning.clone()), 26., 2);
+        assert!(feedback.visible().is_some());
+        feedback.observe_with_duration(Some(warning), 27., 2);
+        assert!(feedback.visible().is_none());
+        assert_eq!(ToastStyle::ClearGlass.material(ToastOptions { opacity: 0,
+            blur: 0, reflection: 0, ..ToastOptions::DEFAULT }, false).0, 0.);
     }
 
     #[test]

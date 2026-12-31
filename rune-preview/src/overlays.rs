@@ -7,14 +7,18 @@ use rune::{El, ScrollSpec, col, el, row};
 /// for the explicit high-contrast preference. Clear/no-frost still transmits
 /// the backdrop; it is not equivalent to reduce transparency.
 fn sheet_opacity(glass: crate::glass_surface_candidate::Glass, high_contrast: bool) -> f32 {
-    // The modal already has a dark scrim behind it. Leave enough transmitted
-    // backdrop for optical depth, but use a denser regular material than
-    // navigation because titles, explanations and actions need legibility.
-    if high_contrast { 1. } else { (0.76 + glass.tint() * 0.16).min(0.86) }
+    // The modal already has a neutral scrim; the sheet is transparent
+    // in Clear and must not independently recreate an opaque plate.
+    if high_contrast { 1. } else { glass.tint() }
 }
 
 pub(crate) fn sheet_panel(p: Palette) -> El {
-    crate::glass_surface_candidate::chrome(p)
+    // Functional overlays need to separate their own text from the busy
+    // content behind them. Use a small neutral frost, not a dark tinted slab.
+    let optical = if !p.high_contrast && p.glass.sigma() < 8. {
+        Palette { glass:p.glass.with_value(0,8), ..p }
+    } else { p };
+    crate::glass_surface_candidate::chrome(optical)
         .radius(20.)
         .fill(ca(p.chrome_surface(), sheet_opacity(p.glass, p.high_contrast)))
         .shadow(10., 34., ca(0x000000, 0.44))
@@ -36,7 +40,7 @@ pub(crate) fn sheet_action(
             SheetAction::Primary | SheetAction::Destructive =>
                 (ca(accent, 1.), crate::palette::accent_foreground(accent)),
             SheetAction::Secondary => if p.high_contrast { (ca(0xffffff, 0.11), TEXT) }
-                else { (ca(p.chrome_surface(), 0.58), TEXT) },
+                else { (p.inset_surface(), TEXT) },
         }
     };
     let prominent = matches!(emphasis, SheetAction::Primary | SheetAction::Destructive);
@@ -52,7 +56,7 @@ pub(crate) fn sheet_action(
         button.linear_gradient(2.3, [
                 (0., ca(pearl, 0.065 + 0.045 * light)),
                 (0.42, ca(pearl, 0.012)),
-                (1., ca(p.base, 0.06)),
+                (1., ca(0x000000, 0.0)),
             ])
             .border_linear_gradient(1., 2.25, [
                 (0., ca(pearl, 0.20 + 0.12 * light)),
@@ -557,8 +561,8 @@ mod result_modal_tests {
         use crate::glass_surface_candidate::Glass;
         let clear = sheet_opacity(Glass::from_levels([1, 0, 2]), false);
         let dense = sheet_opacity(Glass::from_levels([2, 2, 0]), false);
-        assert!(clear >= 0.75 && clear < 0.8);
-        assert!(dense > clear && dense <= 0.86);
+        assert_eq!(clear, 0.0);
+        assert!(dense > clear && dense <= 0.51);
         assert_eq!(sheet_opacity(Glass::from_levels([0, 0, 2]), false), clear);
         assert_eq!(sheet_opacity(Glass::from_levels([0, 2, 0]), false), dense);
         assert_eq!(sheet_opacity(Glass::from_levels([0, 0, 2]), true), 1.);

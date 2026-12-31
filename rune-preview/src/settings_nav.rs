@@ -34,7 +34,7 @@ pub(crate) fn color_swatch(color:u32,selected:bool,enabled:bool)->El{
 }
 
 pub(crate) fn tab_bar(p:Palette)->El{
-    row().w_full().min_w(0.).gap(4.).padding(4.).radius(12.).fill(ca(p.base,0.32)).flex_wrap()
+    row().w_full().min_w(0.).gap(4.).padding(4.).radius(12.).fill(p.inset_surface()).flex_wrap()
 }
 
 pub(crate) fn tab(p:Palette,title:impl Into<String>,active:bool)->El{
@@ -311,7 +311,7 @@ const OPTIONS: &[Route] = &[
     (None, None, "odometer", "settings-device-value-Odometer time", Some("device-details"), "Odometer"),
     (None, None, "windows startup", "windows-startup-toggle", None, "Windows startup"),
     (None, None, "bluetooth scan reconnect pairing picker", "settings-device-picker", None, "Bluetooth device"),
-    (Some(APPEARANCE), None, "toast toasts notification style compact solid", "appearance-toast-style", None, "Toast style"),
+    (Some(APPEARANCE), None, "toast toasts notification style compact solid clear glass advanced simple diagnostic notification duration opacity preview placement position dynamic island", "appearance-toast-style", None, "Toast style"),
     (Some(APPEARANCE), None, "blur frost frosting glass", "glass-blur-slider", None, "Backdrop blur"),
     (Some(APPEARANCE), None, "refraction bending", "glass-refraction-slider", None, "Refraction"),
     (Some(APPEARANCE), None, "reflection reflections light", "glass-light-slider", None, "Reflections"),

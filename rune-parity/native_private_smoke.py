@@ -58,6 +58,8 @@ def parse_args(argv=None):
                         help="desired native client size; repeat for up to four sizes")
     parser.add_argument("--sample-seconds", type=finite_seconds, default=2.0)
     parser.add_argument("--sample-interval-ms", type=int, choices=range(100, 1001, 50), default=250)
+    parser.add_argument("--gpu-counters", action="store_true",
+                        help="opt-in per-owned-process Windows GPU Engine PDH samples (1 s intervals)")
     args = parser.parse_args(argv)
     if len(args.size) > 4 or len(set(args.size)) != len(args.size):
         parser.error("request at most four distinct client sizes")
@@ -112,6 +114,130 @@ def sample_summary(samples, elapsed, logical_cpus):
         "private_bytes_max_sampled": max(s["private_bytes"] for s in samples),
         "sample_count": len(samples),
     }
+
+
+# Values are individually formatted Windows GPU engine percentages, not
+# whole-adapter utilization: multiple concurrent engines need not sum to 100.
+PDH_MORE_DATA = 0x800007D2
+PDH_FMT_DOUBLE = 0x00000200
+PDH_FMT_NOCAP100 = 0x00008000
+
+
+class PDH_VALUE(w.Structure):
+    _fields_ = [("status", t.DWORD), ("value", w.c_double)]
+
+
+class PDH_ITEM(w.Structure):
+    _fields_ = [("name", t.LPWSTR), ("value", PDH_VALUE)]
+
+
+def owned_gpu_sample(pid, rows):
+    """Reject all other PIDs and invalid/non-finite or duplicate engine values."""
+    engines, invalid, seen = [], 0, set()
+    for name, status, value in rows:
+        if not isinstance(name, str):
+            continue
+        match = re.fullmatch(r"pid_([0-9]+)_.+_engtype_(.+)", name, re.IGNORECASE)
+        if not match or int(match.group(1)) != pid:
+            continue
+        key = name.casefold()
+        if key in seen:
+            # Duplicate identities cannot be resolved reliably; do not double
+            # count or silently pick one. Mark this whole sample incomplete.
+            invalid += 1
+            engines = [e for e in engines if e["name"].casefold() != key]
+            continue
+        seen.add(key)
+        if status not in (0, 1) or not math.isfinite(value) or not 0 <= value <= 100:
+            invalid += 1
+            continue
+        engines.append({"name": name, "engine_type": match.group(2), "percent": value})
+    return {"status": ("partial" if invalid else "ok") if engines else "unavailable",
+            "engines": engines, "invalid_owned_instances": invalid,
+            "max_engine_percent": max((e["percent"] for e in engines), default=None),
+            "sum_3d_engine_percent": (sum(e["percent"] for e in engines if e["engine_type"].casefold() == "3d")
+                                      if any(e["engine_type"].casefold() == "3d" for e in engines) else None)}
+
+
+def gpu_sample_summary(samples):
+    valid = [s for s in samples if s.get("status") == "ok"]
+    busiest = [s["max_engine_percent"] for s in valid]
+    three_d = [s["sum_3d_engine_percent"] for s in valid if s["sum_3d_engine_percent"] is not None]
+    return {"status": ("ok" if len(valid) == len(samples) else "partial") if valid else "unavailable",
+            "sample_count": len(samples), "valid_sample_count": len(valid),
+            "max_engine_percent_mean": statistics.mean(busiest) if busiest else None,
+            "max_engine_percent_median": statistics.median(busiest) if busiest else None,
+            "max_engine_percent_peak": max(busiest, default=None),
+            "sum_3d_engine_percent_mean": statistics.mean(three_d) if three_d else None,
+            "sum_3d_engine_valid_sample_count": len(three_d)}
+
+
+class GpuEngineCounter:
+    """Single-query PDH sampler; no shell, process search or external state."""
+    def __init__(self, pid):
+        self.pid = pid
+        self.query = t.HANDLE()
+        self.counter = t.HANDLE()
+        self.failure = None
+        try:
+            lib = w.WinDLL("pdh")
+            def bind(api, args):
+                fn = getattr(lib, api)
+                fn.argtypes, fn.restype = args, t.DWORD
+                return fn
+            self.open_query = bind("PdhOpenQueryW", [t.LPCWSTR, w.c_size_t, w.POINTER(t.HANDLE)])
+            self.add_counter = bind("PdhAddEnglishCounterW", [t.HANDLE, t.LPCWSTR, w.c_size_t, w.POINTER(t.HANDLE)])
+            self.collect = bind("PdhCollectQueryData", [t.HANDLE])
+            self.get_array = bind("PdhGetFormattedCounterArrayW", [t.HANDLE, t.DWORD, w.POINTER(t.DWORD), w.POINTER(t.DWORD), w.c_void_p])
+            self.close_query = bind("PdhCloseQuery", [t.HANDLE])
+            self._check(self.open_query(None, 0, w.byref(self.query)), "open query")
+            # A provider may not support partial wildcard expansion. Use a
+            # standard wildcard path and strictly filter returned engine names
+            # before constructing any persistable records or summaries.
+            self._check(self.add_counter(self.query, r"\GPU Engine(*)\Utilization Percentage", 0, w.byref(self.counter)), "add GPU counter")
+            self._check(self.collect(self.query), "prime GPU counter")
+        except Exception as exc:
+            self.failure = str(exc)
+            self.close()
+
+    @staticmethod
+    def _check(status, action):
+        if status:
+            raise RuntimeError(f"PDH {action}: 0x{status:08x}")
+
+    def close(self):
+        if self.query:
+            self.close_query(self.query)
+            self.query = t.HANDLE()
+
+    def sample(self):
+        if self.failure:
+            return {"status": "unavailable", "reason": self.failure, "engines": []}
+        try:
+            self._check(self.collect(self.query), "collect")
+            # Bounded retry accommodates engine instance count changes between
+            # array sizing and retrieval; never allocate unbounded buffers.
+            fmt = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100
+            size, count = t.DWORD(), t.DWORD()
+            for _ in range(3):
+                status = self.get_array(self.counter, fmt, w.byref(size), w.byref(count), None)
+                if status != PDH_MORE_DATA:
+                    self._check(status, "size GPU array")
+                if not 0 < size.value <= 16 * 1024 * 1024:
+                    raise RuntimeError("PDH GPU array size unavailable or exceeds bound")
+                buf = w.create_string_buffer(size.value)
+                status = self.get_array(self.counter, fmt, w.byref(size), w.byref(count), buf)
+                if status == PDH_MORE_DATA:
+                    continue
+                self._check(status, "read GPU array")
+                if count.value * w.sizeof(PDH_ITEM) > w.sizeof(buf):
+                    raise RuntimeError("PDH GPU array count exceeds allocated data")
+                items = w.cast(buf, w.POINTER(PDH_ITEM))
+                return owned_gpu_sample(self.pid, ((items[i].name, items[i].value.status,
+                                                   items[i].value.value) for i in range(count.value)))
+            raise RuntimeError("PDH GPU array changed size repeatedly")
+        except Exception as exc:
+            return {"status": "unavailable", "reason": str(exc), "engines": []}
 
 
 class STARTUPINFO(w.Structure):
@@ -301,7 +427,12 @@ def run(args):
                "launch_flags": ["--preview"], "dpi_context_set": dpi_context_set, "input_desktop_before": input_before,
                "foreground_known": bool(fg), "foreground_unchanged": False, "native_main": None,
                "graceful_close": False, "forced_cleanup": False, "cleanup_confirmed": False, "measurements": [],
-               "synthetic_initial": initial, "limitations": LIMITATIONS}
+               "synthetic_initial": initial, "limitations": LIMITATIONS.copy()}
+    if args.gpu_counters:
+        receipt["gpu_counters_requested"] = True
+        receipt["limitations"][1] = ("CPU, memory and GPU Engine counters are scoped to the owned preview PID only; "
+                                    "child processes, GPU memory and FPS are not measured. GPU data can be unavailable.")
+        receipt["limitations"].append("Max engine percentage means busiest single sampled GPU engine, not total GPU utilization. Summed 3D engines may exceed 100%.")
     desktop = None
     pi = PROCESSINFO()
     try:
@@ -349,18 +480,32 @@ def run(args):
             time.sleep(0.5)
             before = win.owned_main(desktop, pi, hwnd)
             started = time.monotonic()
-            samples = []
+            samples, gpu_samples = [], []
             period = args.sample_interval_ms / 1000
-            while True:
-                observed = win.owned_main(desktop, pi, hwnd)
-                sample = win.sample(pi.hProcess)
-                elapsed = time.monotonic() - started
-                sample["t_s"] = elapsed
-                sample["client_size"] = dimensions(observed["client"])
-                samples.append(sample)
-                if elapsed >= args.sample_seconds:
-                    break
-                time.sleep(min(period, args.sample_seconds - elapsed))
+            gpu = GpuEngineCounter(pi.dwProcessId) if args.gpu_counters else None
+            next_gpu = 1.0
+            try:
+                while True:
+                    observed = win.owned_main(desktop, pi, hwnd)
+                    elapsed = time.monotonic() - started
+                    # PDH rate counters must be primed first and need a
+                    # nonzero interval; do not measure during resize/settle.
+                    if gpu is not None and elapsed >= next_gpu:
+                        gpu_sample = gpu.sample()
+                        gpu_sample["t_s"] = time.monotonic() - started
+                        gpu_samples.append(gpu_sample)
+                        next_gpu = gpu_sample["t_s"] + 1.0
+                    sample = win.sample(pi.hProcess)
+                    elapsed = time.monotonic() - started
+                    sample["t_s"] = elapsed
+                    sample["client_size"] = dimensions(observed["client"])
+                    samples.append(sample)
+                    if elapsed >= args.sample_seconds:
+                        break
+                    time.sleep(min(period, args.sample_seconds - elapsed))
+            finally:
+                if gpu is not None:
+                    gpu.close()
             after = win.owned_main(desktop, pi, hwnd)
             initial_size = dimensions(before["client"])
             observed_sizes = [sample["client_size"] for sample in samples] + [dimensions(after["client"])]
@@ -369,6 +514,9 @@ def run(args):
             measurement = {"requested_client": list(target) if target else None, "resize": resize,
                            "before": before, "after": after, "geometry_stable": stable, "requested_exact_during_sample": exact,
                            "samples": samples, "summary": sample_summary(samples, samples[-1]["t_s"] - samples[0]["t_s"], os.cpu_count() or 1)}
+            if args.gpu_counters:
+                measurement["gpu_samples"] = gpu_samples
+                measurement["gpu_summary"] = gpu_sample_summary(gpu_samples)
             receipt["measurements"].append(measurement)
         receipt["owned_windows_before_close"] = win.owned_windows(desktop, pi.dwProcessId)
         win.owned_main(desktop, pi, hwnd)  # check owner/desktop immediately before WM_CLOSE

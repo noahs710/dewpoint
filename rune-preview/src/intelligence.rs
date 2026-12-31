@@ -546,7 +546,7 @@ fn input(p: Palette, edit: &TextEdit, ask: bool) -> El {
         .focus_ring(2., 1., ca(p.secondary, 0.8))
         .px(10.)
         .radius(10.)
-        .fill(ca(p.base, 0.52))
+        .fill(p.inset_surface())
         .color(c(TEXT))
         .placeholder(hint, c(MUTED))
         .on_edit_opt(move |s: &mut State| {

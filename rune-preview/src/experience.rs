@@ -12,6 +12,7 @@ pub struct Experience {
     pub layout: Option<Value>,
     pub(crate) appearance_tab: crate::appearance_controls::Tab,
     pub(crate) inline_preference_drag: Option<(String, &'static str, Value)>,
+    pub(crate) toast_preference_drag: Option<(&'static str, u8)>,
     pub moving_card: Option<usize>,
     pub(crate) dashboard_drag: Option<crate::bound_pages::dashboard::ModuleDrag>,
     pub(crate) dashboard_module_rects: [Option<[f32; 4]>;crate::layout_editor::MODULES.len()],
@@ -436,7 +437,7 @@ pub fn choice(
 
 pub(crate) fn segments() -> El {
     row().min_w(0.).center_y().flex_wrap().gap(3.)
-        .padding(3.).radius(11.).fill(ca(0x000000, 0.19))
+        .padding(3.).radius(11.).fill(ca(0xffffff, 0.025))
 }
 
 pub(crate) fn segment(p: Palette, title: impl Into<String>, selected: bool) -> El {
@@ -446,7 +447,7 @@ pub(crate) fn segment(p: Palette, title: impl Into<String>, selected: bool) -> E
         .focus_ring(2., 1., c(p.secondary))
         .child(label(title, 13., if selected { 650. } else { 500. }, if selected { p.primary } else { TEXT }));
     let node = if selected {
-        node.fill(ca(p.primary, 0.13)).border(1., ca(p.primary, 0.48))
+        crate::glass_surface_candidate::lens(node, p)
     } else { node };
     crate::interactive_feedback(node, p.primary, true)
 }
@@ -486,7 +487,7 @@ fn accent_input(edit: &TextEdit, p: Palette) -> El {
         .radius(8.)
         .align(rune::Align::Center)
         .align_y(rune::Align::Center)
-        .fill(ca(p.base, 0.6))
+        .fill(p.inset_surface())
         .color(c(TEXT))
         .on_edit_opt(move |s: &mut State| {
             Some(s.experience.accent.get_or_insert_with(|| TextEdit::new(format!("{:06X}", p.primary))))
@@ -611,32 +612,29 @@ pub fn ambient(p: Palette, s: &State, snap: &Snapshot) -> El {
     if s.experience.setting("ambient") != 1 || s.experience.setting("a11y_motion") == 1 {
         return wallpaper;
     }
-    let hot = snap.live.heating && !snap.live.stale;
+    // Idle ambient effects keep the same decorative composition but do not
+    // continuously invalidate the backdrop beneath every glass panel. Only a
+    // fresh active temperature session admits the decorative animation.
+    let hot = snap.connection.status == dewpoint_core::snapshot::ConnStatus::Connected
+        && snap.device.is_some() && snap.carta.is_none() && !snap.live.stale
+        && (snap.live.heating || snap.live.state.is_heating());
     let light = |color| crate::palette::limit_luminance(color, crate::background::MAX_WALLPAPER_LUMINANCE);
-    let mut stars=el().absolute(0.,0.).w_full().h_full().a11y_hidden();
+    let mut stars=el().key("ambient-stars").absolute(0.,0.).w_full().h_full().a11y_hidden();
     for i in 0..24{
         let size=2.+(i%4) as f32;
-        stars=stars.child(el().absolute(((i*283)%1536) as f32,((i*157)%925) as f32).size(size,size).radius(size/2.).fill(ca(light(if hot{0xffbc80}else{p.secondary}),0.55)).looping(rune::LoopSpec::opacity(2.5+(i%6) as f64,i as f64*0.11,0.05,0.9)));
+        let star=el().absolute(((i*283)%1536) as f32,((i*157)%925) as f32).size(size,size).radius(size/2.).fill(ca(light(if hot{0xffbc80}else{p.secondary}),0.55));
+        stars=stars.child(if hot {star.looping(rune::LoopSpec::opacity(2.5+(i%6) as f64,i as f64*0.11,0.05,0.9).fps(24.))}
+            else {star.opacity(0.25+(i%6) as f32*0.1)});
     }
+    let wash=el().key("ambient-wash").absolute(0., 0.).w_full().h_full()
+        .gradient(
+            ca(light(if hot { 0xff7438 } else { p.primary }), 0.18 * atmosphere as f32 / 100.),
+            ca(light(p.secondary), 0.03 * atmosphere as f32 / 100.));
     el().absolute(0., 0.)
         .w_full()
         .h_full()
         .child(wallpaper).child(stars)
-        .child(
-            el().absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .gradient(
-                    ca(light(if hot { 0xff7438 } else { p.primary }), 0.18 * atmosphere as f32 / 100.),
-                    ca(light(p.secondary), 0.03 * atmosphere as f32 / 100.),
-                )
-                .looping(rune::LoopSpec::opacity(
-                    if hot { 3. } else { 8. },
-                    0.,
-                    0.2,
-                    1.,
-                )),
-        )
+        .child(if hot {wash.looping(rune::LoopSpec::opacity(3.,0.,0.2,1.).fps(24.))} else {wash.opacity(0.6)})
 }
 pub fn spoken(style: u64, answer: &str) -> Option<String> {
     let prefix = match style {

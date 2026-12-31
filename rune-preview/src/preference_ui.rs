@@ -398,7 +398,7 @@ pub fn api_port_editor(p: Palette, s: &State, snapshot: &Snapshot) -> El {
                     .h(32.)
                     .px(8.)
                     .radius(7.)
-                    .fill(ca(p.base, 0.42))
+                    .fill(p.inset_surface())
                     .color(c(TEXT))
                     .disabled(!eligible || stale)
                     .on_edit_opt(move |s: &mut State| s.access_port_text(g)),

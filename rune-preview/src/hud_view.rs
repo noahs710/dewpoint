@@ -387,7 +387,7 @@ fn capsule(txt: impl Into<String>, accent: u32, height: f32) -> El {
         .radius(height / 2.)
         .px(8.)
         .center()
-        .fill(ca(0x080d18, 0.54))
+        .fill(ca(0xffffff, 0.035))
         .linear_gradient(2.35,[(0.,ca(0xffffff,0.08)),(1.,ca(0xffffff,0.0))])
         .border(1., ca(0xffffff, 0.18))
         .child(label(txt, 10.5, 550., accent))
@@ -752,7 +752,7 @@ fn live_action(
         .radius(d / 2.)
         .h(d).min_h(d)
         .center()
-        .fill(if primary { c(accent) } else { ca(0x0d1421, 0.82) })
+        .fill(if primary { c(accent) } else { ca(0xffffff, 0.035) })
         .linear_gradient(2.35,[
             (0.,ca(0xffffff,if primary{0.12}else{0.15})),
             (0.65,ca(0xffffff,0.00)),
@@ -1171,12 +1171,12 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
         return el().key("hud-too-small");
     }
     let layout = HudLayout::from_size(w, base_h);
-    let pearl = p.pearl();
-    let base = mix(p.bottom, p.tint, 0.035);
+    let pearl = 0xffffff;
+    let base = 0x020202;
     // One glass plane gives the floating HUD a functional hierarchy. Retain
     // exact preset opacity and the optional native leaf rather than stacking
     // numerous decorative overlays on top of the telemetry.
-    let rim_tint = mix(p.tint, d.led.unwrap_or(p.tint), 0.25);
+    let rim_tint = pearl;
     let rim_strength = 0.14 + 0.14 * glass.light();
     let content = if d.source == Source::Offline {
         col()
@@ -1204,14 +1204,14 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
     };
     let cw = w - 2. * CARD_MARGIN;
     let ch = h - 2. * CARD_MARGIN;
-    let native_leaf=crate::glass_surface_candidate::native_hud_leaf(glass,base,(cw,ch),CARD_RADIUS,d.opacity);
+    let native_leaf=if p.high_contrast {None}else{crate::glass_surface_candidate::native_hud_leaf(glass,base,(cw,ch),CARD_RADIUS,d.opacity)};
     let mut card = el()
         .key("hud-card")
         .window_drag_only()
         .absolute(CARD_MARGIN, CARD_MARGIN)
         .size(cw, ch)
         .radius(CARD_RADIUS)
-        .fill(if native_leaf.is_some() {rune::Color::TRANSPARENT} else {ca(base,glass.alpha()*d.opacity)})
+        .fill(if native_leaf.is_some() {rune::Color::TRANSPARENT} else {ca(base,if p.high_contrast {1.}else{glass.alpha()*d.opacity})})
         .border_linear_gradient(
             1., 2.25,
             [
@@ -1231,15 +1231,6 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
         .shadow(2., 8., ca(0x010208, 0.26 * d.opacity))
         .shadow_outside();
     if let Some(leaf)=native_leaf { card=card.child(leaf); }
-    if let Some(led) = d.led {
-        card = card.child(
-            el().absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .radius(CARD_RADIUS)
-                .fill(ca(led, 0.045 * d.opacity)),
-        );
-    }
     card = card.child(
         el().absolute(1., 1.)
             .size((cw - 2.).max(1.), (ch * 0.35).clamp(10., 64.))
@@ -1273,18 +1264,8 @@ pub fn configured(prefs:Option<&crate::experience::Experience>,
         .key("dewpoint-hud-view")
         .w_full()
         .h_full()
-        .child(
-            el().absolute(3., 3.)
-                .size(w - 6., h - 6.)
-                .radius(24.)
-                .fill(ca(0, 10. / 255. * d.opacity)),
-        )
-        .child(
-            el().absolute(5., 5.)
-                .size(w - 10., h - 10.)
-                .radius(23.)
-                .fill(ca(0, 18. / 255. * d.opacity)),
-        )
+        // The single HUD card already defines its own outside shadow. Two
+        // formerly stacked dark plates would tint even zero-tint Clear.
         .child(card);
     for (i, grip) in resize_grips(w, h).into_iter().enumerate() {
         let [x, y, r, b] = grip.bounds;
@@ -1319,9 +1300,9 @@ fn subtitle_layer(
     };
     let raw=if subtitle.partial { format!("{}...",subtitle.text) } else { subtitle.text.clone() };
     let ink=TEXT;
-    let wash=if reply {0.10} else if notice {0.06} else {0.04};
-    let base=mix(mix(0x080d18,accent,wash),accent,if reply {0.05} else if notice {0.03} else {0.0});
-    let fill_alpha=if reply {0.95} else if notice {0.92} else if subtitle.partial {0.85} else {0.88};
+    let base=if p.high_contrast {0x000000}else{0xffffff};
+    // Voice content shares the neutral HUD plane, with state in the rail, label and dot.
+    let fill_alpha=if p.high_contrast {1.} else if reply {0.045} else if notice {0.035} else {0.025};
     let title_color=mix(accent,0xffffff,if reply {0.26} else {0.12});
     let body_color=if subtitle.partial {mix(ink,accent,0.10)} else if reply {mix(ink,accent,0.04)} else {ink};
     let card_h=(reserved-3.).max(1.);
@@ -1329,7 +1310,7 @@ fn subtitle_layer(
     let rail_w=if reply {3.} else if notice {2.25} else {2.5};
     let border_alpha=if reply {0.40} else if notice {0.32} else {0.24};
     // The reserve is measured from the telemetry bottom. Keep the title at the
-    // top edge (no redundant top padding) while using layered dark glass,
+    // top edge (no redundant top padding) while using layered clear glass,
     // accent rail and a clear title/body hierarchy for captions and responses.
     Some(col().key("hud-subtitle")
         .absolute(inset,top).size(cw-2.*inset,card_h)
@@ -1800,7 +1781,7 @@ mod tests {
         rt.frame(0.25);
         rt.frame(0.5);
         let mica_alpha=rt.elements().into_iter().find(|e|e.key.as_deref()==Some("hud-card")).unwrap().fill.a;
-        assert!((clear_alpha-0.14).abs()<0.01 && (mica_alpha-0.64).abs()<0.01 &&
+        assert!(clear_alpha.abs()<0.01 && (mica_alpha-0.64).abs()<0.01 &&
             mica_alpha>clear_alpha+0.25, "unexpected presented alpha: clear={clear_alpha}, mica={mica_alpha}");
     }
 
@@ -1959,7 +1940,7 @@ mod tests {
             view_with_hud_glass(THEMES[0],&s,&Default::default(),cx.window_size(),
                 Instant::now(),None,None,*glass,None,None)
         }
-        let requested=HudGlass {native_blur_requested:true,..HudGlass::CLEAR};
+        let requested=HudGlass {tint:14,native_blur_requested:true,..HudGlass::CLEAR};
         let mut rt=rune::Runtime::new(requested,view,(470.,88.),rune::Env::new(true,1.));
         rt.set_transparent(true);
         rt.frame(0.);
@@ -2158,9 +2139,13 @@ mod tests {
         assert_eq!(reply.2,"AI RESPONSE");
         assert!(transcript.2.contains("TRANSCRIPT"));
         assert_eq!(coach.2,"VOICE COACH");
-        assert!(coach.0.a>heard.0.a+0.05,"coach reply emphasis");
-        assert!(reply.0.a>heard.0.a+0.05,"AI reply emphasis");
+        assert!(coach.0.a>heard.0.a+0.01,"coach reply emphasis");
+        assert!(reply.0.a>heard.0.a+0.01,"AI reply emphasis");
         assert_ne!(result.1,reply.1,"voice result and AI reply accents differ");
+        for style in [&heard,&partial,&result,&reply,&transcript,&coach] {
+            assert_eq!((style.0.r,style.0.g,style.0.b),(1.,1.,1.));
+            assert!(style.0.a <= 0.05);
+        }
         assert_ne!(partial.1,heard.1,"partial heard styling differs");
     }
 

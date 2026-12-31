@@ -130,7 +130,7 @@ pub enum HostRequest {
     /// Explicit retry of unconfirmed voice stop; never restarts capture.
     RetryVoiceRelease,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostStatus {
     pub api: Phase<ApiConfig>,
     pub voice: Phase<VoiceConfig>,

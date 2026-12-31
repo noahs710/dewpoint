@@ -310,11 +310,17 @@ const UPDATE_ALERT: Icon = Icon {
     body: r#"<path d="M8 2.25L14 13H2L8 2.25Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 6.25V9.5M8 11.25V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum UpdateMotion {
     Still,
     Spin,
-    Pulse,
+}
+fn update_motion(view:&rune_update::machine::View)->UpdateMotion {
+    use rune_update::machine::View::*;
+    match view {
+        Starting|Checking|Downloading(_)|Installing(_)=>UpdateMotion::Spin,
+        _=>UpdateMotion::Still,
+    }
 }
 
 fn update_action(
@@ -328,8 +334,7 @@ fn update_action(
 ) -> El {
     let mut glyph = rune::icon(icon, 15.0).color(crate::c(color)).a11y_hidden();
     glyph = match motion {
-        UpdateMotion::Spin => glyph.looping(LoopSpec::rotation(1.05).essential(true)),
-        UpdateMotion::Pulse => glyph.looping(LoopSpec::opacity(1.7, 0.0, 0.62, 1.0).essential(true)),
+        UpdateMotion::Spin => glyph.looping(LoopSpec::rotation(1.05).fps(24.).essential(true)),
         UpdateMotion::Still => glyph,
     };
     let mut node = row().key("topbar-update")
@@ -407,23 +412,26 @@ pub(crate) fn button(p: crate::palette::Palette, s: &State, settings:bool) -> El
     if let Some(reason) = updater.blocked.lock().ok().and_then(|r| r.clone()) {
         let details = format!("{reason}. Use Setup to retain files, or restart from a clean extracted release.");
         return update_action(&UPDATE_ALERT, "Updates blocked",
-            "Update directory is not a complete dedicated release. Click for details.", 0xffbd71, true, true, UpdateMotion::Pulse)
+            "Update directory is not a complete dedicated release. Click for details.", 0xffbd71, true, true, UpdateMotion::Still)
             .on_press(move |s: &mut State| s.action_note = Some(details.clone()));
     }
     let snapshot = updater.service.snapshot();
     let progress = download_label(snapshot.progress);
     let intent=button_intent(&snapshot.state);
-    let (icon, title, help, color, active, enabled, motion) = match &snapshot.state {
-        rune_update::machine::View::Ready(_) => (&UPDATE_DOWNLOAD, "Install & restart", "Install staged and verified update. Disconnect your idle device and stop the API first.".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
-        rune_update::machine::View::DownloadRequired(_) => (&UPDATE_REFRESH, "Retry staging", "No verified in-app package yet. Check and retry staging; does not restart.".to_owned(), p.primary, true, true, UpdateMotion::Pulse),
-        rune_update::machine::View::Installing(_) => (&UPDATE_REFRESH, "Updating", "Applying update and restarting".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
-        rune_update::machine::View::Checking => (&UPDATE_REFRESH, "Checking", "Checking for updates".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
-        rune_update::machine::View::Downloading(_) => (&UPDATE_DOWNLOAD, progress.as_str(), "Preparing update".to_owned(), p.secondary, true, false, UpdateMotion::Spin),
-        rune_update::machine::View::Error(_) => (&UPDATE_REFRESH, "Retry", "Update check failed; try again".to_owned(), 0xffbd71, true, true, UpdateMotion::Pulse),
-        rune_update::machine::View::Disabled => (&UPDATE_REFRESH, "Updates off", "The updater is unavailable for this installation".to_owned(), crate::MUTED, false, false, UpdateMotion::Still),
-        rune_update::machine::View::Starting => (&UPDATE_REFRESH, "Checking", "Preparing the updater".to_owned(), crate::MUTED, false, false, UpdateMotion::Spin),
-        rune_update::machine::View::Installed(_) => (&UPDATE_REFRESH, "Restart pending", "The verified update is installed".to_owned(), p.secondary, false, false, UpdateMotion::Still),
-        _ => (&UPDATE_REFRESH, if settings {"Check for updates"}else{"Updates"}, "Check for updates".to_owned(), crate::MUTED, false, true, UpdateMotion::Still),
+    let motion=update_motion(&snapshot.state);
+    let (icon, title, help, color, active, enabled) = match &snapshot.state {
+        // Ready, blocked and failed states remain clearly highlighted but are
+        // stationary. Waiting for user input should never drive presentation.
+        rune_update::machine::View::Ready(_) => (&UPDATE_DOWNLOAD, "Install & restart", "Install staged and verified update. Disconnect your idle device and stop the API first.".to_owned(), p.primary, true, true),
+        rune_update::machine::View::DownloadRequired(_) => (&UPDATE_REFRESH, "Retry staging", "No verified in-app package yet. Check and retry staging; does not restart.".to_owned(), p.primary, true, true),
+        rune_update::machine::View::Installing(_) => (&UPDATE_REFRESH, "Updating", "Applying update and restarting".to_owned(), p.secondary, true, false),
+        rune_update::machine::View::Checking => (&UPDATE_REFRESH, "Checking", "Checking for updates".to_owned(), p.secondary, true, false),
+        rune_update::machine::View::Downloading(_) => (&UPDATE_DOWNLOAD, progress.as_str(), "Preparing update".to_owned(), p.secondary, true, false),
+        rune_update::machine::View::Error(_) => (&UPDATE_REFRESH, "Retry", "Update check failed; try again".to_owned(), 0xffbd71, true, true),
+        rune_update::machine::View::Disabled => (&UPDATE_REFRESH, "Updates off", "The updater is unavailable for this installation".to_owned(), crate::MUTED, false, false),
+        rune_update::machine::View::Starting => (&UPDATE_REFRESH, "Checking", "Preparing the updater".to_owned(), crate::MUTED, false, false),
+        rune_update::machine::View::Installed(_) => (&UPDATE_REFRESH, "Restart pending", "The verified update is installed".to_owned(), p.secondary, false, false),
+        _ => (&UPDATE_REFRESH, if settings {"Check for updates"}else{"Updates"}, "Check for updates".to_owned(), crate::MUTED, false, true),
     };
     update_action(icon, title, &help, color, active, enabled, motion)
         .on_press(move |s: &mut State| {
@@ -441,6 +449,30 @@ pub(crate) fn button(p: crate::palette::Palette, s: &State, settings:bool) -> El
                 }
             }
         })
+}
+
+#[test]
+fn updater_waiting_for_user_never_animates_an_idle_window() {
+    use rune_update::machine::View::*;
+    fn render(state:&rune_update::machine::View,_:&mut rune::Cx<rune_update::machine::View>)->El {
+        update_action(&UPDATE_DOWNLOAD,"Updates","Review updates",0xffbd71,true,true,update_motion(state))
+    }
+    for state in [Idle,UpToDate,Ready("preview".into()), DownloadRequired("preview".into()),Error("fixture".into()),Installed("preview".into()),Disabled] {
+        assert_eq!(update_motion(&state),UpdateMotion::Still);
+        let mut rt=rune::Runtime::new(state,render,(320.,100.),rune::Env::new(true,1.));
+        rt.frame(0.5);
+        assert!(!rt.elements().iter().any(|e|e.loop_phase.is_some()));
+        assert!(!rt.step_headless(1.));
+    }
+    for state in [Starting,Checking,Downloading("preview".into()),Installing("preview".into())] {
+        assert_eq!(update_motion(&state),UpdateMotion::Spin);
+        let mut rt=rune::Runtime::new(state,render,(320.,100.),rune::Env::new(true,1.));
+        rt.frame(0.);
+        rt.frame(0.25);
+        assert!(rt.elements().iter().any(|e|e.loop_phase.is_some()));
+        // A capped loop may request a future wake instead of another immediate frame.
+        assert!(rt.animating() || rt.next_wake().is_some());
+    }
 }
 
 #[test]

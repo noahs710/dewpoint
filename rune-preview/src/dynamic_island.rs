@@ -1,0 +1,289 @@
+//! Presentation-only top-centre island. Uses existing snapshots and feedback;
+//! no new polling, animation loops, physical requests or voice recording.
+use crate::{action_feedback::{self, Kind, Notice, ToastOptions}, hud_native::{HudSubtitle, HudSubtitleKind}, Palette, State, TEXT, MUTED, ca, c, label, row, col, el};
+use dewpoint_core::{fields::OpState, snapshot::{ConnStatus, Snapshot}};
+use rune::El;
+
+const GOOD: u32 = 0x76d7a3;
+const WARM: u32 = 0xffd27d;
+const BAD: u32 = 0xff94a4;
+const COOL: u32 = 0x96dee5;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Island {
+    title: String,
+    detail: String,
+    accent: u32,
+    page: usize,
+    expanded: bool,
+    notice: bool,
+}
+
+fn finite_temp(v: f64) -> Option<String> {
+    (v.is_finite() && v > 0. && v < 1000.).then(|| format!("{v:.0}\u{b0}F"))
+}
+fn duration(v: f64) -> Option<String> {
+    if !v.is_finite() || !(0. ..=86400.).contains(&v) { return None; }
+    let sec = v.ceil() as u32;
+    Some(format!("{}:{:02}", sec/60, sec%60))
+}
+fn battery(pct: f64) -> Option<String> {
+    (pct.is_finite() && (0. ..=100.).contains(&pct)).then(|| format!("{pct:.0}% battery"))
+}
+fn parts(parts: impl IntoIterator<Item=Option<String>>) -> String {
+    parts.into_iter().flatten().collect::<Vec<_>>().join("  \u{b7}  ")
+}
+fn compact(title: impl Into<String>, detail: impl Into<String>, accent: u32, page: usize) -> Island {
+    Island { title:title.into(), detail:detail.into(), accent, page, expanded:false, notice:false }
+}
+fn expanded(title: impl Into<String>, detail: impl Into<String>, accent: u32, page: usize) -> Island {
+    Island { expanded:true, ..compact(title,detail,accent,page) }
+}
+
+impl Island {
+    fn capture(snap: &Snapshot, now: u64, accepted_temp: Option<f64>, voice: Option<&HudSubtitle>, listening: bool, notice: Option<&Notice>, options: ToastOptions) -> Self {
+        let fresh = snap.connection.status == ConnStatus::Connected && snap.device.is_some()
+            && !snap.live.stale && snap.live.updated_ms > 0 && snap.live.updated_ms <= now
+            && now - snap.live.updated_ms <= crate::control_intents::MAX_TELEMETRY_AGE_MS;
+        let readout = accepted_temp.and_then(finite_temp).filter(|_| fresh);
+        let battery = battery(snap.live.battery_pct).filter(|_| fresh);
+        let mut island = if let Some(carta) = &snap.carta {
+            // CARTA monitor-only values must never be presented as Puffco heating or charge confirmation.
+            let sample = carta.sample.as_ref().filter(|_| carta.connected && !carta.stale);
+            let detail = parts([sample.and_then(|x|x.current_temp_f).and_then(|x|finite_temp(f64::from(x))),
+                sample.and_then(|x|x.reported_battery_percent()).and_then(|x|battery_label(x))]);
+            if !carta.connected { compact("CARTA disconnected", "Monitor only", MUTED, 0) }
+            else if sample.is_none() { compact("CARTA monitor", "Readings unavailable", WARM, 0) }
+            else { compact("CARTA monitor", detail, GOOD, 0) }
+        } else if snap.connection.status == ConnStatus::Error {
+            compact("Connection interrupted", "See Control Deck", BAD, 0)
+        } else if snap.connection.status == ConnStatus::Connecting {
+            expanded("Connecting", "Waiting for the device", COOL, 0)
+        } else if snap.scan.scanning {
+            expanded("Finding devices", "Bluetooth discovery", COOL, 0)
+        } else if snap.connection.status != ConnStatus::Connected {
+            compact("Dewpoint", "No connected device", MUTED, 0)
+        } else if !fresh {
+            compact("Device status unavailable", "Waiting for fresh telemetry", WARM, 0)
+        } else if let Some(curve) = &snap.curve_run {
+            let detail = parts([readout.clone(), finite_temp(curve.setpoint_f).map(|t|format!("Target {t}")),
+                duration(curve.remaining_s).map(|t|format!("{t} left"))]);
+            expanded(format!("{} \u{b7} {}", curve.curve_name, curve.phase.label()),detail,WARM,1)
+        } else if snap.live.state.is_heating() {
+            let remaining = snap.session.active.then_some(snap.session.remaining_s).and_then(duration);
+            let detail = parts([readout, finite_temp(snap.live.session_target_f).or_else(||finite_temp(snap.live.target_f)).map(|t|format!("Target {t}")),remaining.map(|t|format!("{t} left"))]);
+            expanded(snap.live.state.label(),detail,WARM,0)
+        } else if snap.live.state == OpState::CoolDown {
+            expanded("Cooling down",parts([readout,battery]),COOL,0)
+        } else if snap.live.lantern_on || snap.lantern.active {
+            expanded("Mood lights on",battery.unwrap_or_default(),COOL,3)
+        } else {
+            let name = snap.device.as_ref().map(|d|d.name.as_str()).filter(|n|!n.is_empty()).unwrap_or("Connected device");
+            let label = if snap.live.state == OpState::Unknown { "Connected" } else { snap.live.state.label() };
+            compact(format!("{name} \u{b7} {label}"),battery.unwrap_or_default(), GOOD,0)
+        };
+        if listening {
+            island.detail = parts([(!island.detail.is_empty()).then_some(island.detail),Some("Voice listening".into())]);
+        }
+        if let Some(line) = voice.filter(|v|matches!(v.kind,HudSubtitleKind::VoiceResult | HudSubtitleKind::AiReply | HudSubtitleKind::Coach) && !v.partial) {
+            // Existing caption preference controls this input. No raw recognizer partials.
+            if !island.expanded {
+                island.title = match line.kind { HudSubtitleKind::Coach => "Voice coach", _ => "Hands-Free" }.into();
+                island.detail = line.text.clone();
+                island.accent = COOL;
+                island.page = 6;
+                island.expanded = true;
+            }
+        }
+        if let Some(n) = notice {
+            let previous = island.expanded.then_some(island.title);
+            island = expanded(action_feedback::toast_copy(n),parts([
+                options.advanced.then(||action_feedback::diagnostic_copy(n)),previous,
+            ]),match n.kind { Kind::Pending=>WARM, Kind::Denied=>BAD,Kind::Confirmed=>GOOD,
+                Kind::Notice=>COOL, Kind::Accepted=>MUTED, Kind::Preview=>COOL },0);
+            island.notice = true;
+        }
+        island
+    }
+    pub(crate) fn from_state(s: &State, snapshot: &Snapshot, options: ToastOptions) -> Self {
+        let now = std::time::Instant::now();
+        let temp = s.bridge.temperature_display().visible(
+            snapshot.connection.status==ConnStatus::Connected && !snapshot.live.stale && snapshot.carta.is_none(),
+            snapshot.live.temp_display_epoch,snapshot.live.temp_display_sequence,now).map(|x|x.temp_f);
+        let voice=s.hud_subtitle.current(now).filter(|_|s.experience.setting("a11y_captions")==0);
+        let listening = crate::voice_header(s,true).active;
+        Self::capture(snapshot,crate::physical_control_render::now_ms(),temp,voice.as_ref(),listening,s.action_feedback.visible(),options)
+    }
+    pub(crate) fn width(&self, viewport: f32, options: ToastOptions) -> f32 {
+        let width = if self.expanded { 420. + f32::from(options.width)*1.25 } else { 308. };
+        width.min((viewport-24.).max(1.))
+    }
+    pub(crate) fn height(&self, viewport: (f32,f32), options: ToastOptions) -> f32 {
+        let width=self.width(viewport.0,options);
+        let title_lines=if self.notice { ((self.title.chars().count() as f32 * 7.) / (width-75.).max(1.)).ceil().max(1.) } else { 1. };
+        let detail_lines=if self.detail.is_empty() {0.} else if self.expanded { ((self.detail.chars().count() as f32 * 6.5)/(width-75.).max(1.)).ceil().max(1.) } else {1.};
+        let height = (22. + title_lines*17. + detail_lines*15.).max(38.);
+        height.min((viewport.1 * 0.37).clamp(38.,126.))
+    }
+    pub(crate) fn reserve(&self, viewport:(f32,f32), options:ToastOptions) -> f32 {
+        self.height(viewport,options)+14.
+    }
+    pub(crate) fn render(&self, s:&State, p:Palette, viewport:(f32,f32), options:ToastOptions) -> El {
+        let width=self.width(viewport.0,options);
+        let height=self.height(viewport,options);
+        let mut material=options;
+        // The island is clear glass. Other placements retain their chosen solid/compact presets.
+        material.style=1;
+        // Rune scroll containers need an explicit height in the horizontal flex
+        // row. An auto-height scroll viewport collapses to zero, leaving the
+        // status dot visible while clipping every text glyph.
+        let content_height=(height-12.).max(1.);
+        let mut contents=col().gap(2.).w_full().min_w(0.)
+            .min_h(content_height).justify_center();
+        let title=label(&self.title,12.5,650.,TEXT).key("dynamic-island-title").min_w(0.);
+        contents=contents.child(if self.notice {title.wrap_anywhere()}else{title.truncate()});
+        if !self.detail.is_empty() {
+            let detail=label(&self.detail,11.,500.,MUTED).key("dynamic-island-detail").min_w(0.);
+            contents=contents.child(if self.expanded {detail.wrap_anywhere()} else {detail.truncate()});
+        }
+        let contents=col().key("dynamic-island-text-scroll").grow(1.).min_w(0.).h(content_height).scroll(rune::ScrollSpec::default()).child(contents);
+        let mut body=row().w_full().min_w(0.).h(content_height).gap(9.).center_y();
+        if options.accent {body=body.child(el().size(7.,7.).radius(3.5).fill(c(self.accent)).a11y_hidden());}
+        body=body.child(contents);
+        let token=s.action_feedback.generation();
+        if self.notice {
+            let close=crate::interactive_feedback(el().key("dynamic-island-dismiss").role("button").label("Dismiss notification")
+                .focusable(true).no_window_drag().size(30.,30.).radius(9.).center().child(label("\u{d7}",18.,500.,MUTED)),MUTED,true)
+                .on_press(move|s:&mut State|s.action_feedback.dismiss_if_generation(token));
+            body=body.child(close);
+        }
+        let full=parts([Some(self.title.clone()),(!self.detail.is_empty()).then_some(self.detail.clone())]);
+        let node=col().key("dynamic-island").absolute((viewport.0-width)/2.,7.).w(width).h(height)
+            .px(14.).py(6.).justify_center().no_window_drag().raise().paint_order(i16::MAX)
+            .child(body);
+        let node=action_feedback::toast_surface(node,p,material).radius((height*0.5).min(25.));
+        if self.notice {
+            node.role("status").label(full).on_hover_change(|s:&mut State,over,tx:&mut rune::Tx| {
+                s.action_feedback.reading(over);
+                if !over {tx.wake_after(std::time::Duration::from_millis(10));}
+            }).on_press(move|s:&mut State|s.action_feedback.dismiss_if_generation(token))
+        } else {
+            let page=self.page;
+            node.role("button").label(format!("{full}. Open {}",crate::NAV[page].1))
+                .focusable(true).cursor(rune::Cursor::Pointer).hover(ca(0xffffff,0.035))
+                .focus_ring(1.,1.,ca(0xffffff,0.75)).on_press(move|s:&mut State|s.page(page))
+        }
+    }
+}
+fn battery_label(x:u8)->Option<String>{battery(f64::from(x))}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dewpoint_core::snapshot::DeviceInfo;
+    #[test]
+    fn idle_and_heating_use_only_fresh_source_telemetry() {
+        let mut snap=Snapshot::default();
+        snap.connection.status=ConnStatus::Connected;
+        snap.device=Some(DeviceInfo{name:"Fixture".into(),..Default::default()});
+        snap.live.updated_ms=100;
+        snap.live.state=OpState::Idle;
+        snap.live.battery_pct=65.;
+        let get=|snap:&Snapshot,now|Island::capture(snap,now,Some(500.),None,false,None,ToastOptions::DEFAULT);
+        let idle=get(&snap,100);
+        assert!(!idle.expanded && idle.detail.contains("65%"));
+        snap.live.state=OpState::Active;
+        snap.session.active=true;
+        snap.session.remaining_s=41.;
+        snap.live.session_target_f=530.;
+        let active=get(&snap,100);
+        assert!(active.expanded && active.detail.contains("500") && active.detail.contains("0:41"));
+        snap.live.stale=true;
+        let stale=get(&snap,100);
+        assert!(!stale.expanded && !stale.title.contains("Heating") && !stale.detail.contains("500"));
+        snap.live.stale=false;
+        assert_eq!(get(&snap,5000),stale);
+    }
+    #[test]
+    fn notice_takes_precedence_and_advanced_details_remain_opt_in() {
+        let snap=Snapshot::default();
+        let n=Notice{kind:Kind::Denied,message:"Connection interrupted".into(),receipt:Some(crate::core_bridge::ActionId(42))};
+        let simple=Island::capture(&snap,0,None,None,false,Some(&n),ToastOptions::DEFAULT);
+        assert!(simple.notice && simple.expanded && simple.title.contains("Blocked") && !simple.detail.contains("42"));
+        let advanced=Island::capture(&snap,0,None,None,false,Some(&n),ToastOptions{advanced:true,..ToastOptions::DEFAULT});
+        assert!(advanced.detail.contains("Receipt #42"));
+        for viewport in [(360.,240.),(720.,520.),(3440.,1440.)] {
+            assert!(advanced.width(viewport.0,ToastOptions::DEFAULT) <= viewport.0 - 24.);
+            assert!(advanced.reserve(viewport,ToastOptions::DEFAULT) < viewport.1 * 0.5);
+        }
+    }
+    #[test]
+    fn selected_island_reserves_top_band_in_real_app_and_dismisses_feedback() {
+        use rune::Runtime;
+        for viewport in [(720.,520.),(1180.,780.),(3440.,1440.)] {
+            let mut s=State::default();
+            s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
+            let mut rt=Runtime::new(s,crate::view,viewport,rune::Env::new(true,1.));
+            rt.frame(0.);
+            let get=|rt:&Runtime<State>,key:&str|rt.elements().into_iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).unwrap();
+            let island=get(&rt,"dynamic-island");
+            let header=get(&rt,"topbar");
+            assert!((island.rect[0]+island.rect[2]*0.5-viewport.0*0.5).abs()<2.,"{island:?}");
+            assert!(header.rect[1]>=island.rect[1]+island.rect[3],"overlaps header: {island:?}, {header:?}");
+            assert!(rt.find("action-feedback-toast").is_none());
+            let assert_readable=|rt:&Runtime<State>| {
+                let island=get(rt,"dynamic-island");
+                let scroll=get(rt,"dynamic-island-text-scroll");
+                assert!(scroll.rect[3] > 25., "collapsed text viewport: {scroll:?}");
+                for key in ["dynamic-island-title","dynamic-island-detail"] {
+                    let item=get(rt,key);
+                    assert!(item.rect[1]>=island.rect[1] && item.rect[1]+item.rect[3]<=island.rect[1]+island.rect[3]+0.5,"text outside island: {item:?}");
+                    assert!(item.visible[2]>25. && item.visible[3]>=item.rect[3]-0.5,"clipped island text: {item:?}");
+                }
+            };
+            assert_readable(&rt);
+            rt.update(|s,_| {s.experience.prefs["default"]["toast_advanced"]=serde_json::json!(true);s.action_feedback.observe(Some(Notice{kind:Kind::Confirmed,message:"Profile saved.".into(),receipt:None}),0.);});
+            rt.frame(0.1);
+            assert!(rt.find("dynamic-island-dismiss").is_some());
+            assert_readable(&rt);
+            let (x,y)=rt.find("dynamic-island-dismiss").unwrap();
+            rt.pointer_down(x,y);rt.pointer_up(x,y);rt.frame(0.2);
+            assert!(rt.state.action_feedback.visible().is_none() && rt.state.bridge.pending_count()==0);
+            assert!(rt.find("dynamic-island").is_some());
+        }
+    }
+    #[test]
+    fn island_survives_workspace_zoom_and_keeps_scroll_recovery_reachable() {
+        use rune::{App,Env};
+        for size in [(720.,520.),(1440.,900.)] {
+            let mut rt=App::new(crate::AppSpec{on_key:Some(crate::on_key),..crate::AppSpec::new("Island zoom",size,State::default,crate::view)})
+                .headless_runtime(size,Env::new(true,1.));
+            rt.frame(0.);
+            rt.update(|s,_| {
+                s.experience.prefs["default"]["toast_placement"]=serde_json::json!(6);
+                s.experience.begin_layout();
+                s.experience.preview_layout("scale",serde_json::json!(250));
+            });
+            rt.frame(0.2);rt.frame(0.4);
+            assert_eq!(rt.zoom(),2.5);
+            let assert_center=|rt:&rune::Runtime<State>,zoom:f32| {
+                let elements=rt.elements();
+                let get=|key:&str|elements.iter().find(|e|!e.exiting && e.key.as_deref()==Some(key)).unwrap();
+                let island=get("dynamic-island");
+                let header=get("topbar");
+                assert!((island.rect[0]+island.rect[2]*0.5-size.0/(2.*zoom)).abs()<2.,"{size:?}, zoom {zoom}: {island:?}");
+                assert!(island.visible[2] >= island.rect[2]-1. && island.visible[3]>=island.rect[3]-1., "clipped island: {island:?}");
+                assert!(header.rect[1] >= island.rect[1]+island.rect[3]);
+                let save=get("layout-save");
+                assert!(save.visible[2]>0. && save.visible[3]>0., "layout save not reachable: {save:?}");
+            };
+            assert_center(&rt,2.5);
+            assert_eq!(rt.elements().iter().find(|e|e.key.as_deref()==Some("workspace-scroll")).unwrap().scroll_axes,[true,true]);
+            rt.update(|s,_|s.experience.preview_layout("scale",serde_json::json!(25)));
+            rt.frame(0.6);rt.frame(0.8);
+            assert_eq!(rt.zoom(),0.25);
+            assert_center(&rt,0.25);
+            assert!(rt.find("workspace-scroll").is_none());
+        }
+    }
+}

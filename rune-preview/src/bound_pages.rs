@@ -20,11 +20,11 @@ impl PageFeedback for rune::El {
 
     /// Faint glass capsule rather than a button-sized color overlay. Preserve
     /// the wide drag target, its coordinate space, and thumb/track contrast.
-    fn with_slider_feedback(self, accent: u32, enabled: bool) -> Self {
+    fn with_slider_feedback(self, _accent: u32, enabled: bool) -> Self {
         if !enabled {
             return self;
         }
-        let pearl = crate::mix(accent, 0xffffff, 0.40);
+        let pearl = 0xffffff;
         self.radius(13.)
             .cursor(rune::Cursor::Pointer)
             .no_window_drag()

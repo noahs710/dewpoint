@@ -69,7 +69,7 @@ fn trace(p: Palette, seconds: f32, w: f32, h: f32) -> Shape {
     let mut shape = Shape::new();
     for i in 0..=4 {
         let at = x(15. * i as f32);
-        shape = shape.stroke(vec![[at, 8.], [at, h - 6.]], 1., ca(p.tint, 0.12));
+        shape = shape.stroke(vec![[at, 8.], [at, h - 6.]], 1., ca(p.pearl(), 0.12));
     }
     for (start, end, color) in [(0, 14, p.iris), (14, 44, p.primary), (44, 60, p.secondary)] {
         let line: Vec<_> = (start * 4..=end * 4)
@@ -121,7 +121,7 @@ pub(super) fn sample(p: Palette, sample: &Sample, width: f32, compact: bool) -> 
         .h(34.)
         .px(12.)
         .radius(17.)
-        .fill(ca(p.secondary, 0.12))
+        .fill(p.inset_surface())
         .with_feedback(p.secondary, true)
         .on_press(|s: &mut State, tx: &mut Tx| {
             let sample = &mut s.experience.sample;
@@ -157,7 +157,7 @@ pub(super) fn sample(p: Palette, sample: &Sample, width: f32, compact: bool) -> 
         .radius(8.)
         .cursor(rune::Cursor::Grab)
         .focus_ring(2., 1., c(p.secondary))
-        .hover_fill(ca(p.secondary, 0.04))
+        .hover_fill(ca(0xffffff, 0.04))
         .shape(trace(p, t, w, h))
         .on_key(|s: &mut State, e: &rune::KeyEvent, tx: &mut Tx| {
             if e.mods != rune::Mods::NONE {
@@ -222,7 +222,7 @@ pub(super) fn sample(p: Palette, sample: &Sample, width: f32, compact: bool) -> 
                     .gap(7.)
                     .center()
                     .radius(9.)
-                    .fill(ca(color, if selected { 0.15 } else { 0.04 }))
+                    .fill(ca(0xffffff, if selected { 0.11 } else { 0.035 }))
                     .with_feedback(color, true)
                     .on_press(move |s: &mut State| s.experience.sample.seek(seconds))
                     .child(el().size(7., 7.).radius(3.5).fill(c(color)))
@@ -392,7 +392,7 @@ pub(super) fn workspace(
                 .grow(1.)
                 .flex_basis(0.)
                 .min_h(46.)
-                .fill(ca(p.tint, 0.07));
+                .fill(p.inset_surface());
         } else {
             action = action
                 .grow(1.)

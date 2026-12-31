@@ -1172,7 +1172,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 .child(copy("Optional PNG or 24-bit BMP · Used only for this request. Check answers before applying HUD changes.", 11., 400., MUTED))
                 .child(crate::text_fields::multiline(&service.prompt, TextStyle::new(12., 400.))
                     .key("ai-prompt").label("Local assistant prompt").max_len(500).w_full().h(64.).radius(8.)
-                    .fill(ca(p.base, 0.52)).border(1., ca(p.primary, 0.2)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
+                    .fill(p.inset_surface()).border(1., ca(p.primary, 0.2)).focus_border(crate::c(p.primary)).color(crate::c(TEXT))
                     .on_edit_opt(|s: &mut State| s.ai_service().filter(|ai| !ai.busy() && ai.status.feature_available(Feature::Vision)).map(|ai| &mut ai.prompt))
                     .on_input_change(|s: &mut State, _| if let Some(ai) = s.ai_service() { ai.reply = None; ai.notice = None; ai.discard_hud_caption(); }))
                 .child(button(p, "ai-image-choose", "Choose local image", true).on_press(|_: &mut State, tx: &mut Tx| {
