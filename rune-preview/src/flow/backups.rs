@@ -178,9 +178,58 @@ fn save_recovery_record(dir: &Path, backup: &dewpoint_core::store::CurveVaultBac
     Ok(path)
 }
 
+/// Only reveal the known local backup directory, and only when the saved
+/// artifact is still present, a regular file, and readable as a backup.
+fn verified_backup_folder(dir: &Path, path: &Path) -> Result<PathBuf, String> {
+    let folder = dir.join("backups");
+    if path.parent() != Some(folder.as_path())
+        || !files(dir)?.iter().any(|entry| entry.path() == path)
+    {
+        return Err("The saved backup is no longer in Dewpoint's backup folder.".into());
+    }
+    read_preview(path)?;
+    Ok(folder)
+}
+
+#[cfg(target_os = "windows")]
+fn explorer_select_argument(path: &Path) -> std::ffi::OsString {
+    // Explorer uses its own /select, syntax rather than standard argv.
+    // Windows paths cannot contain a double quote. Preserve their native
+    // encoding and pass a single explicitly quoted path, never via a shell.
+    let mut argument = std::ffi::OsString::from("/select,\"");
+    argument.push(path.as_os_str());
+    argument.push("\"");
+    argument
+}
+
+fn reveal_backup(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("explorer.exe");
+        command.raw_arg(explorer_select_argument(path));
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg("-R").arg(path);
+        command
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path.parent().ok_or("Missing backup folder.")?);
+        command
+    };
+    command.spawn().map_err(|e| format!("Could not show backup: {e}"))?;
+    Ok(())
+}
+
 enum Action {
     Auto(i64, usize),
     Save,
+    Reveal(PathBuf),
     SaveRecovery(dewpoint_core::store::CurveVaultBackup),
     Preview(bool),
     Restore(BackupPreview),
@@ -190,7 +239,8 @@ enum Action {
 #[derive(Debug)]
 enum Outcome {
     Note(String),
-    Preview(BackupPreview),
+    Saved { path: PathBuf, count: usize },
+    Preview { preview: BackupPreview, path: PathBuf },
     Storage(String),
 }
 
@@ -198,18 +248,30 @@ fn execute(dir: &Path, action: Action) -> Result<Outcome, String> {
     let note = match action {
         Action::Auto(days, keep) => automatic(dir, chrono::Utc::now().timestamp(), days, keep)?,
         Action::Save => {
+            let _ = files(dir)?;
             let path = dir.join("backups").join(format!(
                 "dewpoint-backup-{}.json",
-                chrono::Local::now().format("%Y%m%d-%H%M%S")
+                chrono::Local::now().format("%Y%m%d-%H%M%S%.9f")
             ));
             let count = write_backup(dir, &path)?;
-            format!("Saved {count} files to {}.", path.display())
+            // Report success only for an actual usable on-disk backup.
+            verified_backup_folder(dir, &path)?;
+            return Ok(Outcome::Saved { path, count });
+        }
+        Action::Reveal(path) => {
+            verified_backup_folder(dir, &path)?;
+            reveal_backup(&path)?;
+            String::new()
         }
         Action::SaveRecovery(backup) => {
             let path = save_recovery_record(dir, &backup)?;
             format!("Saved curve recovery evidence to {}. It cannot be imported or applied automatically.", path.display())
         }
-        Action::Preview(auto) => return latest(dir, auto).map(Outcome::Preview),
+        Action::Preview(auto) => {
+            let preview = latest(dir, auto)?;
+            let path = dir.join("backups").join(&preview.name);
+            return Ok(Outcome::Preview { preview, path });
+        }
         Action::Restore(preview) => {
             queue_restore(&preview.filtered()?, dir)?;
             "Restore scheduled. Quit and reopen Dewpoint.".into()
@@ -253,6 +315,7 @@ pub(crate) struct Backups {
     preview: Option<BackupPreview>,
     status: String,
     storage: Option<String>,
+    last_saved: Option<PathBuf>,
     confirm: bool,
 }
 
@@ -336,11 +399,18 @@ pub(super) fn poll(x: &mut Experience, tx: &mut rune::Tx, now: Instant) -> bool 
         };
         state.result = None;
         match result {
-            Ok(Outcome::Preview(v)) => {
-                state.preview = Some(v);
+            Ok(Outcome::Preview { preview, path }) => {
+                state.preview = Some(preview);
+                state.last_saved = Some(path);
                 state.status.clear();
             }
             Ok(Outcome::Storage(text)) => state.storage = Some(text),
+            Ok(Outcome::Saved { path, count }) => {
+                state.status = format!("Backup ready. {count} saved data files in {}.",
+                    path.file_name().unwrap_or_default().to_string_lossy());
+                state.last_saved = Some(path);
+                state.storage = None;
+            }
             Ok(Outcome::Note(text)) if !text.is_empty() => {
                 state.status = text;
                 state.storage = None;
@@ -384,6 +454,9 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
                     }
                 }));
     }
+    card = card
+        .child(line("Keep a local copy of your history, custom heat curves, saved lighting, achievements, device care, app and voice preferences."))
+        .child(line("Only data already saved in Dewpoint is included. Device firmware and onboard profiles, downloaded models, exported files and separate glass settings aren't included."));
     let mut controls = row().gap(6.).flex_wrap();
     for (key, title) in [
         ("backup-now", "Back up now"),
@@ -393,7 +466,7 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
     ] {
         controls = controls.child(chip(p, title).key(key).disabled(disabled).on_press(
             move |s: &mut State| {
-                if s.live_launch {
+                if s.live_launch && !s.bridge.is_closed() {
                     s.experience.backups.start(match key {
                         "backup-now" => Action::Save,
                         "backup-preview" => Action::Preview(false),
@@ -403,6 +476,14 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
                 }
             },
         ));
+    }
+    if state.last_saved.is_some() {
+        controls = controls.child(chip(p, "Show backup in Explorer").key("backup-open-folder")
+            .disabled(disabled).on_press(|s: &mut State| {
+                if !s.live_launch || s.bridge.is_closed() { return; }
+                let backups = &mut s.experience.backups;
+                if let Some(path) = backups.last_saved.clone() { backups.start(Action::Reveal(path)); }
+            }));
     }
     card = card.child(controls);
     for (key, title, options) in [
@@ -438,7 +519,7 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
             .child(choices));
     }
     card = card.child(line(
-        "Runs while Dewpoint is open. Manual backups are always kept.",
+        "Automatic copies are saved while Dewpoint is open. Manual backups are kept until you delete them.",
     ));
     if state.result.is_some() {
         card = card.child(line("Checking local files…"))
@@ -487,9 +568,9 @@ pub(super) fn panel(mut card: El, p: Palette, s: &State) -> El {
         )));
         let mut categories = row().gap(6.).flex_wrap();
         for (name, label) in [
-            ("store.json", "History, curves & settings"),
-            ("voice.json", "Voice"),
-            ("experience.json", "App preferences"),
+            ("store.json", "History, curves, lighting & progress"),
+            ("voice.json", "Voice commands & HUD position"),
+            ("experience.json", "App, device care & voice preferences"),
         ] {
             if !v.files.iter().any(|file| file == name) {
                 continue;

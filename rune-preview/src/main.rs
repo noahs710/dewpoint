@@ -168,6 +168,7 @@ struct State {
     unlock_queue: Vec<unlockables::Unlock>,
     unlocks_initialized: bool,
     hud_preview_owned: bool,
+    routine_hud_owned: bool,
     profile_draft: unlockables::ProfileDraft,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +321,7 @@ impl State {
             unlock_queue: Vec::new(),
             unlocks_initialized: false,
             hud_preview_owned: false,
+            routine_hud_owned: false,
             profile_draft: unlockables::ProfileDraft::read(&experience::Experience::default()),
         }
     }
@@ -646,6 +648,8 @@ impl State {
         self.live_launch && !self.tray_lifecycle.quitting() && self.primary_voice_window.request_open()
     }
     fn toggle_hud(&mut self, tx: &mut rune::Tx) {
+        // An explicit open or close transfers ownership to the user.
+        self.routine_hud_owned = false;
         if self.action_note.as_ref().is_some_and(|note| note.starts_with("HUD could not open:")) {
             self.action_note = None;
         }
@@ -2603,6 +2607,29 @@ fn main() {
                     synthetic_fixture(),
                 ));
                 s.page(0);
+            }),
+            ("fixture-result-measured", |s| {
+                use dewpoint_core::scoring::{MeasuredSessionQuality, ThermalGrade, ThermalLetterGrade};
+                let mut snap = scored_result_fixture::scored_result_fixture(synthetic_fixture());
+                let record = snap.last_result.as_mut().expect("synthetic result");
+                record.profile_name = "Synthetic thermal report".into();
+                let score = record.score.as_mut().expect("synthetic score");
+                score.scoring_version = 3; score.grade = "-".into(); score.total = 0.; score.xp = 0; score.tags.clear();
+                score.measurement = Some(MeasuredSessionQuality {
+                    target_tracking_pct: Some(92.), coverage_pct: Some(100.), stability_f: Some(12.4),
+                    mean_abs_error_f: Some(8.7), observed_elapsed_s: Some(79.6), planned_s: Some(80.),
+                    overshoot_f: Some(1.4), avg_temp_f: Some(519.6), valid_samples: 181,
+                    thermal_grade: Some(ThermalGrade { total: 95., grade: ThermalLetterGrade::S }),
+                    ..Default::default()
+                });
+                snap.celebrations.clear();
+                *s = State::from_preview_snapshot(snap);
+                s.page(0);
+            }),
+            ("fixture-data-updates", |s| {
+                *s = State::from_preview_snapshot(synthetic_fixture());
+                s.page(6); s.experience.section = Some(5);
+                s.experience.settings_expanded.insert("data-tools");
             }),
             ("fixture-profiles", |s| {
                 use dewpoint_core::{

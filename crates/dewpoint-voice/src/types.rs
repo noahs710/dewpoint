@@ -530,6 +530,8 @@ pub enum VoiceStartEvidence {
 pub enum VoiceStopEvidence {
     Addressed,
     FollowupAfterStart,
+    /// Explicit Stop without a reliable wake; only for a verified, already active session.
+    ActiveSessionStop,
     NotStop,
 }
 

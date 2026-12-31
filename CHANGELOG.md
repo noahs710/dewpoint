@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Recover legacy null preference scopes without losing saved data; prevent invalid writes and show persistent save errors in Settings and the affected action.
+- Restore default local backups, explain what is included and reveal verified saved backups in Explorer.
+- Remove redundant telemetry disclaimers and explain each measured field directly.
+- Open the mini-player on heating with the configured HUD position, preserve manually opened windows, and respect dismissal.
+- Route optional Voice Coach speech through Pocket TTS while Hands-Free listens; keep explicit Stop requests usable without a recognized wake during a verified matching session.
+
 ## [1.6.3] - 2026-12-31
 
 - Bring Flash Profiles, Achievements, Settings and profile sheets back to the common glass controls and typography. Tiled profiles show all four slots with a single selected draft; Five across uses genuinely compact badge cards.

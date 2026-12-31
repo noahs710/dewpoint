@@ -707,6 +707,8 @@ impl ServiceLifecycle {
             || self.voice_muted_requested || self.pending_mute.is_some()
             || self.voice_status.as_ref().is_none_or(|s| s.state != VoiceState::Listening)
             || !review_is_physical(&event.command)
+            || (event.stop_evidence==VoiceStopEvidence::ActiveSessionStop
+                && (event.command != VoiceCommand::StopSession || !active_stop_session(snap)))
             || event.utterance_started_at>event.emitted_at
             || !review_age_valid(event.emitted_at, std::time::Instant::now())
         {
@@ -840,11 +842,19 @@ pub struct LocalVoiceReview {
     observed_ms: u64,
     host_fresh: bool,
     heating: bool,
+    observed_active_stop_session: bool,
     session_start: Option<String>,
     target_f: f64,
     total_s: f64,
     cutoff: bool,
     cutoff_f: f64,
+}
+/// Stop without a verified wake is restricted to observed heating/curve state,
+/// not idle, a pending start, a scan, or an unknown/unverified device. The
+/// original device scope and session start identity are rechecked at dispatch.
+pub(crate) fn active_stop_session(s:&Snapshot)->bool {
+    dewpoint_core::engine::PhysicalDeviceScope::from_snapshot(s).is_some()
+        && (s.live.heating || s.session.active || s.live.state.is_heating() || s.curve_run.is_some())
 }
 impl LocalVoiceReview {
     fn capture(generation: Ticket,event: &VoiceReviewEvent,s: &Snapshot,wake:Option<&str>)->Self {
@@ -863,6 +873,7 @@ impl LocalVoiceReview {
             host_fresh:!s.live.stale && s.live.updated_ms!=0 && wall.checked_sub(s.live.updated_ms)
                 .is_some_and(|age|age<=crate::control_intents::MAX_TELEMETRY_AGE_MS),
             heating:s.live.heating,
+            observed_active_stop_session:active_stop_session(s),
             session_start:s.session.started_at.clone(),target_f:s.live.target_f,total_s:s.live.total_s,
             cutoff:s.settings.emergency_cutoff,cutoff_f:s.settings.emergency_cutoff_f,
         }
@@ -887,6 +898,7 @@ impl LocalVoiceReview {
             && self.start_mode_matches(mode,wake)&&self.exact_wake_start
     }
     pub fn is_stop_followup(&self)->bool {self.command==VoiceCommand::StopSession&&self.stop_evidence==VoiceStopEvidence::FollowupAfterStart}
+    pub fn is_active_session_stop(&self)->bool {self.command==VoiceCommand::StopSession&&self.stop_evidence==VoiceStopEvidence::ActiveSessionStop}
     pub fn device_matches(&self,s:&Snapshot)->bool {self.device.as_ref().is_some_and(|d|d.matches_snapshot(s))}
     /// Capture an independently confirmed *normal* profile start proposal,
     /// never a timed override. The deadline starts at recognition, not drain.
@@ -918,6 +930,10 @@ impl LocalVoiceReview {
         // Manual emergency Stop and disconnect remain accessible without
         // fresh heat/slot data. Do not represent stale numbers as current.
         if matches!(&self.command,V::StopSession|V::StopCurve|V::Disconnect) {
+            if self.is_active_session_stop() && (!self.observed_active_stop_session || !active_stop_session(s)
+                || self.session_start!=s.session.started_at) {
+                return Err("No current matching active session to stop.".into());
+            }
             if self.command==V::StopSession && !s.live.stale && self.session_start!=s.session.started_at {
                 return Err("Current session changed; use the manual emergency Stop if needed.".into());
             }
@@ -1338,6 +1354,43 @@ mod tests {
         let g=ticket(&win.request_voice(Some(cfg())).unwrap()[0]);
         win.complete_voice_start(g,Ok(status(VoiceState::Listening))).unwrap();
         assert_eq!(win.voice_review_event(g,&event,&snap),VoiceRoute::Ignored);
+    }
+
+    #[test]
+    fn wake_free_stop_requires_verified_current_active_session_at_both_gates() {
+        use dewpoint_core::{fields::{Family,OpState},snapshot::{ConnStatus,DeviceInfo}};
+        let mut life=owner();
+        let mut config=cfg();
+        config.provider=VoiceProvider::LocalWhisper(dewpoint_ai::catalog::SpeechModel::TinyFast);
+        let g=ticket(&life.request_voice(Some(config)).unwrap()[0]);
+        life.complete_voice_start(g,Ok(status(VoiceState::Listening))).unwrap();
+        let mut active=Snapshot::default();
+        active.connection.status=ConnStatus::Connected;
+        active.connection.device_id=Some("transport".into());
+        active.device=Some(DeviceInfo{family:Family::Peak,serial:"fixture-serial".into(),..Default::default()});
+        active.live.temp_display_epoch=Some(1);
+        active.live.state=OpState::Idle;
+        active.live.stale=false;active.live.heating=false;active.live.updated_ms=wall_now_ms();
+        let now=std::time::Instant::now();
+        let stop=VoiceReviewEvent {command:VoiceCommand::StopSession,phrase:"puff go stop".into(),start_mode:VoiceStartMode::Direct,
+            start_evidence:VoiceStartEvidence::ReviewOnly,stop_evidence:VoiceStopEvidence::ActiveSessionStop,utterance_started_at:now,emitted_at:now};
+        assert!(matches!(life.voice_review_event(g,&stop,&active),VoiceRoute::Ignored),"idle device must not receive wake-free stop");
+        active.live.heating=true;active.session.active=true;active.session.started_at=Some("current-session".into());
+        let VoiceRoute::LocalPhysicalReview(review)=life.voice_review_event(g,&stop,&active) else {panic!("active-session stop must route")};
+        assert!(review.is_active_session_stop());
+        assert!(review.context(&active,std::time::Instant::now(),wall_now_ms()).is_ok());
+        let stale_start=VoiceReviewEvent{command:VoiceCommand::StartSession,..stop.clone()};
+        assert!(matches!(life.voice_review_event(g,&stale_start,&active),VoiceRoute::Ignored),"stop evidence can never route a Start");
+        let mut replacement=active.clone();replacement.live.temp_display_epoch=Some(2);
+        assert!(review.context(&replacement,std::time::Instant::now(),wall_now_ms()).is_err(),"new connection cannot inherit recognition");
+        let mut replacement=active.clone();replacement.session.started_at=Some("different-session".into());replacement.live.stale=true;
+        assert!(review.context(&replacement,std::time::Instant::now(),wall_now_ms()).is_err(),"even with stale telemetry, a replacement session cannot inherit wake-free Stop");
+        let mut ended=active.clone();ended.live.heating=false;ended.session.active=false;
+        assert!(review.context(&ended,std::time::Instant::now(),wall_now_ms()).is_err(),"ended session cannot inherit Stop");
+        let disconnected=Snapshot::default();
+        assert!(matches!(life.voice_review_event(g,&stop,&disconnected),VoiceRoute::Ignored));
+        life.request_mute(true).unwrap();
+        assert!(matches!(life.voice_review_event(g,&stop,&active),VoiceRoute::Ignored));
     }
 
     #[test]

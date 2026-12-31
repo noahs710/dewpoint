@@ -324,9 +324,8 @@ pub fn session_result(p: Palette, s: &Snapshot, reveal:f64, max_width:f32, max_h
     for tag in result.tags() {
         tags = tags.child(pill(crate::intelligence::display_score_tag(tag), p.primary));
     }
-    heading = heading.child(tags);
-    if thermal_grade.is_some() {
-        heading = heading.child(label("Fun grade of device temperature tracking, not extraction or user skill.", 11.5, 400.0, MUTED).wrap());
+    if !result.tags().is_empty() {
+        heading = heading.child(tags);
     }
     let badge = el().key("result-grade-badge")
         .size(52., 52.)
@@ -619,8 +618,60 @@ mod result_modal_tests {
         let elements=rt.elements();
         let texts=elements.iter().filter_map(|e|e.text.as_deref()).collect::<Vec<_>>();
         assert!(texts.contains(&"THERMAL SCORE") && texts.contains(&"S+") && texts.iter().any(|t|t.contains("100.0 / 100")));
-        assert!(texts.iter().any(|t|t.contains("not extraction or user skill")));
+        assert!(texts.contains(&"Letter grade for device temperature control."));
+        assert!(texts.contains(&"Temperature tracking score after warm-up."));
+        assert!(!texts.iter().any(|t|t.contains("not extraction or user skill") || t.contains("Temperature and timing only")));
         assert!(!texts.iter().any(|t|t.contains(" XP")||*t=="Range points"||*t=="Elapsed points"));
+    }
+    #[test]
+    fn measured_result_explains_every_field_and_remains_scrollable_at_narrow_width() {
+        use dewpoint_core::scoring::{MeasuredSessionQuality, ThermalGrade, ThermalLetterGrade};
+        let mut fixture=crate::scored_result_fixture::scored_result_fixture(Snapshot::default());
+        let score=fixture.last_result.as_mut().unwrap().score.as_mut().unwrap();
+        score.scoring_version=3; score.grade="-".into(); score.total=0.; score.xp=0; score.tags.clear();
+        score.measurement=Some(MeasuredSessionQuality {
+            target_tracking_pct:Some(100.), coverage_pct:Some(100.), stability_f:Some(0.),
+            mean_abs_error_f:Some(0.), observed_elapsed_s:Some(80.), planned_s:Some(80.),
+            overshoot_f:Some(0.), avg_temp_f:Some(510.), valid_samples:20,
+            thermal_grade:Some(ThermalGrade {total:100., grade:ThermalLetterGrade::SPlus}),
+            ..Default::default()
+        });
+        let definitions=[
+            ("Target tracking", "Readings within \u{00b1}10\u{00b0}F of the target."),
+            ("Telemetry coverage", "Recorded portion of the measured window, excluding gaps."),
+            ("Temperature spread", "How much the gap from the target varied."),
+            ("Mean target error", "Average distance from the target temperature."),
+            ("Observed time / plan", "Device timer compared with requested duration."),
+            ("Peak overshoot", "Farthest above the target temperature."),
+            ("Observed average", "Average of recorded chamber temperatures."),
+            ("Valid samples", "Number of usable temperature readings."),
+            ("Device thermal grade", "Letter grade for device temperature control."),
+            ("Device thermal score", "Temperature tracking score after warm-up."),
+        ];
+        for size in [(720., 520.), (360., 240.)] {
+            let mut rt=Runtime::new(crate::State::from_preview_snapshot(fixture.clone()),render_result,size,Env::new(true,1.));
+            rt.frame(0.);
+            let elements=rt.elements();
+            let sheet_idx=elements.iter().position(|e|e.key.as_deref()==Some("result-test-sheet")).unwrap();
+            let sheet=elements[sheet_idx].rect;
+            for (name, description) in definitions {
+                let heading=find_text(&elements,sheet_idx,name);
+                let detail=find_text(&elements,sheet_idx,description);
+                assert!(heading.rect[1] + heading.rect[3] <= detail.rect[1]+1., "{name} overlaps its description");
+                for e in [heading,detail] {
+                    assert!(e.rect[0] >= sheet[0]+23. && e.rect[0]+e.rect[2] <= sheet[0]+sheet[2]-23., "{size:?}: {name} overflows: {:?}", e.rect);
+                    assert!(!e.text_cut && e.rect[3]>0.,"{size:?}: {name} cut: {:?}",e.rect);
+                }
+            }
+            assert!(!elements.iter().filter_map(|e|e.text.as_deref()).any(|t|
+                t.starts_with("Fun grade") || t.starts_with("Temperature and timing only") || t.starts_with("Tracking within")));
+            rt.update(|_,tx|tx.scroll_to_bottom_instant("result-test-sheet"));
+            rt.frame(0.);
+            let elements=rt.elements();
+            let done=elements.iter().find(|e|e.key.as_deref()==Some("result-Nice")).unwrap();
+            assert!(done.visible[2]+1.>=done.rect[2] && done.visible[3]+1.>=done.rect[3], "Done not reachable at {size:?}: {:?}",done.visible);
+            assert_eq!(rt.state.bridge.pending_count(),0);
+        }
     }
     #[test]
     fn session_result_fits_and_keeps_metrics_and_buttons_reachable() {

@@ -1457,6 +1457,11 @@ impl State {
             return message;
         }
         let context=review.context(&snapshot,now,now_ms());
+        if review.is_active_session_stop() && context.is_err() {
+            // An unaddressed Stop is never permission to navigate/focus or
+            // dispatch against an idle or different session.
+            return "No current matching active session to stop.".into();
+        }
         if let Some(label)=direct_lighting_label(&review.command) {
             // No window opening, page navigation, or Lantern editor mutation.
             // The captured live basis is the only authorization to plan.

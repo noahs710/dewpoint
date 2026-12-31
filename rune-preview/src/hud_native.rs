@@ -933,6 +933,25 @@ impl HudLifecycle {
         tx: &mut Tx,
         view: fn(&S, &mut Cx<S>) -> El,
     ) -> bool {
+        self.open_with_policy(tx, view, false)
+    }
+
+    /// An automatic mini-player must not activate the window in front of a game
+    /// or other active application; manual HUD opens retain their normal policy.
+    pub(crate) fn open_for_routine<S: HudOwner + 'static>(
+        &mut self,
+        tx: &mut Tx,
+        view: fn(&S, &mut Cx<S>) -> El,
+    ) -> bool {
+        self.open_with_policy(tx, view, true)
+    }
+
+    fn open_with_policy<S: HudOwner + 'static>(
+        &mut self,
+        tx: &mut Tx,
+        view: fn(&S, &mut Cx<S>) -> El,
+        routine: bool,
+    ) -> bool {
         // Wait for old close callback/handle retirement before reusing the key.
         self.reconcile();
         if self.handle.is_some()
@@ -950,7 +969,7 @@ impl HudLifecycle {
         self.offscreen_recovery=OffscreenRecovery::default();
         self.restore_pending=Some(self.geometry.map_or(RestorePlacement::Anchor(self.placement),RestorePlacement::Saved));
         self.handle =
-            Some(tx.open_shared_window(shared_hud_spec_with_geometry(view, self.native_alpha, self.geometry)));
+            Some(tx.open_shared_window(shared_hud_spec_with_geometry(view, self.native_alpha, self.geometry, routine)));
         true
     }
 
@@ -1220,12 +1239,15 @@ pub fn shared_hud_spec_with_alpha<S: HudOwner + 'static>(
     view: fn(&S, &mut Cx<S>) -> El,
     native_alpha: bool,
 ) -> SharedWindowSpec<S> {
-    shared_hud_spec_with_geometry(view, native_alpha, None)
+    shared_hud_spec_with_geometry(view, native_alpha, None, false)
 }
 fn shared_hud_spec_with_geometry<S: HudOwner + 'static>(
-    view: fn(&S, &mut Cx<S>) -> El, native_alpha: bool, geometry:Option<HudGeometry>,
+    view: fn(&S, &mut Cx<S>) -> El, native_alpha: bool, geometry:Option<HudGeometry>, routine:bool,
 ) -> SharedWindowSpec<S> {
     let mut options=hud_window_options_with_alpha(native_alpha);
+    if routine {
+        options = options.windows(|win| win.no_activate(true));
+    }
     if let Some(saved)=geometry {
         // Seed the saved monitor first; reconcile then clamps to the actual
         // work area (including when the saved monitor is disconnected).

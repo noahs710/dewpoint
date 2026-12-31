@@ -184,10 +184,77 @@ fn cleanup_preserves_latest_usable_backup_even_when_newest_is_corrupt() {
     assert!(!backup(1).exists());
     assert!(backup(2).exists());
     assert_eq!(fs::read_to_string(backup(3)).unwrap(), "incomplete");
-    let Outcome::Preview(preview) = execute(dir, Action::Preview(true)).unwrap() else {
+    let Outcome::Preview { preview, path } = execute(dir, Action::Preview(true)).unwrap() else {
         panic!("expected a backup preview")
     };
     assert_eq!(preview.name, "dewpoint-auto-2.json");
+    assert_eq!(path, backup(2));
     fs::remove_file(backup(2)).unwrap();
     assert!(execute(dir, Action::Preview(true)).is_err());
+}
+
+#[test]
+fn manual_backup_accepts_legacy_null_preferences_and_reveals_only_verified_copy() {
+    let Data(ref dir) = Data::new();
+    let legacy = r#"{"version":"1.6.3","default":null,"device:fixture":{"service":12,"coach":1}}"#;
+    fs::write(dir.join("experience.json"), legacy).unwrap();
+    fs::write(dir.join("voice.json"), serde_json::to_vec(&dewpoint_voice::VoicePrefs::default()).unwrap()).unwrap();
+    fs::write(dir.join("glass.json"), "private separate glass fixture").unwrap();
+    fs::write(dir.join("unrelated.txt"), "not included").unwrap();
+    let Outcome::Saved { path, count } = execute(dir, Action::Save).unwrap() else { panic!("manual backup did not save"); };
+    assert_eq!(count, 3);
+    assert_eq!(verified_backup_folder(dir, &path).unwrap(), dir.join("backups"));
+    let preview = read_preview(&path).unwrap();
+    assert_eq!(preview.files, ["experience.json", "store.json", "voice.json"]);
+    let packed: Value = serde_json::from_str(&preview.raw).unwrap();
+    assert_eq!(packed["files"]["experience.json"]["default"], json!({}));
+    assert_eq!(packed["files"]["experience.json"]["device:fixture"]["service"], 12);
+    assert!(packed["files"]["glass.json"].is_null());
+    assert_eq!(fs::read_to_string(dir.join("experience.json")).unwrap(), legacy, "backups leave source bytes alone");
+    let Outcome::Saved { path: second, .. } = execute(dir, Action::Save).unwrap() else { panic!("second backup did not save"); };
+    assert_ne!(path, second);
+    assert!(path.exists() && second.exists());
+    assert!(verified_backup_folder(dir, &dir.join("experience.json")).is_err());
+    fs::write(&path, "not a backup").unwrap();
+    assert!(verified_backup_folder(dir, &path).is_err());
+}
+
+#[test]
+fn old_backup_with_null_scope_is_normalized_on_restore_but_bad_types_still_fail() {
+    let Data(ref dir) = Data::new();
+    let legacy = r#"{"schema":"dewpoint-backup-v1","version":1,"files":{"experience.json":{"version":"1.6.3","default":null,"device:fixture":{"service":12}}}}"#;
+    let parsed = preview_backup(legacy).unwrap();
+    let packed: Value = serde_json::from_str(&parsed.raw).unwrap();
+    assert_eq!(packed["files"]["experience.json"]["default"], json!({}));
+    queue_restore(legacy, dir).unwrap();
+    super::super::apply_pending_restore(dir).unwrap();
+    let restored: Value = serde_json::from_slice(&fs::read(dir.join("experience.json")).unwrap()).unwrap();
+    assert_eq!(restored["default"], json!({}));
+    assert_eq!(restored["device:fixture"]["service"], 12);
+    assert!(preview_backup(&legacy.replace("null", "42")).is_err());
+}
+
+#[test]
+fn backup_folder_button_only_appears_for_a_completed_manual_copy() {
+    fn render(s: &State, _: &mut rune::Cx<State>) -> El {
+        panel(rune::col(), crate::palette::THEMES[0], s)
+    }
+    let Data(ref dir) = Data::new();
+    let mut rt = rune::Runtime::new(State::default(), render, (720., 520.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("backup-now").is_some());
+    assert!(rt.find("backup-open-folder").is_none());
+    let Outcome::Saved { path, .. } = execute(dir, Action::Save).unwrap() else { panic!("expected backup"); };
+    let mut state = State::default();
+    state.experience.backups.last_saved = Some(path);
+    let mut rt = rune::Runtime::new(state, render, (720., 520.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.find("backup-open-folder").is_some());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn explorer_select_argument_preserves_spaces_commas_and_unicode() {
+    let path = Path::new(r"C:\Example backup, folder\Dewpoint é.json");
+    assert_eq!(explorer_select_argument(path), std::ffi::OsString::from(r#"/select,"C:\Example backup, folder\Dewpoint é.json""#));
 }

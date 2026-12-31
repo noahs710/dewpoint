@@ -207,6 +207,7 @@ struct VoiceOwned {
     decisions: Option<broadcast::Receiver<VoiceReviewDecisionEvent>>,
     review_context_changed_at: std::time::Instant,
     stop_context_changed_at:std::time::Instant,
+    active_stop_context_changed_at:std::time::Instant,
     lighting_context_changed_at:std::time::Instant,
     local: bool,
     backend_status: String,
@@ -234,7 +235,7 @@ impl VoiceOwned {
         let previous = self.engine.prefs();
         if previous == resolved { return; }
         let reset_receiver = !previous.same_recognition_options(&resolved);
-        if reset_receiver { self.commands = None; self.reviews = None; self.decisions=None; self.review_context_changed_at=std::time::Instant::now(); self.stop_context_changed_at=self.review_context_changed_at; self.lighting_context_changed_at=self.review_context_changed_at; }
+        if reset_receiver { self.commands = None; self.reviews = None; self.decisions=None; self.review_context_changed_at=std::time::Instant::now(); self.stop_context_changed_at=self.review_context_changed_at; self.active_stop_context_changed_at=self.review_context_changed_at; self.lighting_context_changed_at=self.review_context_changed_at; }
         self.engine.set_prefs(resolved);
         if reset_receiver && !self.engine.is_muted() {
             self.commands = Some(self.engine.subscribe_commands());
@@ -256,6 +257,14 @@ fn same_stop_capture_context(before:&Snapshot,after:&Snapshot)->bool {
         && before.settings.emergency_cutoff_f==after.settings.emergency_cutoff_f
         && before.scan.scanning==after.scan.scanning
         && before.profiles==after.profiles
+}
+// Wake-free Stop is not carried across session boundaries. Unlike an
+// ordinary physical review, live changes in target/time during a run do not
+// invalidate an otherwise matching active session's Stop request.
+fn same_active_stop_capture_context(before:&Snapshot,after:&Snapshot)->bool {
+    same_stop_capture_context(before,after)
+        && crate::service_lifecycle::active_stop_session(before)==crate::service_lifecycle::active_stop_session(after)
+        && before.session.started_at==after.session.started_at
 }
 fn same_review_capture_context(before:&Snapshot,after:&Snapshot)->bool {
     same_stop_capture_context(before,after)
@@ -480,6 +489,7 @@ impl ServiceDriver for LiveDriver {
                 decoder: decoder_updates,
                 review_context_changed_at:std::time::Instant::now(),
                 stop_context_changed_at:std::time::Instant::now(),
+                active_stop_context_changed_at:std::time::Instant::now(),
                 lighting_context_changed_at:std::time::Instant::now(),
                 last_review_snapshot: local.then(||self.engine.snapshot()),
             });
@@ -535,6 +545,7 @@ impl ServiceDriver for LiveDriver {
             owned.decisions=None;
             owned.review_context_changed_at=std::time::Instant::now();
             owned.stop_context_changed_at=owned.review_context_changed_at;
+            owned.active_stop_context_changed_at=owned.review_context_changed_at;
             owned.lighting_context_changed_at=owned.review_context_changed_at;
             if !muted {
                 owned.commands = Some(owned.engine.subscribe_commands());
@@ -594,6 +605,9 @@ impl ServiceDriver for LiveDriver {
         status.engine = owned.backend_status.clone();
         let mut review_invalidated=false;
         if owned.local {
+            if owned.last_review_snapshot.as_ref().is_none_or(|before|!same_active_stop_capture_context(before,&review_snapshot)) {
+                owned.active_stop_context_changed_at=std::time::Instant::now();
+            }
             if owned.last_review_snapshot.as_ref().is_none_or(|before|!same_lighting_capture_context(before,&review_snapshot)) {
                 owned.lighting_context_changed_at=std::time::Instant::now();
             }
@@ -674,7 +688,11 @@ impl ServiceDriver for LiveDriver {
         // utterance to the new current device. Conservative onset includes the
         // capture buffer and pre-roll; repeat if identity/readback changed.
         reviews.retain(|r| {
-            let changed=if r.stop_evidence==VoiceStopEvidence::FollowupAfterStart {owned.stop_context_changed_at} else {owned.review_context_changed_at};
+            let changed=match r.stop_evidence {
+                VoiceStopEvidence::FollowupAfterStart=>owned.stop_context_changed_at,
+                VoiceStopEvidence::ActiveSessionStop=>owned.active_stop_context_changed_at,
+                _=>owned.review_context_changed_at,
+            };
             r.utterance_started_at>changed && (!crate::service_lifecycle::is_absolute_voice_lighting(&r.command)
                 || r.utterance_started_at>owned.lighting_context_changed_at)
         });
@@ -1613,6 +1631,25 @@ mod tests {
         let mut s=original.clone();
         s.lantern.active=!s.lantern.active;
         assert!(!same_lighting_capture_context(&original,&s));
+    }
+
+    #[test]
+    fn wake_free_stop_context_survives_live_targets_but_not_new_sessions() {
+        use dewpoint_core::{fields::Family,snapshot::{ConnStatus,DeviceInfo}};
+        let mut first=Snapshot::default();
+        first.connection.status=ConnStatus::Connected;first.connection.device_id=Some("fixture".into());
+        first.device=Some(DeviceInfo{family:Family::Peak,serial:"serial".into(),..Default::default()});
+        first.live.temp_display_epoch=Some(1);first.live.heating=true;first.session.active=true;
+        first.session.started_at=Some("session-one".into());
+        let mut changed=first.clone();changed.live.target_f+=5.;changed.live.total_s+=10.;
+        assert!(same_active_stop_capture_context(&first,&changed));
+        assert!(!same_review_capture_context(&first,&changed));
+        changed.session.started_at=Some("session-two".into());
+        assert!(!same_active_stop_capture_context(&first,&changed));
+        let mut idle=first.clone();idle.live.heating=false;idle.session.active=false;
+        assert!(!same_active_stop_capture_context(&first,&idle));
+        let mut new_device=first.clone();new_device.live.temp_display_epoch=Some(2);
+        assert!(!same_active_stop_capture_context(&first,&new_device));
     }
 
     #[test]

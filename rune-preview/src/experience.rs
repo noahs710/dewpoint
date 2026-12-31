@@ -52,6 +52,8 @@ pub struct Experience {
     pub(crate) sample: crate::bound_pages::first_look::Sample,
     pub(crate) history_totals: bool,
     writable: bool,
+    load_error: Option<String>,
+    save_error: Option<String>,
     connected: Option<Instant>,
     start_charge: Option<f64>,
     drops: Vec<String>,
@@ -63,6 +65,25 @@ pub struct Experience {
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn path() -> std::path::PathBuf {
     dewpoint_core::store::data_dir().join("experience.json")
+}
+
+/// Older builds could materialize a previously unseen scope as JSON null just
+/// by observing it. A null scope contains no preferences, so it is equivalent
+/// to an empty object. Preserve every existing value and continue rejecting
+/// other malformed shapes (never overwrite a genuinely corrupt file).
+pub(crate) fn normalize_preferences(value: &mut Value) -> Result<bool, String> {
+    let scopes = value.as_object_mut().ok_or("Invalid preferences.")?;
+    if scopes.iter().any(|(key, scope)| key != "version" && !scope.is_object() && !scope.is_null()) {
+        return Err("Invalid preferences.".into());
+    }
+    let mut changed = false;
+    for (key, scope) in scopes {
+        if key != "version" && scope.is_null() {
+            *scope = json!({});
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 impl Experience {
@@ -101,21 +122,39 @@ impl Experience {
         }
         self.layout_value(name).as_u64().unwrap_or_default()
     }
-    pub(crate) fn persist(&self) -> Result<(), String> {
+    fn write_preferences(&self) -> Result<(), String> {
         if !self.writable {
+            if let Some(error) = &self.load_error {
+                return Err(format!("Preferences could not be loaded: {error}. The existing file has not been overwritten."));
+            }
             return Err("This device's settings can't be saved here right now — changes only last until you close the app.".into());
         }
+        // Revalidate at the disk boundary. A future caller performing a mutable
+        // JSON lookup must not make the next launch or backup unreadable.
+        let mut prefs = self.prefs.clone();
+        normalize_preferences(&mut prefs)?;
         let file = path();
         let tmp = file.with_extension("tmp");
         let dir = file.parent().ok_or("Preferences folder is unavailable.")?;
         fs::create_dir_all(dir)
-            .and_then(|_| fs::write(&tmp, self.prefs.to_string()))
+            .and_then(|_| fs::write(&tmp, prefs.to_string()))
             .and_then(|_| fs::rename(tmp, file))
             .map_err(|e| format!("Could not save preferences: {e}"))
     }
+    pub(crate) fn persist(&mut self) -> Result<(), String> {
+        self.write_preferences()?;
+        if self.save_error.take().as_ref() == Some(&self.note) {
+            self.note.clear();
+        }
+        Ok(())
+    }
+    pub(crate) fn report_save_error(&mut self, message: String) {
+        self.save_error = Some(message.clone());
+        self.note = message;
+    }
     pub(crate) fn save(&mut self, live: bool) {
         if live && let Err(message) = self.persist() {
-            self.note = message;
+            self.report_save_error(message);
         }
     }
     pub fn palette(&self, mut p: Palette, snap: &Snapshot) -> Palette {
@@ -185,6 +224,11 @@ impl Experience {
             self.monitor.restore_history(&saved);
         }
         let key = self.key.clone();
+        if self.prefs[&key].is_null() {
+            // IndexMut would otherwise create a null scope even when no
+            // monitor events or preferences are present to populate it.
+            self.prefs[&key] = json!({});
+        }
         let prof = &mut self.prefs[key];
         if let Some(sample) = update.sample {
             let mut log = prof["link_log"].as_array().cloned().unwrap_or_default();
@@ -287,33 +331,42 @@ impl Experience {
 impl State {
     pub fn load_experience(&mut self) {
         let x = &mut self.experience;
+        x.writable = false;
+        x.key = "default".into();
+        x.load_error = None;
+        let mut recovered = false;
         match fs::read(path()) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(v)
-                    if v.is_object()
-                        && v.as_object()
-                            .unwrap()
-                            .iter()
-                            .all(|(k, v)| k == "version" || v.is_object()) =>
-                {
-                    x.prefs = v
+                Ok(mut v) => match normalize_preferences(&mut v) {
+                    Ok(changed) => {
+                        recovered = changed;
+                        x.prefs = v;
+                    }
+                    Err(_) => {
+                        x.note = "Invalid experience preferences".into();
+                        x.load_error = Some(x.note.clone());
+                        return;
+                    }
                 }
                 _ => {
                     x.note = "Invalid experience preferences".into();
+                    x.load_error = Some(x.note.clone());
                     return;
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 x.note = e.to_string();
+                x.load_error = Some(x.note.clone());
                 return;
             }
         }
         x.writable = true;
-        x.key = "default".into();
         let show = x.prefs["version"].as_str() != Some(VERSION);
         if show {
             x.prefs["version"] = json!(VERSION);
+        }
+        if show || recovered {
             x.save(true);
         }
     }
@@ -687,6 +740,124 @@ pub fn comparison(rows: &[SessionSummary], r: &SessionRecord) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preference_normalization_preserves_nonempty_scopes_and_rejects_corruption() {
+        let retained = json!({"appearance":{"accent":42},"unknown_field":null,"service":17});
+        let mut prefs = json!({"version":"1.6.3","default":null,"device:fixture":retained,"unknown_scope":null});
+        assert_eq!(normalize_preferences(&mut prefs), Ok(true));
+        assert_eq!(prefs["default"], json!({}));
+        assert_eq!(prefs["unknown_scope"], json!({}));
+        assert_eq!(prefs["device:fixture"], retained);
+        assert_eq!(prefs["version"], "1.6.3");
+        assert_eq!(normalize_preferences(&mut prefs), Ok(false));
+        for invalid in [json!(null),json!([]),json!({"default":null,"device:broken":42})] {
+            let mut value = invalid.clone();
+            assert!(normalize_preferences(&mut value).is_err());
+            assert_eq!(value, invalid, "no partial normalization of malformed data");
+        }
+    }
+
+    #[test]
+    fn recovered_preferences_survive_real_load_save_and_relaunch() {
+        const VAR: &str = "DEWPOINT_EXPERIENCE_RECOVERY_FIXTURE";
+        if let Some(dir) = std::env::var_os(VAR) {
+            assert_eq!(dewpoint_core::store::data_dir(), std::path::PathBuf::from(dir));
+            let file = super::path();
+            let original = json!({"version":VERSION,"default":null,"device:fixture":{"service":13,"unknown":"retain"}});
+            fs::write(&file, original.to_string()).unwrap();
+            let mut state = State::default();
+            state.load_experience();
+            assert!(state.experience.writable);
+            assert!(state.experience.note.is_empty());
+            assert_eq!(state.experience.prefs["default"], json!({}));
+            let migrated: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(migrated["default"], json!({}), "same-version legacy file repaired immediately");
+            state.experience.set("coach", json!(1), true);
+            let mut snap = Snapshot::default();
+            snap.device = Some(dewpoint_core::snapshot::DeviceInfo { serial: "fixture".into(), ..Default::default() });
+            state.experience.observe(&snap, Instant::now(), true);
+            state.experience.set("service", json!(14), true);
+            snap.device = Some(dewpoint_core::snapshot::DeviceInfo { serial: "fresh-fixture".into(), ..Default::default() });
+            state.experience.observe(&snap, Instant::now(), true);
+            assert!(state.experience.prefs["device:fresh-fixture"].is_object());
+            // Guard the write boundary independently of observe's empty-scope
+            // behavior, including a future caller accidentally creating null.
+            state.experience.prefs["legacy-placeholder"] = Value::Null;
+            state.experience.persist().unwrap();
+            let mut relaunched = State::default();
+            relaunched.load_experience();
+            assert!(relaunched.experience.writable);
+            assert_eq!(relaunched.experience.prefs["default"]["coach"], 1);
+            assert_eq!(relaunched.experience.prefs["device:fixture"]["service"], 14);
+            assert_eq!(relaunched.experience.prefs["device:fixture"]["unknown"], "retain");
+            assert_eq!(relaunched.experience.prefs["legacy-placeholder"], json!({}));
+
+            // Exercise the same Settings button as the real dashboard using a
+            // synthetic connected snapshot, local storage, and no service host.
+            let mut care_snap = Snapshot::default();
+            care_snap.connection.status = dewpoint_core::snapshot::ConnStatus::Connected;
+            care_snap.device = Some(dewpoint_core::snapshot::DeviceInfo {
+                serial: "fixture".into(), dabs_total: 50, ..Default::default()
+            });
+            let care_view = |s: &State, _: &mut rune::Cx<State>| {
+                crate::flow::care_action(crate::THEMES[0], &s.experience, &s.bridge.snapshot(), "chamber-confirm")
+            };
+            relaunched.bridge = crate::ui_backend::UiBackend::preview_with_snapshot(care_snap.clone());
+            relaunched.experience.observe(&care_snap, Instant::now(), false);
+            relaunched.page = 6;
+            relaunched.live_launch = true;
+            let mut runtime = rune::Runtime::new(relaunched, care_view, (400., 180.), rune::Env::new(true, 1.));
+            runtime.frame(0.);
+            let (x,y) = runtime.find("chamber-confirm").unwrap();
+            runtime.pointer_down(x,y); runtime.pointer_up(x,y); runtime.frame(0.1);
+            assert_eq!(runtime.state.experience.prefs["device:fixture"]["service"],50);
+            assert!(runtime.state.experience.note.starts_with("Clean logged"));
+            let cleaned: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(cleaned["device:fixture"]["service"], 50);
+            assert_eq!(cleaned["device:fixture"]["service_log"].as_array().unwrap().len(),1);
+            assert_eq!(runtime.state.bridge.pending_count(),0);
+
+            // Temporarily block the isolated writer to prove a real write
+            // error is cleared only after an actual subsequent successful save.
+            let tmp = file.with_extension("tmp");
+            fs::create_dir(&tmp).unwrap();
+            runtime.state.experience.set("coach", json!(0), true);
+            assert!(runtime.state.experience.note.starts_with("Could not save preferences:"));
+            fs::remove_dir(&tmp).unwrap();
+            runtime.state.experience.set("coach", json!(1), true);
+            assert!(runtime.state.experience.note.is_empty());
+
+            let invalid = b"{\"version\":\"1.6.3\",\"default\":null,\"bad\":42}";
+            fs::write(&file, invalid).unwrap();
+            let mut broken = State::default();
+            broken.load_experience();
+            assert!(!broken.experience.writable);
+            assert_eq!(broken.experience.key, "default");
+            broken.experience.set("coach", json!(1), true);
+            assert_eq!(fs::read(&file).unwrap(), invalid);
+            broken.bridge = crate::ui_backend::UiBackend::preview_with_snapshot(care_snap.clone());
+            broken.experience.observe(&care_snap, Instant::now(), false);
+            broken.page = 6;
+            broken.live_launch = true;
+            let mut runtime = rune::Runtime::new(broken, care_view, (400., 180.), rune::Env::new(true, 1.));
+            runtime.frame(0.);
+            let (x,y) = runtime.find("chamber-confirm").unwrap();
+            runtime.pointer_down(x,y); runtime.pointer_up(x,y); runtime.frame(0.1);
+            assert!(runtime.state.experience.note.contains("existing file has not been overwritten"));
+            assert_eq!(runtime.state.action_note.as_deref(), Some(runtime.state.experience.note.as_str()));
+            assert!(runtime.state.experience.profile()["service"].is_null());
+            assert_eq!(runtime.state.bridge.pending_count(),0);
+            assert_eq!(fs::read(&file).unwrap(), invalid);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("dewpoint-preferences-recovery-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "experience::tests::recovered_preferences_survive_real_load_save_and_relaunch"])
+            .env(VAR, &dir).env("DEWPOINT_DATA_DIR", &dir).output().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    }
     #[test]
     fn recap_and_result_timing() {
         let mut s = crate::scored_result_fixture::scored_result_fixture(Snapshot::default());

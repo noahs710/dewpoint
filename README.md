@@ -59,8 +59,8 @@ Voice starts off. **Settings → Hands-Free & AI** configures local Whisper and 
 
 - **Wake phrase** defaults to Required. Use Puffco, Carta or a custom phrase. With Required enabled, say the wake phrase and device command together. The separate follow-up window accepts app commands only.
 - **Start right away** is the default. A recognized Start can activate the current profile without a countdown or second phrase. **Ask me first** requires a separate confirmation. Spoken temperature and duration requests open for review. Device checks apply in both modes.
-- **Stop** takes priority. After an accepted voice start, one stop or cancel is available without a wake phrase for eight seconds.
-- **Voice Coach** shows optional HUD cues. Spoken coaching requires the microphone to be stopped. Check recognition and audible responses in your environment before relying on them.
+- **Stop** takes priority. During a verified current heating session, explicit requests such as “stop”, “wait, stop” or “stop the session” work even without a recognized wake phrase. An eight-second grace period also follows an accepted voice start.
+- **Voice Coach** shows optional HUD cues and uses the installed Pocket TTS voice, including while Hands-Free is listening. Muting voice pauses spoken cues. Check recognition and audible responses in your environment before relying on them.
 
 Spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or [Kokoro](docs/local-kokoro-tts.md). [Whisper Vulkan](docs/local-whisper-vulkan.md) is optional. Set `DEWPOINT_NO_VOICE=1` to disable voice.
 
@@ -68,6 +68,10 @@ Spoken replies use [Pocket TTS](docs/local-pocket-tts.md) or [Kokoro](docs/local
 
 - **Local AI** requires an explicit download. Record or select a WAV for transcription, then review before applying a command. Vision requires speech mode, SmolVLM and a selected image. Models use `%LOCALAPPDATA%\Dewpoint\ai` or `DEWPOINT_AI_DIR`.
 - **REST and WebSocket** use `127.0.0.1:8137` by default. The API starts off. Start it locally for read-only access, or choose **Start API with device controls** for writes. Stop and restart to change modes. The schema is at `/api/openapi.json`.
+
+### Backup and mini-player
+
+In **Settings → Data & updates**, create a local backup of saved session records, curves, lighting, progress, app and voice preferences. When the backup is ready, use **Show backup in Explorer** to locate the saved file. Models, firmware, onboard profiles and separate glass preferences are not included. The mini-player option under More tools opens the shared HUD when heating starts and closes it after heating ends if it was opened automatically.
 
 ## Signed automatic updates
 

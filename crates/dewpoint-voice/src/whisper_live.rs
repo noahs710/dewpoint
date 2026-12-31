@@ -385,6 +385,62 @@ fn exact_stop_body(tokens: &[DirectToken]) -> bool {
     i + 1 == body.len() && matches!(word(i), Some("dab" | "session" | "sesh"))
 }
 
+/// Explicit Stop-only rescue for an already active device session. Unlike a
+/// general wake bypass, this cannot select a different command. A recognizer
+/// may propose it without an exact wake; the owning host must independently
+/// verify the same active session and connection across capture and dispatch.
+/// Do not accept arbitrary leading dialogue, quoted speech or other objects.
+pub(crate) fn active_session_stop_phrase(text: &str, prefs: &VoicePrefs) -> bool {
+    let Some(tokens) = direct_tokens(text) else { return false; };
+    let mut start = 0;
+    let word = |i:usize| tokens.get(i).map(|t|t.word.as_str());
+    // Broad enough for natural corrections, urgency, and common hesitations,
+    // but not an unrestricted suffix match in conversational background speech.
+    while start < 5 && tokens.get(start).is_some_and(|t| {
+        matches!(t.punctuation, DirectPunctuation::None | DirectPunctuation::Comma)
+            && matches!(t.word.as_str(), "hey" | "hi" | "ok" | "okay" | "yo" | "please" | "um" | "uh" | "wait" | "actually" | "just" | "now" | "and" | "fuck" | "fucking" | "damn")
+    }) { start += 1; }
+    if word(start) == Some("no") && tokens.get(start).is_some_and(|t| matches!(t.punctuation, DirectPunctuation::None | DirectPunctuation::Comma))
+        && word(start + 1) == Some("wait") && tokens.get(start + 1).is_some_and(|t| matches!(t.punctuation, DirectPunctuation::None | DirectPunctuation::Comma)) { start += 2; }
+    // Known common decoder variants are Stop-only, never wake aliases. Do not
+    // accept an explicitly addressed different device family. Split wake
+    // variants are recognized without treating unrelated words as the address.
+    let wake = prefs.wake_word.trim().to_ascii_lowercase();
+    let saved = wake.split_whitespace().collect::<Vec<_>>();
+    let exact = !saved.is_empty() && saved.iter().enumerate().all(|(i,w)| word(start+i)==Some(*w));
+    let misheard = if exact { saved.len() } else { match wake.as_str() {
+        "puffco" => match (word(start), word(start+1)) {
+            (Some("puff" | "pufff" | "pup" | "fuck" | "puf"), Some("co" | "go" | "code" | "coat" | "ko")) => 2,
+            (Some("puffcoo" | "puffgo" | "pufco" | "puffcode" | "popco" | "puffko" | "pufko" | "puffcoat" | "pupco"), _) => 1,
+            _ => 0,
+        },
+        "jarvis" => usize::from(matches!(word(start), Some("drivers" | "driver" | "jervis" | "jarvish" | "jarvis"))),
+        "carta" => match (word(start), word(start+1)) {
+            (Some("car"), Some("ta")) => 2,
+            (Some("cartah" | "carter" | "cart"), _) => 1,
+            _ => 0,
+        },
+        _ => 0,
+    }};
+    if misheard != 0 {
+        if !tokens[start..start+misheard].iter().enumerate().all(|(i,t)| t.punctuation == DirectPunctuation::None
+            || (i + 1 == misheard && matches!(t.punctuation, DirectPunctuation::Comma | DirectPunctuation::Period))) {return false;}
+        start += misheard;
+    }
+    while start < 7 && tokens.get(start).is_some_and(|t| matches!(t.punctuation, DirectPunctuation::None | DirectPunctuation::Comma)
+        && matches!(t.word.as_str(), "wait" | "please" | "uh" | "um" | "just" | "actually" | "fucking")) {start += 1;}
+    let Some(body) = tokens.get(start..) else {return false;};
+    if body.is_empty() {return false;}
+    let verb = body[0].word.as_str();
+    if !matches!(verb,"stop" | "cancel" | "end") {return false;}
+    let mut end = 1;
+    if body.get(end).is_some_and(|t| matches!(t.word.as_str(),"the" | "this" | "that" | "my")) {end += 1;}
+    if body.get(end).is_some_and(|t| matches!(t.word.as_str(),"session" | "sesh" | "dab" | "heating" | "heat" | "chamber" | "rig" | "it")) {end += 1;}
+    else if end != 1 || verb != "stop" {return false;}
+    // A bounded complete request, including an optional polite/urgent tail.
+    direct_tail_ok(body,0,end,false)
+}
+
 /// Addressed fallback for new exact Stop aliases absent from the general
 /// parser. Do not strip punctuation/quotes or change family/wake policy.
 fn exact_addressed_stop_phrase(text: &str, wake_word: &str) -> bool {
@@ -553,6 +609,9 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     };
     if body.is_empty() { return if prefs.wake_enabled { LocalIntent::WakeOnly } else { LocalIntent::Unsupported }; }
     let intent = local_body_intent(body, prefs, pos == 0);
+    if matches!(intent, LocalIntent::PhysicalReview(VoiceCommand::StopSession)) && direct_tokens(text).is_none() {
+        return LocalIntent::Unsupported;
+    }
     // The normalized setting parser otherwise loses quotation/question marks.
     // Do not apply a setting change when the user quoted it or asked about it.
     if let LocalIntent::Ui(VoiceCommand::HandsFree(crate::HandsFree::Setting(request))) = &intent {
@@ -1302,6 +1361,21 @@ mod tests {
         for unrelated in ["Puffco I had a dab", "Puffco take a hit", "Puffco don't start", "Puffco start developer tools", "Puffco reclaim my rig", "Puffco switch to the music", "Drivers start dab"] {
             assert!(!matches!(local_intent(unrelated, &prefs), LocalIntent::PhysicalReview(_)), "{unrelated}");
         }
+    }
+
+    #[test]
+    fn active_stop_grammar_accepts_natural_request_without_reliable_wake_only() {
+        let mut prefs = VoicePrefs {wake_word:"puffco".into(), ..Default::default()};
+        for phrase in ["stop", "hey stop", "wait, stop!", "please stop the session", "no wait stop now", "actually stop it", "fucking stop", "and stop", "puff go stop", "Puffcoo, stop heating", "puff code stop the chamber please", "end this sesh", "cancel my dab", "Puffco please fucking stop"] {
+            assert!(active_session_stop_phrase(phrase,&prefs),"{phrase}");
+        }
+        for phrase in ["don't stop", "do not stop", "I heard stop", "I said stop", "never stop", "stop?", "\"stop\"", "Puffco \"stop\"", "stop the music", "Puffco stop listening", "stop talking", "Carta stop", "start dab", "stop and start", "cancel", "Session ended. The chamber is cooling.","The chamber is warming. Target 500 degrees.","Near target. 500 degrees.","Session active."] {
+            assert!(!active_session_stop_phrase(phrase,&prefs),"{phrase}");
+        }
+        assert_eq!(local_intent("Puffco \"stop\"",&prefs),LocalIntent::Unsupported);
+        prefs.wake_word="jarvis".into();
+        assert!(active_session_stop_phrase("Drivers, stop now", &prefs));
+        assert!(!active_session_stop_phrase("drivers start dab", &prefs));
     }
 
     #[test]

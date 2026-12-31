@@ -216,21 +216,40 @@ fn score_bar(name: &str, raw: f64, max: f64, weight: f64, accent: u32) -> El {
         )
         .child(track)
 }
+// Keep these definitions aligned with the core measurements, not the grade:
+// target tracking includes all valid samples; only the separate grade is post-warm-up.
+fn measurement_description(name: &str) -> &'static str {
+    match name {
+        "Target tracking" => "Readings within ±10°F of the target.",
+        "Telemetry coverage" => "Recorded portion of the measured window, excluding gaps.",
+        "Temperature spread" => "How much the gap from the target varied.",
+        "Mean target error" => "Average distance from the target temperature.",
+        "Observed time / plan" => "Device timer compared with requested duration.",
+        "Peak overshoot" => "Farthest above the target temperature.",
+        "Observed average" => "Average of recorded chamber temperatures.",
+        "Valid samples" => "Number of usable temperature readings.",
+        "Device thermal grade" => "Letter grade for device temperature control.",
+        "Device thermal score" => "Temperature tracking score after warm-up.",
+        _ => "",
+    }
+}
+
 pub(crate) fn measured_details(_p: Palette, quality: Option<&dewpoint_core::scoring::MeasuredSessionQuality>) -> El {
-    let mut body=col().w_full().min_w(0.).gap(8.)
-        .child(label("Measured telemetry",16.,600.,TEXT))
-        .child(label("Temperature and timing only; material or airflow was not measured.",12.0,400.0,MUTED).w_full().wrap());
+    let mut body=col().w_full().min_w(0.).gap(4.)
+        .child(label("Measured telemetry",16.,600.,TEXT));
     let Some(quality)=quality else {
         return body.child(label("Measured telemetry unavailable.",12.,400.,DIM).w_full().wrap());
     };
     for (name,value) in crate::intelligence::measurement_lines(quality) {
-        body=body.child(col().w_full().gap(6.)
-            .child(row().w_full().min_w(0.).gap(8.).flex_wrap().center_y()
-                .child(label(name,12.,500.,MUTED).grow(1.).min_w(0.).wrap())
+        body=body.child(col().w_full().min_w(0.).gap(4.)
+            .child(row().w_full().min_w(0.).gap(10.).center_y()
+                .child(col().grow(1.).min_w(0.).gap(2.)
+                    .child(label(name,12.,550.,TEXT).w_full().min_w(0.).wrap())
+                    .child(label(measurement_description(name),11.,400.,DIM).w_full().min_w(0.).wrap()))
                 .child(mono(value,13.,TEXT)))
             .child(el().w_full().h(1.).fill(ca(0xffffff,0.07))));
     }
-    body.child(label("Tracking within ±10°F after warm-up · Gaps excluded from coverage",11.,400.,DIM).w_full().wrap())
+    body
 }
 pub(crate) fn score_details(p: Palette, sc: &ScoreBreakdown) -> El {
     if sc.scoring_version >= 3 { return measured_details(p,sc.measurement.as_ref().filter(|_|sc.scoring_version == 3)); }

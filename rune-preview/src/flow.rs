@@ -180,13 +180,13 @@ impl Coach {
             return None;
         }
         if finishing {
-            return self.cue(now, "finish", "Session ended. Heater off.".into());
+            return self.cue(now, "finish", "Session ended. The chamber is cooling.".into());
         }
         if reached && !suppress_start {
             return self.cue(now, "ready", format!("Near target. {temp:.0} degrees."));
         }
         if warming && !suppress_start && target > 1.0 {
-            return self.cue(now, "warming", if playful {format!("Heating to {target:.0} degrees.")} else {format!("Target {target:.0} degrees.")});
+            return self.cue(now, "warming", if playful {format!("The chamber is warming. Target {target:.0} degrees.")} else {format!("Target {target:.0} degrees.")});
         }
         if heating && s.session.active && self.ready_seen && self.due(now, pace) && !suppress_start {
             return self.cue(now, "status", "Session active.".into());
@@ -364,6 +364,7 @@ fn confirm_maintenance(x:&mut crate::experience::Experience,snap:&Snapshot,live:
         if previous.is_null(){
             if let Some(root)=x.prefs.as_object_mut(){root.remove(&x.key);}
         }else{x.prefs[&x.key]=previous;}
+        x.report_save_error(e.clone());
         return Err(e);
     }
     Ok(format!("Clean logged at {at}."))
@@ -391,7 +392,12 @@ pub(crate) fn care_action(p:Palette,x:&crate::experience::Experience,snap:&Snaps
                     }
                     if s.page==6{s.experience.note=note;}
                 }
-                Err(error)=>s.action_note=Some(error)
+                Err(error)=>{
+                    // Settings has its own inline status, while the dashboard
+                    // surfaces failures through action feedback. Show both.
+                    if s.page==6{s.experience.note=error.clone();}
+                    s.action_note=Some(error);
+                }
             }
         })
 }
@@ -706,11 +712,24 @@ pub fn build_backup(dir: &std::path::Path) -> Result<String, String> {
             continue;
         }
         let path = dir.join(name);
-        if path.exists() {
-            let raw = std::fs::read_to_string(&path).map_err(|e| format!("{name}: {e}"))?;
-            let value: Value = serde_json::from_str(&raw).map_err(|e| format!("{name}: {e}"))?;
-            files.insert(name.into(), value);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{name}: {e}")),
+        };
+        if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+            return Err(format!("{name}: expected a regular file under 32 MiB."));
         }
+        use std::io::Read;
+        let file = std::fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
+        let mut raw = String::new();
+        file.take(32 * 1024 * 1024 + 1).read_to_string(&mut raw).map_err(|e| format!("{name}: {e}"))?;
+        if raw.len() > 32 * 1024 * 1024 { return Err(format!("{name}: file exceeds 32 MiB.")); }
+        let mut value: Value = serde_json::from_str(&raw).map_err(|e| format!("{name}: {e}"))?;
+        if name == "experience.json" {
+            crate::experience::normalize_preferences(&mut value)?;
+        }
+        files.insert(name.into(), value);
     }
     serde_json::to_string_pretty(&json!({"schema": "dewpoint-backup-v1", "version": 1, "created_at": chrono::Local::now().to_rfc3339(), "files": files})).map_err(|e| e.to_string())
 }
@@ -744,16 +763,17 @@ pub fn preview_backup(raw: &str) -> Result<BackupPreview, String> {
     if raw.len() > 32 * 1024 * 1024 {
         return Err("Backup file is too large.".into());
     }
-    let v: Value =
+    let mut v: Value =
         serde_json::from_str(raw).map_err(|_| "Backup is not valid JSON.".to_string())?;
     if v["schema"] != "dewpoint-backup-v1" || v["version"] != 1 {
         return Err("Unsupported backup schema or version.".into());
     }
-    let files = v["files"].as_object().ok_or("Backup has no files.")?;
+    let files = v["files"].as_object_mut().ok_or("Backup has no files.")?;
     if files.is_empty() || files.len() > BACKUP_FILES.len() {
         return Err("Backup file list is invalid.".into());
     }
     let mut names = Vec::new();
+    let mut normalized = false;
     for (name, value) in files {
         if !BACKUP_FILES.contains(&name.as_str()) || !value.is_object() {
             return Err(format!("Backup contains an unexpected file: {name}"));
@@ -777,12 +797,7 @@ pub fn preview_backup(raw: &str) -> Result<BackupPreview, String> {
                     serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
             }
             "experience.json" => {
-                if value
-                    .as_object()
-                    .is_none_or(|m| m.iter().any(|(k, v)| k != "version" && !v.is_object()))
-                {
-                    return Err("Invalid preferences.".into());
-                }
+                normalized |= crate::experience::normalize_preferences(value)?;
             }
             _ => return Err("Unknown file.".into()),
         }
@@ -793,7 +808,7 @@ pub fn preview_backup(raw: &str) -> Result<BackupPreview, String> {
         name: String::new(),
         selected: names.clone(),
         files: names,
-        raw: raw.to_string(),
+        raw: if normalized { serde_json::to_string(&v).map_err(|e| e.to_string())? } else { raw.to_string() },
     })
 }
 mod restore_transaction;
@@ -2258,16 +2273,43 @@ fn coach_status_message(
     }
 }
 
-fn coach_audio_ready(known_off: bool, status_present: bool, voice_busy: bool) -> bool {
-    // Never announce coach audio into a listening, starting, stopping or
-    // unconfirmed microphone. Treat an unobserved owner state as unavailable.
-    known_off && !status_present && !voice_busy
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoachAudio {
+    ResidentPocket,
+    IsolatedPocket,
+    CaptionsOnly,
 }
-fn coach_can_speak(s: &State) -> bool {
+
+fn coach_audio_path(
+    host: Option<&crate::live_service_host_candidate::HostStatus>,
+    control_pending: bool,
+    local_owner_unreleased: bool,
+) -> CoachAudio {
+    use crate::service_lifecycle::Phase;
+    use dewpoint_voice::VoiceState;
+    let Some(host) = host.filter(|h| !h.closing && !control_pending) else {
+        return CoachAudio::CaptionsOnly;
+    };
+    match &host.voice {
+        // Reuse the active Pocket lifecycle used by spoken command replies.
+        Phase::Running { config, .. } if config.provider.is_local()
+            && host.voice_status.as_ref().is_some_and(|v| v.state == VoiceState::Listening) => CoachAudio::ResidentPocket,
+        // An explicitly enabled coach can also speak when no microphone
+        // owner remains, without starting capture or retaining an idle model.
+        Phase::Off if host.voice_status.is_none() && !local_owner_unreleased => CoachAudio::IsolatedPocket,
+        _ => CoachAudio::CaptionsOnly,
+    }
+}
+
+fn coach_audio(s: &State) -> CoachAudio {
+    if !s.can_live_services() { return CoachAudio::CaptionsOnly; }
     let host = s.service_ui.status.as_ref();
-    coach_audio_ready(host.is_some_and(|h| !h.closing && matches!(h.voice, crate::service_lifecycle::Phase::Off)),
-        host.is_some_and(|h| h.voice_status.is_some()),
-        s.bridge.service_pending() || s.local_whisper_voice_owned() || s.voice_auto_setup_pending())
+    let off_pending = host.is_some_and(|h| matches!(h.voice, crate::service_lifecycle::Phase::Off))
+        && s.bridge.service_pending();
+    // Routine status polls are continuous during listening; only actual service
+    // controls or model setup are a reason to pause resident coach speech.
+    coach_audio_path(host, s.service_ui.control_pending() || s.voice_auto_setup_pending() || off_pending,
+        s.local_whisper_voice_owned())
 }
 
 fn coach_pace(x: &crate::experience::Experience) -> u64 {
@@ -2371,8 +2413,11 @@ pub fn flow_panel(p: Palette, s: &State, width:f32) -> El {
         let audio = if !enabled || x.setting("voice") == 0 { "Coach audio: Off (captions only)." }
             else if !s.live_launch { "Coach audio: Preview only." }
             else if !dewpoint_rune_preview::local_tts::status_for(dewpoint_rune_preview::local_tts::Provider::Pocket).present { "Captions only · Install a voice in Hands-Free & AI." }
-            else if coach_can_speak(s) { "Voice files installed · Verified before playback" }
-            else { "Captions only · Stop the microphone to hear prompts." };
+            else { match coach_audio(s) {
+                CoachAudio::ResidentPocket => "Pocket voice · Shared with Hands-Free replies",
+                CoachAudio::IsolatedPocket => "Pocket voice · Available with microphone off",
+                CoachAudio::CaptionsOnly => "Captions only · Waiting for voice service",
+            } };
         card = card.child(label(audio, 12., 600., p.secondary).w_full().wrap().key("coach-audio-status").role("status"));
         if enabled && let Some((text, _)) = &x.last_coach {
             card = card.child(line(format!("Last coach prompt (not a live status): {text}")));
@@ -2395,7 +2440,7 @@ pub fn flow_panel(p: Palette, s: &State, width:f32) -> El {
                 let mut details = col().w_full().min_w(0.).gap(6.)
                     .key("coach-how-to")
                     .child(line("Connect a device to save preferences. Open the HUD for captions."))
-                    .child(line("Coach audio requires a stopped microphone. Muting pauses prompts."))
+                    .child(line("Coach uses the Pocket voice with or without Hands-Free. Commands take priority; muting pauses prompts."))
                     .child(line("Notification timing adapts to complete traces. Follow device safety indicators."))
                     .child(line("Use Tab to move between controls and Enter to select."));
                 for l in forecast_lines(&snap, x) { details = details.child(line(l)); }
@@ -2508,7 +2553,8 @@ pub fn flow_panel(p: Palette, s: &State, width:f32) -> El {
                 let mut card = col().w_full().min_w(0.).gap(10.)
                     .child(head(p, "App behavior", "flow-routines"))
                     .child(crate::experience::choice(p, x, "routine_history_launch", "Open History on launch", &["Off", "On"]))
-                    .child(crate::experience::choice(p, x, "routine_mini_heating", "Mini-player while heating", &["Off", "On"]));
+                    .child(crate::experience::choice(p, x, "routine_mini_heating", "Mini-player while heating", &["Off", "On"]))
+                    .child(line("Opens the floating HUD during heating, then closes it if it was opened automatically."));
                 card = card.child(head(
                     p,
                     "Local diagnostic file",
@@ -2565,6 +2611,35 @@ pub fn flow_panel(p: Palette, s: &State, width:f32) -> El {
     card
 }
 
+/// Auto-open the existing native HUD on a verified heating transition and
+/// close only a window we opened. A manual close is respected until the next
+/// cycle. A stale but still-connected snapshot cannot open a new window, nor
+/// can a transient telemetry gap clear the cycle latch and reopen a dismissed
+/// one. No device controls or preference writes are involved.
+fn poll_mini_player(s: &mut State, tx: &mut rune::Tx, snap: &Snapshot) -> bool {
+    let eligible = s.live_launch && !s.bridge.is_closed()
+        && s.experience.setting("routine_mini_heating") == 1
+        && snap.connection.status == ConnStatus::Connected
+        && snap.device.is_some();
+    let mini = eligible && if snap.live.updated_ms > 0 && !snap.live.stale {
+        snap.live.heating
+    } else {
+        s.experience.routine_mini_set
+    };
+    s.hud_lifecycle.reconcile();
+    let mut changed = mini != s.experience.routine_mini_set;
+    if mini && !s.experience.routine_mini_set && !s.hud_lifecycle.wants_open() {
+        s.routine_hud_owned = s.hud_lifecycle.open_for_routine(tx, crate::hud_window_view);
+        changed |= s.routine_hud_owned;
+    } else if !mini && s.routine_hud_owned {
+        changed |= s.hud_lifecycle.close();
+        s.routine_hud_owned = false;
+    }
+    s.experience.routine_mini_set = mini;
+    s.navigation.hud_open = s.hud_lifecycle.wants_open();
+    changed
+}
+
 pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     let snap = s.bridge.snapshot();
     let now = Instant::now();
@@ -2579,13 +2654,7 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
             changed = true;
         }
     }
-    let mini = s.experience.setting("routine_mini_heating") == 1
-        && snap.connection.status == ConnStatus::Connected
-        && snap.live.updated_ms > 0
-        && snap.live.heating
-        && !snap.live.stale;
-    changed |= mini != s.experience.routine_mini_set;
-    s.experience.routine_mini_set = mini;
+    changed |= poll_mini_player(s, tx, &snap);
     let voice_prefs = s.service_ui.status.as_ref().map(|h| h.voice_prefs.clone());
     if let Some(mut prefs) = voice_prefs {
         let key = s.experience.key.clone();
@@ -2616,14 +2685,16 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
         || s.error_popup.is_some()
         || (live && crate::physical_control_render::now_ms().abs_diff(snap.live.updated_ms) > 2000)
         || voice_status.is_some_and(|st| st.state == dewpoint_voice::VoiceState::Muted);
-    let another_caption = dewpoint_rune_preview::speaking()
-        || voice_status.is_some_and(|st| st.partial_phrase.as_deref().is_some_and(|v| !v.trim().is_empty()))
-        || s.hud_subtitle
-            .current(now)
+    let competing_caption = voice_status.is_some_and(|st| st.wake_armed
+            || st.partial_phrase.as_deref().is_some_and(|v| !v.trim().is_empty()))
+        || s.hud_subtitle.current(now)
             .is_some_and(|h| h.kind != crate::hud_native::HudSubtitleKind::Coach);
+    let another_caption = dewpoint_rune_preview::speaking() || competing_caption;
     #[cfg(windows)]
-    let audio_ready = coach_can_speak(s);
-    if !enabled || muted || another_caption || snap.live.stale || snap.connection.status != ConnStatus::Connected {
+    let audio_path = coach_audio(s);
+    // Speech can be our own coach cue. Keep its caption visible while
+    // competing user transcripts and command replies take precedence.
+    if !enabled || muted || competing_caption || snap.live.stale || snap.connection.status != ConnStatus::Connected {
         changed |= s.hud_subtitle.clear_coach();
     }
     let mut cue_out: Option<(String, String)> = None;
@@ -2654,8 +2725,13 @@ pub fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
     if let Some((text, reply)) = cue_out {
         s.hud_subtitle.set_coach(text, now);
         #[cfg(windows)]
-        if live && enabled && !muted && audio_ready && s.experience.setting("voice") != 0 {
-            dewpoint_rune_preview::local_tts::speak_once_for(dewpoint_rune_preview::local_tts::Provider::Pocket,reply,0);
+        if live && enabled && !muted && s.experience.setting("voice") != 0 {
+            use dewpoint_rune_preview::local_tts::{self, Provider};
+            match audio_path {
+                CoachAudio::ResidentPocket => local_tts::speak_for(Provider::Pocket, reply, 0),
+                CoachAudio::IsolatedPocket => local_tts::speak_once_for(Provider::Pocket, reply, 0),
+                CoachAudio::CaptionsOnly => {},
+            }
         }
         changed = true;
     } else if enabled && live && !muted && (snap.live.heating || snap.session.active || pulse) {
@@ -2742,10 +2818,6 @@ mod tests {
         assert!(status(&snap, true, true, None, false, false, false, false).contains("watching"));
         assert!(status(&snap, true, true, Some(VoiceState::Listening), false, false, false, false).contains("watching"));
         assert!(status(&snap, true, true, Some(VoiceState::Muted), false, false, false, false).contains("muted"));
-        assert!(coach_audio_ready(true, false, false));
-        for (off, present, busy) in [(false,false,false), (true,true,false), (true,false,true), (false,true,true)] {
-            assert!(!coach_audio_ready(off,present,busy));
-        }
         assert!(status(&snap, true, true, None, true, false, false, false).contains("push-to-talk"));
         assert!(status(&snap, true, true, None, false, true, false, false).contains("error"));
         assert!(status(&snap, true, true, None, false, false, true, false).contains("current device readings"));
@@ -2757,6 +2829,42 @@ mod tests {
         assert!(status(&snap, true, true, None, false, false, false, false).contains("recognized chamber"));
         snap.connection.status = ConnStatus::Disconnected;
         assert!(status(&snap, true, true, None, false, false, false, false).contains("connected device"));
+    }
+
+    #[test]
+    fn coach_audio_routes_only_to_verified_pocket_scopes() {
+        use crate::live_service_host_candidate::HostStatus;
+        use crate::service_lifecycle::{Effect, Phase, ServiceAdmission, ServiceLifecycle, VoiceConfig, VoiceProvider};
+        use dewpoint_voice::{VoiceState, VoiceStatus};
+        let config = VoiceConfig { input_id: None, online_dictation: false, provider: VoiceProvider::default() };
+        let mut life = ServiceLifecycle::for_explicitly_owned_host(ServiceAdmission { microphone: true, ..Default::default() });
+        let effects = life.request_voice(Some(config.clone())).unwrap();
+        let Effect::StartVoice { ticket: generation, .. } = effects[0] else { panic!("voice fixture") };
+        let mut host = HostStatus { api: Phase::Off, voice: Phase::Off, voice_status: None,
+            voice_prefs: Default::default(), closing: false, resources_verified_quiescent: false };
+        assert_eq!(coach_audio_path(None, false, false), CoachAudio::CaptionsOnly);
+        assert_eq!(coach_audio_path(Some(&host), false, false), CoachAudio::IsolatedPocket);
+        assert_eq!(coach_audio_path(Some(&host), true, false), CoachAudio::CaptionsOnly);
+        assert_eq!(coach_audio_path(Some(&host), false, true), CoachAudio::CaptionsOnly);
+        host.voice = Phase::Running { generation, config: config.clone() };
+        assert_eq!(coach_audio_path(Some(&host), false, true), CoachAudio::CaptionsOnly);
+        host.voice_status = Some(VoiceStatus { state: VoiceState::Listening, detail: String::new(), last_phrase: None,
+            last_phrase_seq: 0, last_command: None, last_command_at: None, input_level: 0., engine: "fixture".into(), partial_phrase: None,
+            wake_enabled: true, wake_word: "fixture".into(), phrase_window_ms: 3000, wake_armed: false, wake_armed_remaining_ms: 0 });
+        assert_eq!(coach_audio_path(Some(&host), false, true), CoachAudio::ResidentPocket);
+        assert_eq!(coach_audio_path(Some(&host), true, true), CoachAudio::CaptionsOnly);
+        host.closing = true;
+        assert_eq!(coach_audio_path(Some(&host), false, true), CoachAudio::CaptionsOnly);
+        host.closing = false;
+        for state in [VoiceState::Muted, VoiceState::Starting, VoiceState::Error, VoiceState::NoMic] {
+            host.voice_status.as_mut().unwrap().state = state;
+            assert_eq!(coach_audio_path(Some(&host), false, true), CoachAudio::CaptionsOnly);
+        }
+        host.voice_status.as_mut().unwrap().state = VoiceState::Listening;
+        host.voice = Phase::Stopping { ticket: generation, generation, config: config.clone() };
+        assert_eq!(coach_audio_path(Some(&host), false, true), CoachAudio::CaptionsOnly);
+        host.voice = Phase::Running { generation, config: VoiceConfig { provider: VoiceProvider::Windows, ..config } };
+        assert_eq!(coach_audio_path(Some(&host), false, false), CoachAudio::CaptionsOnly);
     }
 
     #[test]
@@ -3417,30 +3525,65 @@ mod tests {
     #[test]
     fn routines_only_touch_local_display_and_pages() {
         let mut snap = device_snapshot();
-        let mut state = crate::State::from_preview_snapshot(snap.clone());
-        state.live_launch = true;
-        state
-            .experience
-            .set("routine_history_launch", json!(1), false);
-        state
-            .experience
-            .set("routine_mini_heating", json!(1), false);
-        let before = (*state.bridge.snapshot()).clone();
-        let mut rt =
-            rune::Runtime::new(state, crate::view, (1180., 760.), rune::Env::new(true, 1.));
+        let mut rt = rune::App::new(rune::AppSpec::new("Routine test", (1180., 760.), || {
+            let mut state = crate::State::from_preview_snapshot(device_snapshot());
+            state.live_launch = true;
+            state.experience.set("routine_history_launch", json!(1), false);
+            state.experience.set("routine_mini_heating", json!(1), false);
+            state
+        }, crate::view)).headless_runtime((1180., 760.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let before = (*rt.state.bridge.snapshot()).clone();
         rt.update(|s, tx| {
             crate::flow::poll(s, tx);
         });
+        rt.frame(0.1);
         assert_eq!(rt.state.page, 4);
         assert_eq!(rt.state.experience.setting("mini"), 1);
+        assert!(rt.state.routine_hud_owned);
+        assert!(rt.state.hud_lifecycle.wants_open());
+        assert!(rt.shared_window_keys().contains(&crate::hud_native::HUD_KEY));
         assert_eq!(
             *rt.state.bridge.snapshot(),
             before,
             "routine never sends a device control"
         );
         assert_eq!(rt.state.bridge.pending_count(), 0);
+        // A stale sample cannot erase the cycle or revive a dismissed HUD.
+        rt.click("open-native-hud");
+        assert!(!rt.state.routine_hud_owned);
+        assert!(rt.shared_window_keys().is_empty());
+        snap.live.stale = true;
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert!(rt.shared_window_keys().is_empty());
+        snap.live.stale = false;
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert!(rt.shared_window_keys().is_empty());
         snap.live.heating = false;
-        let _ = snap;
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert_eq!(rt.state.experience.setting("mini"), 0);
+
+        // Next heat cycle opens exactly one HUD; returning to idle closes it.
+        snap.live.heating = true;
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert!(rt.shared_window_keys().contains(&crate::hud_native::HUD_KEY));
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert_eq!(rt.shared_window_keys().len(), 1);
+        snap.live.heating = false;
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(!rt.state.routine_hud_owned);
+
+        // A HUD already opened by the user must stay open at session end.
+        rt.frame(0.2);
+        rt.click("open-native-hud");
+        snap.live.heating = true;
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert!(!rt.state.routine_hud_owned);
+        snap.live.heating = false;
+        rt.update(|s, tx| { let _ = poll_mini_player(s, tx, &snap); });
+        assert!(rt.shared_window_keys().contains(&crate::hud_native::HUD_KEY));
+        assert_eq!(rt.state.bridge.pending_count(), 0);
     }
 
     #[test]

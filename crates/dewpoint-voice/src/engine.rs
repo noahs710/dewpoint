@@ -232,7 +232,7 @@ impl Inner {
 
     #[cfg(any(windows, test))]
     fn on_local_scored_result(&self, epoch: u64, text: &str, scores: Option<crate::types::LocalTokenScores>, now: Instant, utterance_started_at: Instant) {
-        use crate::whisper_live::{is_stop_followup, local_followup_intent, local_intent, start_evidence, LocalIntent};
+        use crate::whisper_live::{active_session_stop_phrase, is_stop_followup, local_followup_intent, local_intent, start_evidence, LocalIntent};
         let gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
         if !self.local_current(epoch) { return; }
         let text = text.trim();
@@ -253,15 +253,18 @@ impl Inner {
         // A short stop-only grace is consumed by the first nonempty phrase.
         // A repeated exact Start preserves the original deadline, not renews it.
         let prior_grace = self.local_stop_grace_until.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|deadline| *deadline > now);
-        let followup_stop = prior_grace.is_some() && matches!(addressed, LocalIntent::NoWake) && is_stop_followup(text);
+        let unaddressed_stop = !oversized && matches!(addressed, LocalIntent::NoWake | LocalIntent::Unsupported)
+            && active_session_stop_phrase(text,&prefs);
+        let followup_stop = prior_grace.is_some() && ((matches!(addressed, LocalIntent::NoWake) && is_stop_followup(text)) || unaddressed_stop);
+        let active_session_stop = !followup_stop && unaddressed_stop;
         let armed = self.armed_remaining(now).is_some();
         let status_window = self.status_until.lock().unwrap_or_else(|e| e.into_inner()).take().is_some_and(|end| now < end);
-        let intent = if status_window && !followup_stop && matches!(addressed, LocalIntent::NoWake) {
+        let intent = if status_window && !followup_stop && !active_session_stop && matches!(addressed, LocalIntent::NoWake) {
             match local_followup_intent(text, &prefs) {
                 query @ LocalIntent::Ui(VoiceCommand::ReadStatus(_)) => query,
                 _ => LocalIntent::NoWake,
             }
-        } else if followup_stop {
+        } else if followup_stop || active_session_stop {
             self.disarm();
             LocalIntent::PhysicalReview(VoiceCommand::StopSession)
         } else if matches!(addressed, LocalIntent::WakeOnly) {
@@ -300,6 +303,7 @@ impl Inner {
                 status.last_command = Some(format!("Review: {}", command_label(command)));
                 status.last_command_at = Some(SystemTime::now());
                 if followup_stop { "Stop follow-up recognized; awaiting the same-session app admission." }
+                else if active_session_stop { "Stop recognized without wake; awaiting verified active-session admission." }
                 else { "Device command recognized for manual review; no device command was executed." }
             },
             LocalIntent::ReviewDecision(decision) => {
@@ -338,7 +342,7 @@ impl Inner {
                 *self.local_stop_grace_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(prior_grace.unwrap_or(now + Duration::from_secs(8)));
             }
             let stop_evidence = if command == VoiceCommand::StopSession {
-                if followup_stop { VoiceStopEvidence::FollowupAfterStart } else { VoiceStopEvidence::Addressed }
+                if followup_stop { VoiceStopEvidence::FollowupAfterStart } else if active_session_stop { VoiceStopEvidence::ActiveSessionStop } else { VoiceStopEvidence::Addressed }
             } else { VoiceStopEvidence::NotStop };
             let _ = self.reviews.send(VoiceReviewEvent { command, start_evidence, stop_evidence, start_mode: prefs.start_mode, phrase: text.to_owned(), utterance_started_at, emitted_at: Instant::now() });
         } else if let LocalIntent::ReviewDecision(decision) = intent {
@@ -1286,29 +1290,52 @@ mod tests {
         assert_eq!(stop.stop_evidence, VoiceStopEvidence::FollowupAfterStart);
         assert!(commands.try_recv().is_err());
         inner.on_local_result_at(epoch, "stop", t + Duration::from_secs(5));
-        assert!(reviews.try_recv().is_err(), "one-shot");
+        assert_eq!(reviews.try_recv().unwrap().stop_evidence, VoiceStopEvidence::ActiveSessionStop, "grace is one-shot; a later stop requires independent active-session admission");
         for invalid in ["stop the music", "don't stop", "Carta stop", "start session", "boost", "I heard stop"] {
             inner.on_local_result_at(epoch, "Puffco start dab", t);
             let _ = reviews.try_recv().unwrap();
             inner.on_local_result_at(epoch, invalid, t + Duration::from_secs(1));
             assert!(reviews.try_recv().is_err(), "{invalid}");
             inner.on_local_result_at(epoch, "stop", t + Duration::from_secs(2));
-            assert!(reviews.try_recv().is_err(), "invalid phrase consumes grace");
+            assert_eq!(reviews.try_recv().unwrap().stop_evidence, VoiceStopEvidence::ActiveSessionStop, "invalid phrase consumes grace");
         }
         inner.on_local_result_at(epoch, "Puffco start dab", t);
         let _ = reviews.try_recv().unwrap();
         inner.on_local_result_at(epoch, "stop", t + Duration::from_secs(8));
-        assert!(reviews.try_recv().is_err(), "deadline exclusive");
+        assert_eq!(reviews.try_recv().unwrap().stop_evidence, VoiceStopEvidence::ActiveSessionStop, "deadline exclusive; no grace exemption");
         inner.on_local_result_at(epoch, "Puffco start dab", t);
         let _ = reviews.try_recv().unwrap();
         inner.mute(); inner.unmute();
         inner.on_local_result_at(inner.local_epoch(), "stop", t + Duration::from_secs(1));
-        assert!(reviews.try_recv().is_err());
+        assert_eq!(reviews.try_recv().unwrap().stop_evidence, VoiceStopEvidence::ActiveSessionStop);
         inner.on_local_result_at(inner.local_epoch(), "Puffco start dab", t);
         let _ = reviews.try_recv().unwrap();
         prefs.wake_word = "carta".into(); inner.set_prefs(prefs);
         inner.on_local_result_at(inner.local_epoch(), "stop", t + Duration::from_secs(1));
-        assert!(reviews.try_recv().is_err());
+        assert_eq!(reviews.try_recv().unwrap().stop_evidence, VoiceStopEvidence::ActiveSessionStop);
+    }
+
+    #[test]
+    fn active_stop_proposal_never_becomes_an_ordinary_or_start_command() {
+        let inner=Inner::new_local(VoicePrefs{wake_word:"puffco".into(),..Default::default()});
+        let mut reviews=inner.reviews.subscribe();
+        let mut ui=inner.events.subscribe();
+        let epoch=inner.local_epoch();
+        for phrase in ["stop","hey wait stop", "puff go stop", "Puffcoo stop heating", "actually stop it"] {
+            inner.on_local_result(epoch,phrase);
+            let review=reviews.try_recv().unwrap();
+            assert_eq!(review.command,VoiceCommand::StopSession,"{phrase}");
+            assert_eq!(review.stop_evidence,VoiceStopEvidence::ActiveSessionStop,"{phrase}");
+            assert_eq!(review.start_evidence,VoiceStartEvidence::ReviewOnly);
+            assert!(ui.try_recv().is_err());
+        }
+        for invalid in ["puff go start dab", "stop the music", "don't stop", "I heard stop", "stop?", "Carta stop", "Session ended. The chamber is cooling."] {
+            inner.on_local_result(epoch,invalid);
+            assert!(reviews.try_recv().is_err() && ui.try_recv().is_err(),"{invalid}");
+        }
+        inner.mute();inner.unmute();
+        inner.on_local_result(epoch,"stop");
+        assert!(reviews.try_recv().is_err(),"stale epoch must not publish even Stop");
     }
 
     #[test]

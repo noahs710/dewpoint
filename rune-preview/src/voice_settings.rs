@@ -146,7 +146,7 @@ fn apply(x: &mut Experience, request: SettingRequest, live: bool, expected_key: 
                 if let Some(old) = old_profile { root.insert(key, old); }
                 else { root.remove(&key); }
             }
-            x.note = format!("{message} Previous setting retained.");
+            x.report_save_error(format!("{message} Previous setting retained."));
             return format!("Could not save {}. The previous local setting was retained.", id.label());
         }
     }
