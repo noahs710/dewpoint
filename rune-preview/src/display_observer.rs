@@ -83,6 +83,12 @@ impl DisplayObserver {
                 if step.abs()>=IMMEDIATE_STEP_F || step.abs()<MIN_EASE_F {
                     return None;
                 }
+                if old.state == sample.state && sample.state == dewpoint_core::fields::OpState::Idle
+                    && old.temp_f <= 90. && sample.temp_f <= 90.
+                    && old.temp_f.round_ties_even() == sample.temp_f.round_ties_even()
+                {
+                    return None;
+                }
                 let start=self.transition.map_or(old.temp_f,|t|t.value(now))
                     .clamp(old.temp_f.min(sample.temp_f),old.temp_f.max(sample.temp_f));
                 // Never hold the complete old step. The latest real reading is
@@ -98,7 +104,8 @@ impl DisplayObserver {
         self.last=Some(sample);
         self.watermark=Some(sample);
         self.shown=Some(self.transition.map_or(sample.temp_f,|t|t.value(now)));
-        previous!=self.last || previous_shown!=self.shown
+        previous_shown != self.shown || previous.is_none_or(|old|
+            old.epoch != sample.epoch || old.state != sample.state || old.temp_f != sample.temp_f)
     }
 
     /// Unmodified latest real sample for all raw callers and diagnostic readback.
@@ -129,7 +136,7 @@ mod tests {
         assert!((shown.round()-raw.round()).abs()<=1.);
     }
     #[test]
-    fn refreshes_new_real_sequence_and_expiry_only_for_identical_samples() {
+    fn idle_identical_samples_advance_freshness_without_repainting() {
         let mut o=DisplayObserver::default();
         let now=Instant::now();
         let a=sample(1,1,500.,now);
@@ -137,11 +144,26 @@ mod tests {
         assert!(!o.observe_at(None,now));
         assert!(o.observe_at(Some(a),now));
         assert!(!o.observe_at(Some(a),now));
-        assert!(o.observe_at(Some(b),now));
+        assert!(!o.observe_at(Some(b),now));
+        assert_eq!(o.current(),Some(b));
         assert!(!o.is_animating(now));
         assert!(o.observe_at(None,now));
         assert!(!o.observe_at(None,now));
         assert_eq!(o.current(),None);
+    }
+    #[test]
+    fn idle_sensor_noise_keeps_the_exact_readout_without_animating_the_same_digit() {
+        let mut o = DisplayObserver::default();
+        let t = Instant::now();
+        let a = sample(1, 1, 75.1, t);
+        let b = sample(1, 2, 75.2, t + Duration::from_millis(500));
+        let c = sample(1, 3, 75.7, t + Duration::from_secs(1));
+        o.observe_at(Some(a), t);
+        assert!(o.observe_at(Some(b), b.received_at));
+        assert_eq!(o.presentation_for(b, b.received_at), b.temp_f);
+        assert!(!o.is_animating(b.received_at));
+        assert!(o.observe_at(Some(c), c.received_at));
+        assert!(o.is_animating(c.received_at));
     }
     #[test]
     fn jitter_eases_only_received_sub_degree_remainder_and_reaches_exact_sample() {

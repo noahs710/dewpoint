@@ -88,6 +88,10 @@ pub(crate) fn normalize_preferences(value: &mut Value) -> Result<bool, String> {
 }
 
 impl Experience {
+    pub(crate) fn device_history_visible(&self) -> bool {
+        self.section == Some(4) && self.settings_expanded.contains("device-history")
+    }
+
     pub fn reply(&self, text:String)->String{
         let response=match self.setting("length"){
             1=>text.split_once(": ").map_or(text.clone(),|(_,v)|v.to_owned()),
@@ -379,7 +383,7 @@ impl State {
         if x.summary.is_some() {
             tx.wake_after(Duration::from_millis(if x.reveal < 1. { 32 } else { 250 }));
         }
-        if self.page == 6 && x.connected.is_some() {
+        if self.page == 6 && x.connected.is_some() && x.device_history_visible() {
             tx.wake_after(Duration::from_secs(1));
         }
         let key = x.setting("key");

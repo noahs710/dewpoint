@@ -1,5 +1,5 @@
 use crate::{Palette, c, ca, icon, mix};
-use rune::{El, LoopSpec, Shape, el};
+use rune::{Beat, El, LoopSpec, Sequence, Shape, el};
 
 pub fn signal(p: Palette, size: f32, busy: bool) -> El {
     let r = size * 0.5;
@@ -79,7 +79,12 @@ pub fn signal(p: Palette, size: f32, busy: bool) -> El {
     field.child(lens)
 }
 
-pub fn lamp(color: u32, accent: u32, moving: bool) -> El {
+pub fn lamp(color: u32, accent: u32, moving: bool, active: bool) -> El {
+    const PREVIEW: &[Beat] = &[
+        Beat::new(0.0),
+        Beat::new(1.9).scale(0.88),
+        Beat::new(3.8),
+    ];
     let rim = mix(color, 0xffffff, 0.60);
     let mut body = el().size(180., 180.).center().a11y_hidden();
     for i in 0..4 {
@@ -100,7 +105,13 @@ pub fn lamp(color: u32, accent: u32, moving: bool) -> El {
             )
             .fill(ca(color, 0.048));
         if moving {
-            ring = ring.looping(LoopSpec::scale(3.8, 0.32 * i as f64, 0.88, 1.).fps(24.));
+            let delay = 0.32 * i as f64;
+            let motion = if active {
+                LoopSpec::scale(3.8, delay, 0.88, 1.)
+            } else {
+                LoopSpec::sequence(Sequence::new(PREVIEW).delay(delay).release()).follow_clock(true)
+            };
+            ring = ring.looping(motion.fps(24.));
         }
         body = body.child(ring);
     }

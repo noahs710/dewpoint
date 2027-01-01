@@ -89,6 +89,124 @@ fn connected()->State{
     s.experience.key="device:TEST".into();
     s
 }
+
+fn idle_reading(sequence: u64, ms: u64) -> Snapshot {
+    let mut snap = (*connected().bridge.snapshot()).clone();
+    snap.live.state = dewpoint_core::fields::OpState::Idle;
+    snap.live.stale = false;
+    snap.live.temp_f = 75.;
+    snap.live.updated_ms = ms;
+    snap.live.temp_display_epoch = Some(1);
+    snap.live.temp_display_sequence = Some(sequence);
+    snap.live.temp_cadence = Some(dewpoint_core::snapshot::TemperatureCadence {
+        received_unix_ms: ms, sample_interval_ms: Some(500),
+        temp_request_ms: 1, read_batch_ms: 2, poll_cycle_ms: Some(3),
+    });
+    snap
+}
+
+#[test]
+fn idle_repeated_readings_reach_every_page_without_rebuilding_it() {
+    for page in 0..8 {
+        let now = physical_control_render::now_ms();
+        let mut s = State::from_preview_snapshot(idle_reading(1, now - 500));
+        s.page(page);
+        let mut rt = preview(s, (720., 520.));
+        let next = idle_reading(2, now);
+        rt.state.bridge = ui_backend::UiBackend::preview_with_snapshot(next.clone());
+        assert!(!rt.state.refresh(), "page {page}");
+        assert_eq!(*rt.state.last_snapshot, next);
+        let mut battery = next;
+        battery.live.battery_pct += 1.;
+        rt.state.bridge = ui_backend::UiBackend::preview_with_snapshot(battery);
+        assert!(rt.state.refresh(), "page {page} missed a battery change");
+    }
+}
+
+#[test]
+fn idle_refresh_preserves_visible_timing_and_device_transitions() {
+    let now = physical_control_render::now_ms();
+    let check = |edit: fn(&mut State, &mut Snapshot)| {
+        let mut s = State::from_preview_snapshot(idle_reading(1, now - 500));
+        s.page(6);
+        let mut next = idle_reading(2, now);
+        edit(&mut s, &mut next);
+        s.bridge = ui_backend::UiBackend::preview_with_snapshot(next);
+        assert!(s.refresh());
+    };
+    check(|s, _| s.experience.section = Some(settings_nav::DIAGNOSTICS));
+    check(|s, _| {
+        s.experience.section = Some(4);
+        s.experience.settings_expanded.insert("device-history");
+    });
+    check(|_, n| n.live.stale = true);
+    check(|s, n| { s.page(0); n.live.temp_f += 1.; });
+    check(|_, n| n.live.heating = true);
+    check(|_, n| n.live.temp_display_epoch = Some(2));
+    check(|_, n| n.live.updated_ms = 0);
+    check(|_, n| n.device = None);
+    check(|_, n| n.connection.status = dewpoint_core::snapshot::ConnStatus::Disconnected);
+}
+
+#[test]
+fn idle_live_controls_refresh_before_the_render_guard_expires() {
+    let now = physical_control_render::now_ms();
+    for page in [0, 1] {
+        let mut s = State::from_preview_snapshot(idle_reading(1, now - control_intents::MAX_TELEMETRY_AGE_MS / 2));
+        s.page(page);
+        s.live_launch = true;
+        s.bridge = ui_backend::UiBackend::preview_with_snapshot(idle_reading(2, now));
+        assert!(s.refresh());
+    }
+}
+
+#[test]
+fn idle_carta_age_updates_only_rebuild_visible_sample_ages() {
+    for page in 0..8 {
+        let mut snap = synthetic_fixture();
+        let mut s = State::from_preview_snapshot(snap.clone());
+        s.page(page);
+        snap.carta.as_mut().unwrap().sample.as_mut().unwrap().age_ms = 500;
+        s.bridge = ui_backend::UiBackend::preview_with_snapshot(snap.clone());
+        assert_eq!(s.refresh(), matches!(page, 2 | 6), "page {page}");
+        snap.carta.as_mut().unwrap().stale = true;
+        s.bridge = ui_backend::UiBackend::preview_with_snapshot(snap);
+        assert!(s.refresh());
+    }
+}
+
+#[test]
+fn idle_sensor_drift_keeps_the_latest_reading_for_navigation() {
+    for page in 0..8 {
+        let now = physical_control_render::now_ms();
+        let mut s = State::from_preview_snapshot(idle_reading(1, now - 500));
+        s.page(page);
+        let mut next = idle_reading(2, now);
+        next.live.temp_f += 0.1;
+        next.live.batt_volt += 0.01;
+        s.bridge = ui_backend::UiBackend::preview_with_snapshot(next.clone());
+        assert_eq!(s.refresh(), matches!(page, 0 | 1), "page {page}");
+        assert_eq!(*s.last_snapshot, next);
+        next.live.temp_f = 0.;
+        s.bridge = ui_backend::UiBackend::preview_with_snapshot(next);
+        assert!(s.refresh());
+    }
+}
+
+#[test]
+fn idle_lighting_preview_plays_then_rests_and_restarts_for_a_new_effect() {
+    let mut s = State::default();
+    s.page(3);
+    let mut rt = preview(s, (1440., 2400.));
+    for id in ["aurora", "tide"] {
+        click(&mut rt, &format!("lantern-effect-{id}"));
+        for _ in 0..10 { rt.step_headless(0.1); }
+        assert!(rt.step_headless(0.1));
+        for _ in 0..100 { rt.step_headless(0.1); }
+        assert!(!rt.step_headless(0.1), "{id} kept rendering");
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+}
 #[test]
 fn care_logs_once_and_deck_cards_move_hide_and_restore(){
     let mut rt=preview(connected(),(1320.,1250.));

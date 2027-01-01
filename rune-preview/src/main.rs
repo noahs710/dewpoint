@@ -21,6 +21,7 @@ mod dashboard_view_model;
 mod dynamic_island;
 mod device_picker_model;
 mod display_observer;
+mod idle_refresh;
 mod engine_session;
 mod frontend_wake;
 mod glass_surface_candidate;
@@ -847,12 +848,18 @@ impl State {
             ));
         }
         self.navigation.hud_open = self.hud_lifecycle.wants_open();
-        let mut changed = update_changed | ai_ready | ai_changed | ai_caption_changed | service_changed
-            | self.display_observer.update(
-                &next,
-                &self.bridge.temperature_display(),
-                std::time::Instant::now(),
-            )
+        let previous_display = self.display_observer.current();
+        let display_changed = self.display_observer.update(
+            &next,
+            &self.bridge.temperature_display(),
+            std::time::Instant::now(),
+        );
+        let hidden_idle_temperature = self.page != 0 && !self.hud_lifecycle.wants_open()
+            && next.live.state == dewpoint_core::fields::OpState::Idle && next.curve_run.is_none()
+            && previous_display.zip(self.display_observer.current()).is_some_and(|(old, new)|
+                old.epoch == new.epoch && old.state == new.state && new.state == next.live.state);
+        let mut changed = update_changed || ai_ready || ai_changed || ai_caption_changed || service_changed
+            || (display_changed && !hidden_idle_temperature)
             || old_hud != self.hud_lifecycle.phase()
             || report_hud_failure;
         for item in evidence {
@@ -996,8 +1003,8 @@ impl State {
             if let Some(cue)=app_sound_events::connection(&self.last_snapshot,&next) {
                 self.play_app_sound(cue);
             }
+            changed |= !self.idle_reading_only(&next);
             self.last_snapshot = next;
-            changed = true;
         }
         changed
     }

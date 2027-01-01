@@ -512,7 +512,9 @@ fn hero(
         }
     }
     let effect=kind.unwrap_or(m.selected_kind());
-    let orb_el=crate::optics::lamp(color,effect_accent(effect,p),!stealth && effect != LanternKind::Static);
+    let orb_el = crate::optics::lamp(
+        color, effect_accent(effect, p), !stealth && effect != LanternKind::Static, active.is_some(),
+    ).key(format!("lamp-{}", effect.id()));
     let content = if width < 556.0 {
         col()
             .w_full()
