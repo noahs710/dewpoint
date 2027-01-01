@@ -1,6 +1,6 @@
 [package]
 name = "dewpoint-setup"
-version = "1.6.4"
+version = "1.6.5"
 edition = "2021"
 publish = false
 description = "Small Windows installer for Dewpoint: downloads the signed GitHub release, verifies it, installs per-user and creates shortcuts."

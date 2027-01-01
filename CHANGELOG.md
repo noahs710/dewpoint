@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Make Clear glass genuinely neutral by default, preserve explicit material choices, and remove the opaque sidebar profile hover rectangle and idle-state badge.
-- Add Simple and Advanced toasts, flexible positioning, material and timing controls, and an independently customizable Dynamic Island within the existing toolbar for current app status and notifications, without consuming additional workspace height.
-- Reduce redundant rendering work by settling decorative animations and avoiding unnecessary optical processing; mount glass immediately with its controls.
-- Add optional experimental app sounds with default mute, independent volume and event controls, and original short cues for verified saves, connection changes and errors.
+## [1.6.5] - 2027-01-01
+
+- Reduce idle GPU use across pages and the HUD. Repeated device readings now update in the background without redrawing unchanged content. Live diagnostics and device controls still refresh.
+- Play a Mood Lights preview once when you select an effect. Active device effects keep animating.
+- Show glass immediately with its controls, use a neutral tint for Clear glass by default, and preserve saved material choices. Remove the opaque hover background on the sidebar profile and the idle badge.
+- Customize the toolbar’s Dynamic Island and choose Simple or Advanced notifications with adjustable placement, material and timing.
+- Add optional sounds for confirmed saves, connection changes and errors. Sounds start muted and have separate volume and event controls.
 
 ## [1.6.4] - 2026-12-31
 
