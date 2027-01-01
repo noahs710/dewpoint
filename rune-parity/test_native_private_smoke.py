@@ -74,6 +74,33 @@ class PrivateSmokeTests(unittest.TestCase):
         self.assertEqual(summary["sum_3d_engine_percent_mean"], 65.)
         self.assertIsNone(smoke.gpu_sample_summary([partial])["max_engine_percent_mean"])
 
+    def test_idle_gpu_limit_collects_a_full_window_and_rejects_invalid_limits(self):
+        base = ["dewpoint.exe", "new", "--max-idle-gpu-percent"]
+        args = smoke.parse_args([*base, "0"])
+        self.assertTrue(args.gpu_counters)
+        self.assertEqual(args.sample_seconds, 10)
+        self.assertEqual(args.max_idle_gpu_percent, 0)
+        for options in [["nan"], ["inf"], ["-1"], ["101"], ["1", "--sample-seconds", "1"]]:
+            with self.subTest(options=options), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                smoke.parse_args([*base, *options])
+
+    def test_idle_gpu_limit_catches_intermittent_spikes_and_missing_samples(self):
+        name = "pid_41_luid_0x0_0x1_phys_0_eng_0_engtype_3D"
+        zero = smoke.owned_gpu_sample(41, [(name, 0, 0.)])
+        spike = smoke.owned_gpu_sample(41, [(name, 0, 25.1)])
+        compute = smoke.owned_gpu_sample(41, [(name, 0, 0.), (name.replace("3D", "Compute 0"), 0, 26.)])
+        quiet = smoke.gpu_sample_summary([zero] * 9)
+        self.assertTrue(smoke.idle_gpu_passes(quiet, 0))
+        copy = name.replace("3D", "Copy")
+        partial = smoke.owned_gpu_sample(41, [(name, 0, 0.), (copy, 2, 0.)])
+        copy_only = smoke.owned_gpu_sample(41, [(copy, 0, 0.)])
+        for bad in [spike, compute, {"status": "unavailable"}, partial, copy_only]:
+            summary = smoke.gpu_sample_summary([zero] * 4 + [bad] + [zero] * 4)
+            self.assertLess(summary["max_engine_percent_mean"], 5)
+            self.assertFalse(smoke.idle_gpu_passes(summary, 5))
+        self.assertFalse(smoke.idle_gpu_passes(smoke.gpu_sample_summary([]), 5))
+        self.assertFalse(smoke.idle_gpu_passes(smoke.gpu_sample_summary([zero]), 5))
+
     def test_paths_reject_existing_output_and_wrong_digest(self):
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)

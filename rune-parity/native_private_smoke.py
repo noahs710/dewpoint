@@ -56,11 +56,22 @@ def parse_args(argv=None):
     parser.add_argument("--expected-sha256", type=digest)
     parser.add_argument("--size", type=client_size, action="append", default=[],
                         help="desired native client size; repeat for up to four sizes")
-    parser.add_argument("--sample-seconds", type=finite_seconds, default=2.0)
+    parser.add_argument("--sample-seconds", type=finite_seconds,
+                        help="seconds per size (default 2, or 10 when checking idle GPU use)")
     parser.add_argument("--sample-interval-ms", type=int, choices=range(100, 1001, 50), default=250)
     parser.add_argument("--gpu-counters", action="store_true",
                         help="opt-in per-owned-process Windows GPU Engine PDH samples (1 s intervals)")
+    parser.add_argument("--max-idle-gpu-percent", type=float, metavar="PERCENT",
+                        help="fail if any sampled engine exceeds this percentage at any size or counters are incomplete")
     args = parser.parse_args(argv)
+    if args.sample_seconds is None:
+        args.sample_seconds = 10.0 if args.max_idle_gpu_percent is not None else 2.0
+    if args.max_idle_gpu_percent is not None:
+        if not 0 <= args.max_idle_gpu_percent <= 100:
+            parser.error("idle GPU limit must be 0..100 percent")
+        if args.sample_seconds < 5:
+            parser.error("sample at least 5 seconds to cover two idle title transitions")
+        args.gpu_counters = True
     if len(args.size) > 4 or len(set(args.size)) != len(args.size):
         parser.error("request at most four distinct client sizes")
     return args
@@ -170,6 +181,13 @@ def gpu_sample_summary(samples):
             "max_engine_percent_peak": max(busiest, default=None),
             "sum_3d_engine_percent_mean": statistics.mean(three_d) if three_d else None,
             "sum_3d_engine_valid_sample_count": len(three_d)}
+
+
+def idle_gpu_passes(summary, limit):
+    return (summary["status"] == "ok"
+            and summary["sample_count"] >= 4
+            and summary["sum_3d_engine_valid_sample_count"] == summary["sample_count"]
+            and summary["max_engine_percent_peak"] <= limit)
 
 
 class GpuEngineCounter:
@@ -430,6 +448,8 @@ def run(args):
                "synthetic_initial": initial, "limitations": LIMITATIONS.copy()}
     if args.gpu_counters:
         receipt["gpu_counters_requested"] = True
+        if args.max_idle_gpu_percent is not None:
+            receipt["max_idle_gpu_percent"] = args.max_idle_gpu_percent
         receipt["limitations"][1] = ("CPU, memory and GPU Engine counters are scoped to the owned preview PID only; "
                                     "child processes, GPU memory and FPS are not measured. GPU data can be unavailable.")
         receipt["limitations"].append("Max engine percentage means busiest single sampled GPU engine, not total GPU utilization. Summed 3D engines may exceed 100%.")
@@ -517,6 +537,8 @@ def run(args):
             if args.gpu_counters:
                 measurement["gpu_samples"] = gpu_samples
                 measurement["gpu_summary"] = gpu_sample_summary(gpu_samples)
+                if args.max_idle_gpu_percent is not None:
+                    measurement["idle_gpu_pass"] = idle_gpu_passes(measurement["gpu_summary"], args.max_idle_gpu_percent)
             receipt["measurements"].append(measurement)
         receipt["owned_windows_before_close"] = win.owned_windows(desktop, pi.dwProcessId)
         win.owned_main(desktop, pi, hwnd)  # check owner/desktop immediately before WM_CLOSE
@@ -556,7 +578,8 @@ def run(args):
                                      and receipt["input_desktop_unchanged"] is not False and receipt.get("desktop_closed"))
         receipt["measurement_complete"] = (len(receipt["measurements"]) == max(1, len(args.size)) and all(
             m["geometry_stable"] and m["requested_exact_during_sample"] is not False for m in receipt["measurements"]))
-        receipt["pass"] = bool(receipt["smoke_pass"] and receipt["measurement_complete"] and "error" not in receipt)
+        receipt["pass"] = bool(receipt["smoke_pass"] and receipt["measurement_complete"] and "error" not in receipt
+                               and all(m.get("idle_gpu_pass", True) for m in receipt["measurements"]))
         (out / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     print(json.dumps(receipt, indent=2))
     return 0 if receipt["pass"] else 1
