@@ -477,10 +477,56 @@ fn addressed_start_then_stop(text: &str, prefs: &VoicePrefs) -> bool {
     false
 }
 
-/// A complete addressed command must contain the exact current family/custom
-/// wake as leading word(s). The engine can also admit a one-shot UI-only
-/// follow-up through `local_followup_intent`; never allow wake-disabled mode.
-fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decision: bool) -> LocalIntent {
+fn navigation_or_query(command: &VoiceCommand) -> bool {
+    use crate::HandsFree as H;
+    matches!(command,
+        VoiceCommand::OpenTab(_) | VoiceCommand::OpenHud | VoiceCommand::CloseHud
+        | VoiceCommand::ReadStatus(_) | VoiceCommand::ShowScores | VoiceCommand::ShowShortcuts
+        | VoiceCommand::ShowDailyChallenge | VoiceCommand::OpenLastSession | VoiceCommand::FilterHistory(_)
+        | VoiceCommand::HandsFree(H::Help | H::Numbers | H::ReadPage | H::Repeat | H::Page(_)
+            | H::Progress | H::Next | H::Previous | H::Back | H::Up | H::Down | H::Top | H::Bottom
+            | H::FindSetting(_) | H::Setting(crate::local_settings::SettingRequest::Read(_))))
+}
+
+fn navigation_variant(phrase: &str) -> Option<VoiceCommand> {
+    let request = ["could you ", "can you ", "would you "].iter()
+        .find_map(|prefix| phrase.strip_prefix(prefix)).unwrap_or(phrase);
+    let request = request.strip_prefix("please ").unwrap_or(request);
+    let request = request.strip_suffix(" for me").unwrap_or(request);
+    let words = request.split_whitespace().collect::<Vec<_>>();
+    let (prefix, target) = match words.as_slice() {
+        [prefix @ .., "h", "u", "d"] | [prefix @ .., "h.u.d"] => (prefix, "hud"),
+        [prefix @ .., "set", "things" | "tings"] | [prefix @ .., "sittings"] => (prefix, "settings"),
+        [prefix @ .., "session", "histories" | "log"] => (prefix, "sessions"),
+        [prefix @ .., "dash", "board"] => (prefix, "dashboard"),
+        [prefix @ .., "pro", "files"] => (prefix, "profiles"),
+        [prefix @ .., "heat", "curves"] => (prefix, "curves"),
+        ["find" | "fine", "setting" | "sending", "g", "p", "u"]
+        | ["find" | "fine", "sending", "gpu"] => return Some(VoiceCommand::HandsFree(
+            crate::HandsFree::FindSetting("gpu".into()))),
+        _ if request != phrase => {
+            return crate::HandsFree::parse(request).map(VoiceCommand::HandsFree).filter(navigation_or_query);
+        }
+        _ => return None,
+    };
+    if prefix.is_empty() { return None; }
+    let corrected = format!("{} {target}", prefix.join(" "));
+    if crate::parser::starts_with_builtin_wake(&corrected) { return None; }
+    parse_command(&corrected).filter(navigation_or_query)
+}
+
+fn navigation_wake_len(words: &[String], wake: &str) -> Option<usize> {
+    let first = words.first()?.as_str();
+    let second = words.get(1).map(String::as_str);
+    match (wake, first, second) {
+        ("puffco", "puff", Some("co" | "go" | "ko")) | ("carta", "car", Some("ta")) => Some(2),
+        ("puffco", "puff-co" | "puffcoo" | "puffgo" | "puffko" | "pufco", _)
+        | ("carta", "car-ta" | "cartah", _) => Some(1),
+        _ => None,
+    }
+}
+
+fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decision: bool, raw: &str) -> LocalIntent {
     // A second review decision is a tighter grammar than a proposal. It must
     // contain only two exact command words, never the general alias/filler path.
     if allow_review_decision && body.len() == 2 && body[1] == "start" {
@@ -521,6 +567,9 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
         }
         if let Some(cmd @ (VoiceCommand::ReadStatus(_)|VoiceCommand::OpenTab(_)|VoiceCommand::OpenHud))=crate::parse_command(target){return LocalIntent::Ui(cmd)}
         return LocalIntent::Unsupported;
+    }
+    if let Some(command) = navigation_variant(&phrase).filter(|_| !contains_quotation(raw)) {
+        return LocalIntent::Ui(command);
     }
     if let Some(action) = hands_free {
         return LocalIntent::Ui(VoiceCommand::HandsFree(action));
@@ -563,7 +612,7 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
     }
 }
 
-fn setting_raw_ambiguous(text: &str, request: crate::local_settings::SettingRequest, polite_request: bool) -> bool {
+fn contains_quotation(text: &str) -> bool {
     // Double quotes always mark quoted text. A single apostrophe inside a word
     // (what's) is ordinary speech; an outer/standalone apostrophe is a quote.
     let mut chars = text.chars().peekable();
@@ -576,6 +625,11 @@ fn setting_raw_ambiguous(text: &str, request: crate::local_settings::SettingRequ
         }
         prev=Some(c);
     }
+    false
+}
+
+fn setting_raw_ambiguous(text: &str, request: crate::local_settings::SettingRequest, polite_request: bool) -> bool {
+    if contains_quotation(text) { return true; }
     if !text.contains('?') || matches!(request, crate::local_settings::SettingRequest::Read(_)) { return false; }
     // A complete explicit polite request may end with a question mark.
     // A bare punctuation-stripped imperative is not enough to infer this.
@@ -592,23 +646,25 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
         let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '%');
         word.to_ascii_lowercase()
     }).filter(|s| !s.is_empty()).collect::<Vec<_>>();
-    // Tolerate a short bounded conversational address, not arbitrary preceding
-    // conversation. Use exact wake tokens (no phonetic or fuzzy substitution).
     const ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "um", "uh", "please"];
     let mut pos = 0;
     while pos < 3 && words.get(pos).is_some_and(|s| ADDRESS.contains(&s.as_str())) { pos += 1; }
-    let body: &[String] = if prefs.wake_enabled {
-        if wake.is_empty() || !words.get(pos..).is_some_and(|rest| rest.starts_with(&wake)) {
-            return LocalIntent::NoWake;
-        }
-        &words[pos + wake.len()..]
+    let rest = &words[pos..];
+    let body = if !wake.is_empty() && rest.starts_with(&wake) {
+        &rest[wake.len()..]
+    } else if let Some(n) = navigation_wake_len(rest, &prefs.wake_word) {
+        if contains_quotation(text) { return LocalIntent::NoWake; }
+        return match local_body_intent(&rest[n..], prefs, false, text) {
+            LocalIntent::Ui(command) if navigation_or_query(&command) => LocalIntent::Ui(command),
+            _ => LocalIntent::NoWake,
+        };
+    } else if prefs.wake_enabled {
+        return LocalIntent::NoWake;
     } else {
-        let mut rest = &words[pos..];
-        if !wake.is_empty() && rest.starts_with(&wake) { rest = &rest[wake.len()..]; }
         rest
     };
     if body.is_empty() { return if prefs.wake_enabled { LocalIntent::WakeOnly } else { LocalIntent::Unsupported }; }
-    let intent = local_body_intent(body, prefs, pos == 0);
+    let intent = local_body_intent(body, prefs, pos == 0, text);
     if matches!(intent, LocalIntent::PhysicalReview(VoiceCommand::StopSession)) && direct_tokens(text).is_none() {
         return LocalIntent::Unsupported;
     }
@@ -835,13 +891,13 @@ impl crate::engine::Backend for WhisperLive {
         };
         if !inner.local_current(epoch) { return changed(); }
         let detail = if inner.prefs().wake_enabled {
-            "Say the exact wake and command together, or say the wake alone then one UI command within 3 seconds. Physical actions require the same utterance and manual review. Capture pauses during local decoding."
+            "Say the exact wake and command together, or say the wake alone then one app command within the selected time. Physical actions require the same utterance and manual review. Capture pauses during local decoding."
         } else {
             "Wake phrase is optional. Say a command directly, for example mute, stop or open settings. Physical actions require manual review. Capture pauses during local decoding."
         };
         inner.set_listening("Local Whisper (experimental)", detail);
         let capture_buffer_frames = capture.buffer_frames().ok().map(|v| v as usize).unwrap_or(MAX_PACKET);
-        let mut utterance_started_at = None;
+        let mut onset = None;
         let mut segmenter = Segmenter::new();
         let mut preview=CaptionPreview::new(self.caption_mode);
         let mut pending = Vec::with_capacity(MAX_PACKET + FRAME);
@@ -865,7 +921,7 @@ impl crate::engine::Backend for WhisperLive {
                     last_packet = std::time::Instant::now();
                     pending.clear();
                     packet.clear();
-                    utterance_started_at = None;
+                    onset = None;
                     segmenter.discard_until_quiet();
                     preview = CaptionPreview::new(self.caption_mode);
                     inner.local_discard(epoch, "Microphone audio or timing gap; waiting for a fresh phrase.");
@@ -892,13 +948,14 @@ impl crate::engine::Backend for WhisperLive {
                 match segmenter.feed_with_energy(frame, energy) {
                     Some(Segment::Utterance(samples)) => { utterance = Some(samples); break; }
                     Some(Segment::TooLong) => {
-                        utterance_started_at = None;
+                        onset = None;
                         preview=CaptionPreview::new(self.caption_mode);
                         inner.local_discard(epoch, "Utterance exceeded 8 seconds; discarded without recognizing a command.");
                     }
                     None if !was_active && !segmenter.speech.is_empty() => {
-                        utterance_started_at = estimate_utterance_start(last_packet,
-                            pending.len().saturating_sub(consumed), capture_buffer_frames);
+                        onset = estimate_utterance_start(
+                            last_packet, pending.len().saturating_sub(consumed), capture_buffer_frames,
+                        ).map(|earliest_audio| crate::engine::SpeechOnset { earliest_audio, detected_at: last_packet });
                     }
                     None => {}
                 }
@@ -918,7 +975,7 @@ impl crate::engine::Backend for WhisperLive {
                 continue;
             };
             // An unprovable onset is never passed as a fresh confirmation.
-            let Some(started_at) = utterance_started_at.take() else {
+            let Some(started) = onset.take() else {
                 preview = CaptionPreview::new(self.caption_mode);
                 inner.local_discard(epoch, "Cannot establish utterance capture timing; audio discarded.");
                 continue;
@@ -950,7 +1007,7 @@ impl crate::engine::Backend for WhisperLive {
             let result = (self.decoder)(&samples, RATE as u32, &active_wake, &cancel);
             if !inner.local_current(epoch) { return changed(); }
             match result {
-                Ok(result) => inner.on_local_capture_result(epoch, &result, started_at),
+                Ok(result) => inner.on_local_capture_result(epoch, &result, started),
                 Err(error) => {
                     // No raw audio/transcript in a log. Decoder error detail
                     // may be displayed as a local status only.
@@ -1067,7 +1124,11 @@ mod tests {
         let mut prefs = VoicePrefs::default();
         prefs.wake_word="puffco".into();
         assert_eq!(local_intent("Puffco, open Appearance.", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("appearance".into())));
-        for phrase in ["open Appearance", "Puffcoo, open appearance", "Puffco", "Hey Puppy, open settings", "CARTA open settings"] {
+        assert_eq!(local_intent("Puffcoo, open appearance", &prefs), LocalIntent::Ui(VoiceCommand::OpenTab("appearance".into())));
+        for phrase in ["Puffcoo", "Puffcoo, start a dab", "Puffcoo, turn captions on", "Puffcoo, confirm start"] {
+            assert_eq!(local_intent(phrase, &prefs), LocalIntent::NoWake, "{phrase}");
+        }
+        for phrase in ["open Appearance", "Puffcoat, open appearance", "Puffco", "Hey Puppy, open settings", "CARTA open settings"] {
             assert!(!matches!(local_intent(phrase, &prefs), LocalIntent::Ui(_)), "{phrase}");
         }
         assert_eq!(local_intent("Puffco, start a dab for 2 minutes.", &prefs), LocalIntent::PhysicalReview(VoiceCommand::StartDabTimed { duration_s: 120 }));

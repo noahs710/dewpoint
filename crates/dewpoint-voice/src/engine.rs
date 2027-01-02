@@ -68,6 +68,22 @@ enum WorkerSlot {
     Panicked,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+pub(crate) struct SpeechOnset {
+    pub earliest_audio: Instant,
+    pub detected_at: Instant,
+}
+
+#[cfg(any(windows, test))]
+impl SpeechOnset {
+    fn within(self, deadline: Instant, window: Duration, now: Instant) -> bool {
+        const MAX_FOLLOWUP_AGE: Duration = Duration::from_secs(10);
+        self.detected_at < deadline && deadline - self.detected_at <= window
+            && self.detected_at <= now && now - self.detected_at <= MAX_FOLLOWUP_AGE
+    }
+}
+
 /// State shared by the public engine handle, the worker thread and recognizer callbacks.
 pub(crate) struct Inner {
     status: Mutex<VoiceStatus>,
@@ -221,17 +237,21 @@ impl Inner {
     }
 
     #[cfg(windows)]
-    pub(crate) fn on_local_capture_result(&self, epoch: u64, result: &crate::types::LocalTranscript, utterance_started_at: Instant) {
-        self.on_local_scored_result(epoch, &result.text, result.scores, Instant::now(), utterance_started_at);
+    pub(crate) fn on_local_capture_result(&self, epoch: u64, result: &crate::types::LocalTranscript, onset: SpeechOnset) {
+        self.on_local_scored_result(epoch, &result.text, result.scores, Instant::now(), onset);
     }
 
     #[cfg(test)]
     fn on_local_result_with_capture(&self, epoch: u64, text: &str, now: Instant, utterance_started_at: Instant) {
-        self.on_local_scored_result(epoch, text, None, now, utterance_started_at);
+        let onset = SpeechOnset { earliest_audio: utterance_started_at, detected_at: utterance_started_at };
+        self.on_local_scored_result(epoch, text, None, now, onset);
     }
 
     #[cfg(any(windows, test))]
-    fn on_local_scored_result(&self, epoch: u64, text: &str, scores: Option<crate::types::LocalTokenScores>, now: Instant, utterance_started_at: Instant) {
+    fn on_local_scored_result(
+        &self, epoch: u64, text: &str, scores: Option<crate::types::LocalTokenScores>,
+        now: Instant, onset: SpeechOnset,
+    ) {
         use crate::whisper_live::{active_session_stop_phrase, is_stop_followup, local_followup_intent, local_intent, start_evidence, LocalIntent};
         let gate = self.local_publication.lock().unwrap_or_else(|e| e.into_inner());
         if !self.local_current(epoch) { return; }
@@ -257,8 +277,11 @@ impl Inner {
             && active_session_stop_phrase(text,&prefs);
         let followup_stop = prior_grace.is_some() && ((matches!(addressed, LocalIntent::NoWake) && is_stop_followup(text)) || unaddressed_stop);
         let active_session_stop = !followup_stop && unaddressed_stop;
-        let armed = self.armed_remaining(now).is_some();
-        let status_window = self.status_until.lock().unwrap_or_else(|e| e.into_inner()).take().is_some_and(|end| now < end);
+        const STATUS_WINDOW: Duration = Duration::from_secs(5);
+        let utterance_started_at = onset.earliest_audio;
+        let armed = self.lock_wake().is_some_and(|end| onset.within(end, prefs.phrase_window(), now));
+        let status_window = self.status_until.lock().unwrap_or_else(|e| e.into_inner())
+            .take().is_some_and(|end| onset.within(end, STATUS_WINDOW, now));
         let intent = if status_window && !followup_stop && !active_session_stop && matches!(addressed, LocalIntent::NoWake) {
             match local_followup_intent(text, &prefs) {
                 query @ LocalIntent::Ui(VoiceCommand::ReadStatus(_)) => query,
@@ -271,7 +294,7 @@ impl Inner {
             // A repeated wake while armed retains the original deadline. Empty
             // decoder output is ignored above; any other real phrase consumes
             // this window, regardless of recognition or route success.
-            if !armed { *self.lock_wake() = Some(now + Duration::from_secs(3)); }
+            if !armed { *self.lock_wake() = Some(now + prefs.phrase_window()); }
             LocalIntent::WakeOnly
         } else {
             self.disarm();
@@ -280,7 +303,7 @@ impl Inner {
             } else { addressed }
         };
         if !status_window && matches!(intent, LocalIntent::Ui(VoiceCommand::ReadStatus(_))) {
-            *self.status_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + Duration::from_secs(5));
+            *self.status_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + STATUS_WINDOW);
         }
         let mut status = self.lock_status();
         status.last_phrase = Some(if oversized {
@@ -315,7 +338,7 @@ impl Inner {
                 status.last_command_at = Some(SystemTime::now());
                 "Start review decision recognized; awaiting scoped app admission. Nothing was executed by recognition."
             }
-            LocalIntent::WakeOnly => "Wake heard. One UI command within 3 seconds; device commands still need wake in the same utterance.",
+            LocalIntent::WakeOnly => "Wake heard. Say one app command now. Device commands still need the wake word in the same phrase.",
             LocalIntent::NoWake => "Exact wake word not heard. Say the wake first or with the complete command.",
             LocalIntent::Unsupported => if oversized { "Transcript exceeded the local limit; no command accepted." }
                 else { "No supported complete command after wake word." },
@@ -419,15 +442,7 @@ impl Inner {
     }
 
     fn armed_remaining(&self, now: Instant) -> Option<Duration> {
-        let mut armed = self.lock_wake();
-        match *armed {
-            Some(deadline) if deadline > now => Some(deadline - now),
-            Some(_) => {
-                *armed = None;
-                None
-            }
-            None => None,
-        }
+        self.lock_wake().filter(|deadline| *deadline > now).map(|deadline| deadline - now)
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -452,7 +467,7 @@ impl Inner {
             .filter(|_| st.state == VoiceState::Listening);
         st.wake_enabled = prefs.wake_enabled;
         st.wake_word = prefs.wake_word.clone();
-        st.phrase_window_ms = if self.local_transcription { 3_000 } else { prefs.phrase_window_ms };
+        st.phrase_window_ms = prefs.phrase_window_ms;
         st.wake_armed = remaining.is_some();
         st.wake_armed_remaining_ms = remaining.map_or(0, |d| d.as_millis() as u64);
         st
@@ -1204,23 +1219,24 @@ mod tests {
         let high = LocalTokenScores::checked(0.99, 0.98, 5);
         let low = LocalTokenScores::checked(0.2, 0.1, 5);
         let now = Instant::now();
+        let onset = SpeechOnset { earliest_audio: now, detected_at: now };
         for text in ["Puffco stir a dab", "Puffco started dab", "Puffco do not start dab"] {
-            inner.on_local_scored_result(epoch, text, high, now, now);
+            inner.on_local_scored_result(epoch, text, high, now, onset);
             assert!(reviews.try_recv().is_err(), "{text}");
             assert!(ui.try_recv().is_err());
             assert!(inner.status().detail.contains("min 0.98"));
         }
-        inner.on_local_scored_result(epoch, "Puffco open settings", low, now, now);
+        inner.on_local_scored_result(epoch, "Puffco open settings", low, now, onset);
         assert_eq!(ui.try_recv().unwrap().command, VoiceCommand::OpenTab("settings".into()));
         assert!(inner.status().detail.contains("min 0.10"));
-        inner.on_local_scored_result(epoch, "Puffco start dab", low, now, now);
+        inner.on_local_scored_result(epoch, "Puffco start dab", low, now, onset);
         assert_eq!(reviews.try_recv().unwrap().start_evidence, VoiceStartEvidence::ExactLiteral);
-        inner.on_local_scored_result(epoch, "", high, now, now);
+        inner.on_local_scored_result(epoch, "", high, now, onset);
         assert!(inner.status().detail.contains("No speech recognized."));
         assert!(!inner.status().detail.contains("mean"));
         inner.mute();
         inner.unmute();
-        inner.on_local_scored_result(epoch, "Puffco open HUD", high, now, now);
+        inner.on_local_scored_result(epoch, "Puffco open HUD", high, now, onset);
         assert!(!inner.status().detail.contains("min 0.98"));
         assert!(ui.try_recv().is_err());
     }
@@ -1392,9 +1408,98 @@ mod tests {
     }
 
     #[test]
+    fn local_followup_uses_the_selected_window_and_speech_onset() {
+        let inner = Inner::new_local(VoicePrefs { phrase_window_ms: 6_500, ..Default::default() });
+        inner.set_listening("Local test", "Listening");
+        let mut rx = inner.events.subscribe();
+        let mut reviews = inner.reviews.subscribe();
+        let t = Instant::now();
+        let epoch = inner.local_epoch();
+        let ms = |n| t + Duration::from_millis(n);
+        inner.on_local_result_at(epoch, "Puffco", t);
+        assert_eq!(inner.status().phrase_window_ms, 6_500);
+        assert!(inner.armed_remaining(ms(6_500)).is_none());
+        inner.on_local_result_with_capture(epoch, "open settings", ms(8_000), ms(6_400));
+        assert_eq!(rx.try_recv().unwrap().command, VoiceCommand::OpenTab("settings".into()));
+        inner.on_local_result_at(epoch, "open HUD", ms(8_100));
+        assert!(rx.try_recv().is_err());
+
+        inner.on_local_result_at(epoch, "Puffco", t);
+        let late = SpeechOnset { earliest_audio: ms(6_100), detected_at: ms(6_600) };
+        inner.on_local_scored_result(epoch, "open HUD", None, ms(7_000), late);
+        assert!(rx.try_recv().is_err());
+
+        for (text, onset, finish) in [
+            ("open HUD", 6_500, 7_000), ("open HUD", 6_600, 7_000),
+            ("open HUD", 1_000, 60_000), ("start a dab", 6_200, 7_000),
+            ("turn captions on", 6_200, 7_000), ("confirm start", 6_200, 7_000),
+        ] {
+            inner.on_local_result_at(epoch, "Puffco", t);
+            inner.on_local_result_with_capture(epoch, text, ms(finish), ms(onset));
+            assert!(rx.try_recv().is_err() && reviews.try_recv().is_err(), "{text}");
+        }
+        inner.on_local_result_at(epoch, "Puffco battery", t);
+        rx.try_recv().unwrap();
+        inner.on_local_result_with_capture(epoch, "what is my current temp", ms(6_000), ms(4_800));
+        assert!(matches!(rx.try_recv().unwrap().command, VoiceCommand::ReadStatus(_)));
+        inner.on_local_result_at(epoch, "battery", ms(6_100));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_ui_recovery_publishes_commands_without_changing_device_admission() {
+        use crate::{HandsFree, VoiceStatusQuery};
+        let inner = Inner::new_local(VoicePrefs::default());
+        inner.set_listening("Local test", "Listening");
+        let mut rx = inner.events.subscribe();
+        let mut reviews = inner.reviews.subscribe();
+        let mut decisions = inner.review_decisions.subscribe();
+        let epoch = inner.local_epoch();
+        for (text, command) in [
+            ("Hey Puff co, open settings", VoiceCommand::OpenTab("settings".into())),
+            ("Puff-Co, open H U D", VoiceCommand::OpenHud),
+            ("Puffgo, what is my battery level?", VoiceCommand::ReadStatus(VoiceStatusQuery::Battery)),
+            ("Puffco, open set things", VoiceCommand::OpenTab("settings".into())),
+            ("Puffco, go to session histories", VoiceCommand::OpenTab("sessions".into())),
+            ("Puffco, close the H.U.D.", VoiceCommand::CloseHud),
+            ("Puffco, fine sending GPU.", VoiceCommand::HandsFree(HandsFree::FindSetting("gpu".into()))),
+            ("Puffco, find setting G P U", VoiceCommand::HandsFree(HandsFree::FindSetting("gpu".into()))),
+            ("Puffco, could you show numbers?", VoiceCommand::HandsFree(HandsFree::Numbers)),
+            ("Puffco, can you please read this page?", VoiceCommand::HandsFree(HandsFree::ReadPage)),
+        ] {
+            inner.on_local_result(epoch, text);
+            let event = rx.try_recv().unwrap_or_else(|_| panic!("No event for {text}"));
+            assert_eq!(event.command, command, "{text}");
+            assert_eq!(event.phrase, text);
+            assert!(rx.try_recv().is_err());
+        }
+        for text in [
+            "Puff co", "open settings", "Puff co start a dab", "Puff go confirm start",
+            "Puffcoo mute", "Puff co turn captions on", "Puffgo select profile one",
+            "Puff co open HUD or settings", "Puffco do not open H U D", "Puffco \"open set things\"",
+            "Puffco open H U D and stop", "car ta open settings", "Puff co Carta show settings",
+            "Puffco open H U D unless it is off", "I heard puff co show settings",
+        ] {
+            inner.on_local_result(epoch, text);
+            assert!(rx.try_recv().is_err(), "{text}");
+            assert!(!inner.status().wake_armed);
+        }
+        assert!(reviews.try_recv().is_err());
+        while !decisions.is_empty() {
+            assert_eq!(decisions.try_recv().unwrap().decision, VoiceReviewDecision::Invalidate);
+        }
+        inner.set_prefs(VoicePrefs { wake_word: "carta".into(), ..Default::default() });
+        inner.on_local_result(inner.local_epoch(), "Car ta, open H U D");
+        assert_eq!(rx.try_recv().unwrap().command, VoiceCommand::OpenHud);
+        inner.on_local_result(inner.local_epoch(), "Puff co, open HUD");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn local_ui_followup_is_one_shot_bounded_and_cannot_review_devices() {
         let mut prefs = VoicePrefs::default();
         prefs.wake_word = "puffco".into();
+        prefs.phrase_window_ms = 3_000;
         let inner = Inner::new_local(prefs.clone());
         inner.set_listening("Local test", "Listening");
         let mut rx = inner.events.subscribe();
