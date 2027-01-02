@@ -12,7 +12,7 @@ embed-resource = "3.0"
 exclude = ["sdk", "sdk/**"]
 
 [dependencies]
-rune = { path = "sdk/crates/rune", default-features = false, features = ["full-runtime", "text-full", "text-edit", "cpu-boot", "accessibility", "retained-paint", "partial-damage", "layer-effects"] }
+rune = { path = "sdk/crates/rune", default-features = false, features = ["full-runtime", "text-full", "text-edit", "cpu-boot", "accessibility", "retained-paint", "partial-damage", "layer-effects", "native-file-dialog"] }
 rune-fx = { path = "sdk/crates/rune-fx", default-features = false }
 
 dewpoint-core = { path = "../crates/dewpoint-core" }

@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import zipfile
 
@@ -14,6 +15,11 @@ PACKAGER = pathlib.Path(__file__).with_name("package_rune_release.py")
 
 
 class PackageContractTest(unittest.TestCase):
+    def test_windows_exports_include_native_save_dialogs(self):
+        manifest = PACKAGER.parents[1] / "rune-preview" / "Cargo.toml"
+        app = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        self.assertIn("native-file-dialog", app["dependencies"]["rune"]["features"])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
