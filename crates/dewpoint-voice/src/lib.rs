@@ -45,6 +45,10 @@
 //! microphone); the UI un-mutes through [`VoiceEngine::set_muted`]`(false)`.
 
 pub mod engine;
+#[cfg(any(windows, test))]
+mod conversation;
+#[cfg(any(windows, test))]
+pub use conversation::{preview_request, recording_ui_request, retry_hint};
 mod hands_free;
 pub use hands_free::HandsFree;
 pub mod local_settings;

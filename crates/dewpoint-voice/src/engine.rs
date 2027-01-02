@@ -98,7 +98,8 @@ pub(crate) struct Inner {
     prefs: Mutex<VoicePrefs>,
     wake_armed_until: Mutex<Option<Instant>>,
     local_stop_grace_until: Mutex<Option<Instant>>,
-    status_until: Mutex<Option<Instant>>,
+    #[cfg(any(windows, test))]
+    followup: Mutex<Option<(crate::conversation::Followup, Instant)>>,
     // Local inference may complete after a fast mute/unmute or A→B→A
     // preference change. A monotonic epoch and a short publication gate
     // prevent its capture from being interpreted under the newer policy.
@@ -140,7 +141,8 @@ impl Inner {
             prefs: Mutex::new(VoicePrefs::default()),
             wake_armed_until: Mutex::new(None),
             local_stop_grace_until: Mutex::new(None),
-            status_until: Mutex::new(None),
+            #[cfg(any(windows, test))]
+            followup: Mutex::new(None),
             local_transcription: false,
             local_epoch: AtomicU64::new(0),
             local_publication: Mutex::new(()),
@@ -277,17 +279,16 @@ impl Inner {
             && active_session_stop_phrase(text,&prefs);
         let followup_stop = prior_grace.is_some() && ((matches!(addressed, LocalIntent::NoWake) && is_stop_followup(text)) || unaddressed_stop);
         let active_session_stop = !followup_stop && unaddressed_stop;
-        const STATUS_WINDOW: Duration = Duration::from_secs(5);
+        use crate::conversation::Followup;
         let utterance_started_at = onset.earliest_audio;
         let armed = self.lock_wake().is_some_and(|end| onset.within(end, prefs.phrase_window(), now));
-        let status_window = self.status_until.lock().unwrap_or_else(|e| e.into_inner())
-            .take().is_some_and(|end| onset.within(end, STATUS_WINDOW, now));
-        let intent = if status_window && !followup_stop && !active_session_stop && matches!(addressed, LocalIntent::NoWake) {
-            match local_followup_intent(text, &prefs) {
-                query @ LocalIntent::Ui(VoiceCommand::ReadStatus(_)) => query,
-                _ => LocalIntent::NoWake,
-            }
-        } else if followup_stop || active_session_stop {
+        let followup = self.followup.lock().unwrap_or_else(|e| e.into_inner())
+            .take().filter(|(scope, end)| onset.within(*end, scope.window(&prefs), now));
+        let next = match &addressed {
+            LocalIntent::Ui(command) => Followup::after(command),
+            _ => None,
+        };
+        let intent = if followup_stop || active_session_stop {
             self.disarm();
             LocalIntent::PhysicalReview(VoiceCommand::StopSession)
         } else if matches!(addressed, LocalIntent::WakeOnly) {
@@ -300,10 +301,15 @@ impl Inner {
             self.disarm();
             if armed && matches!(addressed, LocalIntent::NoWake) {
                 local_followup_intent(text, &prefs)
+            } else if let Some((scope, _)) = followup.filter(|_| !oversized && (
+                matches!(addressed, LocalIntent::NoWake)
+                || (!prefs.wake_enabled && matches!(addressed, LocalIntent::Unsupported))
+            )) {
+                scope.reply(text, &prefs)
             } else { addressed }
         };
-        if !status_window && matches!(intent, LocalIntent::Ui(VoiceCommand::ReadStatus(_))) {
-            *self.status_until.lock().unwrap_or_else(|e| e.into_inner()) = Some(now + STATUS_WINDOW);
+        if let Some(scope) = next {
+            *self.followup.lock().unwrap_or_else(|e| e.into_inner()) = Some((scope, now + scope.window(&prefs)));
         }
         let mut status = self.lock_status();
         status.last_phrase = Some(if oversized {
@@ -434,7 +440,8 @@ impl Inner {
 
     fn clear_stop_grace(&self) {
         *self.local_stop_grace_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.status_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        #[cfg(any(windows, test))]
+        self.followup.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     pub(crate) fn disarm(&self) {
@@ -1363,14 +1370,14 @@ mod tests {
         let now = Instant::now();
         *inner.lock_wake() = Some(now + Duration::from_secs(3));
         *inner.local_stop_grace_until.lock().unwrap() = Some(now + Duration::from_secs(8));
-        *inner.status_until.lock().unwrap() = Some(now + Duration::from_secs(5));
+        *inner.followup.lock().unwrap() = Some((crate::conversation::Followup::Status, now + Duration::from_secs(5)));
         inner.on_local_partial(epoch, "untrusted caption");
         assert_eq!(inner.status().partial_phrase.as_deref(), Some("untrusted caption"));
         inner.local_discard(epoch, "Microphone gap");
         assert!(inner.status().partial_phrase.is_none());
         assert!(!inner.status().wake_armed);
         assert!(inner.local_stop_grace_until.lock().unwrap().is_none());
-        assert!(inner.status_until.lock().unwrap().is_none());
+        assert!(inner.followup.lock().unwrap().is_none());
         assert!(inner.status().detail.contains("Microphone gap"));
         assert_eq!(decisions.try_recv().unwrap().decision, VoiceReviewDecision::Invalidate);
         inner.on_local_partial(epoch, "before change");
@@ -1383,6 +1390,96 @@ mod tests {
         assert!(inner.status().partial_phrase.is_none());
         assert!(!inner.status().detail.contains("stale reason"));
         assert!(decisions.try_recv().is_err());
+    }
+
+    #[test]
+    fn everyday_requests_publish_the_intended_action_and_preserve_the_transcript() {
+        use crate::{HandsFree as H, VoiceStatusQuery as Q};
+        let inner = Inner::new_local(VoicePrefs::default());
+        inner.set_listening("Local test", "Listening");
+        let mut rx = inner.events.subscribe();
+        let mut reviews = inner.reviews.subscribe();
+        for (phrase, command) in [
+            ("home", VoiceCommand::OpenTab("dashboard".into())),
+            ("mood lights", VoiceCommand::OpenTab("lantern".into())),
+            ("history", VoiceCommand::OpenTab("sessions".into())),
+            ("can we go to the settings page?", VoiceCommand::OpenTab("settings".into())),
+            ("could you pull up my profiels?", VoiceCommand::OpenTab("profiles".into())),
+            ("where are the voice controls?", VoiceCommand::HandsFree(H::FindSetting("microphone".into()))),
+            ("what can you do?", VoiceCommand::HandsFree(H::Help)),
+            ("open the GPU settings", VoiceCommand::HandsFree(H::FindSetting("local ai".into()))),
+            ("what's my batery level?", VoiceCommand::ReadStatus(Q::Battery)),
+            ("what screen am I on?", VoiceCommand::HandsFree(H::ReadPage)),
+            ("take me back", VoiceCommand::HandsFree(H::Back)),
+            ("scroll down a bit", VoiceCommand::HandsFree(H::Down)),
+            ("what did you say?", VoiceCommand::HandsFree(H::Repeat)),
+            ("never mind", VoiceCommand::HandsFree(H::Cancel)),
+            ("go to page number three", VoiceCommand::HandsFree(H::Page(2))),
+        ] {
+            let text = format!("Puffco, {phrase}");
+            inner.on_local_result(inner.local_epoch(), &text);
+            let event = rx.try_recv().unwrap_or_else(|_| panic!("No command for {text}"));
+            assert_eq!(event.command, command, "{text}");
+            assert_eq!(event.phrase, text);
+            assert!(rx.try_recv().is_err() && reviews.try_recv().is_err(), "{text}");
+        }
+        inner.on_local_result(inner.local_epoch(), "Puffco turn on the lights");
+        assert_eq!(reviews.try_recv().unwrap().command, VoiceCommand::LanternOn);
+        for phrase in [
+            "Puffco open the setings or profiles", "Puffco never mind and start",
+            "Puffco don't take me home", "Puffco I heard open setings", "Puffco bring up page nine",
+            "Puffco turn captons on", "Puffco open setings then heat", "Carta go home",
+            "Puffco where is my family", "Puffco open the garage", "Puffco next song",
+            "Puffco don't open the mic settings", "Puffco take me back unless it's off",
+            "Puffco open setings and start", "Puffco turn on the batery", "Puffco show setings and profiles",
+        ] {
+            inner.on_local_result(inner.local_epoch(), phrase);
+            assert!(rx.try_recv().is_err() && reviews.try_recv().is_err(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn conversational_replies_are_scoped_one_shot_and_cannot_change_anything() {
+        use crate::HandsFree as H;
+        let inner = Inner::new_local(VoicePrefs::default());
+        inner.set_listening("Local test", "Listening");
+        let mut rx = inner.events.subscribe();
+        let mut reviews = inner.reviews.subscribe();
+        let t = Instant::now();
+        let say = |text: &str, ms| inner.on_local_result_at(inner.local_epoch(), text, t + Duration::from_millis(ms));
+        let mut ask = |text: &str, follow: &str, command| {
+            say(text, 0);
+            say(follow, 1_000);
+            assert_eq!(rx.len(), 2, "{text} / {follow}");
+            rx.try_recv().unwrap();
+            assert_eq!(rx.try_recv().unwrap().command, command, "{follow}");
+            say(follow, 1_500);
+            assert!(rx.try_recv().is_err());
+        };
+        ask("Puffco show numbers", "three", VoiceCommand::HandsFree(H::Page(2)));
+        ask("Puffco what can I say", "history", VoiceCommand::OpenTab("sessions".into()));
+        ask("Puffco open settings", "spoken replies", VoiceCommand::HandsFree(H::FindSetting("spoken replies".into())));
+        ask("Puffco open profiles", "scroll down", VoiceCommand::HandsFree(H::Down));
+        ask("Puffco battery", "and the temperature?", VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Temperature));
+        for (prompt, reply, at) in [
+            ("show numbers", "three", 4_000), ("show numbers", "start a dab", 1_000),
+            ("show numbers", "turn on captions", 1_000), ("help", "mute", 1_000),
+            ("help", "Carta settings", 1_000), ("help", "confirm start", 1_000),
+            ("open settings", "turn on high contrast", 1_000), ("open profiles", "three", 1_000),
+            ("battery", "go back", 1_000), ("open settings", "select profile two", 1_000),
+        ] {
+            say(&format!("Puffco {prompt}"), 0);
+            rx.try_recv().unwrap();
+            say(reply, at);
+            say("three", at + 100);
+            assert!(rx.try_recv().is_err() && reviews.try_recv().is_err(), "{prompt} / {reply}");
+        }
+        say("Puffco show numbers", 0);
+        rx.try_recv().unwrap();
+        inner.mute();
+        inner.unmute();
+        say("three", 1_000);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

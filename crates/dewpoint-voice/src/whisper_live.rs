@@ -477,44 +477,6 @@ fn addressed_start_then_stop(text: &str, prefs: &VoicePrefs) -> bool {
     false
 }
 
-fn navigation_or_query(command: &VoiceCommand) -> bool {
-    use crate::HandsFree as H;
-    matches!(command,
-        VoiceCommand::OpenTab(_) | VoiceCommand::OpenHud | VoiceCommand::CloseHud
-        | VoiceCommand::ReadStatus(_) | VoiceCommand::ShowScores | VoiceCommand::ShowShortcuts
-        | VoiceCommand::ShowDailyChallenge | VoiceCommand::OpenLastSession | VoiceCommand::FilterHistory(_)
-        | VoiceCommand::HandsFree(H::Help | H::Numbers | H::ReadPage | H::Repeat | H::Page(_)
-            | H::Progress | H::Next | H::Previous | H::Back | H::Up | H::Down | H::Top | H::Bottom
-            | H::FindSetting(_) | H::Setting(crate::local_settings::SettingRequest::Read(_))))
-}
-
-fn navigation_variant(phrase: &str) -> Option<VoiceCommand> {
-    let request = ["could you ", "can you ", "would you "].iter()
-        .find_map(|prefix| phrase.strip_prefix(prefix)).unwrap_or(phrase);
-    let request = request.strip_prefix("please ").unwrap_or(request);
-    let request = request.strip_suffix(" for me").unwrap_or(request);
-    let words = request.split_whitespace().collect::<Vec<_>>();
-    let (prefix, target) = match words.as_slice() {
-        [prefix @ .., "h", "u", "d"] | [prefix @ .., "h.u.d"] => (prefix, "hud"),
-        [prefix @ .., "set", "things" | "tings"] | [prefix @ .., "sittings"] => (prefix, "settings"),
-        [prefix @ .., "session", "histories" | "log"] => (prefix, "sessions"),
-        [prefix @ .., "dash", "board"] => (prefix, "dashboard"),
-        [prefix @ .., "pro", "files"] => (prefix, "profiles"),
-        [prefix @ .., "heat", "curves"] => (prefix, "curves"),
-        ["find" | "fine", "setting" | "sending", "g", "p", "u"]
-        | ["find" | "fine", "sending", "gpu"] => return Some(VoiceCommand::HandsFree(
-            crate::HandsFree::FindSetting("gpu".into()))),
-        _ if request != phrase => {
-            return crate::HandsFree::parse(request).map(VoiceCommand::HandsFree).filter(navigation_or_query);
-        }
-        _ => return None,
-    };
-    if prefix.is_empty() { return None; }
-    let corrected = format!("{} {target}", prefix.join(" "));
-    if crate::parser::starts_with_builtin_wake(&corrected) { return None; }
-    parse_command(&corrected).filter(navigation_or_query)
-}
-
 fn navigation_wake_len(words: &[String], wake: &str) -> Option<usize> {
     let first = words.first()?.as_str();
     let second = words.get(1).map(String::as_str);
@@ -542,11 +504,6 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
     if body.len() == 2 && body[0] == "start" && body[1] == "dev" {
         return LocalIntent::PhysicalReview(VoiceCommand::StartSession);
     }
-    // Reject an explicit second family and negation/conflicting alternatives,
-    // even if a legacy command matcher otherwise happens to accept the words.
-    if body.iter().any(|s| matches!(s.as_str(), "puffco" | "puffcoo" | "carta" | "cartah" | "not" | "never" | "don't" | "dont" | "no" | "or" | "instead" | "unless")) {
-        return LocalIntent::Unsupported;
-    }
     const ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "um", "uh", "please"];
     // Only remove utterance-edge fillers. Never truncate arbitrary background
     // chatter or try to extract a command from a larger sentence.
@@ -554,12 +511,20 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
     while body.last().is_some_and(|s| matches!(s.as_str(), "please" | "kindly" | "thanks" | "um" | "uh")) { body = &body[..body.len()-1]; }
     if body.len() >= 2 && body[body.len()-2] == "thank" && body[body.len()-1] == "you" { body = &body[..body.len()-2]; }
     if body.is_empty() { return LocalIntent::Unsupported; }
+    if body[0] != "stop" && body[1..].iter().any(|word| word == "then") {
+        return LocalIntent::Unsupported;
+    }
     let phrase = body.join(" ");
     let hands_free = crate::HandsFree::parse(&phrase);
     // Recovery words keep their exact meaning even if an old custom alias
     // used the same phrase. Other old safe aliases retain their precedence.
     if matches!(hands_free, Some(crate::HandsFree::Pause | crate::HandsFree::Resume | crate::HandsFree::Cancel)) {
         return LocalIntent::Ui(VoiceCommand::HandsFree(hands_free.expect("matched Some")));
+    }
+    // Reject an explicit second family and negation/conflicting alternatives,
+    // even if a legacy command matcher otherwise happens to accept the words.
+    if body.iter().any(|s| matches!(s.as_str(), "puffco" | "puffcoo" | "carta" | "cartah" | "not" | "never" | "don't" | "dont" | "no" | "or" | "instead" | "unless")) {
+        return LocalIntent::Unsupported;
     }
     if let Some(target)=prefs.aliases.get(&phrase).filter(|t|VoicePrefs::valid_alias(&phrase,t)){
         if let Some(i)=["slot one","slot two","slot three","slot four"].iter().position(|s|s==target){
@@ -568,19 +533,11 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
         if let Some(cmd @ (VoiceCommand::ReadStatus(_)|VoiceCommand::OpenTab(_)|VoiceCommand::OpenHud))=crate::parse_command(target){return LocalIntent::Ui(cmd)}
         return LocalIntent::Unsupported;
     }
-    if let Some(command) = navigation_variant(&phrase).filter(|_| !contains_quotation(raw)) {
+    if let Some(command) = crate::conversation::request(&phrase).filter(|_| !contains_quotation(raw)) {
         return LocalIntent::Ui(command);
     }
     if let Some(action) = hands_free {
         return LocalIntent::Ui(VoiceCommand::HandsFree(action));
-    }
-    // File-only recognizers occasionally render HUD as "hood". Confine this
-    // correction to the complete local open/close command, never a device route.
-    if matches!(phrase.as_str(), "open hood" | "show hood" | "open the hood" | "show the hood") {
-        return LocalIntent::Ui(VoiceCommand::OpenHud);
-    }
-    if matches!(phrase.as_str(), "close hood" | "hide hood" | "close the hood" | "hide the hood") {
-        return LocalIntent::Ui(VoiceCommand::CloseHud);
     }
     let mut command_words = body.iter().map(|s| if s == "sesh" { "session" } else { s.as_str() }).collect::<Vec<_>>();
     // Natural spoken profile selection, without broadening unrelated "switch"
@@ -612,7 +569,7 @@ fn local_body_intent(mut body: &[String], prefs: &VoicePrefs, allow_review_decis
     }
 }
 
-fn contains_quotation(text: &str) -> bool {
+pub(crate) fn contains_quotation(text: &str) -> bool {
     // Double quotes always mark quoted text. A single apostrophe inside a word
     // (what's) is ordinary speech; an outer/standalone apostrophe is a quote.
     let mut chars = text.chars().peekable();
@@ -655,7 +612,7 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     } else if let Some(n) = navigation_wake_len(rest, &prefs.wake_word) {
         if contains_quotation(text) { return LocalIntent::NoWake; }
         return match local_body_intent(&rest[n..], prefs, false, text) {
-            LocalIntent::Ui(command) if navigation_or_query(&command) => LocalIntent::Ui(command),
+            LocalIntent::Ui(command) if crate::conversation::navigation_or_query(&command) => LocalIntent::Ui(command),
             _ => LocalIntent::NoWake,
         };
     } else if prefs.wake_enabled {
