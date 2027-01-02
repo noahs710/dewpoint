@@ -90,16 +90,37 @@ fn hint(page: usize) -> &'static str {
 }
 
 pub(crate) fn guide(p: Palette, s: &State) -> El {
-    let prefs = current_voice_prefs(s);
-    let wake = if prefs.wake_enabled {
-        format!("Say {} before each request.", prefs.effective_wake(carta_family(s)))
+    let prefs = current_voice_prefs(s).for_family(carta_family(s));
+    let name = wake_word(&prefs.wake_word).map(|w| w.label).unwrap_or(&prefs.wake_word);
+    let wake = if prefs.wake_enabled { format!("{name}, ") } else { String::new() };
+    let example = format!("{wake}take me home");
+    let empty = TextEdit::new("");
+    let edit = s.service_ui.practice.as_ref().unwrap_or(&empty);
+    let phrase = edit.text.trim();
+    let feedback = if phrase.is_empty() {
+        "Preview a request without running it. No microphone needed.".into()
     } else {
-        "Wake word optional. Say a request directly.".to_owned()
+        format!("{} · practice only", dewpoint_voice::preview_request(phrase, &prefs))
     };
-    let mut panel = col().key("hands-free-guide").w_full().gap(8.)
-        .child(label("Hands-Free guide", 17., 650., TEXT))
-        .child(label(wake, 13., 550., p.primary).wrap())
-        .child(label("Say “page three” or a page name. Numbers only navigate.", 12., 450., MUTED).wrap());
+    let mut panel = col().key("hands-free-guide").w_full().min_w(0.).gap(9.)
+        .child(label("Try a phrase", 17., 650., TEXT))
+        .child(row().w_full().min_w(0.).center_y().gap(8.)
+            .child(crate::text_fields::single_line(edit, TextStyle::new(13., 500.))
+                .key("voice-try").label("Practice a voice request without executing it")
+                .max_len(160).grow(1.).min_w(0.).h(36.).px(10.).radius(8.)
+                .fill(p.inset_surface()).color(crate::c(TEXT)).placeholder(example, crate::c(DIM))
+                .on_edit_opt(|s: &mut State| Some(s.service_ui.practice.get_or_insert_with(|| TextEdit::new("")))))
+            .child(button(p, "voice-try-clear", "Clear", !edit.text.is_empty())
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.service_ui.practice = None;
+                    tx.focus_when_shown("voice-try", true);
+                })))
+        .child(label(feedback, 13., 500., if phrase.is_empty() { MUTED } else { p.primary })
+            .key("voice-try-result").role("status").w_full().wrap_anywhere())
+        .child(crate::settings_nav::separator())
+        .child(label("Jump to a page", 15., 650., TEXT))
+        .child(label(format!("Say “{wake}profiles”. Or say “{wake}show numbers”, then “three”."),
+            12.5, 450., TEXT).w_full().wrap());
     let mut choices = row().gap(6.).flex_wrap().w_full();
     for entry in COMMANDS {
         if let UiCommand::Page(page) = entry.command {
@@ -107,22 +128,34 @@ pub(crate) fn guide(p: Palette, s: &State) -> El {
                 .key(format!("hands-free-page-{page}")).on_press(move |s: &mut State| s.page(page)));
         }
     }
-    panel = panel.child(choices);
+    panel = panel.child(choices)
+        .child(label(if prefs.wake_enabled {
+            format!("After “{name}, profiles” you have {} seconds to say “scroll down” or “go back”.", prefs.phrase_window_ms as f32 / 1000.)
+        } else {
+            "Your wake word is optional. Say a request directly.".to_string()
+        }, 12., 450., MUTED).w_full().wrap());
     for (group, examples) in [
-        ("Navigation", "Next page · Go back · Scroll down · Show numbers"),
-        ("Help", "Where am I · Repeat that · What can I say"),
-        ("Settings", "Find setting GPU · Open spoken replies · Open connection diagnostics"),
-        ("Device", "Battery level · Current temperature · Active profile · Session status"),
-        ("Display", "Open HUD · Turn on captions · Reduce motion · Make text larger"),
-        ("Voice", "Read coach pace · Change reply style · Pause hands free · Resume hands free"),
-        ("Session", "Start a session · Heat up the chamber · Stop. Starts follow your confirmation setting."),
+        ("Navigate", "Take me home · Next page · Go back · Scroll down"),
+        ("Ask", "Battery level · How hot is it · Active profile · Time remaining"),
+        ("Get help", "Where am I · What can you do · Say that again"),
+        ("Settings", "Open voice settings · Find setting GPU · Open spoken replies"),
+        ("Display", "Open HUD · Turn on captions · Make text larger"),
+        ("Voice", "Pause hands free · Resume hands free · Mute"),
+        ("Session", "Start a session · Stop session"),
     ] {
         panel = panel.child(crate::settings_nav::separator()).child(
             row().w_full().gap(12.).center_y()
                 .child(label(group, 13.5, 600., TEXT).w(100.))
                 .child(label(examples, 13., 450., MUTED).grow(1.).min_w(0.).wrap()));
     }
-    panel.child(label("Pause still listens for Resume and Stop. Mute stops capture. Use Ctrl+Shift+M to unmute. Cancel closes a dialog or pending confirmation.", 12., 500., TEXT).wrap())
+    let start = match (prefs.wake_enabled, prefs.start_mode) {
+        (true, VoiceStartMode::Direct) => "Say the wake word and device command together. An exact Start can begin heating immediately.",
+        (true, VoiceStartMode::Confirm) => "Say the wake word and device command together. Repeat the wake word with “confirm start” when asked.",
+        (false, VoiceStartMode::Direct) => "An exact Start can begin heating immediately without a wake word.",
+        (false, VoiceStartMode::Confirm) => "Say “confirm start” when asked, or “cancel start” to dismiss.",
+    };
+    panel.child(label(start, 12., 550., TEXT).w_full().wrap())
+        .child(label("Pause keeps listening. Mute stops capture. Press Ctrl+Shift+M to unmute.", 12., 500., TEXT).wrap())
 }
 
 impl State {

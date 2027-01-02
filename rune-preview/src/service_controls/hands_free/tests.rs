@@ -192,3 +192,31 @@ fn voice_local_settings_and_progress_use_real_ui_routes_without_device_dispatch(
     assert_eq!(rt.state.bridge.pending_count(),0);
     assert!(rt.state.service_ui.pending_control.is_none());
 }
+
+#[test]
+fn guide_previews_natural_requests_from_the_keyboard_without_running_them() {
+    for size in [(720., 520.), (1280., 800.)] {
+        let mut rt = Runtime::new(State::default(), crate::view, size, Env::new(true, 1.));
+        rt.frame(0.);
+        say(&mut rt, "show numbers");
+        assert!(rt.find("voice-try").is_some());
+        rt.click("voice-try");
+        rt.ime(rune::Ime::Commit("Puffco, take me home".into()));
+        rt.frame(0.1);
+        let result = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("voice-try-result")).unwrap();
+        let text = result.text.unwrap();
+        assert!(text.contains("Home") && !text.contains("OpenTab"), "{text}");
+        assert!(result.rect[2] > 100. && result.rect[0] + result.rect[2] <= size.0 + 1.);
+        assert_eq!(rt.state.page, 6);
+        rt.click("voice-try-clear");
+        rt.frame(0.2);
+        rt.click("voice-try");
+        rt.ime(rune::Ime::Commit("Puffco start a dab".into()));
+        rt.frame(0.3);
+        let text = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("voice-try-result")).unwrap().text.unwrap();
+        assert!(text.contains("Start session") && text.contains("practice"), "{text}");
+        assert_eq!(rt.state.page, 6);
+        assert!(rt.state.service_ui.pending_control.is_none() && rt.state.ai.is_none());
+        assert_eq!(rt.state.bridge.pending_count(), 0);
+    }
+}

@@ -281,6 +281,10 @@ pub struct ServiceUi {
     hud_preference_queue: HudPreferenceQueue,
     alias:Option<TextEdit>, alias_target:usize, vocab:Option<TextEdit>,
     wake_editor: Option<WakeEditor>,
+    practice: Option<TextEdit>,
+    // Recognizer generations own their phrase sequence; remember whether
+    // capture was active so muted text cannot replay after unmute.
+    last_heard: Option<(u64, u64, bool)>,
     last_poll: Option<Instant>,
     status_bootstrap_attempted: bool,
     // Set as soon as explicit start is admitted, and held through unknown
@@ -598,6 +602,47 @@ impl State {
         }
         changed
     }
+    fn update_voice_guidance(&mut self, generation: Option<u64>, now: Instant) -> bool {
+        let Some((generation, host, voice)) = generation.and_then(|generation| {
+            let host = self.service_ui.status.as_ref()?;
+            let voice = host.voice_status.as_ref()?;
+            matches!(&host.voice, Phase::Running { config, .. } if config.provider.is_local())
+                .then_some((generation, host, voice))
+        }) else {
+            return self.service_ui.last_heard.take().is_some() && self.service_ui.voice_route_note.take().is_some();
+        };
+        let listening = voice.state == VoiceState::Listening;
+        let seq = voice.last_phrase_seq;
+        let previous = self.service_ui.last_heard;
+        if let Some((owner, observed, was_listening)) = previous {
+            if owner == generation && (seq < observed || (seq == observed && listening == was_listening)) {
+                return false;
+            }
+        }
+        self.service_ui.last_heard = Some((generation, seq, listening));
+        let changed = self.service_ui.voice_route_note.take().is_some();
+        // Advance the watermark while muted and never re-interpret a cached
+        // phrase on a state change without a newer transcript.
+        if !listening || previous.is_some_and(|(owner, observed, _)| owner == generation && seq <= observed) {
+            return changed;
+        }
+        let Some(phrase) = voice.last_phrase.as_deref() else { return changed; };
+        if voice.last_command.is_some() || voice.wake_armed || voice.partial_phrase.is_some()
+            || self.service_ui.navigator.paused || self.service_ui.voice_start_pending.is_some()
+        {
+            return changed;
+        }
+        let mut prefs = host.voice_prefs.clone();
+        prefs.wake_word.clone_from(&voice.wake_word);
+        prefs.wake_enabled = voice.wake_enabled;
+        if let Some(hint) = dewpoint_voice::retry_hint(phrase, &prefs) {
+            self.hud_subtitle.set_voice_result(generation, &hint, now);
+            self.service_ui.voice_route_note = Some(hint);
+            return true;
+        }
+        changed
+    }
+
     pub(crate) fn poll_service_runtime(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.poll_default_voice_setup();
         if self.voice_auto_setup_pending() { tx.wake_after(Duration::from_millis(100)); }
@@ -620,6 +665,7 @@ impl State {
                 .and_then(|h| h.voice_status.as_ref()),
             now,
         );
+        changed |= self.update_voice_guidance(voice_generation, now);
         if self.step_timed_dab() {
             changed = true;
         }
@@ -1768,12 +1814,7 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
             .child(label("Voice control", 16., 650., TEXT))
             .child(el().grow(1.))
             .child(pill(format!("Microphone: {input_label}"), input_color)))
-        .child(if running && input_state == Some(VoiceState::Listening) { label(if s.service_ui.navigator.paused {
-            "Paused · Say “Resume hands free” or “Stop”."
-        } else {
-            "Try “What can I say?” or “Repeat that”."
-        }, 12., 500., TEXT).wrap().key("hands-free-hint") } else { el() })
-        .child(label(next_step, 13., 550., next_color).role("status").key("service-voice-next-step"))
+        .child(label(next_step, 13., 550., next_color).wrap().role("status").key("service-voice-next-step"))
         .child(if local_owned {
             label("Speech stays on this PC. Stop Hands-Free before changing models.",11.5,400.,MUTED).wrap()
         } else if running {
@@ -1799,13 +1840,24 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
                         eligible && running,
                     )
                     .on_press(move |s: &mut State| s.request_live_service(HostRequest::Mute(!muted)))
-                } else {el().w(0.)}),
+                } else {el().w(0.)})
+                .child(button(p, "voice-open-guide", "Try a phrase", true)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        crate::settings_nav::voice_tab(s, 3, tx);
+                        tx.focus_when_shown("voice-try", true);
+                    })),
         );
     // Surface the recognizer's observed state near the start/stop controls,
     // not under all wake settings. A failed worker is still an owned worker.
-    if let Some(v)=status {
-        body=body.child(label(format!("{} | {}: {}",v.engine,v.state,v.detail),11.5,500.,
-            if capture_failed {0xf87171} else {MUTED}).wrap_anywhere().role("status").key("service-voice-capture-detail"));
+    if let Some(v) = status {
+        let detail = label(format!("{} · {} · {}", v.engine, v.state, v.detail), 11.5, 500.,
+            if capture_failed { 0xf87171 } else { MUTED }).wrap_anywhere().role("status").key("service-voice-capture-detail");
+        body = if capture_failed {
+            body.child(detail)
+        } else {
+            body.child(crate::settings_nav::disclosure(p, s, "voice-diagnostics", "Recognition details",
+                "Microphone and transcription diagnostics", || detail))
+        };
     }
     if let Some(Phase::Failed {message} | Phase::Unconfirmed {message})=phase_ref {
         body=body.child(label(message,11.5,500.,0xfbbf24).wrap_anywhere().role("status").key("service-voice-start-failure"));
@@ -1853,24 +1905,27 @@ pub fn voice_controls(p: Palette, s: &State) -> El {
         ("Capture is not ready.".into(), 0xfbbf24)
     } else if running && status.is_some_and(|v|v.state==VoiceState::Starting) {
         ("Microphone is starting…".into(), 0xfbbf24)
+    } else if running && s.service_ui.navigator.paused {
+        let wake = if prefs.wake_enabled { format!("{wake_label}, ") } else { String::new() };
+        (format!("Paused. Say “{wake}resume hands free” to continue."), 0xfbbf24)
     } else if running && prefs.wake_enabled && status.is_some_and(|v|v.wake_armed) {
         let remaining = status.map(|v|v.wake_armed_remaining_ms).unwrap_or(0) as f32/1000.;
-        (format!("{wake_label} heard: say one UI command now ({remaining:.1} s left). Device requests need the wake and command together."),p.primary)
+        (format!("Listening for one app request · {remaining:.1} s left"), p.primary)
     } else if running && prefs.wake_enabled {
-        (format!("Say \"{wake_label}\" before an app command. Device requests always need the wake phrase and command together."),p.primary)
+        (format!("Try “{wake_label}, what can I say?” or “{wake_label}, battery”. Device requests always need the wake word and command together."), p.primary)
     } else if running {
         ("Listening for a command. No wake phrase needed.".to_string(), p.primary)
     } else {
         ("Voice is off".to_string(), MUTED)
     };
     body = body.child(
-        label(caption, 11.5, 550., caption_color)
+        label(caption, 12., 550., caption_color).wrap()
             .role("status")
             .key("service-voice-caption"),
     );
-    if running && matches!(input_state, Some(VoiceState::Listening)) {
+    if running && matches!(input_state, Some(VoiceState::Listening)) && !s.service_ui.navigator.paused {
         body = body.child(
-            label(voice_examples(&wake_label, prefs.start_mode, prefs.wake_enabled), 11.5, 450., MUTED)
+            label(voice_examples(&wake_label, prefs.start_mode, prefs.wake_enabled), 11.5, 450., MUTED).wrap()
                 .key("service-voice-examples"),
         );
     }
@@ -3536,6 +3591,48 @@ mod tests {
         let examples = text(&rt, "service-voice-examples").unwrap();
         assert!(examples.contains("\"Puffco start\"") && examples.contains("\"Puffco mute\""), "{examples}");
         assert!(text(&rt, "service-voice-caption").unwrap().contains("Device requests always need the wake"));
+
+        rt.update(|s, tx| {
+            s.live_launch = false;
+            s.service_ui.voice_route_note = Some("Opened History.".into());
+            let voice = s.service_ui.status.as_mut().unwrap().voice_status.as_mut().unwrap();
+            voice.last_phrase = Some("Puffco show me the garden".into());
+            voice.last_phrase_seq = 1;
+            s.poll_service_runtime(tx);
+            assert!(s.service_ui.voice_route_note.as_deref().is_some_and(|note| note.contains("show numbers")));
+            s.service_ui.voice_route_note = Some("Newer result".into());
+            s.poll_service_runtime(tx);
+            assert_eq!(s.service_ui.voice_route_note.as_deref(), Some("Newer result"));
+            let voice = s.service_ui.status.as_mut().unwrap().voice_status.as_mut().unwrap();
+            voice.last_phrase = Some("open profiles".into());
+            voice.last_phrase_seq += 1;
+            s.poll_service_runtime(tx);
+            assert!(s.service_ui.voice_route_note.as_deref().is_some_and(|note| note.contains("puffco")));
+
+            // Older same-generation status does not clear a newer result.
+            s.service_ui.voice_route_note = Some("Latest result".into());
+            let voice = s.service_ui.status.as_mut().unwrap().voice_status.as_mut().unwrap();
+            voice.last_phrase = Some("Puffco show me the garden".into());
+            voice.last_phrase_seq = 1;
+            s.poll_service_runtime(tx);
+            assert_eq!(s.service_ui.voice_route_note.as_deref(), Some("Latest result"));
+
+            // Text observed only while muted cannot be interpreted on unmute.
+            let voice = s.service_ui.status.as_mut().unwrap().voice_status.as_mut().unwrap();
+            voice.state = VoiceState::Muted;
+            voice.last_phrase_seq = 3;
+            s.poll_service_runtime(tx);
+            assert!(s.service_ui.voice_route_note.is_none());
+            let voice = s.service_ui.status.as_mut().unwrap().voice_status.as_mut().unwrap();
+            voice.state = VoiceState::Listening;
+            s.poll_service_runtime(tx);
+            assert!(s.service_ui.voice_route_note.is_none());
+            let voice = s.service_ui.status.as_mut().unwrap().voice_status.as_mut().unwrap();
+            voice.last_phrase_seq = 4;
+            s.poll_service_runtime(tx);
+            assert!(s.service_ui.voice_route_note.as_deref().is_some_and(|note| note.contains("show numbers")));
+            s.live_launch = true;
+        });
 
         rt.update(|s, _| {
             s.service_ui.status.as_mut().unwrap().voice_status = Some(fake_status(VoiceState::Muted, "Muted"));

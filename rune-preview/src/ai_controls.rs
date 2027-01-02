@@ -143,15 +143,9 @@ enum SpeechUiIntent {
     Move(dewpoint_voice::HudPosition), Nudge(i32, i32), Reset, OpenHud, CloseHud, Page(usize),
 }
 impl SpeechUiIntent {
-    fn parse(text: &str, wake: &str) -> Option<Self> {
-        use dewpoint_voice::{VoiceCommand as V, WakePhrase};
-        let command = match dewpoint_voice::parse_wake_phrase(text, wake) {
-            WakePhrase::Command(command) => command,
-            // The user explicitly pressed Record: unprefixed UI commands are
-            // allowed only because a separate Apply click is still required.
-            WakePhrase::NoWake => dewpoint_voice::parse_command(text)?,
-            WakePhrase::WakeOnly | WakePhrase::Unparsed => return None,
-        };
+    fn parse(text: &str, prefs: &dewpoint_voice::VoicePrefs) -> Option<Self> {
+        use dewpoint_voice::VoiceCommand as V;
+        let command = dewpoint_voice::recording_ui_request(text, prefs)?;
         Some(match command {
             V::MoveHud(pos) => Self::Move(pos),
             V::NudgeHud { dx, dy } if (dx == 0) != (dy == 0)
@@ -188,9 +182,9 @@ impl SpeechUiIntent {
         }
     }
 }
-fn speech_review_wake(state: &State) -> String {
+fn speech_review_prefs(state: &State) -> dewpoint_voice::VoicePrefs {
     let carta = state.bridge.snapshot().device_family() == dewpoint_core::fields::DeviceFamily::Carta;
-    state.service_ui.status.as_ref().map(|s| s.voice_prefs.clone()).unwrap_or_default().effective_wake(carta)
+    state.service_ui.status.as_ref().map(|s| s.voice_prefs.clone()).unwrap_or_default().for_family(carta)
 }
 fn speech_review_admitted(state: &State) -> bool {
     state.live_launch && state.page == 6 && !state.bridge.is_closed()
@@ -1282,22 +1276,26 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                 .child(copy(if endpoint.is_some() { "Click Record, speak, then Finish recording now to transcribe sooner. Cancel or leave Settings to discard." } else { "To record with AI: select a microphone in Voice Control, then Stop microphone. Muting alone does not release the recognizer." }, 11., 400., MUTED));
         }
         if let Some(text)=&service.speech_review {
-            let wake=speech_review_wake(s);
-            let feedback=dewpoint_voice::practice(text,&wake);
+            let prefs = speech_review_prefs(s);
+            // Explicit recordings permit page/HUD requests without the wake
+            // word, because applying them still needs a separate click. Use the
+            // same review result here so the feedback never contradicts Apply.
+            let feedback = SpeechUiIntent::parse(text, &prefs).map(SpeechUiIntent::description)
+                .unwrap_or_else(|| dewpoint_voice::preview_request(text, &prefs));
             practice=practice.child(copy(format!("Practice only · {feedback}"),12.,500.,TEXT).key("practice-result"));
         }
         if service.speech_ready() && speech_review_admitted(s) {
             if let Some((text,intent)) = service.speech_review.as_ref().and_then(|text| {
-                Some((text, SpeechUiIntent::parse(text, &speech_review_wake(s))?))
+                Some((text, SpeechUiIntent::parse(text, &speech_review_prefs(s))?))
             }) {
                 practice = practice.child(copy(format!("Unverified recording: {text}"),12.,400.,TEXT).role("status"))
                     .child(copy(format!("Recognized UI request (not applied): {}",intent.description()),11.,500.,MUTED))
                     .child(button(p,"ai-speech-apply-ui","Apply recognized UI command",true).on_press(move |state:&mut State,tx:&mut Tx| {
                         if !speech_review_admitted(state) { return; }
-                        let wake=speech_review_wake(state);
+                        let prefs = speech_review_prefs(state);
                         let Some(ai)=state.ai_service().filter(|ai| !ai.busy() && ai.speech_ready()) else { return; };
                         // Recompute exact intent with current wake preferences and consume once.
-                        if ai.speech_review.as_deref().and_then(|text| SpeechUiIntent::parse(text,&wake)) != Some(intent) { return; }
+                        if ai.speech_review.as_deref().and_then(|text| SpeechUiIntent::parse(text, &prefs)) != Some(intent) { return; }
                         ai.speech_review=None;
                         let feedback=intent.apply(state,tx);
                         if let Some(ai)=state.ai_service() { ai.notice=Some(Notice::success(feedback)); }
@@ -1307,7 +1305,7 @@ pub(crate) fn view(p: crate::palette::Palette, s: &State) -> El {
                     }));
             } else if let Some(text) = &service.speech_review {
                 practice = practice.child(copy(format!("Unverified recording: {text}"),12.,400.,TEXT).role("status"))
-                    .child(copy("No app command recognized. Try “Open HUD”. Device commands are disabled here.",11.,400.,MUTED))
+                    .child(copy("Nothing can be applied from this recording. Try “Open HUD”. Only page and HUD requests are allowed here.",11.,400.,MUTED))
                     .child(button(p,"ai-speech-dismiss-ui","Dismiss",true).on_press(|state:&mut State| {
                         if let Some(ai)=state.ai_service() { ai.speech_review=None; }
                     }));
@@ -1872,11 +1870,16 @@ mod tests {
     #[test]
     fn explicit_speech_ui_review_is_strict_and_local() {
         use dewpoint_voice::HudPosition;
-        assert_eq!(SpeechUiIntent::parse("Puffco, move the HUD to the top center", "puffco"), Some(SpeechUiIntent::Move(HudPosition::TopCenter)));
-        assert_eq!(SpeechUiIntent::parse("opal assistant move hud 2 pixels left", "opal assistant"), Some(SpeechUiIntent::Nudge(-2,0)));
-        assert_eq!(SpeechUiIntent::parse("open appearance", "puffco"), Some(SpeechUiIntent::Page(7)));
+        let prefs = dewpoint_voice::VoicePrefs::default();
+        let custom = dewpoint_voice::VoicePrefs { wake_word: "opal assistant".into(), ..Default::default() };
+        assert_eq!(SpeechUiIntent::parse("Puffco, move the HUD to the top center", &prefs), Some(SpeechUiIntent::Move(HudPosition::TopCenter)));
+        assert_eq!(SpeechUiIntent::parse("opal assistant move hud 2 pixels left", &custom), Some(SpeechUiIntent::Nudge(-2,0)));
+        assert_eq!(SpeechUiIntent::parse("Puffco take me home", &prefs), Some(SpeechUiIntent::Page(0)));
+        assert_eq!(SpeechUiIntent::parse("Puffco could you open setings", &prefs), Some(SpeechUiIntent::Page(6)));
+        assert_eq!(SpeechUiIntent::parse("Carta take me home", &prefs), None);
+        assert_eq!(SpeechUiIntent::parse("open appearance", &prefs), Some(SpeechUiIntent::Page(7)));
         for rejected in ["start session", "stop session", "boost", "set temperature to 500", "mute microphone", "move HUD top left and start session", "move hud 0 pixels left", "unrelated conversation"] {
-            assert_eq!(SpeechUiIntent::parse(rejected,"puffco"),None,"{rejected}");
+            assert_eq!(SpeechUiIntent::parse(rejected, &prefs),None,"{rejected}");
         }
         let mut service=AiService::new(fixture(InstallState::Installed),None);
         service.request_speech_checked_with(JobKind::RecordSpeech,|_,_|Ok("move hud to the top center".into()),|_|fixture(InstallState::Installed));
