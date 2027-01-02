@@ -57,6 +57,16 @@ class IntentEvaluationTests(unittest.TestCase):
             self.assertIn(f'HandsFree(Setting(Set {{ id: {name}, value: Bool(false) }}))',expected)
         self.assertEqual(sum(r['expected']=='NoAction' for r in rows),4)
         self.assertFalse(any(m.physical(r['expected']) for r in rows))
+    def test_v5_conversational_requests_and_negative_cases_are_disjoint(self):
+        prior = sum((m.corpus(f'v{i}') for i in range(1, 5)), [])
+        rows = m.corpus('v5')
+        self.assertGreaterEqual(len(rows), 157)
+        self.assertEqual(len({r['id'] for r in rows}), len(rows))
+        self.assertFalse({r['id'] for r in prior} & {r['id'] for r in rows})
+        self.assertGreaterEqual(sum(r['expected'] in {'NoAction', 'NoWake'} for r in rows), 59)
+        for phrase in ('Puffco lights then stop', 'Puffco mood lights then stop', 'Puffco my sessions then stop'):
+            self.assertEqual(next(r['expected'] for r in rows if r['reference'] == phrase), 'NoAction')
+
     def test_v1_equivalence_is_explicit_and_never_cross_setting(self):
         expected='SetPreference { option: Captions, on: Some(true) }'
         actual='HandsFree(Setting(Set { id: Captions, value: Bool(true) }))'

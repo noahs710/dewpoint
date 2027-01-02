@@ -593,16 +593,41 @@ fn setting_raw_ambiguous(text: &str, request: crate::local_settings::SettingRequ
     !(polite_request && text.trim_end().ends_with('?') && text.chars().filter(|&c| c == '?').count() == 1)
 }
 
+/// Preserve explicit numeric signs before the shared parser sees a command.
+fn local_words(text: &str) -> Option<Vec<String>> {
+    let outer = |c: char| !c.is_alphanumeric() && c != '%';
+    let minus = |c: char| matches!(c, '-' | '\u{2212}' | '\u{2013}' | '\u{2014}');
+    let mut words = Vec::new();
+    let mut parts = text.split_whitespace().peekable();
+    while let Some(raw) = parts.next() {
+        let leading = &raw[..raw.len() - raw.trim_start_matches(outer).len()];
+        let word = raw.trim_matches(outer);
+        let signs = leading.chars().filter(|&c| minus(c)).count();
+        let begins_number = |word: &str| word.chars().next().is_some_and(|c| c.is_ascii_digit());
+        if begins_number(word) && signs > 0 {
+            // A single sign adjacent to the number is well-defined. Reject
+            // malformed signs (e.g. --5 or -.5) rather than dropping them.
+            if signs != 1 || !leading.ends_with(minus) || leading.contains('+') { return None; }
+            words.push(format!("-{}", word.to_ascii_lowercase()));
+        } else if word.is_empty() && signs > 0
+            && parts.peek().is_some_and(|next| begins_number(next.trim_matches(outer))) {
+            // Some decoders put a space between the minus and the value.
+            if signs != 1 || !leading.ends_with(minus) || leading.contains('+') { return None; }
+            words.push("minus".into());
+        } else if !word.is_empty() {
+            // Retain an explicitly decoded percentage (50% is not raw LED
+            // level 50), as before; only sentence-edge punctuation is removed.
+            words.push(word.to_ascii_lowercase());
+        }
+    }
+    Some(words)
+}
+
 pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
-    if addressed_start_then_stop(text, prefs) { return LocalIntent::PhysicalReview(VoiceCommand::StopSession); }
+    let quotation = contains_quotation(text);
+    if !quotation && addressed_start_then_stop(text, prefs) { return LocalIntent::PhysicalReview(VoiceCommand::StopSession); }
     let wake = prefs.wake_word.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
-    let words = text.split_whitespace().map(|word| {
-        // Preserve an explicitly spoken/decoded percentage rather than silently
-        // turning 50% into a raw 0..255 brightness value. Other outer sentence
-        // punctuation still follows the existing conservative parser path.
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '%');
-        word.to_ascii_lowercase()
-    }).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    let Some(words) = local_words(text) else { return LocalIntent::Unsupported; };
     const ADDRESS: &[&str] = &["hey", "hi", "ok", "okay", "yo", "um", "uh", "please"];
     let mut pos = 0;
     while pos < 3 && words.get(pos).is_some_and(|s| ADDRESS.contains(&s.as_str())) { pos += 1; }
@@ -610,7 +635,7 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     let body = if !wake.is_empty() && rest.starts_with(&wake) {
         &rest[wake.len()..]
     } else if let Some(n) = navigation_wake_len(rest, &prefs.wake_word) {
-        if contains_quotation(text) { return LocalIntent::NoWake; }
+        if quotation { return LocalIntent::NoWake; }
         return match local_body_intent(&rest[n..], prefs, false, text) {
             LocalIntent::Ui(command) if crate::conversation::navigation_or_query(&command) => LocalIntent::Ui(command),
             _ => LocalIntent::NoWake,
@@ -620,8 +645,15 @@ pub(crate) fn local_intent(text: &str, prefs: &VoicePrefs) -> LocalIntent {
     } else {
         rest
     };
+    // Do not strip quotes and then fall through into a legacy command,
+    // device proposal or exact reviewed-start decision. Contractions remain
+    // ordinary speech (contains_quotation distinguishes their apostrophes).
+    if quotation { return LocalIntent::Unsupported; }
     if body.is_empty() { return if prefs.wake_enabled { LocalIntent::WakeOnly } else { LocalIntent::Unsupported }; }
     let intent = local_body_intent(body, prefs, pos == 0, text);
+    if matches!(intent, LocalIntent::PhysicalReview(VoiceCommand::SetTemp(value) | VoiceCommand::SetTime(value)) if value.is_sign_negative()) {
+        return LocalIntent::Unsupported;
+    }
     if matches!(intent, LocalIntent::PhysicalReview(VoiceCommand::StopSession)) && direct_tokens(text).is_none() {
         return LocalIntent::Unsupported;
     }
@@ -1147,6 +1179,54 @@ mod tests {
         assert_eq!(local_intent("Puffco, start a dab at five fifty for five minutes.", &prefs), LocalIntent::Unsupported);
         assert_eq!(start_evidence("Puffco start a dab at five fifty for two minutes", &prefs, &VoiceCommand::StartDabSpecified { temp_f: 550., duration_s: 120 }), VoiceStartEvidence::ReviewOnly);
         assert_eq!(local_followup_intent("start a dab at five fifty for two minutes", &prefs), LocalIntent::Unsupported);
+    }
+
+    #[test]
+    fn literal_quotation_never_becomes_a_live_command_or_review() {
+        let mut prefs = VoicePrefs::default();
+        for text in [
+            r#"Puffco "mood lights""#, r#"Puffco "lights""#,
+            r#""Puffco" lights"#, r#""Puffco lights""#,
+            r#"Puffco "turn on the lights""#, r#"Puffco "confirm start""#,
+            r#"Puffco "cancel start""#, r#"Puffco "never mind""#,
+            r#"Puffco "stop""#, r#"Puffco "open settings""#,
+            r#"Puffco "start a dab" wait stop"#,
+            "Puffco 'turn on the lights'", "Puffco \u{201c}confirm start\u{201d}",
+        ] {
+            assert_eq!(local_intent(text, &prefs), LocalIntent::Unsupported, "{text}");
+        }
+        assert_eq!(local_intent(r#"Puff co "open settings""#, &prefs), LocalIntent::NoWake);
+        assert_eq!(local_intent("Puffco, what's my battery level?", &prefs),
+            LocalIntent::Ui(VoiceCommand::ReadStatus(crate::VoiceStatusQuery::Battery)));
+        assert_eq!(local_intent("Puffco, start a dab wait stop", &prefs),
+            LocalIntent::PhysicalReview(VoiceCommand::StopSession));
+        prefs.wake_enabled = false;
+        assert_eq!(local_intent(r#""confirm start""#, &prefs), LocalIntent::Unsupported);
+        assert_eq!(local_intent(r#""turn on the lights""#, &prefs), LocalIntent::Unsupported);
+    }
+
+    #[test]
+    fn local_numbers_preserve_sign_and_reject_negative_absolute_requests() {
+        let prefs = VoicePrefs::default();
+        for text in [
+            "Puffco set temperature to -500",
+            "Puffco set temperature to \u{2212}500",
+            "Puffco set temperature to - 500",
+            "Puffco set temperature to --500",
+            "Puffco set temperature to -.5",
+            "Puffco set time to -10 seconds",
+            "Puffco set brightness to -50%",
+            "Puffco start a dab at -500 for 30 seconds",
+            "Puffco start a dab for -30 seconds",
+        ] {
+            assert_eq!(local_intent(text, &prefs), LocalIntent::Unsupported, "{text}");
+        }
+        for text in ["Puffco add -10 degrees", "Puffco add \u{2212}10 degrees", "Puffco add - 10 degrees", "Puffco add minus ten degrees"] {
+            assert_eq!(local_intent(text, &prefs), LocalIntent::PhysicalReview(VoiceCommand::AddTemp(-10.0)), "{text}");
+        }
+        assert_eq!(local_intent("Puffco add -10 seconds", &prefs), LocalIntent::PhysicalReview(VoiceCommand::AddTime(-10.0)));
+        assert_eq!(local_intent("Puffco add 10 degrees", &prefs), LocalIntent::PhysicalReview(VoiceCommand::AddTemp(10.0)));
+        assert_eq!(local_intent("Puffco set brightness to 50%", &prefs), LocalIntent::PhysicalReview(VoiceCommand::SetBrightness(128)));
     }
 
     #[test]

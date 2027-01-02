@@ -3,6 +3,10 @@ name = "dewpoint-voice"
 version.workspace = true
 edition.workspace = true
 
+[[example]]
+name = "voice-intent-practice"
+path = "../../rune-parity/voice_intent_practice.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
